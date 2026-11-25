@@ -18,20 +18,29 @@ package kotlinx.dnq.util
 import com.jetbrains.teamsys.dnq.database.PropertyConstraint
 import jetbrains.exodus.entitystore.constraints.inRange
 import jetbrains.exodus.entitystore.constraints.length
+import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
 import jetbrains.exodus.query.metadata.ConstraintDeclaration
 import jetbrains.exodus.query.metadata.ConstraintImplementation
 import jetbrains.exodus.query.metadata.ConstraintKind
 import jetbrains.exodus.query.metadata.CustomTypeDeclaration
+import jetbrains.exodus.query.metadata.DeclarationDeletePolicy
 import jetbrains.exodus.query.metadata.DeclarationPropertyId
 import jetbrains.exodus.query.metadata.DeclarationRequirement
+import jetbrains.exodus.query.metadata.EndpointDeclaration
+import jetbrains.exodus.query.metadata.ExtensionDeclaration
 import jetbrains.exodus.query.metadata.IdentityDeclaration
 import jetbrains.exodus.query.metadata.IndexDeclaration
 import jetbrains.exodus.query.metadata.IndexFieldDeclaration
+import jetbrains.exodus.query.metadata.ModelDeclarations
 import jetbrains.exodus.query.metadata.PropertyType
 import jetbrains.exodus.query.metadata.RegistrationCategory
 import jetbrains.exodus.query.metadata.ScalarDeclaration
 import jetbrains.exodus.query.metadata.TypeDeclaration
+import kotlinx.dnq.XdEntityType
+import kotlinx.dnq.XdModel
+import kotlinx.dnq.XdModelPlugin
 import kotlinx.dnq.XdNaturalEntityType
+import kotlinx.dnq.link.*
 import kotlinx.dnq.simple.RequireIfConstraint
 import kotlinx.dnq.simple.XdConstrainedProperty
 import kotlinx.dnq.simple.XdNullableProperty
@@ -48,8 +57,10 @@ import kotlin.reflect.KProperty1
 import kotlin.reflect.full.declaredMemberProperties
 import kotlin.reflect.jvm.javaType
 
-internal class MissingDeclarationFact(declaration: String, fact: DeclarationFactKind<*>) :
-    IllegalArgumentException("Missing declaration fact ${fact.label} for $declaration")
+internal class MissingDeclarationFact(declaration: String, label: String) :
+    IllegalArgumentException("Missing declaration fact $label for $declaration") {
+    constructor(declaration: String, fact: DeclarationFactKind<*>) : this(declaration, fact.label)
+}
 
 internal class DeclarationFactKind<T : Any> private constructor(val label: String) {
     /**
@@ -74,6 +85,10 @@ internal class DeclarationFactKind<T : Any> private constructor(val label: Strin
         val CONSTRAINTS = DeclarationFactKind<ConstraintDescriptors>("constraints")
         val CONDITIONAL_REQUIRED = DeclarationFactKind<Boolean>("conditional requiredness")
         val BINDING = DeclarationFactKind<DirectBindingFact>("direct binding")
+        val LINK_OWNER = DeclarationFactKind<String>("link declaration owner")
+        val LINK_TARGET = DeclarationFactKind<String>("link target type name")
+        val OPPOSITE_PROPERTY = DeclarationFactKind<OppositePropertyFact>("opposite property identity")
+        val LINK_INSTALL_ORIGINS = DeclarationFactKind<InstalledLinkOrigins>("link installation origins")
     }
 }
 
@@ -134,7 +149,59 @@ private class FactAddress(
  * and bind it to the correct current address.
  */
 internal fun XdHierarchyNode.captureTypeDeclaration(vararg facts: DeclarationFact<*>): TypeDeclaration =
-    TypeCapture(facts).capture(this)
+    TypeCapture(facts).run { capture(this@captureTypeDeclaration).also { checkUnused() } }
+
+internal data class OppositePropertyFact(val property: DeclarationPropertyId?)
+
+/** Registry positions at installation, independent of current traversal. Empty means no plugin origin. */
+internal class InstalledLinkOrigins(vararg pluginOrdinals: Int) {
+    val pluginOrdinals: List<Int> = Collections.unmodifiableList(pluginOrdinals.toList())
+}
+
+internal class PluginLinkCandidate(
+    val host: XdHierarchyNode, val key: String, val slot: XdHierarchyNode.LinkProperty
+)
+
+/** Candidate positions are the matches in legacy traversal order, with no duplicate position. */
+internal class ExtensionVisitFact(val property: DeclarationPropertyId, vararg matches: Int) {
+    val matches: List<Int> = Collections.unmodifiableList(matches.toList())
+}
+
+internal class PluginOccurrenceFact(
+    val ordinal: Int, val plugin: XdModelPlugin, vararg extensions: ExtensionVisitFact
+) {
+    val extensions: List<ExtensionVisitFact> = Collections.unmodifiableList(extensions.toList())
+}
+
+/** Exhaustively addresses current non-natural slots, including those that no occurrence matches. */
+internal class PluginTraversalFacts(candidates: Array<out PluginLinkCandidate>, vararg plugins: PluginOccurrenceFact) {
+    val candidates: List<PluginLinkCandidate> = Collections.unmodifiableList(candidates.toList())
+    val plugins: List<PluginOccurrenceFact> = Collections.unmodifiableList(plugins.toList())
+}
+
+internal data class LinkSlotId(val host: String, val key: String)
+internal data class LinkProvenance(
+    val delegateTargetCategory: RegistrationCategory, val installedPluginOrdinals: List<Int>
+)
+internal data class ExtensionVisit(
+    val pluginOrdinal: Int, val extension: ExtensionDeclaration, val matches: List<LinkSlotId>
+)
+
+/** [links] carries installation provenance. [extensionVisits] carries current selection, not installation. */
+internal data class CompleteDeclarationCapture(
+    val declarations: ModelDeclarations,
+    val links: Map<LinkSlotId, LinkProvenance>,
+    val extensionVisits: List<ExtensionVisit>
+)
+
+/**
+ * Captures the whole model after registration has completed. Keep registration stable during the call.
+ * Supply current evaluated facts under the same rules as [captureTypeDeclaration]. Plugin evidence describes
+ * the current extension traversal and exact candidate slots, not values cached from installation.
+ */
+internal fun XdModel.captureModelDeclarations(
+    traversal: PluginTraversalFacts? = null, vararg facts: DeclarationFact<*>
+): CompleteDeclarationCapture = TypeCapture(facts).captureModel(this, traversal)
 
 private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
     private val supplied = LinkedHashMap<FactAddress, DeclarationFact<*>>()
@@ -167,6 +234,120 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
         return entry.value as T
     }
 
+    fun checkUnused() {
+        for ((address, entry) in supplied) {
+            require(address in used) {
+                "Unused declaration fact ${entry.kind.label} for ${entry.owner.entityType.javaClass.name}"
+            }
+        }
+    }
+
+    fun captureModel(model: XdModel, traversal: PluginTraversalFacts?): CompleteDeclarationCapture {
+        val names = IdentityHashMap<XdEntityType<*>, String>()
+        val nodes = model.hierarchy.values.toSet()
+        for ((name, node) in model.hierarchy) {
+            require(name == typeName(node) && names.put(node.entityType, name) == null) {
+                "Inconsistent registered type $name"
+            }
+            val visited = HashSet<XdHierarchyNode>()
+            for (ancestor in generateSequence(node) { it.parentNode }) {
+                require(ancestor in nodes && visited.add(ancestor)) { "Invalid registered ancestry for $name" }
+            }
+        }
+        val references = IdentityHashMap<KProperty1<*, *>, DeclarationPropertyId>()
+        for ((name, node) in model.hierarchy) {
+            for ((key, slot) in node.linkProperties) {
+                trustedProperty(node, key, slot)?.let {
+                    val id = DeclarationPropertyId(name, it.name)
+                    val previous = references.put(it, id)
+                    require(previous == null || previous == id) { "Conflicting property origin for $name::$key" }
+                }
+            }
+        }
+        val links = LinkedHashMap<LinkSlotId, LinkProvenance>()
+        val candidates = ArrayList<PluginLinkCandidate>()
+        val types = model.hierarchy.mapValues { (name, node) ->
+            val endpoints = node.linkProperties.map { (key, slot) ->
+                if (node.entityType !is XdNaturalEntityType<*>) candidates.add(PluginLinkCandidate(node, key, slot))
+                val target = slot.delegate.oppositeEntityType
+                val member = trustedProperty(node, key, slot)
+                val knownOrigins = if (model.plugins.isEmpty() || member != null) InstalledLinkOrigins() else null
+                val origins = fact(DeclarationFactKind.LINK_INSTALL_ORIGINS, node, slot, key, knownOrigins)
+                require(origins.pluginOrdinals.all { it in model.plugins.indices }) {
+                    "Invalid link installation origin for $name::$key"
+                }
+                links[LinkSlotId(name, key)] = LinkProvenance(target.category(), origins.pluginOrdinals)
+                captureEndpoint(node, name, key, slot, member, names[target], references)
+            }
+            capture(node).copy(endpoints = endpoints)
+        }
+        val visits = captureVisits(model.plugins, traversal, candidates, names)
+        checkUnused()
+        return CompleteDeclarationCapture(ModelDeclarations(types), Collections.unmodifiableMap(links), visits)
+    }
+
+    private fun captureVisits(
+        plugins: ArrayList<XdModelPlugin>, traversal: PluginTraversalFacts?, candidates: List<PluginLinkCandidate>,
+        names: IdentityHashMap<XdEntityType<*>, String>
+    ): List<ExtensionVisit> {
+        if (plugins.isEmpty()) {
+            require(traversal == null) { "Cannot override known empty plugin traversal" }
+            return emptyList()
+        }
+        val byOrdinal = HashMap<Int, PluginOccurrenceFact>()
+        traversal?.let {
+            for (entry in it.plugins) {
+                require(entry.ordinal in plugins.indices && plugins[entry.ordinal] === entry.plugin &&
+                    byOrdinal.put(entry.ordinal, entry) == null) { "Invalid plugin occurrence #${entry.ordinal}" }
+            }
+            require(it.candidates.size == candidates.size && candidates.indices.all { index ->
+                val expected = candidates[index]
+                val supplied = it.candidates[index]
+                supplied.host === expected.host && supplied.key == expected.key && supplied.slot === expected.slot
+            }) { "Plugin traversal does not address current candidate slots in order" }
+        }
+        val visits = ArrayList<ExtensionVisit>()
+        for ((ordinal, plugin) in plugins.withIndex()) {
+            val id = plugin.javaClass.name
+            val entry = byOrdinal[ordinal] ?: throw MissingDeclarationFact("plugin #$ordinal ($id)", "extension traversal")
+            for ((index, extension) in entry.extensions.withIndex()) {
+                var previous = -1
+                val matches = extension.matches.map { position ->
+                    require(position in candidates.indices && position > previous) {
+                        "Invalid link match for plugin #$ordinal extension #$index"
+                    }
+                    previous = position
+                    val candidate = candidates[position]
+                    LinkSlotId(names.getValue(candidate.host.entityType), candidate.key)
+                }
+                visits.add(ExtensionVisit(ordinal, ExtensionDeclaration(id, extension.property), Collections.unmodifiableList(matches)))
+            }
+        }
+        return Collections.unmodifiableList(visits)
+    }
+
+    private fun captureEndpoint(
+        node: XdHierarchyNode, host: String, key: String, slot: XdHierarchyNode.LinkProperty,
+        property: KProperty1<*, *>?, targetName: String?, references: IdentityHashMap<KProperty1<*, *>, DeclarationPropertyId>
+    ): EndpointDeclaration {
+        val name = kotlinName(node, key, slot, property?.name)
+        val owner = fact(DeclarationFactKind.LINK_OWNER, node, slot, key, if (property != null) host else null)
+        val link = slot.delegate
+        val target = fact(DeclarationFactKind.LINK_TARGET, node, slot, key, targetName ?: safeTypeName(link.oppositeEntityType))
+        val opposite = if (link.endType == DirectedAssociationEnd) null else {
+            val readable = link.usesGetter("getOppositeField", KProperty1::class.java, *oppositeFieldOwners)
+            val reference = if (readable) link.oppositeField else null
+            val known = if (readable && reference == null) OppositePropertyFact(null)
+                else reference?.let { references[it] }?.let(::OppositePropertyFact)
+            fact(DeclarationFactKind.OPPOSITE_PROPERTY, node, slot, key, known).property.also {
+                require(reference == null || it != null) { "Opposite reference is present for $host::$key" }
+            }
+        }
+        return EndpointDeclaration(DeclarationPropertyId(owner, name), link.dbPropertyName ?: name, link.dbPropertyName,
+            target, opposite, link.dbOppositePropertyName, link.cardinality, link.endType,
+            link.onDelete.declaration(), link.onTargetDelete.declaration(), node.entityType.category())
+    }
+
     fun capture(node: XdHierarchyNode): TypeDeclaration {
         val owner = typeName(node)
         val ancestors = generateSequence(node.parentNode) { it.parentNode }.toList().asReversed().map(::typeName)
@@ -186,11 +367,6 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
                     ?: throw IllegalArgumentException("Cannot build composite index by property ${owner}::$key")
             })
         }
-        for ((address, entry) in supplied) {
-            require(address in used) {
-                "Unused declaration fact ${entry.kind.label} for ${entry.owner.entityType.javaClass.name}"
-            }
-        }
         return TypeDeclaration(
             name = owner,
             isAbstract = Modifier.isAbstract(node.entityType.javaClass.enclosingClass.modifiers),
@@ -203,11 +379,8 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
         )
     }
 
-    private fun typeName(node: XdHierarchyNode): String {
-        val type = node.entityType
-        val known = if (type.usesGetter("getEntityType", String::class.java, XdNaturalEntityType::class.java)) type.entityType else null
-        return fact(DeclarationFactKind.TYPE_NAME, node, known = known)
-    }
+    private fun typeName(node: XdHierarchyNode): String =
+        fact(DeclarationFactKind.TYPE_NAME, node, known = safeTypeName(node.entityType))
 
     private fun trustedProperty(node: XdHierarchyNode, key: String, slot: XdHierarchyNode.MetaProperty): KProperty1<*, *>? {
         if (node.hasRegisteredPropertyOrigin(key, slot)) return slot.property
@@ -323,6 +496,29 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
         return descriptors to membership
     }
 }
+
+private fun safeTypeName(type: XdEntityType<*>): String? =
+    if (type.usesGetter("getEntityType", String::class.java, XdNaturalEntityType::class.java)) type.entityType else null
+
+private fun XdEntityType<*>.category() =
+    if (this is XdNaturalEntityType<*>) RegistrationCategory.NATURAL else RegistrationCategory.NON_NATURAL
+
+private fun OnDeletePolicy.declaration(): DeclarationDeletePolicy = when (this) {
+    OnDeletePolicy.FAIL -> DeclarationDeletePolicy.FAIL
+    OnDeletePolicy.CLEAR -> DeclarationDeletePolicy.CLEAR
+    OnDeletePolicy.CASCADE -> DeclarationDeletePolicy.CASCADE
+    is OnDeletePolicy.FAIL_PER_TYPE -> DeclarationDeletePolicy.FAIL_PER_TYPE
+    is OnDeletePolicy.FAIL_PER_ENTITY -> DeclarationDeletePolicy.FAIL_PER_ENTITY
+}
+
+// Only the base null and the shipped stored-reference accessors are audited.
+private val oppositeFieldOwners = arrayOf(
+    XdLink::class.java, XdManyChildrenToMultiParentLink::class.java, XdManyChildrenToParentLink::class.java,
+    XdManyToManyLink::class.java, XdManyToOneOptionalLink::class.java, XdManyToOneRequiredLink::class.java,
+    XdOneChildToMultiParentLink::class.java, XdOneChildToParentLink::class.java, XdOneToManyLink::class.java,
+    XdOneToOneOptionalLink::class.java, XdOneToOneRequiredLink::class.java, XdParentToManyChildrenLink::class.java,
+    XdParentToOneOptionalChildLink::class.java, XdParentToOneRequiredChildLink::class.java
+)
 
 /** Only audited method bodies are safe. An override can be final and still execute model code. */
 private fun Any.usesGetter(name: String, returnType: Class<*>, vararg audited: Class<*>): Boolean {
