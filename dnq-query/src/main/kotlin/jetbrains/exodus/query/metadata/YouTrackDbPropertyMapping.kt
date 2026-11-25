@@ -25,23 +25,35 @@ internal data class YouTrackDbPropertyMapping(
 )
 
 /** Kind takes precedence over the Java metadata implementation and primitive type name. */
-internal fun PropertyMetaData.toYouTrackDbProperty(): YouTrackDbPropertyMapping {
-    val type = when (this.type) {
+internal fun PropertyMetaData.toYouTrackDbProperty(): YouTrackDbPropertyMapping =
+    mapProperty(type, { name }, { type }, {
+        require(this is SimplePropertyMetaDataImpl) {
+            "$name is a primitive property but it is not an instance of SimplePropertyMetaDataImpl. Happy fixing!"
+        }
+        primitiveTypeName
+    }, { (this as SimplePropertyMetaDataImpl).typeParameterNames?.firstOrNull() })
+
+internal fun ScalarDeclaration.toYouTrackDbProperty(): YouTrackDbPropertyMapping =
+    mapProperty(kind, { databaseName }, { kind }, { primitiveTypeName }, { parameters?.firstOrNull() })
+
+// Read raw values lazily to preserve getter order and failure precedence.
+private inline fun mapProperty(
+    kind: PropertyType, name: () -> String, resultKind: () -> PropertyType,
+    primitiveName: () -> String?, firstParameter: () -> String?
+): YouTrackDbPropertyMapping {
+    val type = when (kind) {
         PropertyType.TEXT, PropertyType.BLOB -> EngineType.LINK
         PropertyType.PRIMITIVE -> {
-            require(this is SimplePropertyMetaDataImpl) {
-                "$name is a primitive property but it is not an instance of SimplePropertyMetaDataImpl. Happy fixing!"
-            }
-            val primitive = primitiveTypeName ?: throw IllegalArgumentException("primitiveTypeName is null")
+            val primitive = primitiveName() ?: throw IllegalArgumentException("primitiveTypeName is null")
             if (primitive.lowercase() == "set") {
-                val element = typeParameterNames?.firstOrNull()
-                    ?: throw IllegalStateException("$name is Set but does not contain information about the type parameter")
-                return YouTrackDbPropertyMapping(name, this.type, EngineType.EMBEDDEDSET, engineScalarType(element))
+                val element = firstParameter()
+                    ?: throw IllegalStateException("${name()} is Set but does not contain information about the type parameter")
+                return YouTrackDbPropertyMapping(name(), resultKind(), EngineType.EMBEDDEDSET, engineScalarType(element))
             }
             engineScalarType(primitive)
         }
     }
-    return YouTrackDbPropertyMapping(name, this.type, type)
+    return YouTrackDbPropertyMapping(name(), resultKind(), type)
 }
 
 private fun engineScalarType(name: String): EngineType = when (name.lowercase()) {

@@ -63,17 +63,30 @@ internal fun ModelMetaDataImpl.youTrackDbSchemaTarget(): Map<String, YouTrackDbC
                 required.addAll(index.fields.filter { it.isProperty }.map { it.name })
             }
         }
-        val properties = linkedMapOf<String, YouTrackDbPropertyTarget>()
-        // DNQ supplies inherited properties and requirements in each entity's own metadata.
-        for (property in entity.propertiesMetaData.filterIsInstance<PropertyMetaDataImpl>()) {
-            val mapping = property.toYouTrackDbProperty()
-            val isRequired = property.name in required
-            properties[property.name] = YouTrackDbPropertyTarget(mapping, isRequired, isRequired)
+        renderTarget({ entity.type }) {
+            for (property in entity.propertiesMetaData.filterIsInstance<PropertyMetaDataImpl>()) {
+                val mapping = property.toYouTrackDbProperty()
+                val isRequired = property.name in required
+                put(property.name, mapping.target(isRequired))
+            }
         }
-        properties[LOCAL_ENTITY_ID_PROPERTY_NAME] = YouTrackDbPropertyTarget(
-            YouTrackDbPropertyMapping(LOCAL_ENTITY_ID_PROPERTY_NAME, PropertyType.PRIMITIVE, EngineType.LONG),
-            mandatory = true, notNull = true
-        )
-        YouTrackDbClassTarget(entity.type, properties)
     }
+}
+
+/** Opaque projection for the DNQ module. This is not an external comparison API. */
+class YouTrackDbDeclarationTarget(name: String, scalars: Collection<ScalarDeclaration>, required: Set<String>) {
+    private val target = renderTarget({ name }) {
+        for (scalar in scalars) put(scalar.databaseName, scalar.toYouTrackDbProperty().target(scalar.databaseName in required))
+    }
+}
+
+private fun YouTrackDbPropertyMapping.target(required: Boolean) = YouTrackDbPropertyTarget(this, required, required)
+
+private inline fun renderTarget(
+    name: () -> String, fill: MutableMap<String, YouTrackDbPropertyTarget>.() -> Unit
+): YouTrackDbClassTarget {
+    val properties = linkedMapOf<String, YouTrackDbPropertyTarget>().apply(fill)
+    properties[LOCAL_ENTITY_ID_PROPERTY_NAME] =
+        YouTrackDbPropertyMapping(LOCAL_ENTITY_ID_PROPERTY_NAME, PropertyType.PRIMITIVE, EngineType.LONG).target(true)
+    return YouTrackDbClassTarget(name(), properties)
 }
