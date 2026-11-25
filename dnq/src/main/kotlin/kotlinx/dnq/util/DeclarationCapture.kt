@@ -18,7 +18,6 @@ package kotlinx.dnq.util
 import com.jetbrains.teamsys.dnq.database.PropertyConstraint
 import jetbrains.exodus.entitystore.constraints.inRange
 import jetbrains.exodus.entitystore.constraints.length
-import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
 import jetbrains.exodus.query.metadata.ConstraintDeclaration
 import jetbrains.exodus.query.metadata.ConstraintImplementation
 import jetbrains.exodus.query.metadata.ConstraintKind
@@ -89,6 +88,8 @@ internal class DeclarationFactKind<T : Any> private constructor(val label: Strin
         val LINK_TARGET = DeclarationFactKind<String>("link target type name")
         val OPPOSITE_PROPERTY = DeclarationFactKind<OppositePropertyFact>("opposite property identity")
         val LINK_INSTALL_ORIGINS = DeclarationFactKind<InstalledLinkOrigins>("link installation origins")
+        val SCALAR_OWNER = DeclarationFactKind<String>("scalar declaration owner")
+        val SCALAR_INSTALLER = DeclarationFactKind<ScalarInstallerFact>("scalar installer occurrence")
     }
 }
 
@@ -153,9 +154,16 @@ internal fun XdHierarchyNode.captureTypeDeclaration(vararg facts: DeclarationFac
 
 internal data class OppositePropertyFact(val property: DeclarationPropertyId?)
 
-/** Registry positions at installation, independent of current traversal. Empty means no plugin origin. */
+/** The surviving slot has zero or one installer ordinal, independent of current traversal. */
 internal class InstalledLinkOrigins(vararg pluginOrdinals: Int) {
     val pluginOrdinals: List<Int> = Collections.unmodifiableList(pluginOrdinals.toList())
+}
+
+internal sealed interface ScalarInstallerFact {
+    data object NoPlugin : ScalarInstallerFact
+
+    /** A missing ordinal does not identify an installing occurrence. */
+    class Occurrence(val plugin: XdModelPlugin, val ordinal: Int?) : ScalarInstallerFact
 }
 
 internal class PluginLinkCandidate(
@@ -179,6 +187,7 @@ internal class PluginTraversalFacts(candidates: Array<out PluginLinkCandidate>, 
     val plugins: List<PluginOccurrenceFact> = Collections.unmodifiableList(plugins.toList())
 }
 
+internal data class ScalarSlotId(val host: String, val key: String)
 internal data class LinkSlotId(val host: String, val key: String)
 internal data class LinkProvenance(
     val delegateTargetCategory: RegistrationCategory, val installedPluginOrdinals: List<Int>
@@ -187,11 +196,17 @@ internal data class ExtensionVisit(
     val pluginOrdinal: Int, val extension: ExtensionDeclaration, val matches: List<LinkSlotId>
 )
 
-/** [links] carries installation provenance. [extensionVisits] carries current selection, not installation. */
+/**
+ * [pluginClasses] lists every registered occurrence in registry order, even without visits.
+ * [scalarInstallers] has an entry for every surviving scalar slot. Null means no plugin installed it.
+ * [links] also carries installation provenance. [extensionVisits] carries current selection, not installation.
+ */
 internal data class CompleteDeclarationCapture(
     val declarations: ModelDeclarations,
     val links: Map<LinkSlotId, LinkProvenance>,
-    val extensionVisits: List<ExtensionVisit>
+    val extensionVisits: List<ExtensionVisit>,
+    val pluginClasses: List<String>,
+    val scalarInstallers: Map<ScalarSlotId, Int?>
 )
 
 /**
@@ -202,6 +217,43 @@ internal data class CompleteDeclarationCapture(
 internal fun XdModel.captureModelDeclarations(
     traversal: PluginTraversalFacts? = null, vararg facts: DeclarationFact<*>
 ): CompleteDeclarationCapture = TypeCapture(facts).captureModel(this, traversal)
+
+private class ModelIdentityChecks {
+    val trustedLinks = IdentityHashMap<KProperty1<*, *>, DeclarationPropertyId>()
+    val ordinaryMembers: MutableSet<KProperty1<*, *>> = Collections.newSetFromMap(IdentityHashMap())
+
+    // Observed values can detect conflicts but cannot supply facts at another address.
+    private val properties = IdentityHashMap<KProperty1<*, *>, DeclarationPropertyId>()
+    private val targets = IdentityHashMap<XdEntityType<*>, String>()
+    private val scalarTypes = IdentityHashMap<KProperty1<*, *>, Pair<String?, List<String>?>>()
+    private val opaqueOpposites = IdentityHashMap<XdLink<*, *>, OppositePropertyFact>()
+
+    fun opaqueOpposite(delegate: XdLink<*, *>, fact: OppositePropertyFact, address: String) {
+        // The wrapper distinguishes an observed absence from a delegate not yet seen.
+        val previous = opaqueOpposites.put(delegate, fact)
+        require(previous == null || previous == fact) { "Conflicting raw opposite property identity for $address" }
+    }
+
+    fun property(reference: KProperty1<*, *>, id: DeclarationPropertyId, address: String) {
+        val previous = properties.put(reference, id)
+        require(previous == null || previous == id) { "Conflicting property origin for $address" }
+    }
+
+    fun scalarType(reference: KProperty1<*, *>, scalar: ScalarDeclaration, address: String) {
+        val observed = scalar.primitiveTypeName to scalar.parameters
+        val previous = scalarTypes.put(reference, observed)
+        // Link-side member proof can validate a type but cannot fill a scalar fact address.
+        val expected = previous ?: if (trustedLinks.containsKey(reference)) {
+            reflectedLogicalType(reference)?.let { it.name to it.parameters }
+        } else null
+        require(expected == null || expected == observed) { "Conflicting logical scalar type for $address" }
+    }
+
+    fun target(reference: XdEntityType<*>, name: String, address: String) {
+        val previous = targets.put(reference, name)
+        require(previous == null || previous == name) { "Conflicting link target type name for $address" }
+    }
+}
 
 private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
     private val supplied = LinkedHashMap<FactAddress, DeclarationFact<*>>()
@@ -254,36 +306,78 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
                 require(ancestor in nodes && visited.add(ancestor)) { "Invalid registered ancestry for $name" }
             }
         }
-        val references = IdentityHashMap<KProperty1<*, *>, DeclarationPropertyId>()
+        val identities = ModelIdentityChecks()
+        // Exact local proof establishes non-extension status before any host resolves installers.
         for ((name, node) in model.hierarchy) {
+            for ((key, slot) in node.simpleProperties) {
+                trustedProperty(node, key, slot)?.let { identities.ordinaryMembers.add(it) }
+            }
             for ((key, slot) in node.linkProperties) {
                 trustedProperty(node, key, slot)?.let {
+                    identities.ordinaryMembers.add(it)
                     val id = DeclarationPropertyId(name, it.name)
-                    val previous = references.put(it, id)
-                    require(previous == null || previous == id) { "Conflicting property origin for $name::$key" }
+                    identities.property(it, id, "$name::$key")
+                    identities.trustedLinks[it] = id
                 }
             }
         }
         val links = LinkedHashMap<LinkSlotId, LinkProvenance>()
+        val scalarInstallers = LinkedHashMap<ScalarSlotId, Int?>()
         val candidates = ArrayList<PluginLinkCandidate>()
         val types = model.hierarchy.mapValues { (name, node) ->
             val endpoints = node.linkProperties.map { (key, slot) ->
                 if (node.entityType !is XdNaturalEntityType<*>) candidates.add(PluginLinkCandidate(node, key, slot))
                 val target = slot.delegate.oppositeEntityType
                 val member = trustedProperty(node, key, slot)
-                val knownOrigins = if (model.plugins.isEmpty() || member != null) InstalledLinkOrigins() else null
+                val knownOrigins = if (model.plugins.isEmpty() || slot.property in identities.ordinaryMembers) {
+                    InstalledLinkOrigins()
+                } else null
                 val origins = fact(DeclarationFactKind.LINK_INSTALL_ORIGINS, node, slot, key, knownOrigins)
-                require(origins.pluginOrdinals.all { it in model.plugins.indices }) {
+                require(origins.pluginOrdinals.size <= 1 && origins.pluginOrdinals.all { it in model.plugins.indices }) {
                     "Invalid link installation origin for $name::$key"
                 }
                 links[LinkSlotId(name, key)] = LinkProvenance(target.category(), origins.pluginOrdinals)
-                captureEndpoint(node, name, key, slot, member, names[target], references)
+                captureEndpoint(node, name, key, slot, member, names[target], identities)
             }
-            capture(node).copy(endpoints = endpoints)
+            val declaration = capture(node) { key, slot, member ->
+                val owner = fact(DeclarationFactKind.SCALAR_OWNER, node, slot, key, if (member) name else null)
+                identities.property(slot.property, DeclarationPropertyId(owner, key), "$name::$key")
+                scalarInstallers[ScalarSlotId(name, key)] =
+                    scalarInstaller(node, key, slot, slot.property in identities.ordinaryMembers, model.plugins)
+                owner
+            }
+            for (scalar in declaration.scalars) {
+                val key = scalar.property.kotlinName
+                identities.scalarType(node.simpleProperties.getValue(key).property, scalar, "$name::$key")
+            }
+            declaration.copy(endpoints = endpoints)
         }
         val visits = captureVisits(model.plugins, traversal, candidates, names)
         checkUnused()
-        return CompleteDeclarationCapture(ModelDeclarations(types), Collections.unmodifiableMap(links), visits)
+        return CompleteDeclarationCapture(
+            ModelDeclarations(types), Collections.unmodifiableMap(links), visits,
+            Collections.unmodifiableList(model.plugins.map { it.javaClass.name }),
+            Collections.unmodifiableMap(scalarInstallers)
+        )
+    }
+
+    private fun scalarInstaller(
+        node: XdHierarchyNode, key: String, slot: XdHierarchyNode.SimpleProperty,
+        nonExtension: Boolean, plugins: ArrayList<XdModelPlugin>
+    ): Int? {
+        val known = if (plugins.isEmpty() || nonExtension) ScalarInstallerFact.NoPlugin else null
+        val kind = DeclarationFactKind.SCALAR_INSTALLER
+        return when (val installer = fact(kind, node, slot, key, known)) {
+            ScalarInstallerFact.NoPlugin -> null
+            is ScalarInstallerFact.Occurrence -> {
+                val id = "${node.entityType.javaClass.name}::$key"
+                val ordinal = installer.ordinal ?: throw MissingDeclarationFact(id, kind)
+                require(ordinal in plugins.indices && plugins[ordinal] === installer.plugin) {
+                    "Invalid scalar installer occurrence #$ordinal for $id"
+                }
+                ordinal
+            }
+        }
     }
 
     private fun captureVisits(
@@ -328,32 +422,47 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
 
     private fun captureEndpoint(
         node: XdHierarchyNode, host: String, key: String, slot: XdHierarchyNode.LinkProperty,
-        property: KProperty1<*, *>?, targetName: String?, references: IdentityHashMap<KProperty1<*, *>, DeclarationPropertyId>
+        property: KProperty1<*, *>?, targetName: String?, identities: ModelIdentityChecks
     ): EndpointDeclaration {
+        val address = "$host::$key"
         val name = kotlinName(node, key, slot, property?.name)
         val owner = fact(DeclarationFactKind.LINK_OWNER, node, slot, key, if (property != null) host else null)
+        val id = DeclarationPropertyId(owner, name)
+        identities.property(slot.property, id, address)
         val link = slot.delegate
-        val target = fact(DeclarationFactKind.LINK_TARGET, node, slot, key, targetName ?: safeTypeName(link.oppositeEntityType))
-        val opposite = if (link.endType == DirectedAssociationEnd) null else {
-            val readable = link.usesGetter("getOppositeField", KProperty1::class.java, *oppositeFieldOwners)
-            val reference = if (readable) link.oppositeField else null
-            val known = if (readable && reference == null) OppositePropertyFact(null)
-                else reference?.let { references[it] }?.let(::OppositePropertyFact)
-            fact(DeclarationFactKind.OPPOSITE_PROPERTY, node, slot, key, known).property.also {
-                require(reference == null || it != null) { "Opposite reference is present for $host::$key" }
-            }
+        val targetType = link.oppositeEntityType
+        val target = fact(DeclarationFactKind.LINK_TARGET, node, slot, key, targetName ?: safeTypeName(targetType))
+        identities.target(targetType, target, address)
+        // Preserve the raw reference for every end kind without resolving a reverse slot.
+        val readable = link.usesGetter("getOppositeField", KProperty1::class.java, *oppositeFieldOwners)
+        val reference = if (readable) link.oppositeField else null
+        val known = if (readable && reference == null) OppositePropertyFact(null)
+            else reference?.let { identities.trustedLinks[it] }?.let(::OppositePropertyFact)
+        val oppositeFact = fact(DeclarationFactKind.OPPOSITE_PROPERTY, node, slot, key, known)
+        val opposite = oppositeFact.property
+        if (!readable) {
+            identities.opaqueOpposite(link, oppositeFact, address)
+        } else if (reference != null) {
+            require(opposite != null) { "Opposite reference is present for $address" }
+            identities.property(reference, opposite, address)
         }
-        return EndpointDeclaration(DeclarationPropertyId(owner, name), link.dbPropertyName ?: name, link.dbPropertyName,
+        return EndpointDeclaration(id, link.dbPropertyName ?: name, link.dbPropertyName,
             target, opposite, link.dbOppositePropertyName, link.cardinality, link.endType,
             link.onDelete.declaration(), link.onTargetDelete.declaration(), node.entityType.category())
     }
 
-    fun capture(node: XdHierarchyNode): TypeDeclaration {
+    fun capture(
+        node: XdHierarchyNode,
+        scalarOwner: ((String, XdHierarchyNode.SimpleProperty, Boolean) -> String)? = null
+    ): TypeDeclaration {
         val owner = typeName(node)
         val ancestors = generateSequence(node.parentNode) { it.parentNode }.toList().asReversed().map(::typeName)
         val conditionalCandidates = linkedSetOf<String>()
         val scalars = node.simpleProperties.mapValues { (key, scalar) ->
-            captureScalar(node, owner, key, scalar, conditionalCandidates)
+            val property = trustedProperty(node, key, scalar)
+            val declaringOwner = scalarOwner?.invoke(key, scalar, property != null) ?: owner
+            captureScalar(node, declaringOwner, key, scalar, property, conditionalCandidates,
+                wholeModel = scalarOwner != null)
         }
         val natural = node.entityType as? XdNaturalEntityType<*>
         val knownIndexes = if (natural == null ||
@@ -427,19 +536,15 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
         owner: String,
         key: String,
         scalar: XdHierarchyNode.SimpleProperty,
-        conditionalCandidates: MutableSet<String>
+        property: KProperty1<*, *>?,
+        conditionalCandidates: MutableSet<String>,
+        wholeModel: Boolean
     ): ScalarDeclaration {
-        val property = trustedProperty(node, key, scalar)
         val name = kotlinName(node, key, scalar, property?.name)
-        val type = fact(DeclarationFactKind.LOGICAL_TYPE, node, scalar, key, property?.let {
-            // Use only trusted reflection, never an arbitrary registered KProperty implementation.
-            when (val javaType = it.returnType.javaType) {
-                is Class<*> -> LogicalScalarType(javaType.simpleName)
-                is ParameterizedType -> LogicalScalarType((javaType.rawType as Class<*>).simpleName,
-                    javaType.actualTypeArguments.map { arg -> arg.typeName.substringAfterLast(".").lowercase() }.toTypedArray())
-                else -> throw IllegalArgumentException("Cannot identify simple property type name")
-            }
-        })
+        // Only whole-model capture accepts exact evidence for an unrepresentable trusted type.
+        val reflectedType = property?.let(::reflectedLogicalType)
+        require(wholeModel || property == null || reflectedType != null) { "Cannot identify simple property type name" }
+        val type = fact(DeclarationFactKind.LOGICAL_TYPE, node, scalar, key, reflectedType)
         val direct = scalar.delegate
         val storage = direct.storageDelegate()
         val databaseName = databaseName(node, key, scalar, storage, name)
@@ -494,6 +599,18 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
             require(membership || !hasConditional) { "Conditional constraint descriptor needs conditional requiredness" }
         }
         return descriptors to membership
+    }
+}
+
+private fun reflectedLogicalType(property: KProperty1<*, *>): LogicalScalarType? {
+    return when (val javaType = property.returnType.javaType) {
+        is Class<*> -> LogicalScalarType(javaType.simpleName)
+        is ParameterizedType -> {
+            val rawType = javaType.rawType as? Class<*> ?: return null
+            LogicalScalarType(rawType.simpleName,
+                javaType.actualTypeArguments.map { it.typeName.substringAfterLast(".").lowercase() }.toTypedArray())
+        }
+        else -> null
     }
 }
 
