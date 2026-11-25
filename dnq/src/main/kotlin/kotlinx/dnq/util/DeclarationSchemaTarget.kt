@@ -49,6 +49,8 @@ internal class DeclarationSchemaContexts(capture: CompleteDeclarationCapture) {
         val visible = ancestry.flatMap { host ->
             host.scalars.map { VisibleScalar(ScalarSlotId(host.name, it.property.kotlinName), it) }
         }
+        // Gather requirements and index facts before choosing one scalar per database name.
+        // A child declaration can replace the inherited scalar type without removing those constraints.
         val required = visible.filter { it.declaration.requirement == REQUIRED }.map { it.declaration.databaseName }.toSet()
         val unique = visible.filter { it.declaration.requirement == UNIQUE }.map {
             IndexDeclaration(name, listOf(IndexFieldDeclaration(it.declaration.databaseName, true)))
@@ -91,6 +93,8 @@ internal class DeclarationSchemaContexts(capture: CompleteDeclarationCapture) {
             val parent = context.type.ancestors.lastOrNull() ?: continue
             require(parent in classes) { "Class [$name] requires missing superclass [$parent]" }
         }
+        // Selection can skip a visit or change the order of its endpoints.
+        // Require classes for the endpoints of the selected associations, not for every visit.
         for ((visit, first, second) in associations) {
             val target = second?.slot?.host ?: first.declaration.oppositeType
             for (host in listOf(first.slot.host, target)) {

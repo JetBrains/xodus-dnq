@@ -32,6 +32,8 @@ internal fun PropertyMetaData.toYouTrackDbProperty(): YouTrackDbPropertyMapping 
         }
         primitiveTypeName
     }, {
+        // Use the raw name in the diagnostic. An unnamed Set with no element type parameter
+        // still reports the missing parameter. A mapping result needs a non-null name.
         (this as SimplePropertyMetaDataImpl).typeParameterNames?.firstOrNull()
             ?: throw IllegalStateException("$name $missingSetParameter")
     })
@@ -43,7 +45,8 @@ internal fun ScalarDeclaration.toYouTrackDbProperty(): YouTrackDbPropertyMapping
 
 private const val missingSetParameter = "is Set but does not contain information about the type parameter"
 
-// Read raw values lazily to preserve getter order and failure precedence.
+// Read raw getters only when the chosen mapping needs them. A getter can throw,
+// so moving a read can change which failure reaches the caller first.
 private inline fun mapProperty(
     kind: PropertyType, name: () -> String, resultKind: () -> PropertyType,
     primitiveName: () -> String?, setElement: () -> String

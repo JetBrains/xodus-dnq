@@ -63,6 +63,8 @@ internal fun ModelMetaDataImpl.youTrackDbSchemaTarget(): Map<String, YouTrackDbC
                 required.addAll(index.fields.filter { it.isProperty }.map { it.name })
             }
         }
+        // Defer the final class-name read so that a property acquisition or mapping failure
+        // takes precedence over a failure in that getter.
         renderTarget({ entity.type }) {
             for (property in entity.propertiesMetaData.filterIsInstance<PropertyMetaDataImpl>()) {
                 val mapping = property.toYouTrackDbProperty()
@@ -82,6 +84,9 @@ class YouTrackDbDeclarationTarget(name: String, scalars: Collection<ScalarDeclar
 
 private fun YouTrackDbPropertyMapping.target(required: Boolean) = YouTrackDbPropertyTarget(this, required, required)
 
+// The raw path reads registered metadata. The declaration path receives detached scalars
+// and the required database names resolved for their class. Both use this renderer for
+// a class name and scalar property mappings with mandatory and not-null flags.
 private inline fun renderTarget(
     name: () -> String, fill: MutableMap<String, YouTrackDbPropertyTarget>.() -> Unit
 ): YouTrackDbClassTarget {
