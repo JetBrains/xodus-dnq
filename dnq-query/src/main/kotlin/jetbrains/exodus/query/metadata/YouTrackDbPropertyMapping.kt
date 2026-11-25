@@ -31,23 +31,29 @@ internal fun PropertyMetaData.toYouTrackDbProperty(): YouTrackDbPropertyMapping 
             "$name is a primitive property but it is not an instance of SimplePropertyMetaDataImpl. Happy fixing!"
         }
         primitiveTypeName
-    }, { (this as SimplePropertyMetaDataImpl).typeParameterNames?.firstOrNull() })
+    }, {
+        (this as SimplePropertyMetaDataImpl).typeParameterNames?.firstOrNull()
+            ?: throw IllegalStateException("$name $missingSetParameter")
+    })
 
 internal fun ScalarDeclaration.toYouTrackDbProperty(): YouTrackDbPropertyMapping =
-    mapProperty(kind, { databaseName }, { kind }, { primitiveTypeName }, { parameters?.firstOrNull() })
+    mapProperty(kind, { databaseName }, { kind }, { primitiveTypeName }, {
+        parameters?.firstOrNull() ?: throw IllegalStateException("$databaseName $missingSetParameter")
+    })
+
+private const val missingSetParameter = "is Set but does not contain information about the type parameter"
 
 // Read raw values lazily to preserve getter order and failure precedence.
 private inline fun mapProperty(
     kind: PropertyType, name: () -> String, resultKind: () -> PropertyType,
-    primitiveName: () -> String?, firstParameter: () -> String?
+    primitiveName: () -> String?, setElement: () -> String
 ): YouTrackDbPropertyMapping {
     val type = when (kind) {
         PropertyType.TEXT, PropertyType.BLOB -> EngineType.LINK
         PropertyType.PRIMITIVE -> {
             val primitive = primitiveName() ?: throw IllegalArgumentException("primitiveTypeName is null")
             if (primitive.lowercase() == "set") {
-                val element = firstParameter()
-                    ?: throw IllegalStateException("${name()} is Set but does not contain information about the type parameter")
+                val element = setElement()
                 return YouTrackDbPropertyMapping(name(), resultKind(), EngineType.EMBEDDEDSET, engineScalarType(element))
             }
             engineScalarType(primitive)

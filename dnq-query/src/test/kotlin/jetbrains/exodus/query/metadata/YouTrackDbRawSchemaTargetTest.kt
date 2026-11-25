@@ -116,6 +116,72 @@ class YouTrackDbRawSchemaTargetTest {
     }
 
     @Test
+    fun readsFinalClassNameAfterScalarAcquisitionAndMapping() {
+        val trace = mutableListOf<String>()
+        var reachedAncestry = false
+        var failAcquisition = true
+        val scalar = object : SimplePropertyMetaDataImpl("value", "String") {
+            override fun getPrimitiveTypeName() = "String".also { trace.add("primitive") }
+        }
+        val unsupported = object : SimplePropertyMetaDataImpl("later", "unsupported") {
+            override fun getPrimitiveTypeName() = "unsupported".also { trace.add("later primitive") }
+        }
+        var scalars: List<PropertyMetaData> = listOf(scalar)
+        val entity = object : EntityMetaDataImpl() {
+            override fun getSuperType(): String? {
+                reachedAncestry = true
+                return null
+            }
+
+            override fun getType(): String {
+                if (!reachedAncestry) return super.getType()
+                trace.add("late name")
+                error("Final class name")
+            }
+
+            override fun getPropertiesMetaData(): Iterable<PropertyMetaData> {
+                trace.add("properties")
+                if (failAcquisition) error("Scalar acquisition")
+                return scalars
+            }
+        }.apply { type = "Raw" }
+        val raw = model { addEntityMetaData(entity) }
+        assertEquals("Scalar acquisition", assertFailsWith<IllegalStateException> { raw.youTrackDbSchemaTarget() }.message)
+        assertEquals(listOf("properties"), trace)
+
+        trace.clear()
+        reachedAncestry = false
+        failAcquisition = false
+        assertEquals("Final class name", assertFailsWith<IllegalStateException> { raw.youTrackDbSchemaTarget() }.message)
+        assertEquals(listOf("properties", "primitive", "late name"), trace)
+
+        trace.clear()
+        reachedAncestry = false
+        scalars = listOf(scalar, unsupported)
+        assertEquals("unsupported is not supported. Feel free to support it.",
+            assertFailsWith<IllegalArgumentException> { raw.youTrackDbSchemaTarget() }.message)
+        assertEquals(listOf("properties", "primitive", "later primitive"), trace)
+    }
+
+    @Test
+    fun unnamedSetReportsMissingParameterButStillRequiresAResultName() {
+        val missing = SimplePropertyMetaDataImpl().apply {
+            type = PropertyType.PRIMITIVE
+            setPrimitiveTypeName("Set")
+        }
+        assertEquals("null is Set but does not contain information about the type parameter",
+            assertFailsWith<IllegalStateException> { missing.toYouTrackDbProperty() }.message)
+
+        val populated = object : SimplePropertyMetaDataImpl() {
+            override fun getTypeParameterNames() = listOf("unsupported")
+        }.apply {
+            type = PropertyType.PRIMITIVE
+            setPrimitiveTypeName("Set")
+        }
+        assertFailsWith<NullPointerException> { populated.toYouTrackDbProperty() }
+    }
+
+    @Test
     fun writerMappingPreservesFailuresAndSetElementReadOrder() {
         val trace = mutableListOf<String>()
         val parameters = mutableListOf<String>()

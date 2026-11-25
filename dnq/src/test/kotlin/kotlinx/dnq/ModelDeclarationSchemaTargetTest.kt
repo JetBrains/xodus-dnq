@@ -29,7 +29,10 @@ import kotlinx.dnq.util.DeclarationFactKind.Companion.INDEXES
 import kotlinx.dnq.util.DeclarationFactKind.Companion.KOTLIN_NAME
 import kotlinx.dnq.util.DeclarationFactKind.Companion.LINK_INSTALL_ORIGINS
 import kotlinx.dnq.util.DeclarationFactKind.Companion.LINK_OWNER
+import kotlinx.dnq.util.DeclarationFactKind.Companion.LOGICAL_TYPE
 import kotlinx.dnq.util.DeclarationFactKind.Companion.OPPOSITE_PROPERTY
+import kotlinx.dnq.util.DeclarationFactKind.Companion.SCALAR_INSTALLER
+import kotlinx.dnq.util.DeclarationFactKind.Companion.SCALAR_OWNER
 import kotlinx.dnq.util.DeclarationFactKind.Companion.TYPE_NAME
 import org.joda.time.DateTime
 import org.junit.Test
@@ -38,6 +41,14 @@ import kotlin.test.*
 
 private val ModelDeclarationSchemaTargetTest.L.q by xdLink0_1(ModelDeclarationSchemaTargetTest.Z)
 private val ModelDeclarationSchemaTargetTest.L.r by xdLink0_1(ModelDeclarationSchemaTargetTest.Z)
+private val ModelDeclarationSchemaTargetTest.S.installed by xdStringProp()
+private val ModelDeclarationSchemaTargetTest.A.ordered: ModelDeclarationSchemaTargetTest.C?
+    by xdLink0_1<ModelDeclarationSchemaTargetTest.A, ModelDeclarationSchemaTargetTest.C>(ModelDeclarationSchemaTargetTest.C::orderedBack)
+
+private val ModelDeclarationSchemaTargetTest.M.pair: ModelDeclarationSchemaTargetTest.B?
+    by xdLink0_1<ModelDeclarationSchemaTargetTest.M, ModelDeclarationSchemaTargetTest.B>(ModelDeclarationSchemaTargetTest.B::pairBack)
+private val ModelDeclarationSchemaTargetTest.M.child: ModelDeclarationSchemaTargetTest.B
+    by xdParent<ModelDeclarationSchemaTargetTest.M, ModelDeclarationSchemaTargetTest.B>(ModelDeclarationSchemaTargetTest.B::parentBack)
 
 class ModelDeclarationSchemaTargetTest {
     private object NoStore : StoreContainer {
@@ -60,6 +71,8 @@ class ModelDeclarationSchemaTargetTest {
     class S(entity: Entity) : P(entity) {
         companion object : XdNaturalEntityType<S>(storeContainer = NoStore)
         val replacement by xdIntProp(dbName = "shadow")
+        val idReplacement by xdIntProp(dbName = "id")
+        val conditionalReplacement by xdIntProp(dbName = "conditional")
         val text by xdBlobStringProp()
         val blob by xdBlobProp()
     }
@@ -83,16 +96,53 @@ class ModelDeclarationSchemaTargetTest {
         val parent: Z? by xdChild0_1<L, Z>(Z::childRole, "kid")
     }
 
+    class B(entity: Entity) : XdEntity(entity) {
+        companion object : XdEntityType<B>(NoStore) {
+            override val entityType = "B"
+        }
+        val pairBack: M? by xdLink0_1<B, M>(M::pair)
+        val parentBack: M? by xdChild0_1<B, M>(M::child)
+    }
+
+    class M(entity: Entity) : XdEntity(entity) {
+        companion object : XdEntityType<M>(NoStore) {
+            override val entityType = "M"
+        }
+    }
+
+    class A(entity: Entity) : XdEntity(entity) {
+        companion object : XdEntityType<A>(NoStore) {
+            override val entityType = "A"
+        }
+    }
+
+    class C(entity: Entity) : XdEntity(entity) {
+        companion object : XdEntityType<C>(NoStore) {
+            override val entityType = "C"
+        }
+        val orderedBack: A? by xdLink0_1<C, A>(A::ordered)
+    }
+
     @Test
     fun contextsAndActualTargetSurviveOnlyWithFreshCompleteEvidence() = isolated {
-        XdModel.registerNode(S)
+        val child = XdModel.registerNode(S)
         val node = XdModel.hierarchy.getValue("P")
         val indexes = INDEXES.at(node, ExplicitIndexFacts(arrayOf("link", "dates")))
+        var extensions: List<KProperty1<out XdEntity, *>>? = listOf(S::installed)
         val plugin = object : XdModelPlugin {
-            override val typeExtensions: List<KProperty1<out XdEntity, *>> get() = error("Plugin getter")
+            override val typeExtensions get() = extensions ?: error("Plugin getter")
         }
-        XdModel.plugins.add(plugin)
-        val batch = PluginTraversalFacts(emptyArray(), PluginOccurrenceFact(0, plugin))
+        XdModel.withPlugins(object : XdModelPlugins {
+            override val plugins = listOf(plugin)
+        })
+        extensions = null
+        val installed = child.simpleProperties.getValue("installed")
+        val facts = arrayOf(indexes, KOTLIN_NAME.at(child, "installed", installed),
+            LOGICAL_TYPE.at(child, LogicalScalarType("String"), installed),
+            SCALAR_OWNER.at(child, "kotlinx.dnq.ModelDeclarationSchemaTargetTestKt", installed),
+            SCALAR_INSTALLER.at(child, ScalarInstallerFact.Occurrence(plugin, 0), installed))
+        val installedId = DeclarationPropertyId("kotlinx.dnq.ModelDeclarationSchemaTargetTestKt", "installed")
+        val batch = PluginTraversalFacts(emptyArray(), PluginOccurrenceFact(0, plugin, ExtensionVisitFact(installedId)))
         val traps = mapOf<String, () -> Any?>("Store" to { P.entityStore }, "Bootstrap" to { P.initEntityType() },
             "Index getter" to { P.compositeIndices }, "Predicate" to { P.predicate() },
             "Plugin getter" to { plugin.typeExtensions })
@@ -100,9 +150,13 @@ class ModelDeclarationSchemaTargetTest {
         assertEquals("Store", assertFailsWith<IllegalStateException> { P.all() }.message)
         assertEquals("Store", assertFailsWith<IllegalStateException> { S.new() }.message)
         fun refuse() = assertEquals("Missing declaration fact extension traversal for plugin #0 (${plugin.javaClass.name})",
-            assertFailsWith<MissingDeclarationFact> { XdModel.declarationSchemaTarget(null, indexes) }.message)
+            assertFailsWith<MissingDeclarationFact> { XdModel.declarationSchemaTarget(null, *facts) }.message)
         refuse()
-        val (p, s) = DeclarationSchemaContexts(XdModel.captureModelDeclarations(batch, indexes)).classes
+        val capture = XdModel.captureModelDeclarations(batch, *facts)
+        assertEquals(listOf(ExtensionVisit(0, ExtensionDeclaration(plugin.javaClass.name, installedId), emptyList())),
+            capture.extensionVisits)
+        assertEquals(0, capture.scalarInstallers.getValue(ScalarSlotId("S", "installed")))
+        val (p, s) = DeclarationSchemaContexts(capture).classes
             .let { it.getValue("P") to it.getValue("S") }
         assertTrue(p.type.isAbstract)
         assertEquals(listOf("P"), s.type.ancestors)
@@ -117,14 +171,26 @@ class ModelDeclarationSchemaTargetTest {
         assertEquals(DeclarationPropertyId("P", "original"), p.effectiveScalars.getValue("shadow").declaration.property)
         assertEquals(ScalarSlotId("S", "replacement"), s.effectiveScalars.getValue("shadow").slot)
         assertEquals(DeclarationPropertyId("S", "replacement"), s.effectiveScalars.getValue("shadow").declaration.property)
+        for ((dbName, key) in listOf("id" to "idReplacement", "conditional" to "conditionalReplacement")) {
+            val winner = s.effectiveScalars.getValue(dbName)
+            assertEquals(ScalarSlotId("S", key), winner.slot)
+            assertEquals(DeclarationPropertyId("S", key), winner.declaration.property)
+            assertEquals(DeclarationRequirement.OPTIONAL, winner.declaration.requirement)
+        }
+        val extension = s.effectiveScalars.getValue("installed")
+        assertEquals(ScalarSlotId("S", "installed"), extension.slot)
+        assertEquals(DeclarationPropertyId("kotlinx.dnq.ModelDeclarationSchemaTargetTestKt", "installed"),
+            extension.declaration.property)
         val id = IndexFieldDeclaration("id", true)
         assertEquals(listOf(IndexDeclaration("P", listOf(id)),
             IndexDeclaration("P", listOf(IndexFieldDeclaration("link", false), IndexFieldDeclaration("dates", true)))), p.ownIndexes)
         assertEquals(listOf(IndexDeclaration("S", listOf(id))), s.ownIndexes)
         val base = mapOf("id" to "STRING true true", "shadow" to "STRING true true", "dates" to "EMBEDDEDSET/LONG true true",
             "conditional" to "STRING false false", "localEntityId" to "LONG true true")
-        assertDeclarationTargets(XdModel.declarationSchemaTarget(batch, indexes), mapOf("P" to base, "S" to
-            base + mapOf("shadow" to "INTEGER true true", "text" to "LINK false false", "blob" to "LINK false false")))
+        assertDeclarationTargets(XdModel.declarationSchemaTarget(batch, *facts), mapOf("P" to base, "S" to
+            base + mapOf("id" to "INTEGER true true", "conditional" to "INTEGER false false",
+                "shadow" to "INTEGER true true", "text" to "LINK false false", "blob" to "LINK false false",
+                "installed" to "STRING false false")))
         refuse()
     }
 
@@ -151,8 +217,10 @@ class ModelDeclarationSchemaTargetTest {
         fun refuse(key: String, vararg current: DeclarationFact<*>) =
             assertEquals("Association [Z::$key] requires missing class [L]",
                 assertFailsWith<IllegalArgumentException> { XdModel.declarationSchemaTarget(null, *current) }.message)
+        val good = z.linkProperties.remove("good")!!
         refuse("childRole", *facts)
         val child = z.linkProperties.remove("childRole")!!
+        z.linkProperties["good"] = good
         refuse("good", facts[0], facts[2])
         z.linkProperties.remove("good")
         z.linkProperties["childRole"] = child
@@ -187,6 +255,93 @@ class ModelDeclarationSchemaTargetTest {
         assertEquals(listOf(LinkSlotId("Z", "childRole"), LinkSlotId("L", "r"), LinkSlotId("L", "q"), LinkSlotId("L", "q")),
             pluginSelection.map { it.visit })
         assertEquals(listOf("kid", "r", "q", "q"), pluginSelection.map { it.first.declaration.databaseName })
+    }
+
+    @Test
+    fun nonNaturalPluginVisitsDoNotEmitResolvedUndirectedOrChildEnds() = isolated {
+        val b = XdModel.registerNode(B)
+        val m = XdModel.registerNode(M)
+        val plugin = object : XdModelPlugin {
+            override val typeExtensions: List<KProperty1<out XdEntity, *>> = listOf(M::pair, M::child)
+        }
+        XdModel.withPlugins(object : XdModelPlugins {
+            override val plugins = listOf(plugin)
+        })
+        val candidates = XdModel.hierarchy.values.flatMap { host ->
+            host.linkProperties.map { (key, slot) -> PluginLinkCandidate(host, key, slot) }
+        }
+        val roles = listOf(Triple("pair", "pairBack", UndirectedAssociationEnd), Triple("child", "parentBack", ChildEnd))
+        val facts = mutableListOf<DeclarationFact<*>>(TYPE_NAME.at(b, "B"), TYPE_NAME.at(m, "M"))
+        val visits = roles.map { (key, reverse) ->
+            val id = pluginLinkId(key)
+            val slot = m.linkProperties.getValue(key)
+            facts.addAll(listOf(LINK_OWNER.at(m, id.owner, slot), KOTLIN_NAME.at(m, key, slot),
+                LINK_INSTALL_ORIGINS.at(m, InstalledLinkOrigins(0), slot),
+                OPPOSITE_PROPERTY.at(m, OppositePropertyFact(DeclarationPropertyId("B", reverse)), slot),
+                OPPOSITE_PROPERTY.at(b, OppositePropertyFact(id), b.linkProperties.getValue(reverse))))
+            ExtensionVisitFact(id, candidates.indexOfFirst { it.host === m && it.key == key })
+        }
+        val traversal = PluginTraversalFacts(candidates.toTypedArray(), PluginOccurrenceFact(0, plugin, *visits.toTypedArray()))
+        val capture = XdModel.captureModelDeclarations(traversal, *facts.toTypedArray())
+        assertEquals(setOf(LinkSlotId("M", "pair"), LinkSlotId("M", "child"), LinkSlotId("B", "pairBack"),
+            LinkSlotId("B", "parentBack")), capture.links.keys)
+        assertEquals(listOf(listOf(LinkSlotId("M", "pair")), listOf(LinkSlotId("M", "child"))),
+            capture.extensionVisits.map { it.matches })
+        val types = capture.declarations.types
+        assertEquals(mapOf("B" to NON_NATURAL, "M" to NON_NATURAL), types.mapValues { it.value.registrationCategory })
+        val sourceType = types.getValue("M")
+        for ((key, reverse, role) in roles) {
+            val source = sourceType.endpoints.single { it.property.kotlinName == key }
+            assertTrue(sourceType.name > source.oppositeType)
+            val target = types.getValue(source.oppositeType).endpoints.single { it.property == source.oppositeProperty }
+            assertEquals(role, source.endType)
+            assertEquals(DeclarationPropertyId("B", reverse), target.property)
+            assertEquals(pluginLinkId(key), target.oppositeProperty)
+            assertEquals(NON_NATURAL, capture.links.getValue(LinkSlotId("M", key)).delegateTargetCategory)
+        }
+        assertEquals(emptyList(), DeclarationSchemaContexts(capture).associations)
+        assertDeclarationTargets(XdModel.declarationSchemaTarget(traversal, *facts.toTypedArray()), emptyMap())
+
+        // With a natural source, the same local reverse slots are selected.
+        val natural = capture.copy(declarations = ModelDeclarations(types +
+            ("M" to types.getValue("M").copy(registrationCategory = NATURAL))), extensionVisits = emptyList())
+        val selected = DeclarationSchemaContexts(natural).associations.associate { it.visit to listOf(it.first.slot, it.second?.slot) }
+        assertEquals(mapOf(LinkSlotId("M", "pair") to listOf(LinkSlotId("M", "pair"), LinkSlotId("B", "pairBack")),
+            LinkSlotId("M", "child") to listOf(LinkSlotId("B", "parentBack"), LinkSlotId("M", "child"))), selected)
+    }
+
+    @Test
+    fun orderedNonNaturalUndirectedPluginVisitSelectsLocalReverse() = isolated {
+        val a = XdModel.registerNode(A)
+        val c = XdModel.registerNode(C)
+        val plugin = object : XdModelPlugin {
+            override val typeExtensions: List<KProperty1<out XdEntity, *>> = listOf(A::ordered)
+        }
+        XdModel.withPlugins(object : XdModelPlugins {
+            override val plugins = listOf(plugin)
+        })
+        val candidates = XdModel.hierarchy.values.flatMap { host ->
+            host.linkProperties.map { (key, slot) -> PluginLinkCandidate(host, key, slot) }
+        }
+        val id = pluginLinkId("ordered")
+        val traversal = PluginTraversalFacts(candidates.toTypedArray(), PluginOccurrenceFact(0, plugin,
+            ExtensionVisitFact(id, candidates.indexOfFirst { it.host === a && it.key == "ordered" })))
+        val slot = a.linkProperties.getValue("ordered")
+        val reverse = DeclarationPropertyId("C", "orderedBack")
+        val capture = XdModel.captureModelDeclarations(traversal, TYPE_NAME.at(a, "A"), TYPE_NAME.at(c, "C"),
+            LINK_OWNER.at(a, id.owner, slot), KOTLIN_NAME.at(a, id.kotlinName, slot),
+            LINK_INSTALL_ORIGINS.at(a, InstalledLinkOrigins(0), slot),
+            OPPOSITE_PROPERTY.at(a, OppositePropertyFact(reverse), slot),
+            OPPOSITE_PROPERTY.at(c, OppositePropertyFact(id), c.linkProperties.getValue("orderedBack")))
+        val source = LinkSlotId("A", "ordered")
+        assertEquals(listOf(source), capture.extensionVisits.single().matches)
+        assertEquals(mapOf("A" to NON_NATURAL, "C" to NON_NATURAL),
+            capture.declarations.types.mapValues { it.value.registrationCategory })
+        assertEquals(NON_NATURAL, capture.links.getValue(source).delegateTargetCategory)
+        val selected = DeclarationSchemaContexts(capture).associations.single()
+        assertEquals(source, selected.visit)
+        assertEquals(listOf(source, LinkSlotId("C", "orderedBack")), listOf(selected.first.slot, selected.second?.slot))
+        assertEquals(UndirectedAssociationEnd, selected.first.declaration.endType)
     }
 
     @Test
