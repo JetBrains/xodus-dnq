@@ -199,7 +199,8 @@ internal data class ExtensionVisit(
 /**
  * [pluginClasses] lists every registered occurrence in registry order, even without visits.
  * [scalarInstallers] has an entry for every surviving scalar slot. Null means no plugin installed it.
- * [links] also carries installation provenance. [extensionVisits] carries current selection, not installation.
+ * [links] also carries installation provenance. [extensionVisits] records current selection.
+ * A plugin can select a slot in the current traversal without having installed it.
  */
 internal data class CompleteDeclarationCapture(
     val declarations: ModelDeclarations,
@@ -441,6 +442,8 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
         val oppositeFact = fact(DeclarationFactKind.OPPOSITE_PROPERTY, node, slot, key, known)
         val opposite = oppositeFact.property
         if (!readable) {
+            // Each slot sharing this opaque delegate needs its own opposite fact.
+            // Check that the facts agree, but never use one to fill a gap at another slot.
             identities.opaqueOpposite(link, oppositeFact, address)
         } else if (reference != null) {
             require(opposite != null) { "Opposite reference is present for $address" }
@@ -541,7 +544,10 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
         wholeModel: Boolean
     ): ScalarDeclaration {
         val name = kotlinName(node, key, scalar, property?.name)
-        // Only whole-model capture accepts exact evidence for an unrepresentable trusted type.
+        // A trusted property can have an unrepresentable logical type, such as a type variable.
+        // Only whole-model capture accepts LOGICAL_TYPE at the exact current registered declaring slot in this case.
+        // Do not infer the logical type from storage or a concrete subtype.
+        // A representable reflected type is known and cannot be overridden.
         val reflectedType = property?.let(::reflectedLogicalType)
         require(wholeModel || property == null || reflectedType != null) { "Cannot identify simple property type name" }
         val type = fact(DeclarationFactKind.LOGICAL_TYPE, node, scalar, key, reflectedType)

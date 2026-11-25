@@ -58,3 +58,40 @@ of `DATABASE_NAME`. Still pass `indexes`.
 
 If capture already knows the database name, omit `DATABASE_NAME`. With only
 the child index fact needed, use `child.captureTypeDeclaration(indexes)`.
+
+### Whole-model capture
+
+Use `captureTypeDeclaration` for one node's type, local scalars and indexes.
+Use `XdModel.captureModelDeclarations` for a detached snapshot of all
+registered declarations, including raw relationship endpoints and plugin
+provenance. The snapshot is not a schema projection.
+
+Finish registration before either call. Keep registration stable during
+capture. Supply plain values that you have already evaluated from current,
+trusted input. Do not read model getters that capture cannot safely call.
+Attach property facts to the exact current slot on its registered host.
+
+For example, let `a` be the registered host for `A::back`. Assume there are
+no registered plugins. Capture cannot safely call the link's opposite
+getter. Opposite property identity for `A::back` is the only missing fact.
+This call throws `MissingDeclarationFact` for that slot and returns no
+snapshot:
+
+```kotlin
+XdModel.captureModelDeclarations()
+```
+
+Suppose trusted input identifies `B::q` as the raw opposite property. Pass
+that identity on a fresh call, even if there is no registered reverse
+slot. Capture records the supplied identity without looking up a reverse
+slot. Address the fact to `a` and its current `back` slot, not to `B`:
+
+```kotlin
+val slot = a.linkProperties.getValue("back")
+val opposite = OppositePropertyFact(DeclarationPropertyId("B", "q"))
+val snapshot = XdModel.captureModelDeclarations(null, OPPOSITE_PROPERTY.at(a, opposite, slot))
+```
+
+The `null` traversal argument applies here because there are no registered
+plugins. On each retry, supply all required current facts and, when plugins
+are registered, current traversal evidence.
