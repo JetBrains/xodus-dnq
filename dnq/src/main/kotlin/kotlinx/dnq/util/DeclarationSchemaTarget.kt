@@ -15,6 +15,7 @@
  */
 package kotlinx.dnq.util
 
+import jetbrains.exodus.query.metadata.AssociationEndType
 import jetbrains.exodus.query.metadata.AssociationEndType.*
 import jetbrains.exodus.query.metadata.DeclarationRequirement.REQUIRED
 import jetbrains.exodus.query.metadata.DeclarationRequirement.UNIQUE
@@ -30,7 +31,7 @@ import kotlinx.dnq.XdModel
 internal data class VisibleScalar(val slot: ScalarSlotId, val declaration: ScalarDeclaration)
 internal data class SelectedEnd(val slot: LinkSlotId, val declaration: EndpointDeclaration)
 internal data class SelectedAssociation(
-    val visit: LinkSlotId, val first: SelectedEnd, val second: SelectedEnd?
+    val visit: LinkSlotId, val first: SelectedEnd, val second: SelectedEnd?, val selectingKind: AssociationEndType
 )
 
 internal data class DeclarationClassContext(
@@ -45,7 +46,9 @@ internal data class DeclarationClassContext(
 internal class DeclarationSchemaContexts(capture: CompleteDeclarationCapture) {
     private val types = capture.declarations.types
     val classes = types.filterValues { it.registrationCategory == NATURAL }.mapValues { (name, type) ->
-        val ancestry = (type.ancestors + name).map(types::getValue)
+        val ancestry = (type.ancestors + name).map { ancestor ->
+            requireNotNull(types[ancestor]) { "Class [$name] requires missing superclass [$ancestor]" }
+        }
         val visible = ancestry.flatMap { host ->
             host.scalars.map { VisibleScalar(ScalarSlotId(host.name, it.property.kotlinName), it) }
         }
@@ -61,30 +64,29 @@ internal class DeclarationSchemaContexts(capture: CompleteDeclarationCapture) {
             ancestry.flatMap { it.conditionalRequiredCandidates }.toSet(), unique + type.indexes, indexed)
     }
 
-    val associations: List<SelectedAssociation> = run {
-        val local = types.mapValues { (host, type) ->
-            type.endpoints.associate { end ->
-                val key = end.property.kotlinName
-                key to SelectedEnd(LinkSlotId(host, key), end)
-            }
+    private val local = types.mapValues { (host, type) ->
+        type.endpoints.associate { end ->
+            val key = end.property.kotlinName
+            key to SelectedEnd(LinkSlotId(host, key), end)
         }
-        val visits = classes.keys.flatMap { local.getValue(it).values } +
-            capture.extensionVisits.flatMap { visit -> visit.matches.map { local.getValue(it.host).getValue(it.key) } }
-        visits.mapNotNull { source ->
-            val (slot, end) = source
-            if (end.endType == DirectedAssociationEnd) return@mapNotNull SelectedAssociation(slot, source, null)
-            val target = local[end.oppositeType]?.get(end.oppositeProperty?.kotlinName) ?: return@mapNotNull null
-            val natural = slot.host in classes
-            when (end.endType) {
-                UndirectedAssociationEnd -> if (slot.host < end.oppositeType ||
-                    (slot.host == end.oppositeType && end.databaseName <= target.declaration.databaseName) ||
-                    (natural && capture.links.getValue(slot).delegateTargetCategory != NATURAL)
-                ) SelectedAssociation(slot, source, target) else null
-                ParentEnd -> SelectedAssociation(slot, source, target)
-                ChildEnd -> if (natural && end.oppositeType !in classes)
-                    SelectedAssociation(slot, target, source) else null
-                DirectedAssociationEnd -> error("Directed end already selected")
-            }
+    }
+    val visits = classes.keys.flatMap { local.getValue(it).values } +
+        capture.extensionVisits.flatMap { visit -> visit.matches.map { local.getValue(it.host).getValue(it.key) } }
+
+    val associations: List<SelectedAssociation> = visits.mapNotNull { source ->
+        val (slot, end) = source
+        if (end.endType == DirectedAssociationEnd) return@mapNotNull SelectedAssociation(slot, source, null, end.endType)
+        val target = local[end.oppositeType]?.get(end.oppositeProperty?.kotlinName) ?: return@mapNotNull null
+        val natural = slot.host in classes
+        when (end.endType) {
+            UndirectedAssociationEnd -> if (slot.host < end.oppositeType ||
+                (slot.host == end.oppositeType && end.databaseName <= target.declaration.databaseName) ||
+                (natural && capture.links.getValue(slot).delegateTargetCategory != NATURAL)
+            ) SelectedAssociation(slot, source, target, end.endType) else null
+            ParentEnd -> SelectedAssociation(slot, source, target, end.endType)
+            ChildEnd -> if (natural && end.oppositeType !in classes)
+                SelectedAssociation(slot, target, source, end.endType) else null
+            DirectedAssociationEnd -> error("Directed end already selected")
         }
     }
 

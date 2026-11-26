@@ -179,7 +179,12 @@ class OModelMetaDataTest : OTestMixin {
             association("type2", "ass1", "type1", AssociationEndCardinality._1)
         }
 
+        model.prepare()
+        youTrackDb.withSession { session ->
+            session.assertAssociationExists("type2", "type1", "ass1", AssociationEndCardinality._1)
+        }
         model.removeAssociation("type2", "ass1")
+        assertNull(model.getEntityMetaData("type2")!!.getAssociationEndMetaData("ass1"))
         youTrackDb.withSession { session ->
             session.assertAssociationNotExist("type2", "type1", "ass1", requireEdgeClass = true)
         }
@@ -484,6 +489,12 @@ class OModelMetaDataTest : OTestMixin {
         youTrackDb.withStoreTx { tx ->
             createVertexAndSetLocalEntityId(tx, "type1").property("newProperty", "indexed")
         }
+        val rowRid = youTrackDb.withTxSession { session ->
+            assertNull(session.sharedContext.indexManager.getIndex(session, "type1_newProperty"))
+            session.query("select @rid as rid from type1 where newProperty = 'indexed'").use {
+                assertNotNull(it.toList().single().getProperty<Any>("rid")).toString()
+            }
+        }
 
         oModel(youTrackDb.provider) {
             entity("type1") {
@@ -496,8 +507,8 @@ class OModelMetaDataTest : OTestMixin {
             val index = requireNotNull(
                 session.sharedContext.indexManager.getIndex(session, "type1_newProperty")
             )
-            val indexedRids = index.getRids(session, "indexed").toList()
-            assertEquals(1, indexedRids.size)
+            val indexedRids = index.getRids(session, "indexed").use { rids -> rids.map { it.toString() }.toList() }
+            assertEquals(listOf(rowRid), indexedRids)
         }
     }
 
@@ -510,6 +521,9 @@ class OModelMetaDataTest : OTestMixin {
             createVertexAndSetLocalEntityId(tx, "type1")
         }
 
+        youTrackDb.withSession { session ->
+            assertNull(session.sharedContext.indexManager.getIndex(session, "type1_newProperty"))
+        }
         val strictParams = YTDBDatabaseParams.builder()
             .withDatabaseType(DatabaseType.MEMORY)
             .withDatabasePath(youTrackDb.params.databasePath)

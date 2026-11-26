@@ -190,22 +190,3 @@ class ModelDeclarations(types: Map<String, TypeDeclaration>) {
     override fun equals(other: Any?): Boolean = other is ModelDeclarations && types == other.types
     override fun hashCode(): Int = types.hashCode()
 }
-
-/**
- * Creates fresh mutable scalar metadata with the stored name, kind, primitive type and automatic indexing flag.
- * Each call copies non-null parameters to a fresh mutable list. Null and empty remain distinct.
- * It does not convert requirements, constraints or custom bindings, or register anything.
- * For an existing declaration `scalar`, output mutations do not affect it or another output:
- * ```
- * val first = scalar.toSimplePropertyMetaData()
- * val second = scalar.toSimplePropertyMetaData()
- * first.name = "changed"
- * first.typeParameterNames?.add("extra")
- * // scalar and second retain their original names and parameters, including null parameters.
- * ```
- */
-internal fun ScalarDeclaration.toSimplePropertyMetaData(): SimplePropertyMetaDataImpl =
-    SimplePropertyMetaDataImpl(databaseName, primitiveTypeName, parameters?.let { ArrayList(it) }).also {
-        it.type = kind
-        it.isAutoIndexed = autoIndexed
-    }

@@ -28,7 +28,7 @@ import jetbrains.exodus.entitystore.TransientChangesMultiplexer
 import jetbrains.exodus.entitystore.Where
 import jetbrains.exodus.entitystore.Where.SYNC_AFTER_FLUSH
 import jetbrains.exodus.entitystore.Where.SYNC_BEFORE_FLUSH_BEFORE_CONSTRAINTS
-import jetbrains.exodus.util.IOUtil
+import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProvider
 import kotlinx.dnq.link.OnDeletePolicy.CLEAR
 import kotlinx.dnq.listener.XdEntityListener
 import kotlinx.dnq.listener.addListener
@@ -52,6 +52,7 @@ abstract class DBTest {
     companion object : KLogging()
     lateinit var databaseHome: File
     lateinit var store: TransientEntityStoreImpl
+    private var fixtureProvider: YTDBDatabaseProvider? = null
     val typeListeners = mutableListOf<Pair<XdEntityType<*>, XdEntityListener<*>>>()
     val instanceListeners = mutableListOf<Pair<XdEntity, XdEntityListener<*>>>()
 
@@ -167,12 +168,23 @@ abstract class DBTest {
 
     @After
     fun tearDown() {
-        closeStore()
+        val ownsProvider = fixtureProvider != null && fixtureProvider === StaticStoreContainer.dbProvider
+        try {
+            closeStore()
+        } catch (t: Throwable) {
+            if (::databaseHome.isInitialized) {
+                throw IllegalStateException("Cannot confirm store and provider closure for $databaseHome", t)
+            }
+            throw t
+        }
+        check(ownsProvider) { "Cannot confirm store and provider closure for $databaseHome" }
         cleanUpDbDir()
     }
 
     fun openStore() {
+        fixtureProvider = null
         store = StaticStoreContainer.init(databaseHome, "testDB")
+        fixtureProvider = StaticStoreContainer.dbProvider
         initMetaData(XdModel.hierarchy, store)
         val changesMultiplexer = TransientChangesMultiplexer()
         store.changesMultiplexer = changesMultiplexer
@@ -230,32 +242,26 @@ abstract class DBTest {
     fun <XD : XdEntity> assertQuery(query: XdQuery<XD>): IterableSubject = assertThat(query.toList())
 
     private fun cleanUpDbDir() {
-        if (databaseHome.exists() && databaseHome.isDirectory) {
-            Files.walkFileTree(databaseHome.toPath(), object : SimpleFileVisitor<Path>() {
-                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                    file.tryDelete()
-                    return FileVisitResult.CONTINUE
+        Files.walkFileTree(databaseHome.toPath(), object : SimpleFileVisitor<Path>() {
+            override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult =
+                deleteVisitedPath(file)
+
+            override fun visitFileFailed(file: Path, e: IOException): FileVisitResult =
+                throw IOException("Cannot visit fixture path $file", e)
+
+            override fun postVisitDirectory(dir: Path, e: IOException?): FileVisitResult {
+                if (e != null) throw IOException("Cannot finish visiting fixture directory $dir", e)
+                return deleteVisitedPath(dir)
+            }
+
+            private fun deleteVisitedPath(path: Path): FileVisitResult {
+                try {
+                    Files.deleteIfExists(path)
+                } catch (e: IOException) {
+                    throw IOException("Cannot delete fixture path $path", e)
                 }
-
-                override fun visitFileFailed(file: Path, e: IOException) = handleException(e)
-
-                private fun handleException(e: IOException): FileVisitResult {
-                    e.printStackTrace() // replace with more robust error handling
-                    return FileVisitResult.TERMINATE
-                }
-
-                override fun postVisitDirectory(dir: Path, e: IOException?): FileVisitResult {
-                    if (e != null) return handleException(e)
-                    dir.tryDelete()
-                    return FileVisitResult.CONTINUE
-                }
-            })
-        }
-    }
-
-    private fun Path.tryDelete() = try {
-       IOUtil.deleteRecursively(this.toFile())
-    } catch (ex: IOException) {
-        ex.printStackTrace()
+                return FileVisitResult.CONTINUE
+            }
+        })
     }
 }

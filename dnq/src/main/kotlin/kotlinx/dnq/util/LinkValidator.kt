@@ -24,14 +24,19 @@ internal class LinkValidator {
         if (sourceEnd.delegate.endType != AssociationEndType.UndirectedAssociationEnd) {
             return
         }
-        val linkInfo = UndirectedLinkInfo(
+        addPair(
             sourceEntity,
             sourceProp = sourceEnd.dbPropertyName,
             targetEntity = sourceEnd.delegate.oppositeEntityType.entityType,
             targetProp = sourceEnd.delegate.dbOppositePropertyName
                 ?: sourceEnd.delegate.oppositeField?.name
-                ?: throw IllegalStateException("Undirected link ${sourceEntity}.${sourceEnd.dbPropertyName} does not have the oppositeField. It seems, something dramatic went wrong...")
+                ?: throw missingOppositeField(sourceEntity, sourceEnd.dbPropertyName)
         )
+    }
+
+    fun addPair(sourceEntity: String, sourceProp: String, targetEntity: String, targetProp: String) {
+        val linkInfo = UndirectedLinkInfo(sourceEntity, sourceProp, targetEntity, targetProp)
+        // Duplicates stay pending once until a reverse visit clears them.
         if (!undirectedLinksWithMissingOppositeSide.remove(linkInfo.oppositeLink)) {
             undirectedLinksWithMissingOppositeSide.add(linkInfo)
         }
@@ -46,6 +51,9 @@ internal class LinkValidator {
         }
     }
 }
+
+internal fun missingOppositeField(sourceEntity: String, sourceProp: String) =
+    IllegalStateException("Undirected link $sourceEntity.$sourceProp does not have the oppositeField. It seems, something dramatic went wrong...")
 
 private data class UndirectedLinkInfo(
     val sourceEntity: String,

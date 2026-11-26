@@ -36,6 +36,13 @@ fun assertDeclarationTargets(
     })
 }
 
+fun assertRuntimeTargets(model: ModelMetaDataImpl, expected: Map<String, Map<String, String>>) {
+    assertEquals(expected, model.youTrackDbSchemaTarget().mapValues { (name, target) ->
+        assertEquals(name, target.name)
+        target.facts()
+    })
+}
+
 class YouTrackDbRawSchemaTargetTest {
     @Test
     fun rawChildUsesSuppliedPropertiesAndScalarIndexFieldsOnly() {

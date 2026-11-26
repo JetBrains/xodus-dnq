@@ -17,12 +17,19 @@ package kotlinx.dnq
 
 import jetbrains.exodus.database.TransientEntityStore
 import jetbrains.exodus.entitystore.Entity
+import jetbrains.exodus.entitystore.constraints.inRange
 import jetbrains.exodus.query.metadata.*
 import jetbrains.exodus.query.metadata.AssociationEndCardinality.*
 import jetbrains.exodus.query.metadata.AssociationEndType.*
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.*
 import jetbrains.exodus.query.metadata.RegistrationCategory.*
+import kotlinx.dnq.link.OnDeletePolicy
+import kotlinx.dnq.link.XdLink
+import kotlinx.dnq.link.XdOneToOneOptionalLink
+import kotlinx.dnq.simple.custom.type.XdCustomTypeBindingRegistry
 import kotlinx.dnq.simple.requireIf
+import kotlinx.dnq.simple.xdNullableProp
+import kotlinx.dnq.singleton.XdSingletonEntityType
 import kotlinx.dnq.store.container.StoreContainer
 import kotlinx.dnq.util.*
 import kotlinx.dnq.util.DeclarationFactKind.Companion.INDEXES
@@ -50,13 +57,28 @@ private val ModelDeclarationSchemaTargetTest.M.pair: ModelDeclarationSchemaTarge
 private val ModelDeclarationSchemaTargetTest.M.child: ModelDeclarationSchemaTargetTest.B
     by xdParent<ModelDeclarationSchemaTargetTest.M, ModelDeclarationSchemaTargetTest.B>(ModelDeclarationSchemaTargetTest.B::parentBack)
 
-class ModelDeclarationSchemaTargetTest {
-    private object NoStore : StoreContainer {
-        override val store: TransientEntityStore get() = error("Store")
-    }
+internal object PreparationNoStore : StoreContainer {
+    override val store: TransientEntityStore get() = error("Store")
+}
 
+internal fun withPreparationHierarchy(test: () -> Unit) {
+    val nodes = HashMap(XdModel.hierarchy)
+    val plugins = XdModel.plugins.toList()
+    XdModel.hierarchy.clear()
+    XdModel.plugins.clear()
+    try {
+        test()
+    } finally {
+        XdModel.hierarchy.clear()
+        XdModel.hierarchy.putAll(nodes)
+        XdModel.plugins.clear()
+        XdModel.plugins.addAll(plugins)
+    }
+}
+
+class ModelDeclarationSchemaTargetTest {
     abstract class P(entity: Entity) : XdEntity(entity) {
-        companion object : XdNaturalEntityType<P>(storeContainer = NoStore) {
+        companion object : XdNaturalEntityType<P>(storeContainer = PreparationNoStore) {
             override val compositeIndices: List<List<KProperty1<P, *>>> get() = error("Index getter")
             override fun initEntityType(): Unit = error("Bootstrap")
             fun predicate(): Boolean = error("Predicate")
@@ -64,12 +86,12 @@ class ModelDeclarationSchemaTargetTest {
         val id by xdRequiredStringProp(unique = true)
         val original by xdRequiredStringProp(dbName = "shadow")
         val dates by xdSetProp<P, DateTime>()
-        val conditional by xdStringProp(constraints = { requireIf { predicate() } })
+        val conditional by xdStringProp(indexed = false, constraints = { requireIf { predicate() } })
         val link by xdLink0_1(P)
     }
 
     class S(entity: Entity) : P(entity) {
-        companion object : XdNaturalEntityType<S>(storeContainer = NoStore)
+        companion object : XdNaturalEntityType<S>(storeContainer = PreparationNoStore)
         val replacement by xdIntProp(dbName = "shadow")
         val idReplacement by xdIntProp(dbName = "id")
         val conditionalReplacement by xdIntProp(dbName = "conditional")
@@ -78,13 +100,13 @@ class ModelDeclarationSchemaTargetTest {
     }
 
     class Z(entity: Entity) : XdEntity(entity) {
-        companion object : XdNaturalEntityType<Z>(storeContainer = NoStore)
+        companion object : XdNaturalEntityType<Z>(storeContainer = PreparationNoStore)
         val childRole: L by xdParent<Z, L>(L::parent, "dad")
         val good by xdLink0_1(L)
     }
 
     class L(entity: Entity) : XdEntity(entity) {
-        companion object : XdEntityType<L>(NoStore) {
+        companion object : XdEntityType<L>(PreparationNoStore) {
             var nameReads = 0
                 private set
             override val entityType: String
@@ -97,7 +119,7 @@ class ModelDeclarationSchemaTargetTest {
     }
 
     class B(entity: Entity) : XdEntity(entity) {
-        companion object : XdEntityType<B>(NoStore) {
+        companion object : XdEntityType<B>(PreparationNoStore) {
             override val entityType = "B"
         }
         val pairBack: M? by xdLink0_1<B, M>(M::pair)
@@ -105,19 +127,19 @@ class ModelDeclarationSchemaTargetTest {
     }
 
     class M(entity: Entity) : XdEntity(entity) {
-        companion object : XdEntityType<M>(NoStore) {
+        companion object : XdEntityType<M>(PreparationNoStore) {
             override val entityType = "M"
         }
     }
 
     class A(entity: Entity) : XdEntity(entity) {
-        companion object : XdEntityType<A>(NoStore) {
+        companion object : XdEntityType<A>(PreparationNoStore) {
             override val entityType = "A"
         }
     }
 
     class C(entity: Entity) : XdEntity(entity) {
-        companion object : XdEntityType<C>(NoStore) {
+        companion object : XdEntityType<C>(PreparationNoStore) {
             override val entityType = "C"
         }
         val orderedBack: A? by xdLink0_1<C, A>(A::ordered)
@@ -149,8 +171,15 @@ class ModelDeclarationSchemaTargetTest {
         for ((message, trap) in traps) assertEquals(message, assertFailsWith<IllegalStateException> { trap() }.message)
         assertEquals("Store", assertFailsWith<IllegalStateException> { P.all() }.message)
         assertEquals("Store", assertFailsWith<IllegalStateException> { S.new() }.message)
-        fun refuse() = assertEquals("Missing declaration fact extension traversal for plugin #0 (${plugin.javaClass.name})",
-            assertFailsWith<MissingDeclarationFact> { XdModel.declarationSchemaTarget(null, *facts) }.message)
+        fun refuse() {
+            val message = "Missing declaration fact extension traversal for plugin #0 (${plugin.javaClass.name})"
+            assertEquals(message, assertFailsWith<MissingDeclarationFact> {
+                XdModel.declarationSchemaTarget(null, *facts)
+            }.message)
+            assertEquals(message, assertFailsWith<MissingDeclarationFact> {
+                XdModel.captureModelDeclarations(null, *facts).prepareRuntimeModel()
+            }.message)
+        }
         refuse()
         val capture = XdModel.captureModelDeclarations(batch, *facts)
         assertEquals(listOf(ExtensionVisit(0, ExtensionDeclaration(plugin.javaClass.name, installedId), emptyList())),
@@ -187,11 +216,91 @@ class ModelDeclarationSchemaTargetTest {
         assertEquals(listOf(IndexDeclaration("S", listOf(id))), s.ownIndexes)
         val base = mapOf("id" to "STRING true true", "shadow" to "STRING true true", "dates" to "EMBEDDEDSET/LONG true true",
             "conditional" to "STRING false false", "localEntityId" to "LONG true true")
-        assertDeclarationTargets(XdModel.declarationSchemaTarget(batch, *facts), mapOf("P" to base, "S" to
-            base + mapOf("id" to "INTEGER true true", "conditional" to "INTEGER false false",
-                "shadow" to "INTEGER true true", "text" to "LINK false false", "blob" to "LINK false false",
-                "installed" to "STRING false false")))
-        refuse()
+        val expected = mapOf("P" to base, "S" to base + mapOf(
+            "id" to "INTEGER true true", "conditional" to "INTEGER false false", "shadow" to "INTEGER true true",
+            "text" to "LINK false false", "blob" to "LINK false false", "installed" to "STRING false false"))
+        assertDeclarationTargets(XdModel.declarationSchemaTarget(batch, *facts), expected)
+        assertEquals(mapOf("P" to NATURAL, "S" to NATURAL), capture.declarations.types.mapValues { it.value.registrationCategory })
+        assertEquals(IdentityDeclaration("localEntityId", "LONG"), p.type.identity)
+        val first = capture.prepareRuntimeModel()
+        assertRuntimeTargets(first, expected)
+        val prepared = first.prepare()
+        fun assertGraph(graph: ModelMetaDataImpl, present: Boolean, probe: Boolean = false) {
+            assertEquals(if (probe) setOf("P", "S", "Probe") else setOf("P", "S"), graph.prepare().keys)
+            val parent = graph.prepare().getValue("P")
+            val sub = graph.prepare().getValue("S")
+            assertTrue(parent.isAbstract)
+            assertFalse(sub.isAbstract)
+            assertEquals(listOf("P"), parent.thisAndSuperTypes.toList())
+            assertEquals(listOf("S", "P"), sub.thisAndSuperTypes.toList())
+            assertEquals(listOf("S"), parent.allSubTypes.toList())
+            for (entity in listOf(parent, sub)) {
+                assertSame(graph, entity.modelMetaData)
+                assertNull(entity.getPropertyMetaData("localEntityId"))
+                assertEquals(setOf("shadow"), entity.requiredProperties)
+                assertEquals(setOf("conditional"), entity.getRequiredIfProperties(null))
+                val dates = entity.getPropertyMetaData("dates") as SimplePropertyMetaDataImpl
+                assertEquals(listOf("datetime"), dates.typeParameterNames)
+                assertTrue(dates.isAutoIndexed)
+                val ends = entity.associationEndsMetaData.toList()
+                assertEquals(if (present) listOf("link") else emptyList(), ends.map { it.name })
+                if (present) assertEnd(ends.single(), "P", DirectedAssociationEnd, _0_1, false, true, false, false)
+            }
+            assertFalse((parent.getPropertyMetaData("conditional") as SimplePropertyMetaDataImpl).isAutoIndexed)
+            assertEquals("String", (parent.getPropertyMetaData("shadow") as SimplePropertyMetaDataImpl).primitiveTypeName)
+            assertEquals("int", (sub.getPropertyMetaData("shadow") as SimplePropertyMetaDataImpl).primitiveTypeName)
+            val composite = "P" to listOf("link" to false, "dates" to true)
+            val pUnique = "P" to listOf("id" to true)
+            val sUnique = "S" to listOf("id" to true)
+            fun facts(indexes: Set<Index>) = indexes.map { index ->
+                index.ownerEntityType to index.fields.map { it.name to it.isProperty }
+            }.toSet()
+            assertEquals(setOf(pUnique, composite), facts(parent.ownIndexes))
+            assertEquals(setOf(sUnique), facts(sub.ownIndexes))
+            assertEquals(setOf(pUnique, sUnique, composite), facts(sub.indexes))
+        }
+        assertGraph(first, true)
+        first.init()
+        assertNotSame(prepared, first.prepare())
+        val initialized = first.prepare()
+        assertGraph(first, true)
+        first.addEntityMetaData(EntityMetaDataImpl().apply { type = "Probe" })
+        assertNotSame(initialized, first.prepare())
+        assertGraph(first, true, probe = true)
+        val repeatedCapture = XdModel.captureModelDeclarations(batch, *facts)
+        assertEquals(capture, repeatedCapture)
+        assertSame(node, XdModel.hierarchy.getValue("P"))
+        assertSame(child, XdModel.hierarchy.getValue("S"))
+        assertEquals(setOf("P", "S"), XdModel.hierarchy.keys)
+        assertSame(installed, child.simpleProperties.getValue("installed"))
+        val second = repeatedCapture.prepareRuntimeModel()
+        assertGraph(second, true)
+        val a = first.prepare().getValue("P")
+        val b = second.prepare().getValue("P")
+        assertNotSame(a, b)
+        val datesA = a.getPropertyMetaData("dates") as SimplePropertyMetaDataImpl
+        val datesB = b.getPropertyMetaData("dates") as SimplePropertyMetaDataImpl
+        assertNotSame(datesA, datesB)
+        assertNotSame(datesA.typeParameterNames, datesB.typeParameterNames)
+        datesA.typeParameterNames!!.add("changed")
+        val indexA = a.ownIndexes.single { it.fields.size == 2 }
+        val indexB = b.ownIndexes.single { it.fields.size == 2 }
+        assertNotSame(indexA, indexB)
+        assertNotSame(indexA.fields, indexB.fields)
+        assertNotSame(indexA.fields[0], indexB.fields[0])
+        (indexA.fields[0] as IndexFieldImpl).name = "changed"
+        assertNotSame(a.getAssociationEndMetaData("link"), b.getAssociationEndMetaData("link"))
+        first.removeAssociation("P", "link")
+        first.init()
+        assertNull(a.getAssociationEndMetaData("link"))
+        assertNull(first.prepare().getValue("S").getAssociationEndMetaData("link"))
+        assertGraph(second, true)
+        val capturedDates = p.effectiveScalars.getValue("dates").declaration
+        assertEquals(listOf("datetime"), capturedDates.parameters)
+        assertFailsWith<UnsupportedOperationException> { (capturedDates.parameters as MutableList<String>).add("mutated") }
+        child.simpleProperties.remove("installed")
+        assertNotNull(capture.declarations.types.getValue("S").scalars.find { it.databaseName == "installed" })
+        assertNotNull(second.prepare().getValue("S").getPropertyMetaData("installed"))
     }
 
     @Test
@@ -219,6 +328,9 @@ class ModelDeclarationSchemaTargetTest {
                 assertFailsWith<IllegalArgumentException> { XdModel.declarationSchemaTarget(null, *current) }.message)
         val good = z.linkProperties.remove("good")!!
         refuse("childRole", *facts)
+        assertEquals("Association [Z::childRole] requires missing class [L]", assertFailsWith<IllegalArgumentException> {
+            XdModel.captureModelDeclarations(null, *facts).prepareRuntimeModel()
+        }.message)
         val child = z.linkProperties.remove("childRole")!!
         z.linkProperties["good"] = good
         refuse("good", facts[0], facts[2])
@@ -227,6 +339,8 @@ class ModelDeclarationSchemaTargetTest {
         val parent = l.linkProperties.remove("parent")!!
         assertDeclarationTargets(XdModel.declarationSchemaTarget(null, facts[0], facts[1]),
             mapOf("Z" to mapOf("localEntityId" to "LONG true true")))
+        assertTrue(XdModel.captureModelDeclarations(null, facts[0], facts[1]).prepareRuntimeModel()
+            .prepare().getValue("Z").associationEndsMetaData.isEmpty())
         l.linkProperties["parent"] = parent
         assertEquals(readsBeforeCapture + 1, L.nameReads)
 
@@ -255,6 +369,8 @@ class ModelDeclarationSchemaTargetTest {
         assertEquals(listOf(LinkSlotId("Z", "childRole"), LinkSlotId("L", "r"), LinkSlotId("L", "q"), LinkSlotId("L", "q")),
             pluginSelection.map { it.visit })
         assertEquals(listOf("kid", "r", "q", "q"), pluginSelection.map { it.first.declaration.databaseName })
+        assertEquals(ChildEnd, pluginSelection.first().selectingKind)
+        assertEquals(ParentEnd, pluginSelection.first().first.declaration.endType)
     }
 
     @Test
@@ -301,6 +417,9 @@ class ModelDeclarationSchemaTargetTest {
         }
         assertEquals(emptyList(), DeclarationSchemaContexts(capture).associations)
         assertDeclarationTargets(XdModel.declarationSchemaTarget(traversal, *facts.toTypedArray()), emptyMap())
+        val failure = assertFailsWith<IllegalStateException> { capture.prepareRuntimeModel() }.message!!
+        assertTrue("M.pair -> B.pairBack needs B.pairBack -> M.pair" in failure)
+        assertFalse("M.child" in failure)
 
         // With a natural source, the same local reverse slots are selected.
         val natural = capture.copy(declarations = ModelDeclarations(types +
@@ -379,25 +498,293 @@ class ModelDeclarationSchemaTargetTest {
         assertEquals(listOf("A.back->cross", "Z.parentRole->local", "Z.aa->zz", "Z.tie->tie", "S.local->null"),
             selected(capture.copy(declarations = ModelDeclarations(types.types + ("S" to local)))))
         val missingParent = capture.copy(declarations = ModelDeclarations(types.types + ("S" to s.copy(ancestors = listOf("L")))))
-        assertEquals("Class [S] requires missing superclass [L]", assertFailsWith<IllegalArgumentException> {
+        val message = "Class [S] requires missing superclass [L]"
+        assertEquals(message, assertFailsWith<IllegalArgumentException> {
             DeclarationSchemaContexts(missingParent).requireClosedClasses()
+        }.message)
+        assertEquals(message, assertFailsWith<IllegalArgumentException> {
+            missingParent.prepareRuntimeModel()
         }.message)
     }
 
     private fun pluginLinkId(key: String) = DeclarationPropertyId("kotlinx.dnq.ModelDeclarationSchemaTargetTestKt", key)
 
-    private fun isolated(test: () -> Unit) {
-        val nodes = HashMap(XdModel.hierarchy)
-        val plugins = XdModel.plugins.toList()
-        XdModel.hierarchy.clear()
-        XdModel.plugins.clear()
-        try {
-            test()
-        } finally {
-            XdModel.hierarchy.clear()
-            XdModel.hierarchy.putAll(nodes)
-            XdModel.plugins.clear()
-            XdModel.plugins.addAll(plugins)
+    private fun isolated(test: () -> Unit) = withPreparationHierarchy(test)
+
+    class PairA(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<PairA>(storeContainer = PreparationNoStore)
+        val p: PairB? by xdLink0_1<PairA, PairB>(PairB::q, "pp")
+    }
+
+    class PairB(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<PairB>(storeContainer = PreparationNoStore)
+        val q: PairA? by xdLink0_1<PairB, PairA>(PairA::p, "qq")
+    }
+
+    @Test
+    fun reciprocalKotlinSlotsDoNotReplaceSourcePairingNames() = isolated {
+        val a = XdModel.registerNode(PairA)
+        val b = XdModel.registerNode(PairB)
+        fun capturePair() = XdModel.captureModelDeclarations(null,
+            OPPOSITE_PROPERTY.at(a, OppositePropertyFact(DeclarationPropertyId("PairB", "q")), a.linkProperties.getValue("p")),
+            OPPOSITE_PROPERTY.at(b, OppositePropertyFact(DeclarationPropertyId("PairA", "p")), b.linkProperties.getValue("q")))
+        val original = capturePair()
+        assertEquals(listOf("pp" to "qq"), DeclarationSchemaContexts(original).associations.map {
+            it.first.declaration.databaseName to it.second!!.declaration.databaseName
+        })
+        val legacyFailure = assertFailsWith<IllegalStateException> {
+            LinkValidator().apply {
+                oneMore("PairA", a.linkProperties.getValue("p"))
+                oneMore("PairB", b.linkProperties.getValue("q"))
+            }.validate()
+        }.message!!
+        assertTrue("PairA.pp -> PairB.q needs PairB.q -> PairA.pp" in legacyFailure)
+        assertTrue("PairB.qq -> PairA.p needs PairA.p -> PairB.qq" in legacyFailure)
+        assertEquals(legacyFailure, assertFailsWith<IllegalStateException> { original.prepareRuntimeModel() }.message)
+        a.linkProperties["p"] = a.linkProperties.getValue("p").copy(delegate =
+            XdOneToOneOptionalLink(PairB, PairB::q, "pp", "qq", OnDeletePolicy.CASCADE, OnDeletePolicy.CLEAR))
+        b.linkProperties["q"] = b.linkProperties.getValue("q").copy(delegate =
+            XdOneToOneOptionalLink(PairA, PairA::p, "qq", "pp", OnDeletePolicy.FAIL, OnDeletePolicy.CASCADE))
+        val prepared = capturePair().prepareRuntimeModel()
+        val pp = prepared.prepare().getValue("PairA").getAssociationEndMetaData("pp")!!
+        val qq = prepared.prepare().getValue("PairB").getAssociationEndMetaData("qq")!!
+        assertEnd(pp, "PairB", UndirectedAssociationEnd, _0_1, true, false, false, true)
+        assertEnd(qq, "PairA", UndirectedAssociationEnd, _0_1, false, false, true, false)
+        assertSame(qq, pp.associationMetaData.getOppositeEnd(pp))
+        assertSame(pp, qq.associationMetaData.getOppositeEnd(qq))
+
+        // Invoke only the legacy registration helpers, not store initialization or writer hooks.
+        val legacyClass = Class.forName("kotlinx.dnq.util.DNQMetaDataUtilKt")
+        val entity = legacyClass.getDeclaredMethod("addEntityMetaData", ModelMetaDataImpl::class.java,
+            String::class.java, XdHierarchyNode::class.java).apply { isAccessible = true }
+        val link = legacyClass.getDeclaredMethod("addLinkMetaData", ModelMetaDataImpl::class.java, Map::class.java,
+            String::class.java, XdHierarchyNode.LinkProperty::class.java, XdHierarchyNode::class.java).apply { isAccessible = true }
+        val legacy = ModelMetaDataImpl()
+        legacy.buildModel {
+            for ((name, node) in XdModel.hierarchy) entity.invoke(null, legacy, name, node)
+            val pairing = LinkValidator()
+            for ((name, node) in XdModel.hierarchy) for (slot in node.linkProperties.values) {
+                pairing.oneMore(name, slot)
+                link.invoke(null, legacy, XdModel.hierarchy, name, slot, node)
+            }
+            pairing.validate()
         }
+        fun endFacts(end: AssociationEndMetaData) = listOf(end.name, end.cardinality, end.associationEndType,
+            end.oppositeEntityMetaData.type, end.cascadeDelete, end.clearOnDelete,
+            end.targetCascadeDelete, end.targetClearOnDelete)
+        assertEquals(endFacts(pp), endFacts(legacy.prepare().getValue("PairA").getAssociationEndMetaData("pp")!!))
+        assertEquals(endFacts(qq), endFacts(legacy.prepare().getValue("PairB").getAssociationEndMetaData("qq")!!))
+        prepared.removeAssociation("PairA", "pp")
+        assertNull(prepared.prepare().getValue("PairB").getAssociationEndMetaData("qq"))
+        assertNotNull(legacy.prepare().getValue("PairB").getAssociationEndMetaData("qq"))
+        assertFailsWith<IllegalStateException> { original.prepareRuntimeModel() }
+    }
+
+    @Test
+    fun orderedVisitsValidateEvenWhenNeitherEndEmits() {
+        val f = EndpointDeclaration(DeclarationPropertyId("Plugin", "f"), "forward", null, "R", null, "reverse",
+            _0_1, UndirectedAssociationEnd, FAIL, FAIL, NATURAL)
+        val r = EndpointDeclaration(DeclarationPropertyId("Plugin", "r"), "reverse", null, "F", null, "forward",
+            _0_1, UndirectedAssociationEnd, FAIL, FAIL, NON_NATURAL)
+        val forward = LinkSlotId("F", "f")
+        val reverse = LinkSlotId("R", "r")
+        fun capture(natural: Boolean, vararg visits: LinkSlotId, source: EndpointDeclaration = f): CompleteDeclarationCapture {
+            val category = if (natural) NATURAL else NON_NATURAL
+            val types = ModelDeclarations(linkedMapOf(
+                "F" to TypeDeclaration("F", false, emptyList(), category, endpoints = listOf(source.copy(registrationCategory = category))),
+                "R" to TypeDeclaration("R", false, emptyList(), NON_NATURAL, endpoints = listOf(r))))
+            return CompleteDeclarationCapture(types, emptyMap(), visits.map { slot ->
+                ExtensionVisit(0, ExtensionDeclaration("Plugin", DeclarationPropertyId("Plugin", slot.key)), listOf(slot))
+            }, listOf("Plugin"), emptyMap())
+        }
+        for ((input, expectedOrder) in listOf(
+            capture(false, forward, forward, reverse) to listOf(forward, forward, reverse),
+            capture(false, forward, reverse, forward) to listOf(forward, reverse, forward),
+            capture(true, reverse) to listOf(forward, reverse)
+        )) {
+            val contexts = DeclarationSchemaContexts(input)
+            assertEquals(expectedOrder, contexts.visits.map { it.slot })
+            assertTrue(contexts.associations.isEmpty())
+            if (expectedOrder == listOf(forward, reverse, forward)) {
+                assertTrue(assertFailsWith<IllegalStateException> { input.prepareRuntimeModel() }.message!!
+                    .endsWith("F.forward -> R.reverse needs R.reverse -> F.forward"))
+            } else {
+                val graph = input.prepareRuntimeModel().prepare()
+                assertEquals(contexts.classes.keys, graph.keys)
+                assertTrue(graph.values.all { it.associationEndsMetaData.isEmpty() })
+            }
+        }
+        assertEquals("Undirected link F.forward does not have the oppositeField. It seems, something dramatic went wrong...",
+            assertFailsWith<IllegalStateException> {
+                capture(true, source = f.copy(oppositeDatabaseNameOverride = null)).prepareRuntimeModel()
+            }.message)
+    }
+
+    @Test
+    fun legacyValidationPreservesLiveReadOrderAndFailurePrecedence() {
+        val trace = mutableListOf<String>()
+        val target = object : XdEntityType<PairB>(PreparationNoStore) {
+            override val entityType: String
+                get() {
+                    trace += "target"
+                    if (failTarget) error("target failed")
+                    return "PairB"
+                }
+            var failTarget = true
+        }
+        var nameFailure: Int? = 1
+        var reads = 0
+        val source = object : KProperty1<PairA, PairB?> by PairA::p {
+            override val name: String
+                get() {
+                    trace += "source"
+                    if (++reads == nameFailure) error("name failed")
+                    return "p"
+                }
+        }
+        var missing = false
+        val opposite = object : KProperty1<PairB, PairA?> by PairB::q {
+            override val name: String get() = "q".also { trace += "opposite name" }
+        }
+        fun slot(kind: AssociationEndType, overrideName: String? = null) = XdHierarchyNode.LinkProperty(source,
+            object : XdLink<PairA, PairB>(target, null, overrideName, _0_1, kind, OnDeletePolicy.FAIL, OnDeletePolicy.FAIL) {
+                override val oppositeField get() = (if (missing) null else opposite).also { trace += "opposite getter" }
+                override fun isDefined(thisRef: PairA, property: kotlin.reflect.KProperty<*>): Boolean = error("Link access")
+            })
+        val validator = LinkValidator()
+        fun check(expected: List<String>) {
+            assertEquals(expected, trace)
+            trace.clear()
+        }
+        validator.oneMore("PairA", slot(DirectedAssociationEnd))
+        check(emptyList())
+        val undirected = slot(UndirectedAssociationEnd)
+        assertEquals("name failed", assertFailsWith<IllegalStateException> { validator.oneMore("PairA", undirected) }.message)
+        check(listOf("source"))
+        nameFailure = null
+        assertEquals("target failed", assertFailsWith<IllegalStateException> { validator.oneMore("PairA", undirected) }.message)
+        check(listOf("source", "target"))
+        target.failTarget = false
+        missing = true
+        nameFailure = reads + 2
+        assertEquals("name failed", assertFailsWith<IllegalStateException> { validator.oneMore("PairA", undirected) }.message)
+        check(listOf("source", "target", "opposite getter", "source"))
+        nameFailure = null
+        validator.validate()
+        missing = false
+        repeat(2) {
+            validator.oneMore("PairA", undirected)
+            check(listOf("source", "target", "opposite getter", "opposite name"))
+        }
+        validator.oneMore("PairA", slot(UndirectedAssociationEnd, "q"))
+        check(listOf("source", "target"))
+        validator.addPair("PairB", "q", "PairA", "p")
+        validator.validate()
+    }
+
+    @Test
+    fun preparedGraphResolvesSelfAndAggregationAndOmitsUnpairedAggregationEnds() {
+        fun end(host: String, name: String, target: String, opposite: String?, kind: AssociationEndType,
+                cardinality: AssociationEndCardinality = _0_1, onDelete: DeclarationDeletePolicy = FAIL,
+                onTargetDelete: DeclarationDeletePolicy = FAIL) =
+            EndpointDeclaration(DeclarationPropertyId(host, name), name, null, target,
+                opposite?.let { DeclarationPropertyId(target, it) }, null, cardinality, kind, onDelete, onTargetDelete, NATURAL)
+        val a = TypeDeclaration("A", true, emptyList(), NATURAL, endpoints = listOf(
+            end("A", "alpha", "A", "omega", UndirectedAssociationEnd, _1_n, CLEAR),
+            end("A", "omega", "A", "alpha", UndirectedAssociationEnd, onTargetDelete = CASCADE),
+            end("A", "children", "B", "parent", ParentEnd, _0_n, CASCADE, CLEAR),
+            end("A", "missingChild", "B", null, ParentEnd)))
+        val b = TypeDeclaration("B", false, listOf("A"), NATURAL, endpoints = listOf(
+            end("B", "parent", "A", "children", ChildEnd, _1, CLEAR, CASCADE),
+            end("B", "missingParent", "A", null, ChildEnd),
+            end("B", "direct", "A", null, DirectedAssociationEnd)))
+        val links = listOf(a, b).flatMap { type ->
+            type.endpoints.map { endpoint ->
+                LinkSlotId(type.name, endpoint.property.kotlinName) to LinkProvenance(NATURAL, emptyList())
+            }
+        }.toMap()
+        val input = CompleteDeclarationCapture(ModelDeclarations(linkedMapOf("A" to a, "B" to b)),
+            links, emptyList(), emptyList(), emptyMap())
+        assertEquals(listOf("alpha", "children", "direct"), DeclarationSchemaContexts(input).associations.map { it.visit.key })
+        val graph = input.prepareRuntimeModel().prepare()
+        val parent = graph.getValue("A")
+        val child = graph.getValue("B")
+        assertEquals(setOf("alpha", "omega", "children"), parent.associationEndsMetaData.map { it.name }.toSet())
+        assertEquals(setOf("alpha", "omega", "children", "parent", "direct"),
+            child.associationEndsMetaData.map { it.name }.toSet())
+        val alpha = parent.getAssociationEndMetaData("alpha")!!
+        val omega = parent.getAssociationEndMetaData("omega")!!
+        val children = parent.getAssociationEndMetaData("children")!!
+        val owner = child.getAssociationEndMetaData("parent")!!
+        assertEnd(alpha, "A", UndirectedAssociationEnd, _1_n, false, true, false, false)
+        assertEnd(omega, "A", UndirectedAssociationEnd, _0_1, false, false, true, false)
+        assertEnd(children, "B", ParentEnd, _0_n, true, false, false, true)
+        assertEnd(owner, "A", ChildEnd, _1, false, true, true, false)
+        assertEnd(child.getAssociationEndMetaData("direct")!!, "A", DirectedAssociationEnd, _0_1, false, false, false, false)
+        assertSame(omega, alpha.associationMetaData.getOppositeEnd(alpha))
+        assertSame(owner, children.associationMetaData.getOppositeEnd(children))
+        assertSame(children, child.getAssociationEndMetaData("children"))
+    }
+
+    class GuardedEnum(entity: Entity) : XdEnumEntity(entity) {
+        companion object : XdEnumEntityType<GuardedEnum>(storeContainer = PreparationNoStore) {
+            val value by enumField { error("Enum update") }
+        }
+    }
+
+    class GuardedSingleton(entity: Entity) : XdEntity(entity) {
+        companion object : XdSingletonEntityType<GuardedSingleton>(storeContainer = PreparationNoStore) {
+            override fun GuardedSingleton.initSingleton(): Unit = error("Singleton initialization")
+        }
+        val token by xdNullableProp<GuardedSingleton, ModelDeclarationCaptureTest.Token>(
+            binding = ModelDeclarationCaptureTest.TrappingBinding)
+        val limited by xdLongProp<GuardedSingleton> {
+            constraints.add(inRange<Long?>(-8, 12))
+        }
+    }
+
+    @Test
+    fun preparesDescriptiveFactsWithoutBindingsConstraintsOrApplicationBootstrap() = isolated {
+        XdModel.registerNodes(GuardedEnum, GuardedSingleton)
+        assertEquals(1, GuardedEnum.constants.size)
+        assertEquals("Store", assertFailsWith<IllegalStateException> { GuardedEnum.value }.message)
+        assertEquals("Store", assertFailsWith<IllegalStateException> { GuardedSingleton.get() }.message)
+        val binding = ModelDeclarationCaptureTest.TrappingBinding
+        val tokenClass = ModelDeclarationCaptureTest.Token::class.java
+        val priorBinding = XdCustomTypeBindingRegistry[tokenClass]
+        assertEquals("Binding class getter", assertFailsWith<IllegalStateException> { binding.clazz }.message)
+        val capture = XdModel.captureModelDeclarations()
+        val declarations = capture.declarations.types.getValue("GuardedSingleton").scalars.associateBy { it.databaseName }
+        val token = declarations.getValue("token")
+        assertEquals(CustomTypeDeclaration(tokenClass.name, binding.javaClass.name), token.customType)
+        assertEquals(ConstraintKind.NUMERIC_RANGE, declarations.getValue("limited").constraints.single().kind)
+        assertEquals(listOf(-8L to 12L), declarations.getValue("limited").constraints.map { it.minValue to it.maxValue })
+        fun check(graph: ModelMetaDataImpl) {
+            assertEquals(setOf("XdEnumEntity", "GuardedEnum", "GuardedSingleton"), graph.prepare().keys)
+            val singleton = graph.prepare().getValue("GuardedSingleton")
+            val raw = singleton.getPropertyMetaData("token") as SimplePropertyMetaDataImpl
+            assertEquals(PropertyType.PRIMITIVE, raw.type)
+            assertEquals("Token", raw.primitiveTypeName)
+            assertNull(singleton.initializer)
+            assertSame(priorBinding, XdCustomTypeBindingRegistry[tokenClass])
+            assertEquals(setOf("__ENUM_CONST_NAME__"), graph.prepare().getValue("GuardedEnum").requiredProperties)
+        }
+        val graph = capture.prepareRuntimeModel()
+        check(graph)
+        graph.init()
+        check(graph)
+        check(XdModel.captureModelDeclarations().prepareRuntimeModel())
+        assertEquals(1, GuardedEnum.constants.size)
+    }
+
+    private fun assertEnd(
+        end: AssociationEndMetaData, target: String, kind: AssociationEndType, cardinality: AssociationEndCardinality,
+        cascade: Boolean, clear: Boolean, targetCascade: Boolean, targetClear: Boolean
+    ) {
+        assertEquals(target, end.oppositeEntityMetaData.type)
+        assertEquals(kind, end.associationEndType)
+        assertEquals(cardinality, end.cardinality)
+        assertEquals(listOf(cascade, clear, targetCascade, targetClear),
+            listOf(end.cascadeDelete, end.clearOnDelete, end.targetCascadeDelete, end.targetClearOnDelete))
     }
 }
