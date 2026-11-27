@@ -30,8 +30,10 @@ import jetbrains.exodus.query.metadata.assertRuntimeTargets
 import kotlinx.dnq.util.captureModelDeclarations
 import kotlinx.dnq.util.prepareRuntimeModel
 import org.junit.Test
-import java.nio.file.Files
-import java.nio.file.Path
+import java.io.Closeable
+import java.nio.file.*
+import java.nio.file.attribute.BasicFileAttributeView
+import java.nio.file.attribute.BasicFileAttributes
 import kotlin.test.*
 
 class ModelRuntimePreparationDiskTest {
@@ -39,37 +41,22 @@ class ModelRuntimePreparationDiskTest {
     fun preservesCommittedStateAcrossLifecycleAndReopen() = withPreparationHierarchy {
         XdModel.registerNode(DiskChild)
         XdModel.registerNode(DiskMissing)
-        val root = Path.of(requireNotNull(System.getProperty("dnq.preparation.fixtureRoot")))
-        val checkout = generateSequence(Path.of("").toRealPath()) { it.parent }
-            .first { Files.isRegularFile(it.resolve("settings.gradle")) }
-        require(root.isAbsolute && root == root.toRealPath() && !root.startsWith(checkout))
-        val owned = Files.createTempDirectory(root, "preparation-")
-        val params = YTDBDatabaseParams.builder().withDatabasePath(owned.toString())
-            .withDatabaseName("preparation").withDatabaseType(DatabaseType.DISK)
-            .withAppUser("admin", "password").withCallFsync(true).build()
-        var open = false
-        var failure: Throwable? = null
-        fun <T> manage(block: (YouTrackDBImpl) -> T): T {
-            open = true
-            val manager = YouTrackDBFactory.createEmbedded(params) as YouTrackDBImpl
-            var primary: Throwable? = null
-            try {
-                return block(manager)
-            } catch (t: Throwable) {
-                primary = t
-                throw t
-            } finally {
-                try {
+        withFixture(configuredFixtureRoot()) { owned ->
+            val params = YTDBDatabaseParams.builder().withDatabasePath(owned.path.toString())
+                .withDatabaseName("preparation").withDatabaseType(DatabaseType.DISK)
+                .withAppUser("admin", "password").withCallFsync(true).build()
+            fun <T> manage(block: (YouTrackDBImpl) -> T): T = owned.manage(
+                { YouTrackDBFactory.createEmbedded(params) as YouTrackDBImpl },
+                { manager ->
                     manager.close()
-                    open = false
-                } catch (t: Throwable) {
-                    primary?.addSuppressed(t) ?: throw t
-                }
-            }
-        }
-
-        try {
+                    check(!manager.isOpen()) { "Native manager remains open for ${owned.path}" }
+                },
+                block
+            )
+            lateinit var firstManager: YouTrackDBImpl
             val baseline = manage { manager ->
+                firstManager = manager
+                assertTrue(manager.isOpen(), "first native manager")
                 manager.create("preparation", DatabaseType.DISK, params.youTrackDBConfig, "admin", "password", "admin")
                 manager.open("preparation", "admin", "password").use { it.seed() }
                 val before = manager.snapshot()
@@ -103,7 +90,9 @@ class ModelRuntimePreparationDiskTest {
                 assertTrue(first.prepare().containsKey("DiskProbe"))
                 checkEnd(true)
                 checkState("invalidate and reprepare")
+                assertTrue(first.hasAssociation("DiskParent", "DiskParent", "historical"))
                 first.removeAssociation("DiskParent", "historical")
+                assertFalse(first.hasAssociation("DiskParent", "DiskParent", "historical"))
                 checkEnd(false)
                 checkState("canonical removal")
                 first.init()
@@ -118,22 +107,419 @@ class ModelRuntimePreparationDiskTest {
                 checkState("second preparation")
                 before
             }
+            assertFalse(firstManager.isOpen(), "first native manager closed before reopen")
             manage { manager ->
+                assertTrue(manager.isOpen(), "fresh native manager")
+                assertNotSame(firstManager, manager)
+                assertNotSame(firstManager.internal, manager.internal)
                 assertEquals(baseline, manager.snapshot(), "fresh manager, existing database")
-            }
-        } catch (t: Throwable) {
-            failure = t
-            throw t
-        } finally {
-            try {
-                check(!open) { "Cannot confirm manager closure for $owned" }
-                Files.walk(owned).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach { Files.delete(it) } }
-            } catch (t: Throwable) {
-                val residue = IllegalStateException("Fixture may remain at $owned", t)
-                failure?.addSuppressed(residue) ?: throw residue
             }
         }
     }
+
+    @Test
+    fun allocatesInSelectedFixtureParent() {
+        for (explicit in listOf(false, true)) withFixture(configuredFixtureRoot(), staging = true) { control ->
+            val root = control.path
+            val selected = root.toString().takeIf { explicit }
+            val defaultRoot = {
+                check(!explicit) { "Explicit allocation read the default" }
+                root.toString()
+            }
+            lateinit var stage: Path
+            withFixture(selected, defaultRoot, staging = true) { staging ->
+                stage = staging.path
+                assertEquals(root, stage.parent)
+                withFixture(stage.toString()) { target ->
+                    val sentinel = Files.writeString(target.path.resolve("unrelated"), "retained", StandardOpenOption.CREATE_NEW)
+                    lateinit var actual: Path
+                    withFixture(selected, defaultRoot) {
+                        actual = it.path
+                        assertEquals(root, actual.parent)
+                        Files.createSymbolicLink(actual.resolve("outside"), target.path)
+                    }
+                    assertTrue(Files.notExists(actual, LinkOption.NOFOLLOW_LINKS))
+                    assertEquals("retained", Files.readString(sentinel))
+                }
+            }
+            assertTrue(Files.notExists(stage, LinkOption.NOFOLLOW_LINKS))
+            Files.list(root).use { assertEquals(0L, it.count()) }
+        }
+    }
+
+    @Test
+    fun rejectsUnsafeExplicitFixtureRoot() = withFixture(configuredFixtureRoot(), staging = true) { control ->
+        val root = control.path
+        withFixture(root.toString()) { fileOwner ->
+            val file = Files.createFile(fileOwner.path.resolve("not-a-directory"))
+            for (unsafe in listOf("", ".", checkoutRoot().toString(), "$root/.", "$file", "${root.resolve("absent")}")) {
+                for (staging in listOf(false, true)) assertFailsWith<IllegalArgumentException>(unsafe) {
+                    withFixture(unsafe, { error("Invalid explicit allocation read the default") }, staging) {
+                        error("Invalid explicit allocation created a directory")
+                    }
+                }
+            }
+            Files.list(fileOwner.path).use { assertEquals(listOf(file), it.toList()) }
+            Files.list(root).use { assertEquals(listOf(fileOwner.path), it.toList()) }
+        }
+        Files.list(root).use { assertEquals(0L, it.count()) }
+    }
+
+    @Test
+    fun refusesSubstitutedActualAtCleanup() = checkReplacement(staging = false)
+
+    @Test
+    fun refusesSubstitutedStagingAtCleanup() = checkReplacement(staging = true)
+
+    @Test
+    fun refusesSubstitutedActualBeforeEitherManagerOpen() {
+        checkReplacement(staging = false, opensBeforeReplacement = 0)
+        checkReplacement(staging = false, opensBeforeReplacement = 1)
+    }
+
+    @Test
+    fun refusesRootSymlinkAtCleanup() {
+        for (staging in listOf(false, true)) checkReplacement(staging, rootLink = true)
+    }
+
+    @Test
+    fun refusesRootSymlinkBeforeManagerOpen() {
+        checkReplacement(staging = false, opensBeforeReplacement = 0, rootLink = true)
+    }
+
+    private fun checkReplacement(staging: Boolean, opensBeforeReplacement: Int? = null, rootLink: Boolean = false) {
+        lateinit var stage: Path
+        lateinit var original: Path
+        lateinit var slot: Path
+        var opens = 0
+        var closes = 0
+        var releases = 0
+        var deletions = 0
+        val failure = assertFailsWith<IllegalStateException> {
+            withRetentionStage { control ->
+                stage = control.path
+                Files.writeString(stage.resolve("unrelated"), "retained", StandardOpenOption.CREATE_NEW)
+                withFixture(stage.toString(), staging = staging, delete = {
+                    deletions++
+                    fail("Unexpected deletion: $it")
+                }, release = { proof -> proof.close().also { releases++ } }) { owned ->
+                    fun open() = owned.manage({ opens++ }, { closes++ }) {}
+                    repeat(opensBeforeReplacement ?: 0) { open() }
+                    slot = owned.path
+                    original = control.substituteChildForControl(owned, rootLink)
+                    if (opensBeforeReplacement != null) open()
+                }
+            }
+        }
+        assertRetainedStage(failure, stage, 0, original, slot)
+        assertEquals(0, deletions)
+        // Check survival after both scopes release their proofs and all cleanup has returned.
+        assertEquals("Disk fixture may remain at $slot", failure.message)
+        assertEquals("Cannot confirm original disk fixture directory identity", failure.cause?.message)
+        assertEquals(opensBeforeReplacement ?: 0, opens)
+        assertEquals(opens, closes)
+        assertEquals(1, releases)
+        assertEquals("original", Files.readString(original.resolve("sentinel")))
+        if (rootLink) {
+            assertEquals(original, Files.readSymbolicLink(slot))
+        } else {
+            assertEquals("replacement", Files.readString(slot.resolve("sentinel")))
+        }
+        assertEquals("retained", Files.readString(stage.resolve("unrelated")))
+    }
+
+    @Test
+    fun retainsActualAfterUncertainManagerAcquisitionOrClose() {
+        for (acquisition in listOf(true, false)) {
+            val cause = IllegalStateException("Injected manager failure")
+            lateinit var stage: Path
+            lateinit var actual: Path
+            var opens = 0
+            var closes = 0
+            var releases = 0
+            val failure = assertFailsWith<IllegalStateException> {
+                withRetentionStage { staging ->
+                    stage = staging.path
+                    Files.writeString(stage.resolve("unrelated"), "retained", StandardOpenOption.CREATE_NEW)
+                    withFixture(stage.toString(), delete = { fail("Unexpected deletion: $it") },
+                        release = { proof -> proof.close().also { releases++ } }) { owned ->
+                        actual = owned.path
+                        Files.writeString(actual.resolve("sentinel"), "original", StandardOpenOption.CREATE_NEW)
+                        fun open() {
+                            opens++
+                            if (acquisition) throw cause
+                        }
+                        val primary = assertFailsWith<IllegalStateException> {
+                            owned.manage(::open, {
+                                closes++
+                                throw cause
+                            }) {}
+                        }
+                        assertSame(cause, primary)
+                        assertFailsWith<IllegalStateException> { owned.manage(::open, {}) {} }
+                        throw primary
+                    }
+                }
+            }
+            assertSame(cause, failure)
+            assertRetainedStage(failure, stage, 1, actual)
+            val actualRefusal = failure.suppressed.first()
+            assertEquals("Disk fixture may remain at $actual", actualRefusal.message)
+            assertEquals("Cannot confirm manager closure for $actual", actualRefusal.cause?.message)
+            assertEquals(1, opens)
+            assertEquals(if (acquisition) 0 else 1, closes)
+            assertEquals(1, releases)
+            assertEquals("original", Files.readString(actual.resolve("sentinel")))
+            assertEquals("retained", Files.readString(stage.resolve("unrelated")))
+        }
+    }
+
+    @Test
+    fun reportsPartialCleanupAndReleasesProofOnce() {
+        val deletion = IllegalStateException("Injected directory deletion failure")
+        val release = IllegalStateException("Injected proof release failure")
+        lateinit var stage: Path
+        lateinit var actual: Path
+        var releases = 0
+        val failure = assertFailsWith<IllegalStateException> {
+            withRetentionStage { control ->
+                stage = control.path
+                withFixture(stage.toString(),
+                    delete = { if (it == actual) throw deletion else Files.delete(it) },
+                    release = {
+                        releases++
+                        it.close()
+                        throw release
+                    }) {
+                    actual = it.path
+                    Files.createFile(actual.resolve("sentinel"))
+                }
+            }
+        }
+        assertRetainedStage(failure, stage, 0, actual)
+        assertEquals("Disk fixture may remain at $actual", failure.message)
+        assertSame(deletion, failure.cause)
+        assertSame(release, deletion.suppressed.single())
+        assertEquals(1, releases)
+        assertTrue(Files.isDirectory(actual, LinkOption.NOFOLLOW_LINKS))
+        assertTrue(Files.notExists(actual.resolve("sentinel"), LinkOption.NOFOLLOW_LINKS))
+    }
+
+    @Test
+    fun keepsOriginalProofLiveThroughActualAndStagingDeletion() {
+        for (staging in listOf(false, true)) {
+            lateinit var held: SecureDirectoryStream<Path>
+            lateinit var root: Path
+            val deleted = mutableListOf<Path>()
+            withFixture(configuredFixtureRoot(), staging = staging,
+                afterProofAcquired = { _, proof -> held = proof },
+                delete = { entry ->
+                    Files.delete(entry)
+                    val view = assertNotNull(held.getFileAttributeView(BasicFileAttributeView::class.java))
+                    assertTrue(view.readAttributes().isDirectory, "Original proof after deleting $entry")
+                    deleted.add(entry)
+                }) {
+                root = it.path
+                if (!staging) Files.createFile(root.resolve("sentinel"))
+            }
+            assertEquals(if (staging) listOf(root) else listOf(root.resolve("sentinel"), root), deleted)
+            assertTrue(Files.notExists(root, LinkOption.NOFOLLOW_LINKS))
+        }
+    }
+
+    @Test
+    fun releasesChildProofOnceWhenFixtureAcquisitionFailsAfterStoringIt() {
+        val cause = IllegalStateException("Injected failure after storing child proof")
+        lateinit var stage: Path
+        lateinit var actual: Path
+        lateinit var acquired: SecureDirectoryStream<Path>
+        var releases = 0
+        var deletions = 0
+        var bodies = 0
+        val failure = assertFailsWith<IllegalStateException> {
+            withRetentionStage { control ->
+                stage = control.path
+                withFixture(stage.toString(),
+                    afterProofAcquired = { path, proof ->
+                        actual = path
+                        acquired = proof
+                        throw cause
+                    },
+                    delete = {
+                        deletions++
+                        fail("Unexpected deletion: $it")
+                    },
+                    release = {
+                        releases++
+                        it.close()
+                        assertSame(acquired, it)
+                    }) {
+                    bodies++
+                    fail("Fixture body ran after failed proof acquisition")
+                }
+            }
+        }
+        assertRetainedStage(failure, stage, 0, actual)
+        assertEquals("Disk fixture may remain at $actual", failure.message)
+        assertSame(cause, failure.cause)
+        assertEquals(0, bodies)
+        assertEquals(0, deletions)
+        assertEquals(1, releases)
+        assertTrue(Files.isDirectory(actual, LinkOption.NOFOLLOW_LINKS))
+    }
+
+    private fun withRetentionStage(test: (FixtureDirectory) -> Unit) {
+        lateinit var stage: Path
+        withFixture(configuredFixtureRoot(), staging = true, delete = {
+            assertEquals(stage, it, "Staging must not delete retained descendants")
+            Files.delete(it)
+        }) {
+            stage = it.path
+            test(it)
+        }
+    }
+
+    private fun assertRetainedStage(failure: Throwable, stage: Path, priorSuppressions: Int, vararg paths: Path) {
+        assertEquals(priorSuppressions + 1, failure.suppressed.size)
+        val refusal = failure.suppressed.last()
+        assertEquals("Disk fixture may remain at $stage", refusal.message)
+        assertIs<DirectoryNotEmptyException>(refusal.cause)
+        System.err.println("Retained disk control at $stage: ${refusal.cause}. " +
+            "Retained paths: ${paths.joinToString()}. First cause: ${failure.cause ?: failure}")
+    }
+
+    private fun withFixture(
+        explicitRoot: String?,
+        jvmTemp: () -> String = { System.getProperty("java.io.tmpdir") },
+        staging: Boolean = false,
+        delete: (Path) -> Unit = Files::delete,
+        release: (SecureDirectoryStream<Path>) -> Unit = { it.close() },
+        afterProofAcquired: (Path, SecureDirectoryStream<Path>) -> Unit = { _, _ -> },
+        test: (FixtureDirectory) -> Unit
+    ) {
+        val parent = fixtureParent(explicitRoot, jvmTemp)
+        FixtureDirectory(Files.createTempDirectory(parent, "preparation-"), staging, delete, release).use {
+            it.acquire(afterProofAcquired)
+            test(it)
+        }
+    }
+
+    private class FixtureDirectory(
+        val path: Path,
+        private val staging: Boolean,
+        private val delete: (Path) -> Unit,
+        private val release: (SecureDirectoryStream<Path>) -> Unit
+    ) : Closeable {
+        private var proof: SecureDirectoryStream<Path>? = null
+        private var identityFailure: IllegalStateException? = null
+        private var managerClosed = true
+
+        fun acquire(afterProofAcquired: (Path, SecureDirectoryStream<Path>) -> Unit) = proveIdentity {
+            Files.newDirectoryStream(path.parent).use {
+                check(it is SecureDirectoryStream<Path>) { "Secure directory streams are unsupported" }
+                val held = it.newDirectoryStream(path.fileName, LinkOption.NOFOLLOW_LINKS)
+                proof = held
+                afterProofAcquired(path, held)
+            }
+        }
+
+        fun <M, T> manage(open: () -> M, close: (M) -> Unit, block: (M) -> T): T {
+            requireManagerClosed()
+            proveIdentity()
+            managerClosed = false
+            val manager = open()
+            return Closeable {
+                close(manager)
+                managerClosed = true
+            }.use { block(manager) }
+        }
+
+        fun substituteChildForControl(child: FixtureDirectory, rootLink: Boolean): Path {
+            check(staging && child.path.parent == path)
+            proveIdentity()
+            child.requireManagerClosed()
+            child.proveIdentity()
+            Files.writeString(child.path.resolve("sentinel"), "original", StandardOpenOption.CREATE_NEW)
+            val displaced = Files.move(child.path, path.resolve("displaced"))
+            if (rootLink) {
+                Files.createSymbolicLink(child.path, displaced)
+            } else {
+                val substitute = Files.createTempDirectory(path, "substitute-")
+                Files.writeString(substitute.resolve("sentinel"), "replacement", StandardOpenOption.CREATE_NEW)
+                Files.move(substitute, child.path)
+            }
+            return displaced
+        }
+
+        private fun requireManagerClosed() {
+            check(managerClosed) { "Cannot confirm manager closure for $path" }
+        }
+
+        private fun proveIdentity(acquire: () -> Unit = {}) {
+            identityFailure?.let { throw it }
+            try {
+                acquire()
+                checkIdentity()
+            } catch (t: Throwable) {
+                throw retained(t).also { identityFailure = it }
+            }
+        }
+
+        // Namespace changes during a fixture operation are outside the ownership contract.
+        private fun checkIdentity() {
+            val view = checkNotNull(proof?.getFileAttributeView(BasicFileAttributeView::class.java))
+            val held = view.readAttributes()
+            val current = Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            val key = held.fileKey()
+            check(held.isDirectory && current.isDirectory && key != null && key == current.fileKey()) {
+                "Cannot confirm original disk fixture directory identity"
+            }
+        }
+
+        override fun close() {
+            val held = proof
+            try {
+                Closeable { held?.let(release) }.use {
+                    if (identityFailure == null) {
+                        requireManagerClosed()
+                        checkIdentity()
+                        // Staging may hold other fixture children. Remove it only if empty.
+                        if (staging) delete(path) else Files.walk(path).use { paths ->
+                            paths.sorted(Comparator.reverseOrder()).forEach { delete(it) }
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                throw retained(t)
+            } finally {
+                proof = null
+            }
+        }
+
+        private fun retained(cause: Throwable) = IllegalStateException("Disk fixture may remain at $path", cause)
+    }
+
+    private fun configuredFixtureRoot(): String? = System.getProperty("dnq.preparation.fixtureRoot")
+
+    private fun fixtureParent(explicitRoot: String?, jvmTemp: () -> String): Path {
+        val root = if (explicitRoot == null) {
+            Path.of(jvmTemp()).toRealPath()
+        } else {
+            require(explicitRoot.isNotBlank()) { "Blank disk fixture root" }
+            Path.of(explicitRoot).also {
+                require(it.isAbsolute && Files.isDirectory(it) && it.toRealPath() == it) {
+                    "Disk fixture root must be an existing canonical absolute directory: $it"
+                }
+            }
+        }
+        require(Files.isDirectory(root) && !root.startsWith(checkoutRoot())) {
+            "Disk fixture root must be a directory outside the checkout: $root"
+        }
+        return root
+    }
+
+    private fun checkoutRoot(): Path = generateSequence(Path.of("").toRealPath()) { it.parent }
+        .first { Files.isRegularFile(it.resolve("settings.gradle")) }
 
     private fun DatabaseSessionEmbedded.seed() {
         withTx { s ->

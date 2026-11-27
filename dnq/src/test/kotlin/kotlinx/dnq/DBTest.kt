@@ -45,14 +45,24 @@ import org.junit.After
 import org.junit.Before
 import java.io.File
 import java.io.IOException
+import java.nio.channels.Channels
 import java.nio.file.*
+import java.nio.file.attribute.BasicFileAttributeView
 import java.nio.file.attribute.BasicFileAttributes
+import java.util.UUID
 
 abstract class DBTest {
-    companion object : KLogging()
+    companion object : KLogging() {
+        internal const val FIXTURE_MARKER = ".dnq-fixture-owner"
+    }
     lateinit var databaseHome: File
     lateinit var store: TransientEntityStoreImpl
-    private var fixtureProvider: YTDBDatabaseProvider? = null
+    private var fixtureRoot: Path? = null
+    private var fixtureDirectory: SecureDirectoryStream<Path>? = null
+    private var fixtureToken: ByteArray? = null
+    private var fixtureResources: Pair<TransientEntityStoreImpl, YTDBDatabaseProvider>? = null
+    private var resourcesClosed = true
+    private var lifecycleFailure: Throwable? = null
     val typeListeners = mutableListOf<Pair<XdEntityType<*>, XdEntityListener<*>>>()
     val instanceListeners = mutableListOf<Pair<XdEntity, XdEntityListener<*>>>()
 
@@ -140,27 +150,39 @@ abstract class DBTest {
 
     @Before
     fun setup() {
+        checkLifecycle()
+        check(fixtureRoot == null)
         XdModel.hierarchy.clear()
         registerEntityTypes()
 
-        val buildDir = System.getProperty("exodus.tests.buildDirectory")
-
-        databaseHome = try {
-            if (buildDir != null) {
-                Files.createTempDirectory(Paths.get(buildDir), "xodus-test").toFile()
-            } else {
-                println("Build directory is not set !!!")
-                Files.createTempDirectory("xodus-test").toFile()
-            }
-        } catch (e: IOException) {
-            throw RuntimeException(e)
-        }
+        val parent = System.getProperty("exodus.tests.buildDirectory")?.let { Paths.get(it) }
+            ?: Paths.get(System.getProperty("java.io.tmpdir"))
+        val root = Files.createTempDirectory(parent.toRealPath(), "xodus-test")
+        fixtureRoot = root
         try {
-            openStore()
-        } catch (e: Throwable){
-            logger.error("Failed to open the store", e)
+            databaseHome = root.toFile()
+            val directory = openFixtureParent(root.parent).use { parentStream ->
+                check(parentStream is SecureDirectoryStream<Path>) { "Secure directory streams are unsupported" }
+                parentStream.newDirectoryStream(root.fileName, LinkOption.NOFOLLOW_LINKS).also {
+                    fixtureDirectory = it
+                }
+            }
+            checkDirectoryIdentity(root, directory)
+            val token = UUID.randomUUID().toString().toByteArray()
+            val options = setOf<OpenOption>(
+                StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS
+            )
+            directory.newByteChannel(root.fileSystem.getPath(FIXTURE_MARKER), options).use {
+                Channels.newOutputStream(it).write(token)
+            }
+            fixtureToken = token
+        } catch (t: Throwable) {
+            retainFixture("Cannot establish fixture directory ownership", t)
         }
+        openStore()
     }
+
+    internal open fun openFixtureParent(parent: Path): DirectoryStream<Path> = Files.newDirectoryStream(parent)
 
     open fun registerEntityTypes() {
         XdModel.registerNodes(User, RootGroup, NestedGroup, Image, Contact, Team, Fellow)
@@ -168,30 +190,66 @@ abstract class DBTest {
 
     @After
     fun tearDown() {
-        val ownsProvider = fixtureProvider != null && fixtureProvider === StaticStoreContainer.dbProvider
+        val root = fixtureRoot ?: return
+        checkLifecycle()
+        closeStore()
         try {
-            closeStore()
+            checkPublication()
+            checkOwnedRoot(root)
+            cleanUpDbDir(root)
+            releaseFixtureDirectory()
         } catch (t: Throwable) {
-            if (::databaseHome.isInitialized) {
-                throw IllegalStateException("Cannot confirm store and provider closure for $databaseHome", t)
-            }
-            throw t
+            retainFixture("Cannot clean up fixture", t)
         }
-        check(ownsProvider) { "Cannot confirm store and provider closure for $databaseHome" }
-        cleanUpDbDir()
+        fixtureResources = null
+        fixtureToken = null
+        fixtureRoot = null
+        typeListeners.clear()
+        instanceListeners.clear()
     }
 
     fun openStore() {
-        fixtureProvider = null
-        store = StaticStoreContainer.init(databaseHome, "testDB")
-        fixtureProvider = StaticStoreContainer.dbProvider
-        initMetaData(XdModel.hierarchy, store)
-        val changesMultiplexer = TransientChangesMultiplexer()
-        store.changesMultiplexer = changesMultiplexer
+        val root = checkNotNull(fixtureRoot)
+        checkLifecycle()
+        check(resourcesClosed) { "Fixture is already open at $root" }
+        try {
+            checkPublication()
+            checkOwnedRoot(root)
+            val pair = initializeStore(root.toFile())
+            fixtureResources = pair
+            resourcesClosed = false
+            store = pair.first
+            configureFixtureStore(pair.first)
+        } catch (t: Throwable) {
+            // Only a returned pair is owned. A partially published pair is not.
+            suppressFailure(t, ::closeOwnedPair)
+            retainFixture("Cannot open fixture", t)
+        }
+    }
+
+    internal open fun configureFixtureStore(opened: TransientEntityStoreImpl) {
+        initMetaData(XdModel.hierarchy, opened)
+        opened.changesMultiplexer = TransientChangesMultiplexer()
+    }
+
+    protected open fun initializeStore(home: File): Pair<TransientEntityStoreImpl, YTDBDatabaseProvider> {
+        val opened = StaticStoreContainer.init(home, "testDB")
+        return opened to checkNotNull(StaticStoreContainer.dbProvider)
     }
 
     fun closeStore() {
-        val eventsMultiplexer = store.changesMultiplexer
+        checkLifecycle()
+        try {
+            closeOwnedPair()
+        } catch (t: Throwable) {
+            retainFixture("Cannot confirm fixture closure", t)
+        }
+    }
+
+    private fun closeOwnedPair() {
+        if (resourcesClosed) return
+        val (ownedStore, provider) = checkNotNull(fixtureResources)
+        val eventsMultiplexer = ownedStore.changesMultiplexer
         if (eventsMultiplexer != null) {
             typeListeners.forEach {
                 eventsMultiplexer.removeListener(it.first.entityType, it.second.asEntityListener())
@@ -200,8 +258,71 @@ abstract class DBTest {
                 eventsMultiplexer.removeListener(it.first.entity, it.second.asEntityListener())
             }
         }
-        store.close()
-        StaticStoreContainer.dbProvider?.close()
+        ownedStore.close()
+        provider.close()
+        resourcesClosed = true
+    }
+
+    private fun retainFixture(message: String, cause: Throwable): Nothing {
+        lifecycleFailure = cause
+        suppressFailure(cause, ::releaseFixtureDirectory)
+        throw IllegalStateException("$message. Fixture path: $fixtureRoot", cause)
+    }
+
+    private fun suppressFailure(cause: Throwable, action: () -> Unit) {
+        try {
+            action()
+        } catch (t: Throwable) {
+            if (t !== cause) cause.addSuppressed(t)
+        }
+    }
+
+    private fun releaseFixtureDirectory() {
+        val directory = fixtureDirectory ?: return
+        fixtureDirectory = null
+        directory.close()
+    }
+
+    private fun checkLifecycle() {
+        lifecycleFailure?.let {
+            throw IllegalStateException("Fixture lifecycle failed. Fixture path: $fixtureRoot", it)
+        }
+    }
+
+    private fun checkPublication() {
+        fixtureResources?.let { (ownedStore, provider) ->
+            check(StaticStoreContainer.dbProvider === provider && StaticStoreContainer.store === ownedStore) {
+                "Fixture store or provider was replaced"
+            }
+        }
+    }
+
+    // Compare a live handle with the path, not a cached key or the marker alone.
+    // Namespace changes during a fixture operation are outside the ownership contract.
+    private fun checkDirectoryIdentity(root: Path, directory: SecureDirectoryStream<Path>) {
+        val view = checkNotNull(directory.getFileAttributeView(BasicFileAttributeView::class.java))
+        val held = view.readAttributes()
+        val current = Files.readAttributes(root, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        val key = held.fileKey()
+        check(held.isDirectory && current.isDirectory && key != null && key == current.fileKey()) {
+            "Cannot confirm original fixture directory identity"
+        }
+    }
+
+    private fun checkOwnedRoot(root: Path) {
+        val directory = checkNotNull(fixtureDirectory)
+        checkDirectoryIdentity(root, directory)
+        val marker = root.fileSystem.getPath(FIXTURE_MARKER)
+        val token = checkNotNull(fixtureToken)
+        val view = checkNotNull(directory.getFileAttributeView(
+            marker, BasicFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS
+        ))
+        check(view.readAttributes().isRegularFile) { "Fixture marker is not a regular file" }
+        val options = setOf<OpenOption>(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
+        directory.newByteChannel(marker, options).use { channel ->
+            val bytes = Channels.newInputStream(channel).readNBytes(token.size + 1)
+            check(token.contentEquals(bytes)) { "Fixture marker does not match" }
+        }
     }
 
     protected fun createAsyncProcessor(): JobProcessor {
@@ -241,8 +362,8 @@ abstract class DBTest {
 
     fun <XD : XdEntity> assertQuery(query: XdQuery<XD>): IterableSubject = assertThat(query.toList())
 
-    private fun cleanUpDbDir() {
-        Files.walkFileTree(databaseHome.toPath(), object : SimpleFileVisitor<Path>() {
+    private fun cleanUpDbDir(root: Path) {
+        Files.walkFileTree(root, object : SimpleFileVisitor<Path>() {
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult =
                 deleteVisitedPath(file)
 
@@ -256,7 +377,7 @@ abstract class DBTest {
 
             private fun deleteVisitedPath(path: Path): FileVisitResult {
                 try {
-                    Files.deleteIfExists(path)
+                    deleteFixturePath(path)
                 } catch (e: IOException) {
                     throw IOException("Cannot delete fixture path $path", e)
                 }
@@ -264,4 +385,6 @@ abstract class DBTest {
             }
         })
     }
+
+    internal open fun deleteFixturePath(path: Path) = Files.delete(path)
 }

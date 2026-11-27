@@ -224,6 +224,7 @@ class ModelDeclarationSchemaTargetTest {
         assertEquals(IdentityDeclaration("localEntityId", "LONG"), p.type.identity)
         val first = capture.prepareRuntimeModel()
         assertRuntimeTargets(first, expected)
+        refuse()
         val prepared = first.prepare()
         fun assertGraph(graph: ModelMetaDataImpl, present: Boolean, probe: Boolean = false) {
             assertEquals(if (probe) setOf("P", "S", "Probe") else setOf("P", "S"), graph.prepare().keys)
@@ -249,6 +250,8 @@ class ModelDeclarationSchemaTargetTest {
             assertFalse((parent.getPropertyMetaData("conditional") as SimplePropertyMetaDataImpl).isAutoIndexed)
             assertEquals("String", (parent.getPropertyMetaData("shadow") as SimplePropertyMetaDataImpl).primitiveTypeName)
             assertEquals("int", (sub.getPropertyMetaData("shadow") as SimplePropertyMetaDataImpl).primitiveTypeName)
+            assertEquals(PropertyType.TEXT, sub.getPropertyMetaData("text")!!.type)
+            assertEquals(PropertyType.BLOB, sub.getPropertyMetaData("blob")!!.type)
             val composite = "P" to listOf("link" to false, "dates" to true)
             val pUnique = "P" to listOf("id" to true)
             val sUnique = "S" to listOf("id" to true)
@@ -574,7 +577,9 @@ class ModelDeclarationSchemaTargetTest {
             end.targetCascadeDelete, end.targetClearOnDelete)
         assertEquals(endFacts(pp), endFacts(legacy.prepare().getValue("PairA").getAssociationEndMetaData("pp")!!))
         assertEquals(endFacts(qq), endFacts(legacy.prepare().getValue("PairB").getAssociationEndMetaData("qq")!!))
+        assertTrue(prepared.hasAssociation("PairA", "PairB", "pp"))
         prepared.removeAssociation("PairA", "pp")
+        assertFalse(prepared.hasAssociation("PairA", "PairB", "pp"))
         assertNull(prepared.prepare().getValue("PairB").getAssociationEndMetaData("qq"))
         assertNotNull(legacy.prepare().getValue("PairB").getAssociationEndMetaData("qq"))
         assertFailsWith<IllegalStateException> { original.prepareRuntimeModel() }
@@ -614,6 +619,10 @@ class ModelDeclarationSchemaTargetTest {
                 assertTrue(graph.values.all { it.associationEndsMetaData.isEmpty() })
             }
         }
+        val naturalFirst = capture(true, reverse, reverse)
+        assertTrue(DeclarationSchemaContexts(naturalFirst).associations.isEmpty())
+        assertTrue(assertFailsWith<IllegalStateException> { naturalFirst.prepareRuntimeModel() }.message!!
+            .endsWith("R.reverse -> F.forward needs F.forward -> R.reverse"))
         assertEquals("Undirected link F.forward does not have the oppositeField. It seems, something dramatic went wrong...",
             assertFailsWith<IllegalStateException> {
                 capture(true, source = f.copy(oppositeDatabaseNameOverride = null)).prepareRuntimeModel()
@@ -686,12 +695,12 @@ class ModelDeclarationSchemaTargetTest {
     fun preparedGraphResolvesSelfAndAggregationAndOmitsUnpairedAggregationEnds() {
         fun end(host: String, name: String, target: String, opposite: String?, kind: AssociationEndType,
                 cardinality: AssociationEndCardinality = _0_1, onDelete: DeclarationDeletePolicy = FAIL,
-                onTargetDelete: DeclarationDeletePolicy = FAIL) =
-            EndpointDeclaration(DeclarationPropertyId(host, name), name, null, target,
-                opposite?.let { DeclarationPropertyId(target, it) }, null, cardinality, kind, onDelete, onTargetDelete, NATURAL)
+                onTargetDelete: DeclarationDeletePolicy = FAIL, oppositeDbName: String? = null) =
+            EndpointDeclaration(DeclarationPropertyId(host, name), "db_$name", null, target,
+                opposite?.let { DeclarationPropertyId(target, it) }, oppositeDbName, cardinality, kind, onDelete, onTargetDelete, NATURAL)
         val a = TypeDeclaration("A", true, emptyList(), NATURAL, endpoints = listOf(
-            end("A", "alpha", "A", "omega", UndirectedAssociationEnd, _1_n, CLEAR),
-            end("A", "omega", "A", "alpha", UndirectedAssociationEnd, onTargetDelete = CASCADE),
+            end("A", "alpha", "A", "omega", UndirectedAssociationEnd, _1_n, CLEAR, oppositeDbName = "db_omega"),
+            end("A", "omega", "A", "alpha", UndirectedAssociationEnd, onTargetDelete = CASCADE, oppositeDbName = "db_alpha"),
             end("A", "children", "B", "parent", ParentEnd, _0_n, CASCADE, CLEAR),
             end("A", "missingChild", "B", null, ParentEnd)))
         val b = TypeDeclaration("B", false, listOf("A"), NATURAL, endpoints = listOf(
@@ -709,21 +718,21 @@ class ModelDeclarationSchemaTargetTest {
         val graph = input.prepareRuntimeModel().prepare()
         val parent = graph.getValue("A")
         val child = graph.getValue("B")
-        assertEquals(setOf("alpha", "omega", "children"), parent.associationEndsMetaData.map { it.name }.toSet())
-        assertEquals(setOf("alpha", "omega", "children", "parent", "direct"),
+        assertEquals(setOf("db_alpha", "db_omega", "db_children"), parent.associationEndsMetaData.map { it.name }.toSet())
+        assertEquals(setOf("db_alpha", "db_omega", "db_children", "db_parent", "db_direct"),
             child.associationEndsMetaData.map { it.name }.toSet())
-        val alpha = parent.getAssociationEndMetaData("alpha")!!
-        val omega = parent.getAssociationEndMetaData("omega")!!
-        val children = parent.getAssociationEndMetaData("children")!!
-        val owner = child.getAssociationEndMetaData("parent")!!
+        val alpha = parent.getAssociationEndMetaData("db_alpha")!!
+        val omega = parent.getAssociationEndMetaData("db_omega")!!
+        val children = parent.getAssociationEndMetaData("db_children")!!
+        val owner = child.getAssociationEndMetaData("db_parent")!!
         assertEnd(alpha, "A", UndirectedAssociationEnd, _1_n, false, true, false, false)
         assertEnd(omega, "A", UndirectedAssociationEnd, _0_1, false, false, true, false)
         assertEnd(children, "B", ParentEnd, _0_n, true, false, false, true)
         assertEnd(owner, "A", ChildEnd, _1, false, true, true, false)
-        assertEnd(child.getAssociationEndMetaData("direct")!!, "A", DirectedAssociationEnd, _0_1, false, false, false, false)
+        assertEnd(child.getAssociationEndMetaData("db_direct")!!, "A", DirectedAssociationEnd, _0_1, false, false, false, false)
         assertSame(omega, alpha.associationMetaData.getOppositeEnd(alpha))
         assertSame(owner, children.associationMetaData.getOppositeEnd(children))
-        assertSame(children, child.getAssociationEndMetaData("children"))
+        assertSame(children, child.getAssociationEndMetaData("db_children"))
     }
 
     class GuardedEnum(entity: Entity) : XdEnumEntity(entity) {
