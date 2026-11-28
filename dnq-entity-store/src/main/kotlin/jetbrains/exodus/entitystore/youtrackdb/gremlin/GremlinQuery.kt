@@ -17,7 +17,11 @@ package jetbrains.exodus.entitystore.youtrackdb.gremlin
 
 import com.jetbrains.youtrackdb.api.config.OrderByNullsPlacement
 import com.jetbrains.youtrackdb.api.gremlin.tokens.YTDBQueryConfigParam
+import com.jetbrains.youtrackdb.internal.core.db.record.record.Edge
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
+import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraphEmbedded
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
+import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity
 import org.apache.tinkerpop.gremlin.process.traversal.P
 import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategies
 import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategy
@@ -59,6 +63,26 @@ sealed class GremlinQuery {
         /** Clears stored orders between tests. Call when no queries are starting. */
         internal fun clearRootStrategyOrdersForTests() {
             synchronized(rootStrategyOrders) { rootStrategyOrders.clear() }
+        }
+
+        private val edgeEndpoints = setOf(Edge.DIRECTION_IN, Edge.DIRECTION_OUT)
+
+        private fun hasCommittedUniqueLinkIndex(gs: GraphTraversalSource, linkName: String): Boolean {
+            val session = (gs.graph as? YTDBGraphEmbedded)?.underlyingDatabaseSession ?: return false
+            val edgeClass = session.schema.getClass(YTDBVertexEntity.edgeClassName(linkName)) ?: return false
+            // This lookup returns committed indexes minus transaction drops.
+            val indexes = session.sharedContext.indexManager.getClassInvolvedIndexes(session, edgeClass.name, edgeEndpoints)
+            for (index in indexes) {
+                if (index.type != SchemaClass.INDEX_TYPE.UNIQUE.name) continue
+                val definition = index.definition
+                if (definition.className != edgeClass.name) continue
+                val properties = definition.properties
+                if (properties.size == edgeEndpoints.size && edgeEndpoints.all { it in properties }) {
+                    // A walk over a parent label can also see edges from its subclasses.
+                    return edgeClass.subclasses.isEmpty()
+                }
+            }
+            return false
         }
 
         private fun optionsWithNullsLast(strategies: TraversalStrategies): OptionsStrategy {
@@ -145,10 +169,11 @@ sealed class GremlinQuery {
         gs: GraphTraversalSource,
         targetClass: (RID) -> String?,
         terminalResultLimit: Boolean
-    ): YT = start(gs, lowerLinkEquality(targetClass, terminalResultLimit))
+    ): YT = start(gs, lowerLinkEquality(gs, targetClass, terminalResultLimit))
 
     // Select once for the final tree. Recursive traversal construction never selects an access path.
     private fun lowerLinkEquality(
+        gs: GraphTraversalSource,
         targetClass: (RID) -> String?,
         terminalResultLimit: Boolean
     ): GremlinQuery {
@@ -193,7 +218,9 @@ sealed class GremlinQuery {
         var physical: GremlinQuery = ByIds(listOf(link.rid), resolvedTargetClass)
             .then(GremlinBlock.InLink(link.linkName))
             .then(GremlinBlock.HasLabel(labeled.label))
-            .then(GremlinBlock.Dedup)
+        if (!hasCommittedUniqueLinkIndex(gs, link.linkName)) {
+            physical = physical.then(GremlinBlock.Dedup)
+        }
         for (wrapper in wrappers.asReversed()) {
             physical = when (wrapper) {
                 is SortBy -> wrapper.copy(inner = physical)

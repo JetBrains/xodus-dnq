@@ -26,9 +26,12 @@ import com.jetbrains.youtrackdb.api.gremlin.embedded.YTDBEdge
 import com.jetbrains.youtrackdb.api.gremlin.embedded.YTDBVertex
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Blob
+import com.jetbrains.youtrackdb.internal.core.db.record.record.Entity as YTDBRecordEntity
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
+import com.jetbrains.youtrackdb.internal.core.id.RecordIdInternal
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Edge
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBEdgeImpl
+import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBVertexImpl
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaClassInternal
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
@@ -267,11 +270,17 @@ class YTDBStoreTransactionImpl(
         return activeYtdbSession().exists(ridEntityId.asOId())
     }
 
-    override fun loadVertexOrNull(id: RID): YTDBVertex? =
-        g().V(id)
-            .use { it.tryNext() }
-            .map { (it as YTDBVertex) }
-            .getOrNull()
+    override fun loadVertexOrNull(id: RID): YTDBVertex? {
+        val tx = activeYtdbSession().activeTransaction
+        if (!(id as RecordIdInternal).isValidPosition) return null
+        val record = try {
+            tx.loadRecord(id)
+        } catch (_: RecordNotFoundException) {
+            return null
+        }
+        val vertex = (record as? YTDBRecordEntity)?.asVertexOrNull() ?: return null
+        return YTDBVertexImpl(graph as YTDBGraphInternal, vertex)
+    }
 
     override fun getVertex(id: RID): YTDBVertex {
         val session = activeYtdbSession()
