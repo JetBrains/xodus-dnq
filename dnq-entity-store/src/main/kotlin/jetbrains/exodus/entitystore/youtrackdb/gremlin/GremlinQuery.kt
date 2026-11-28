@@ -20,12 +20,14 @@ import com.jetbrains.youtrackdb.api.gremlin.tokens.YTDBQueryConfigParam
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import org.apache.tinkerpop.gremlin.process.traversal.P
 import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategies
+import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategy
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversal
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversalSource
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.decoration.OptionsStrategy
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.optimization.LazyBarrierStrategy
 import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversalStrategies
+import java.util.concurrent.ConcurrentHashMap
 
 sealed class GremlinQuery {
 
@@ -39,6 +41,25 @@ sealed class GremlinQuery {
 
         @JvmStatic
         val none = Where(GremlinBlock.None)
+
+        /**
+         * Caps the number of stored orders to bound memory use.
+         * At the limit, a query with no stored order uses the sorting path.
+         */
+        private const val ROOT_STRATEGY_ORDER_LIMIT = 16
+
+        /**
+         * Query threads share this map for lookups and inserts.
+         * Only tests clear entries.
+         * Each stored order holds the sorted strategy instances, with `null` in place of [OptionsStrategy].
+         * The map holds no query options, query shapes, or traversal strategy lists.
+         */
+        private val rootStrategyOrders = ConcurrentHashMap<RootStrategyKey, List<TraversalStrategy<*>?>>()
+
+        /** Clears stored orders between tests. Call when no queries are starting. */
+        internal fun clearRootStrategyOrdersForTests() {
+            synchronized(rootStrategyOrders) { rootStrategyOrders.clear() }
+        }
 
         private fun optionsWithNullsLast(strategies: TraversalStrategies): OptionsStrategy {
             val builder = OptionsStrategy.build()
@@ -185,25 +206,82 @@ sealed class GremlinQuery {
         return physical
     }
 
+    /**
+     * Matches queries that start with the same strategy instances in the same order and agree on
+     * whether they contain an [Aggregate], a query node that filters its left side using results
+     * collected from its right side. An Aggregate changes the root order by removing [LazyBarrierStrategy].
+     *
+     * Library strategy equality is class-based and can treat instances with different state as equal.
+     * The key compares instance identity at each position to keep those instances distinct.
+     * The library sorter uses only strategy classes, categories, and declared `applyPrior` and
+     * `applyPost` dependencies. Reuse assumes those dependencies stay stable for each instance.
+     * Queries eligible for reuse install [OptionsStrategy].
+     * The key ignores the source [OptionsStrategy] because option values do not affect the order.
+     */
+    private class RootStrategyKey(strategies: TraversalStrategies, private val aggregate: Boolean) {
+        private val ordered = strategies.filterNot { it is OptionsStrategy }
+        private val identityHash = ordered.fold(aggregate.hashCode()) { hash, strategy ->
+            31 * hash + System.identityHashCode(strategy)
+        }
+
+        override fun hashCode(): Int = identityHash
+
+        override fun equals(other: Any?): Boolean =
+            other is RootStrategyKey && aggregate == other.aggregate && ordered.size == other.ordered.size &&
+                ordered.indices.all { ordered[it] === other.ordered[it] }
+    }
+
+    /**
+     * Gives each traversal its own strategy list and fills the `null` slot with that query's options.
+     * [DefaultTraversalStrategies] has no public way to load an already sorted order.
+     * The subclass fills the protected set directly to avoid sorting.
+     * Later `addStrategies`, `removeStrategies`, and `clone` calls keep the behavior of [DefaultTraversalStrategies].
+     */
+    private class OrderedRootStrategies(order: List<TraversalStrategy<*>?>, options: OptionsStrategy) :
+        DefaultTraversalStrategies() {
+        init {
+            order.forEach { traversalStrategies.add(it ?: options) }
+        }
+    }
+
     fun start(gs: GraphTraversalSource): YT = start(gs, this)
 
     private fun start(gs: GraphTraversalSource, physical: GremlinQuery): YT {
         val shape = if (GremlinQueryCollector.enabled) GremlinQueryShape.of(this) else null
         if (shape != null) GremlinQueryCollector.record(shape)
         val traversal = physical.startTraversal(gs).traversal
-        // Attach query policy at the common root without changing traversal bytecode. Existing
-        // source options are retained; DNQ overrides both sort directions to absolute NULLS LAST.
-        // Provider strategies read root options for nested traversals as well.
+        // Keep source options and set both sort directions to NULLS LAST without changing bytecode.
+        // Provider strategies also read root options for nested traversals.
         val admin = traversal.asAdmin()
-        val options = optionsWithNullsLast(admin.strategies)
-        admin.strategies = admin.strategies.clone().apply {
+        val sourceStrategies = admin.strategies
+        val options = optionsWithNullsLast(sourceStrategies)
+        val aggregate = containsAggregate()
+        // The collector adds a diagnostic strategy for each query shape.
+        // Other container types keep their own strategy update behavior.
+        val key = if (shape == null && sourceStrategies.javaClass == DefaultTraversalStrategies::class.java) {
+            RootStrategyKey(sourceStrategies, aggregate)
+        } else {
+            null
+        }
+        // Reuse path: install the stored order without calling the library sorter.
+        if (key != null) {
+            val order = rootStrategyOrders[key]
+            if (order != null) {
+                admin.strategies = OrderedRootStrategies(order, options)
+                return traversal
+            }
+        }
+
+        // DefaultTraversalStrategies.addStrategies sorts the root order.
+        // Removing LazyBarrierStrategy from DefaultTraversalStrategies sorts it again.
+        admin.strategies = sourceStrategies.clone().apply {
             addStrategies(
                 options,
 //                GremlinCaseInsensitiveHasStrategy.instance(),
                 GremlinCaseInsensitiveOrderStrategy.instance()
             )
         }
-        if (containsAggregate()) {
+        if (aggregate) {
             // LazyBarrierStrategy inserts a `NoOpBarrierStep` after flat-map steps to bulk traversers.
             // An Aggregate already collects its whole right side into a side effect, and its left side
             // is an embedded child whose `V()` must stay directly followed by its `hasLabel(...)`
@@ -211,6 +289,16 @@ sealed class GremlinQuery {
             admin.strategies.removeStrategies(LazyBarrierStrategy::class.java)
         }
         if (shape != null) admin.strategies.addStrategies(GremlinTranslationOutcomeStrategy(shape))
+        // Skip the snapshot and lock when the store is full.
+        if (key != null && rootStrategyOrders.size < ROOT_STRATEGY_ORDER_LIMIT) {
+            val order = admin.strategies.map { if (it is OptionsStrategy) null else it }
+            synchronized(rootStrategyOrders) {
+                // Check again because another query can fill the last slot before this insert.
+                if (rootStrategyOrders.size < ROOT_STRATEGY_ORDER_LIMIT) {
+                    rootStrategyOrders.putIfAbsent(key, order)
+                }
+            }
+        }
         return traversal
     }
 

@@ -90,10 +90,17 @@ object GremlinQueryCollector {
     /**
      * Activates collection programmatically, without requiring the system property.
      * Intended for use in individual test methods that want to assert on query counts.
-     * Once enabled, collection remains active for the lifetime of the JVM (or test run).
+     * The test switch stays on until a test changes it.
      */
     fun enableForTests() {
         enabledForTests = true
+    }
+
+    /** Changes only the test switch and returns its previous value. */
+    internal fun setEnabledForTests(enabled: Boolean): Boolean {
+        val previous = enabledForTests
+        enabledForTests = enabled
+        return previous
     }
 
     fun record(shape: String) {
