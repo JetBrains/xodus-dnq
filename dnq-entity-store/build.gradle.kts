@@ -1,4 +1,4 @@
-val ytdbVersion = "0.5.0-dev-20261125.132746-344"
+val ytdbVersion = "0.5.0-dev-20261128.054611-349"
 
 val ktorVersion = "3.1.3"
 val graalVmVersion = "22.0.0.2"
