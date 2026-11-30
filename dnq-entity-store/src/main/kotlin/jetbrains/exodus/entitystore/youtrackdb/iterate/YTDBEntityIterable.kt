@@ -30,10 +30,12 @@ import jetbrains.exodus.entitystore.util.unsupported
 import jetbrains.exodus.entitystore.youtrackdb.YTDBEntityId
 import jetbrains.exodus.entitystore.youtrackdb.YTDBEntityStore
 import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransaction
+import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransactionImpl
 import jetbrains.exodus.entitystore.youtrackdb.resolveTypeName
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.FullScanDetection
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinBlock
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinQuery
+import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinQueryCollector
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinQueryShape
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversal
 
@@ -346,10 +348,20 @@ class YTDBEntityIterableImpl(
     override fun selectManyDistinct(linkName: String): EntityIterable =
         selectMany(linkName).distinct()
 
-    override fun getFirst(): Entity? =
-        iterator(traversal(true).limit(1)).use {
+    override fun getFirst(): Entity? {
+        if (polymorphic && !FullScanDetection.enabled && !GremlinQueryCollector.enabled) {
+            val labeled = query as? GremlinQuery.Labeled
+            val equality = (labeled?.inner as? GremlinQuery.Where)?.block as? GremlinBlock.PropEqual
+            val key = equality?.value as? String
+            if (labeled != null && equality != null && key != null) {
+                val tx = oStore.requireActiveTransaction() as? YTDBStoreTransactionImpl
+                tx?.tryFirstByUniqueString(labeled.label, equality.property, key)?.let { return it.entity }
+            }
+        }
+        return iterator(traversal(true).limit(1)).use {
             if (it.hasNext()) it.next() else null
         }
+    }
 
     override fun getLast(): Entity? =
         iterator(traversal(true).tail()).use {

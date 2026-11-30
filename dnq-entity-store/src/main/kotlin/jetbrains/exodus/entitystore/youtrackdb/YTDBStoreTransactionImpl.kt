@@ -17,6 +17,7 @@ package jetbrains.exodus.entitystore.youtrackdb
 
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.QueryMonitoringMode
 import com.jetbrains.youtrackdb.internal.core.exception.ModificationOperationProhibitedException
+import com.jetbrains.youtrackdb.api.config.GlobalConfiguration
 import com.jetbrains.youtrackdb.api.exception.RecordNotFoundException
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraph
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraphInternal
@@ -24,19 +25,26 @@ import com.jetbrains.youtrackdb.api.gremlin.YTDBGraphTraversalSource
 import com.jetbrains.youtrackdb.api.gremlin.__
 import com.jetbrains.youtrackdb.api.gremlin.embedded.YTDBEdge
 import com.jetbrains.youtrackdb.api.gremlin.embedded.YTDBVertex
+import com.jetbrains.youtrackdb.internal.core.command.BasicCommandContext
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Blob
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Entity as YTDBRecordEntity
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.id.RecordIdInternal
+import com.jetbrains.youtrackdb.internal.core.index.PropertyIndexDefinition
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Edge
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBEdgeImpl
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBVertexImpl
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaClassInternal
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraphEmbedded
 import com.jetbrains.youtrackdb.internal.core.metadata.sequence.DBSequence
+import com.jetbrains.youtrackdb.internal.core.sql.SQLEngine
+import com.jetbrains.youtrackdb.internal.core.sql.executor.FetchFromIndexStep
+import com.jetbrains.youtrackdb.internal.core.sql.parser.LocalResultSet
+import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLSelectStatement
 import jetbrains.exodus.core.dataStructures.decorators.HashMapDecorator
 import jetbrains.exodus.entitystore.*
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME
@@ -325,6 +333,63 @@ class YTDBStoreTransactionImpl(
             .use { it.tryNext() }
             .map { e -> (e as YTDBEdge) }
             .getOrNull()
+    }
+
+    /** A null helper result means use Gremlin. A null entity means the query found no match. */
+    internal class FirstLookup(val entity: Entity?)
+
+    internal fun tryFirstByUniqueString(entityType: String, propertyName: String, key: String): FirstLookup? {
+        // The parser decodes Unicode escapes before tokenization. Quote only simple identifiers.
+        if (!isSimpleQueryIdentifier(entityType) || !isSimpleQueryIdentifier(propertyName)) return null
+        val session = activeYtdbSession()
+        val config = session.configuration ?: return null
+        if (session.txSchemaState != null || session.activeTransaction.isCallBackProcessingInProgress ||
+            !config.getValueAsBoolean(GlobalConfiguration.QUERY_GREMLIN_POLYMORPHIC_BY_DEFAULT) ||
+            !config.getValueAsBoolean(GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED)
+        ) return null
+        val schema = session.metadata.immutableSchemaSnapshot ?: return null
+        val entityClass = schema.getClass(entityType) as? SchemaClassInternal ?: return null
+        if (!entityClass.isVertexType || entityClass.name != entityType) return null
+        val property = entityClass.getProperty(propertyName) ?: return null
+        if (property.type != PropertyType.STRING) return null
+        if (!entityClass.getInvolvedIndexesInternal(session, propertyName).any { index ->
+                val definition = index.definition
+                index.isUnique && !index.isRebuilding && index.indexId >= 0 && index.canBeUsedInEqualityOperators() &&
+                    definition is PropertyIndexDefinition && definition.properties.singleOrNull() == propertyName &&
+                    definition.collate == property.collate
+            }
+        ) return null
+
+        val sql = "SELECT FROM `$entityType` WHERE `$propertyName` = :key LIMIT 1"
+        val statement = SQLEngine.parse(sql, session) as SQLSelectStatement
+        val context = BasicCommandContext().apply {
+            setDatabaseSession(session)
+            setInputParameters(mapOf("key" to key))
+        }
+        val plan = statement.createExecutionPlan(context, false)
+        if (plan.steps.none { it is FetchFromIndexStep }) {
+            plan.close()
+            return null
+        }
+
+        // The index step processes pending writes. Own the cursor so startup failures do not
+        // roll back the transaction and iteration failures do not leave a stream in the result cache.
+        val results = try {
+            LocalResultSet(session, plan)
+        } catch (failure: Throwable) {
+            AutoCloseable(plan::close).use { throw failure }
+        }
+        return results.use { rows ->
+            rows.addLifecycleListener(session)
+            session.queryStarted(rows.queryId, rows)
+            FirstLookup(if (rows.hasNext()) {
+                YTDBVertexEntity(YTDBVertexImpl(graph as YTDBGraphInternal, rows.next().asVertex()), store)
+            } else null)
+        }
+    }
+
+    private fun isSimpleQueryIdentifier(name: String): Boolean = name.isNotEmpty() && name.all {
+        it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '_'
     }
 
     override fun getEntityTypes(): List<String> {
