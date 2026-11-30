@@ -25,6 +25,9 @@ import com.jetbrains.youtrackdb.internal.core.metadata.sequence.DBSequence
 import jetbrains.exodus.entitystore.*
 import jetbrains.exodus.entitystore.youtrackdb.iterate.YTDBEntityIterable
 
+/** Result of [YTDBStoreTransaction.findByUniqueKey]: [vertex] is `null` when no record matches. */
+class UniqueKeyLookup(val vertex: YTDBVertex?)
+
 interface YTDBStoreTransaction : StoreTransaction {
 
     fun getTransactionId(): Long
@@ -96,6 +99,23 @@ interface YTDBStoreTransaction : StoreTransaction {
     fun getBlob(rid: RID): Blob
 
     fun findEdge(edgeClassName: String, outId: RID, inId: RID): YTDBEdge?
+
+    /**
+     * Looks up [value] through a UNIQUE index on exactly [propertyName]. Returns `null` when the
+     * lookup does not apply, the index returns no record identifier, or its candidate has pending
+     * changes. The caller must then run the original query, which sees pending record changes.
+     * A [UniqueKeyLookup] with a `null` vertex means the index candidate did not yield a match.
+     *
+     * The answer equals the query's first result: the index applies the property's collation and this
+     * transaction's changes, and the record must be an instance of [entityType] (exactly that class
+     * when [polymorphic] is `false`).
+     */
+    fun findByUniqueKey(
+        entityType: String,
+        propertyName: String,
+        value: Any,
+        polymorphic: Boolean
+    ): UniqueKeyLookup? = null
 
     fun newEntity(entityType: String, localEntityId: Long): YTDBVertexEntity
 

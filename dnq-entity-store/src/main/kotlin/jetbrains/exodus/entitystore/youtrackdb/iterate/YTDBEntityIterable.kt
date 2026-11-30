@@ -30,6 +30,8 @@ import jetbrains.exodus.entitystore.util.unsupported
 import jetbrains.exodus.entitystore.youtrackdb.YTDBEntityId
 import jetbrains.exodus.entitystore.youtrackdb.YTDBEntityStore
 import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransaction
+import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity
+import jetbrains.exodus.entitystore.youtrackdb.UniqueKeyLookup
 import jetbrains.exodus.entitystore.youtrackdb.resolveTypeName
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.FullScanDetection
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinBlock
@@ -346,10 +348,23 @@ class YTDBEntityIterableImpl(
     override fun selectManyDistinct(linkName: String): EntityIterable =
         selectMany(linkName).distinct()
 
-    override fun getFirst(): Entity? =
-        iterator(traversal(true).limit(1)).use {
+    override fun getFirst(): Entity? {
+        uniqueKeyLookup()?.let { lookup -> return lookup.vertex?.let { YTDBVertexEntity(it, oStore) } }
+        return iterator(traversal(true).limit(1)).use {
             if (it.hasNext()) it.next() else null
         }
+    }
+
+    /**
+     * Tries a unique index for a single equality. Returns `null` when the original query must run.
+     */
+    private fun uniqueKeyLookup(): UniqueKeyLookup? {
+        val labeled = query as? GremlinQuery.Labeled ?: return null
+        val equality = (labeled.inner as? GremlinQuery.Where)?.block as? GremlinBlock.PropEqual ?: return null
+        val value = equality.value ?: return null
+        return oStore.requireActiveTransaction()
+            .findByUniqueKey(labeled.label, equality.property, value, polymorphic)
+    }
 
     override fun getLast(): Entity? =
         iterator(traversal(true).tail()).use {

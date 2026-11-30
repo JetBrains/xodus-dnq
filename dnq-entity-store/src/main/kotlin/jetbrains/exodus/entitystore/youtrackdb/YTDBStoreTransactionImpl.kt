@@ -327,6 +327,35 @@ class YTDBStoreTransactionImpl(
             .getOrNull()
     }
 
+    override fun findByUniqueKey(
+        entityType: String,
+        propertyName: String,
+        value: Any,
+        polymorphic: Boolean
+    ): UniqueKeyLookup? {
+        // Key conversion is only obviously equivalent to the query's comparison for strings.
+        if (value !is String) return null
+        val session = activeYtdbSession()
+        // An index created in this transaction has a deferred handle that answers no rows.
+        if (session.txSchemaState != null) return null
+        val schema = session.metadata.immutableSchemaSnapshot ?: return null
+        val entityClass = schema.getClass(entityType) as? SchemaClassInternal ?: return null
+        // Indexes on the class and its superclasses cover the class's records: YouTrackDB indexes
+        // are polymorphic. Composite and non-unique indexes cannot prove a single match.
+        val index = entityClass.getInvolvedIndexesInternal(session, propertyName).firstOrNull {
+            it.isUnique && !it.isRebuilding && it.definition.properties == listOf(propertyName)
+        } ?: return null
+        // The query can see records created in this transaction that getRids misses.
+        val rid = index.getRids(session, value).use { it.findFirst().getOrNull() } as? RecordIdInternal
+            ?: return null
+        // The index can still associate the old key with a record that has pending changes.
+        if (session.activeTransaction.isScheduledForCallbackProcessing(rid)) return null
+        val vertex = loadVertexOrNull(rid) ?: return UniqueKeyLookup(null)
+        val recordClass = schema.getClass(vertex.label())
+        val matches = if (polymorphic) recordClass?.isSubClassOf(entityClass) == true else recordClass?.name == entityType
+        return UniqueKeyLookup(vertex.takeIf { matches })
+    }
+
     override fun getEntityTypes(): List<String> {
         return activeYtdbSession().schema.classes
             .filter { it.isVertexType && it.name != Vertex.CLASS_NAME }
