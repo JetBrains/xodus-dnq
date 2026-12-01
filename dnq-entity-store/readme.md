@@ -22,6 +22,20 @@ The **Entity Stores** layer is designed to access data as [entities](https://git
 <br>&nbsp;&nbsp;&nbsp;&nbsp;[Other Goodies](https://github.com/JetBrains/xodus/wiki/Entity-Stores#other-goodies)
 <br>[Sequences](https://github.com/JetBrains/xodus/wiki/Entity-Stores#sequences)
 
+## YouTrackDB adapter configuration
+
+A direct read returns query rows without a Gremlin traversal. The property
+`dnq.query.directReads.enabled` selects the execution path. Both paths return
+the same query result. No query uses a direct read through this setting yet.
+
+Direct reads are on by default. Set
+`-Ddnq.query.directReads.enabled=false` on the application Java Virtual Machine
+(JVM) to use a Gremlin traversal instead. Only `false`, in any letter case,
+disables direct reads.
+
+The property does not control the existing unique string lookup for
+`firstOrNull`.
+
 ## PersistentEntityStore
 
 To open or create an entity store, create an instance of [PersistentEntityStore](https://github.com/JetBrains/xodus/blob/master/openAPI/src/main/java/jetbrains/exodus/entitystore/PersistentEntityStore.java) with the help of the [PersistentEntityStores](https://github.com/JetBrains/xodus/blob/master/entity-store/src/main/java/jetbrains/exodus/entitystore/PersistentEntityStores.java) utility class:
