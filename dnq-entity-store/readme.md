@@ -26,7 +26,17 @@ The **Entity Stores** layer is designed to access data as [entities](https://git
 
 A direct read returns query rows without a Gremlin traversal. The property
 `dnq.query.directReads.enabled` selects the execution path. Both paths return
-the same query result. No query uses a direct read through this setting yet.
+the same query result.
+
+Iteration can use a direct read for an equality on a unique string property.
+This includes `singleOrNull` and iteration with one positive limit directly
+on the equality. The transaction must have no pending record, index or schema
+changes. Full scan detection and query collection must both be off.
+
+The adapter checks the schema and requires a plan that reads an index.
+It uses a traversal for other query forms or when a check fails.
+It also uses a traversal if the direct read finds two rows.
+A read failure reaches the caller without a retry.
 
 Direct reads are on by default. Set
 `-Ddnq.query.directReads.enabled=false` on the application Java Virtual Machine

@@ -65,6 +65,7 @@ class HubUserReadBenchmark {
         companion object : XdNaturalEntityType<HubReadUser>()
 
         var login by xdRequiredStringProp(unique = true)
+        var displayName by xdRequiredStringProp(unique = false, indexed = true)
         var cohort by xdRequiredIntProp()
         var profile by xdLink1(HubReadProfile)
     }
@@ -153,6 +154,7 @@ class HubUserReadBenchmark {
         val users = List(USER_COUNT) { index ->
             HubReadUser.new {
                 login = login(index)
+                displayName = "name-${index % 32}"
                 cohort = index % 32
                 profile = HubReadProfile.new()
             }
@@ -225,6 +227,9 @@ class HubUserReadBenchmark {
                 val results = HubReadUser.all().query(HubReadUser::cohort eq 0)
                     .sortedBy(HubReadUser::login, asc = false)
                 listOf(results.readIds())
+            },
+            Scenario("non-unique string equality miss", listOf(emptyList())) {
+                listOf(HubReadUser.all().query(HubReadUser::displayName eq "missing").readIds())
             }
         )
     }

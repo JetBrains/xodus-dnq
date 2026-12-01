@@ -27,6 +27,7 @@ import jetbrains.exodus.entitystore.asYTDBIterable
 import jetbrains.exodus.entitystore.iterate.EntityIdSet
 import jetbrains.exodus.entitystore.util.EntityIdSetFactory
 import jetbrains.exodus.entitystore.util.unsupported
+import jetbrains.exodus.entitystore.youtrackdb.DirectReads
 import jetbrains.exodus.entitystore.youtrackdb.YTDBEntityId
 import jetbrains.exodus.entitystore.youtrackdb.YTDBEntityStore
 import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransaction
@@ -174,12 +175,15 @@ class YTDBEntityIterableImpl(
 
     override fun traversal(): GraphTraversal<*, YTDBVertex> = traversal(false)
 
-    private fun traversal(terminalResultLimit: Boolean): GraphTraversal<*, YTDBVertex> {
+    private fun traversal(
+        terminalResultLimit: Boolean,
+        transaction: YTDBStoreTransaction = oStore.requireActiveTransaction(),
+    ): GraphTraversal<*, YTDBVertex> {
         // `with(...)` clones the whole traversal source (bytecode + strategies), so skip it for the
         // common polymorphic=true case: when no `polymorphicQuery` option is set, YTDB falls back to
         // GlobalConfiguration.QUERY_GREMLIN_POLYMORPHIC_BY_DEFAULT, which is true (and YTDBDatabaseParams
         // sets it true explicitly). Only the non-polymorphic case needs the explicit override.
-        val base = oStore.requireActiveTransaction().g()
+        val base = transaction.g()
         var gs = if (polymorphic) base else base.with(YTDBQueryConfigParam.polymorphicQuery, false)
         if (FullScanDetection.enabled) {
             gs = gs.with(YTDBQueryConfigParam.querySummary, querySummary)
@@ -191,7 +195,46 @@ class YTDBEntityIterableImpl(
         )
     }
 
-    override fun iterator(): YTDBEntityIterator = iterator(traversal())
+    override fun iterator(): YTDBEntityIterator {
+        // Match the whole query before consulting the transaction or diagnostics.
+        val root = query
+        val labeled = if (root is GremlinQuery.Slice) {
+            val limit = root.sliceBlock as? GremlinBlock.Limit ?: return traversalIterator()
+            if (limit.limit <= 0) return traversalIterator()
+            root.inner as? GremlinQuery.Labeled ?: return traversalIterator()
+        } else {
+            root as? GremlinQuery.Labeled ?: return traversalIterator()
+        }
+        val equality = (labeled.inner as? GremlinQuery.Where)?.block as? GremlinBlock.PropEqual
+            ?: return traversalIterator()
+        val key = equality.value as? String ?: return traversalIterator()
+        if (!polymorphic) return traversalIterator()
+
+        val transaction = oStore.requireActiveTransaction()
+        val vertices = FirstPullVertices {
+            check(oStore.requireActiveTransaction() === transaction) { "The iterator transaction changed" }
+            directIterator(transaction, labeled.label, equality.property, key)
+                ?: iterator(traversal(false, transaction))
+        }
+        return YTDBEntityIterator(vertices, disposeResources = vertices::dispose)
+    }
+
+    private fun traversalIterator(): YTDBEntityIterator = iterator(traversal())
+
+    private fun directIterator(
+        transaction: YTDBStoreTransaction,
+        label: String,
+        property: String,
+        key: String,
+    ): YTDBEntityIterator? {
+        if (!DirectReads.enabled || FullScanDetection.enabled || GremlinQueryCollector.enabled) {
+            return null
+        }
+        val tx = transaction as? YTDBStoreTransactionImpl ?: return null
+        val lookup = tx.probeUniqueString(label, property, key) ?: return null
+        val entity = lookup.entity ?: return YTDBEntityIterator.EMPTY
+        return YTDBEntityIterator(listOf(entity).iterator())
+    }
 
     override fun getTransaction(): StoreTransaction = oStore.requireActiveTransaction()
 
@@ -202,7 +245,7 @@ class YTDBEntityIterableImpl(
     }
 
     override fun isEmpty(): Boolean {
-        val iter = unordered().iterator()
+        val iter = unordered().traversalIterator()
         try {
             return !iter.hasNext()
         } finally {
@@ -227,7 +270,7 @@ class YTDBEntityIterableImpl(
     override fun indexOf(entity: Entity): Int {
         val entityId = entity.id
         var result = 0
-        val it = iterator()
+        val it = traversalIterator()
         try {
             while (it.hasNext()) {
                 if (it.nextId() == entityId) {
