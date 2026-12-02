@@ -81,6 +81,15 @@ interface YTDBEntityIterable : EntityIterable {
             linkTargets: Map<RID, YTDBEntityId>
         ) = YTDBEntityIterableImpl(store, query, polymorphic, linkTargets)
 
+        /** Builds the ordered link result for a live children delegate with a known leaf type. */
+        fun liveChildren(
+            store: YTDBEntityStore,
+            parent: RID,
+            parentType: String,
+            inverseLink: String,
+            childType: String,
+        ): YTDBEntityIterable = YTDBEntityIterableImpl.liveChildren(store, parent, parentType, inverseLink, childType)
+
         @JvmStatic
         fun empty() = EMPTY
 
@@ -139,11 +148,28 @@ interface YTDBEntityIterable : EntityIterable {
     fun idSet(): EntityIdSet = this.fold(EntityIdSetFactory.newSet()) { acc, e -> acc.add(e.id) }
 }
 
-class YTDBEntityIterableImpl(
+class YTDBEntityIterableImpl private constructor(
     private val oStore: YTDBEntityStore,
     override val query: GremlinQuery,
-    override val polymorphic: Boolean = true
+    override val polymorphic: Boolean,
+    private val liveChildren: Boolean,
 ) : YTDBEntityIterable {
+
+    internal companion object {
+        fun liveChildren(store: YTDBEntityStore, parent: RID, parentType: String, inverseLink: String, childType: String) =
+            YTDBEntityIterableImpl(
+                store,
+                GremlinQuery.ByIds(listOf(parent), parentType)
+                    .then(GremlinBlock.InLink(inverseLink))
+                    .then(GremlinBlock.HasLabel(childType))
+                    .then(GremlinBlock.LocalIdAsc),
+                true,
+                liveChildren = true,
+            )
+    }
+
+    constructor(oStore: YTDBEntityStore, query: GremlinQuery, polymorphic: Boolean = true) :
+        this(oStore, query, polymorphic, liveChildren = false)
 
     /** Optional execution metadata with the contract defined by [YTDBEntityIterable.query]. */
     var linkTargets: Map<RID, YTDBEntityId> = emptyMap()
@@ -196,6 +222,13 @@ class YTDBEntityIterableImpl(
     }
 
     override fun iterator(): YTDBEntityIterator {
+        if (liveChildren) {
+            return FirstPullVertices(oStore) { transaction ->
+                (transaction as? YTDBStoreTransactionImpl)?.let {
+                    if (DirectReads.canReadDirectly()) ChildrenLinkRead.read(it, query) else null
+                } ?: iterator(traversal(false, transaction))
+            }.asEntityIterator()
+        }
         // Match the whole query before consulting the transaction or diagnostics.
         val root = query
         val labeled = if (root is GremlinQuery.Slice) {
@@ -210,13 +243,10 @@ class YTDBEntityIterableImpl(
         val key = equality.value as? String ?: return traversalIterator()
         if (!polymorphic) return traversalIterator()
 
-        val transaction = oStore.requireActiveTransaction()
-        val vertices = FirstPullVertices {
-            check(oStore.requireActiveTransaction() === transaction) { "The iterator transaction changed" }
+        return FirstPullVertices(oStore) { transaction ->
             directIterator(transaction, labeled.label, equality.property, key)
                 ?: iterator(traversal(false, transaction))
-        }
-        return YTDBEntityIterator(vertices, disposeResources = vertices::dispose)
+        }.asEntityIterator()
     }
 
     private fun traversalIterator(): YTDBEntityIterator = iterator(traversal())
@@ -227,9 +257,7 @@ class YTDBEntityIterableImpl(
         property: String,
         key: String,
     ): YTDBEntityIterator? {
-        if (!DirectReads.enabled || FullScanDetection.enabled || GremlinQueryCollector.enabled) {
-            return null
-        }
+        if (!DirectReads.canReadDirectly()) return null
         val tx = transaction as? YTDBStoreTransactionImpl ?: return null
         val lookup = tx.probeUniqueString(label, property, key) ?: return null
         val entity = lookup.entity ?: return YTDBEntityIterator.EMPTY

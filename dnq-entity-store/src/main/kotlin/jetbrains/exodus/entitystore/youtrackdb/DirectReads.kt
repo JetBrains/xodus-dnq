@@ -15,10 +15,15 @@
  */
 package jetbrains.exodus.entitystore.youtrackdb
 
+import jetbrains.exodus.entitystore.youtrackdb.gremlin.FullScanDetection
+import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinQueryCollector
+
 internal object DirectReads {
     const val PROPERTY = "dnq.query.directReads.enabled"
 
     // Read the property when the operation runs.
     val enabled: Boolean
         get() = !System.getProperty(PROPERTY).equals("false", ignoreCase = true)
+
+    fun canReadDirectly() = enabled && !FullScanDetection.enabled && !GremlinQueryCollector.enabled
 }

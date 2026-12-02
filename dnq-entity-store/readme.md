@@ -38,6 +38,19 @@ It uses a traversal for other query forms or when a check fails.
 It also uses a traversal if the direct read finds two rows.
 A read failure reaches the caller without a retry.
 
+A children link connects a parent to its children. Iteration can use a direct
+read for a live parent when the child type has no subtypes. The link must
+store at most 32 incoming entries before filtering. The adapter must be able
+to count the entries in a single incoming field without walking the link.
+The adapter uses a traversal if it cannot load the parent as a vertex.
+It also uses a traversal if a child lacks a sort key or distinct children
+share a key.
+
+The adapter chooses the path at the first pull, using the transaction on the
+current thread. This rule also applies to unique string equality. Full scan
+detection and query collection force a traversal. Operations such as size,
+emptiness, and first row still use a traversal for children links.
+
 Direct reads are on by default. Set
 `-Ddnq.query.directReads.enabled=false` on the application Java Virtual Machine
 (JVM) to use a Gremlin traversal instead. Only `false`, in any letter case,

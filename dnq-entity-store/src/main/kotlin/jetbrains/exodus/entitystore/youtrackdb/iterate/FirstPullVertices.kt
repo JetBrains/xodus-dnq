@@ -15,11 +15,14 @@
  */
 package jetbrains.exodus.entitystore.youtrackdb.iterate
 
+import jetbrains.exodus.entitystore.youtrackdb.YTDBEntityStore
+import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransaction
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity
 
 /** Opens the chosen form on demand and lets the outer iterator own disposal. */
 internal class FirstPullVertices(
-    private var start: (() -> YTDBEntityIterator)?,
+    private val store: YTDBEntityStore,
+    private var start: ((YTDBStoreTransaction) -> YTDBEntityIterator)?,
 ) : Iterator<YTDBVertexEntity> {
 
     private var source = YTDBEntityIterator.EMPTY
@@ -28,7 +31,7 @@ internal class FirstPullVertices(
         val initialize = start ?: return source
         // Cancel startup before invoking it so a failed probe is never retried.
         start = null
-        source = initialize()
+        source = initialize(store.requireActiveTransaction())
         return source
     }
 
@@ -37,7 +40,9 @@ internal class FirstPullVertices(
     // Both forms supply only YTDBVertexEntity instances to YTDBEntityIterator.
     override fun next(): YTDBVertexEntity = source().next() as YTDBVertexEntity
 
-    fun dispose() {
+    fun asEntityIterator() = YTDBEntityIterator(this, disposeResources = ::dispose)
+
+    private fun dispose() {
         start = null
         val opened = source
         source = YTDBEntityIterator.EMPTY

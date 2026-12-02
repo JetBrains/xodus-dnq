@@ -30,6 +30,7 @@ import kotlinx.dnq.xdRequiredStringProp
 import kotlinx.dnq.query.XdQuery
 import kotlinx.dnq.query.eq
 import kotlinx.dnq.query.exclude
+import kotlinx.dnq.query.firstOrNull
 import kotlinx.dnq.query.mapDistinct
 import kotlinx.dnq.query.query
 import kotlinx.dnq.query.singleOrNull
@@ -53,12 +54,13 @@ import kotlin.math.ceil
  * DNQ_HUB_READ_BENCHMARK=1 ./gradlew :dnq:test --rerun \
  *   --tests 'kotlinx.dnq.query.coverage.HubUserReadBenchmark'
  * ```
- * Set DNQ_HUB_READ_LARGE_LINK to change the large link size from 1000.
- * The benchmark uses 200 warmup runs and 800 samples per scenario and mode.
+ * Set DNQ_HUB_READ_LARGE_LINK to change the large link size from 1000. It must exceed 32.
+ * The benchmark uses 1000 warmup runs and 800 samples per scenario and mode.
  *
  * For the base comparison, create a detached worktree at commit 1530b293 and copy only this source
  * file to the same path there. Run the same command in that worktree with the same settings.
- * Compare both modes of the "non-unique filter and sort" scenario. The command forces a fresh test run.
+ * Compare both modes of the large link and the "non-unique filter and sort" control.
+ * The command forces a fresh test run.
  */
 class HubUserReadBenchmark {
     class HubReadUser(entity: Entity) : XdEntity(entity) {
@@ -87,13 +89,30 @@ class HubUserReadBenchmark {
         companion object : XdNaturalEntityType<HubReadPrototype>()
     }
 
+    class PolyProfile(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<PolyProfile>()
+        val children by xdChildren0_N(PolyChild::polyProfile)
+    }
+
+    abstract class PolyChild(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<PolyChild>()
+        var polyProfile: PolyProfile by xdParent(PolyProfile::children)
+    }
+
+    class ConcreteChild(entity: Entity) : PolyChild(entity) {
+        companion object : XdNaturalEntityType<ConcreteChild>()
+    }
+
     private data class Fixture(
         val users: List<HubReadUser>,
         val smallProfile: HubReadProfile,
         val largeProfile: HubReadProfile,
         val smallAttributes: List<HubReadAttribute>,
         val largeAttributes: List<HubReadAttribute>,
-        val unusedPrototypes: List<HubReadPrototype>
+        val unusedPrototypes: List<HubReadPrototype>,
+        val sweep: Map<HubReadProfile, List<HubReadAttribute>>,
+        val polyProfile: PolyProfile,
+        val polyChildren: List<ConcreteChild>,
     )
 
     private data class Scenario(
@@ -105,9 +124,11 @@ class HubUserReadBenchmark {
     private companion object {
         const val USER_COUNT = 1000
         const val SMALL_LINK_SIZE = 5
+        const val DIRECT_CHILDREN_BOUND = 32
         const val PROTOTYPE_COUNT = 10
+        val SWEEP = listOf(16, 31, 32, 33, 64)
         const val ROUNDS = 20
-        const val WARMUP_PER_ROUND = 10
+        const val WARMUP_PER_ROUND = 50
         const val SAMPLES_PER_ROUND = 40
         const val SWITCH = "dnq.query.directReads.enabled"
     }
@@ -116,12 +137,17 @@ class HubUserReadBenchmark {
     fun `measure Hub reads and check ordered results in both switch modes`() {
         assumeTrue("Set DNQ_HUB_READ_BENCHMARK=1 to run", System.getenv("DNQ_HUB_READ_BENCHMARK") == "1")
         val largeSize = (System.getenv("DNQ_HUB_READ_LARGE_LINK") ?: "1000").toInt()
-        require(largeSize > SMALL_LINK_SIZE) { "DNQ_HUB_READ_LARGE_LINK must exceed $SMALL_LINK_SIZE" }
+        require(largeSize > DIRECT_CHILDREN_BOUND) {
+            "DNQ_HUB_READ_LARGE_LINK must exceed $DIRECT_CHILDREN_BOUND"
+        }
         val databaseHome = Files.createTempDirectory("dnq-hub-read").toFile()
         val previous = System.getProperty(SWITCH)
         try {
             XdModel.hierarchy.clear()
-            XdModel.registerNodes(HubReadUser, HubReadProfile, HubReadAttribute, HubReadPrototype)
+            XdModel.registerNodes(
+                HubReadUser, HubReadProfile, HubReadAttribute, HubReadPrototype,
+                PolyProfile, PolyChild, ConcreteChild,
+            )
             val store = StaticStoreContainer.init(databaseHome, "hubReadBenchmark", DatabaseType.MEMORY)
             val provider = StaticStoreContainer.dbProvider
             val database = StaticStoreContainer.db
@@ -171,10 +197,13 @@ class HubUserReadBenchmark {
 
         val smallProfile = users[0].profile
         val largeProfile = users[1].profile
+        val polyProfile = PolyProfile.new()
         return Fixture(
             users, smallProfile, largeProfile,
             addAttributes(smallProfile, SMALL_LINK_SIZE), addAttributes(largeProfile, largeSize),
-            prototypes.drop(SMALL_LINK_SIZE)
+            prototypes.drop(SMALL_LINK_SIZE),
+            SWEEP.associate { size -> HubReadProfile.new().let { it to addAttributes(it, size) } },
+            polyProfile, List(SMALL_LINK_SIZE) { ConcreteChild.new { this.polyProfile = polyProfile } },
         )
     }
 
@@ -208,6 +237,12 @@ class HubUserReadBenchmark {
             Scenario("five children", listOf(small)) {
                 listOf(fixture.smallProfile.attributes.readIds())
             },
+            Scenario("children firstOrNull", listOf(small.take(1))) {
+                listOf(listOfNotNull(fixture.smallProfile.attributes.firstOrNull()?.entity?.id))
+            },
+            Scenario("five polymorphic children", listOf(orderedIds(fixture.polyChildren))) {
+                listOf(fixture.polyProfile.children.readIds())
+            },
             Scenario("exclude mapped prototypes", listOf(unused)) {
                 listOf(unusedPrototypes(fixture.smallProfile).readIds())
             },
@@ -231,7 +266,11 @@ class HubUserReadBenchmark {
             Scenario("non-unique string equality miss", listOf(emptyList())) {
                 listOf(HubReadUser.all().query(HubReadUser::displayName eq "missing").readIds())
             }
-        )
+        ) + fixture.sweep.map { (profile, attributes) ->
+            Scenario("${attributes.size} children", listOf(orderedIds(attributes))) {
+                listOf(profile.attributes.readIds())
+            }
+        }
     }
 
     private fun measure(
@@ -239,13 +278,16 @@ class HubUserReadBenchmark {
         scenarios: List<Scenario>,
         largeSize: Int
     ): String = buildString {
+        val diagnostics = System.getProperty("dnq.query.collector.enabled") == "true" ||
+            System.getProperty("dnq.query.fullscan.detection.enabled") == "true"
+        if (diagnostics) appendLine("Diagnostics enabled. New direct reads are off in both switch positions.")
         val warmup = ROUNDS * WARMUP_PER_ROUND
         val sampleCount = ROUNDS * SAMPLES_PER_ROUND
         appendLine(
-            "Store: memory. Users: $USER_COUNT. Profiles: $USER_COUNT. Prototypes: $PROTOTYPE_COUNT."
+            "Store: memory. Users: $USER_COUNT. Ordinary profiles: ${USER_COUNT + SWEEP.size}. Prototypes: $PROTOTYPE_COUNT."
         )
         appendLine("Children per measured link: $SMALL_LINK_SIZE or $largeSize.")
-        appendLine("Other profiles have no children.")
+        appendLine("Sweep: $SWEEP. The separate polymorphic link has $SMALL_LINK_SIZE children.")
         appendLine("Per scenario and mode: $warmup warmup runs, $sampleCount samples, $ROUNDS rounds.")
         appendLine("Each sample includes one read-only DNQ transaction from start through close.")
         appendLine("It includes query construction, iteration, and ordered entity identifier collection.")
@@ -279,7 +321,12 @@ class HubUserReadBenchmark {
             samples.forEachIndexed { mode, times ->
                 times.sort()
                 fun percentile(p: Double) = times[ceil(p * times.size).toInt() - 1] / 1000.0
-                val label = if (mode == 0) "new direct reads on" else "new direct reads off"
+                val label = when {
+                    diagnostics && mode == 0 -> "off (switch on)"
+                    diagnostics -> "off (switch off)"
+                    mode == 0 -> "new direct reads on"
+                    else -> "new direct reads off"
+                }
                 appendLine("%-32s | %-20s | %9.2f | %9.2f | %9.2f | %9.2f".format(
                     Locale.ROOT, scenario.name, label, times.average() / 1000,
                     percentile(0.50), percentile(0.90), percentile(0.99)

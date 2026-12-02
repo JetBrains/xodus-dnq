@@ -275,6 +275,37 @@ class YTDBUniqueStringQueryTest {
     }
 
     @Test
+    fun `first pull uses the replacement adapter transaction for the probe or traversal`() {
+        createSchema()
+        val hit = db.withStoreTx { create(it, CHILD, "member", "member").id }
+        inBothModes { enabled ->
+            lateinit var initial: YTDBStoreTransactionImpl
+            val iterator = db.withStoreTx { tx ->
+                initial = tx
+                query(tx, BASE, "member").iterator()
+            }
+            try {
+                db.withStoreTx { tx ->
+                    assertTrue(tx !== initial)
+                    val session = tx.activeYtdbSession()
+                    val translates = session.configuration!!.getValueAsBoolean(
+                        GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED
+                    )
+                    val expectedProbe = enabled && diagnosticsOff && translates
+                    mockkObject(tx, session) {
+                        assertEquals(listOf(hit), iterator.asSequence().map { it.id }.toList())
+                        verify(exactly = if (expectedProbe) 0 else 1) { tx.g() }
+                        if (expectedProbe) verify(exactly = 1) { session.queryStarted(any(), any()) }
+                    }
+                }
+            } finally {
+                iterator.dispose()
+            }
+            hit
+        }
+    }
+
+    @Test
     fun `a matching insert after iterator creation forces traversal on the first pull`() {
         createSchema()
         db.withStoreTx { tx -> create(tx, SIBLING, "key", "sibling") }
