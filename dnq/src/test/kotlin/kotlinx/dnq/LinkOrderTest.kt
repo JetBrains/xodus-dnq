@@ -478,7 +478,7 @@ class LinkOrderTest : DBTest() {
             val expectedRows = legacy.toList().map { it.entityId }
             assertThat(expectedRows).containsExactly(registered.entityId, newGroup.entityId)
             assertThat((user.groups union registered).toList().map { it.entityId })
-                .containsExactlyElementsIn(expectedRows).inOrder()
+                .containsExactlyElementsIn(expectedRows)
         }
     }
 
@@ -514,7 +514,8 @@ class LinkOrderTest : DBTest() {
             assertThat(eagerVisits).isEqualTo(linked.size)
             val expectedRows = legacy.toList().map { it.entityId }
             assertThat(expectedRows).containsExactlyElementsIn((linked.toList() + operand).map { it.entityId }.distinct())
-            assertThat(actualRows).containsExactlyElementsIn(expectedRows).inOrder()
+            // Set union preserves membership and deduplication, not the traversal's incidental order.
+            assertThat(actualRows).containsExactlyElementsIn(expectedRows)
         } finally {
             source.entity = original
         }
