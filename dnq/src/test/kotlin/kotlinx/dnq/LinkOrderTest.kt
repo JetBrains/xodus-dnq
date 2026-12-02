@@ -16,11 +16,17 @@
 package kotlinx.dnq
 
 import com.google.common.truth.Truth.assertThat
+import com.jetbrains.teamsys.dnq.database.TransientEntityImpl
+import com.jetbrains.youtrackdb.api.gremlin.embedded.YTDBVertex
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraphInternal
 import jetbrains.exodus.database.TransientEntity
 import jetbrains.exodus.entitystore.Entity
 import jetbrains.exodus.entitystore.EntityIterable
+import jetbrains.exodus.entitystore.EntityRemovedInDatabaseException
+import jetbrains.exodus.entitystore.youtrackdb.RIDEntityId
+import jetbrains.exodus.entitystore.youtrackdb.YTDBEntity
 import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransactionImpl
+import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.FullScanDetection
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinQueryCollector
 import jetbrains.exodus.entitystore.youtrackdb.iterate.YTDBEntityIterable
@@ -34,9 +40,12 @@ import org.apache.tinkerpop.gremlin.process.traversal.Traversal
 import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategies.GlobalCache
 import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategy
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.AbstractTraversalStrategy
+import org.apache.tinkerpop.gremlin.structure.Direction
+import org.apache.tinkerpop.gremlin.structure.Vertex
 import org.junit.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotSame
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -421,8 +430,8 @@ class LinkOrderTest : DBTest() {
     }
 
     /**
-     * Case 6: the target type has subtypes, so the delegate falls back to `getLinks` →
-     * `PersistentEntityIterableWrapper` → `unwrap()` → `YTDBVertexEntityIterable.asQueryIterable`.
+     * Case 6: the target type has subtypes, so the live delegate uses the outgoing-link query
+     * that `PersistentEntityIterableWrapper` previously obtained by unwrapping `getLinks`.
      *
      * Only a *single* concrete subtype is linked on purpose: `localEntityId` is a per-type sequence
      * and the fallback query is not scoped to one label, so order across concrete types is not part
@@ -445,6 +454,119 @@ class LinkOrderTest : DBTest() {
         store.transactional {
             assertThat(user.groups.toList().map { it.name })
                 .containsExactlyElementsIn(names).inOrder()
+        }
+    }
+
+    @Test
+    fun `polymorphic link union skips the discarded eager walk and preserves the old results`() {
+        val (user, registered, nested) = store.transactional {
+            val user = createUser("user")
+            val registered = RootGroup.new { name = "registered" }
+            val nested = NestedGroup.new { name = "nested"; owner = user; parentGroup = registered }
+            user.groups.add(nested)
+            user.groups.add(registered)
+            Triple(user, registered, nested)
+        }
+
+        store.transactional {
+            val source = user.entity as TransientEntityImpl
+            assertUnionSkipsEagerWalk(user, registered, nested, registered)
+            user.groups.remove(nested)
+            val newGroup = NestedGroup.new { name = "new"; owner = user; parentGroup = registered }
+            user.groups.add(newGroup)
+            val legacy = source.getLinks("groups").asQuery(Group) union registered
+            val expectedRows = legacy.toList().map { it.entityId }
+            assertThat(expectedRows).containsExactly(registered.entityId, newGroup.entityId)
+            assertThat((user.groups union registered).toList().map { it.entityId })
+                .containsExactlyElementsIn(expectedRows).inOrder()
+        }
+    }
+
+    @Test
+    fun `polymorphic link union skips the eager walk for an unflushed source`() {
+        store.transactional {
+            val user = createUser("new-user")
+            val linked = RootGroup.new { name = "linked" }
+            val operand = RootGroup.new { name = "operand" }
+            user.groups.add(linked)
+            assertFalse((user.entityId as RIDEntityId).asOId().isPersistent)
+
+            assertUnionSkipsEagerWalk(user, operand, linked)
+        }
+    }
+
+    private fun assertUnionSkipsEagerWalk(user: User, operand: Group, vararg linked: Group) {
+        val source = user.entity as TransientEntityImpl
+        val original = source.entity as YTDBVertexEntity
+        var eagerVisits = 0
+        val countingVertex = object : YTDBVertex by original.vertex {
+            override fun vertices(direction: Direction, vararg edgeLabels: String): Iterator<Vertex> =
+                original.vertex.vertices(direction, *edgeLabels).asSequence()
+                    .map { eagerVisits++; it }.iterator()
+        }
+        source.entity = YTDBVertexEntity(original.id as RIDEntityId, countingVertex, original.store)
+        try {
+            val actual = user.groups union operand
+            assertThat(eagerVisits).isEqualTo(0)
+            val actualRows = actual.toList().map { it.entityId }
+            assertThat(eagerVisits).isEqualTo(0)
+            val legacy = source.getLinks("groups").asQuery(Group) union operand
+            assertThat(eagerVisits).isEqualTo(linked.size)
+            val expectedRows = legacy.toList().map { it.entityId }
+            assertThat(expectedRows).containsExactlyElementsIn((linked.toList() + operand).map { it.entityId }.distinct())
+            assertThat(actualRows).containsExactlyElementsIn(expectedRows).inOrder()
+        } finally {
+            source.entity = original
+        }
+    }
+
+    @Test
+    fun `polymorphic link union reports a physically deleted attached source when composed`() {
+        val (userId, survivingGroup) = store.transactional {
+            val user = createUser("user")
+            val group = RootGroup.new { name = "survivor" }
+            user.groups.add(group)
+            user.entityId to group
+        }
+        store.transactional { session ->
+            val source = session.getEntity(userId) as TransientEntityImpl
+            val user = User(source)
+            store.persistentStore.requireActiveTransaction().deleteEntity(userId)
+            assertFalse(source.isRemoved)
+            assertSame(source, user.reattach())
+            val legacy = assertFailsWith<EntityRemovedInDatabaseException> { source.getLinks("groups") }
+            val actual = assertFailsWith<EntityRemovedInDatabaseException> { user.groups union survivingGroup }
+            assertEquals(legacy.message, actual.message)
+        }
+    }
+
+    @Test
+    @Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
+    fun `polymorphic link read dispatches to a specialized source without reading its backing entity`() {
+        store.transactional {
+            val user = createUser("user")
+            val group = RootGroup.new { name = "linked" }
+            user.groups.add(group)
+            val source = user.reattach() as TransientEntityImpl
+            val links = source.getLinks("groups")
+            var backingReads = 0
+            val specialized = object : TransientEntityImpl(source.entity, source.store) {
+                override var entity: YTDBEntity
+                    get() {
+                        backingReads++
+                        error("Specialized link read must not access the backing entity")
+                    }
+                    set(value) {
+                        super.entity = value
+                    }
+
+                override fun getLinks(linkName: String): EntityIterable {
+                    assertEquals("groups", linkName)
+                    return links
+                }
+            }
+            assertSame(links, User(specialized).groups.entityIterable)
+            assertEquals(0, backingReads)
         }
     }
 
