@@ -16,9 +16,30 @@
 package kotlinx.dnq
 
 import com.google.common.truth.Truth.assertThat
+import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraphInternal
+import jetbrains.exodus.database.TransientEntity
 import jetbrains.exodus.entitystore.Entity
+import jetbrains.exodus.entitystore.EntityIterable
+import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransactionImpl
+import jetbrains.exodus.entitystore.youtrackdb.gremlin.FullScanDetection
+import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinQueryCollector
+import jetbrains.exodus.entitystore.youtrackdb.iterate.YTDBEntityIterable
+import jetbrains.exodus.query.QueryEngine
+import jetbrains.exodus.query.metadata.EntityMetaData
+import jetbrains.exodus.query.metadata.ModelMetaDataImpl
 import kotlinx.dnq.query.*
+import kotlinx.dnq.store.container.StaticStoreContainer
+import kotlinx.dnq.util.reattach
+import org.apache.tinkerpop.gremlin.process.traversal.Traversal
+import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategies.GlobalCache
+import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategy
+import org.apache.tinkerpop.gremlin.process.traversal.strategy.AbstractTraversalStrategy
 import org.junit.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNotSame
+import kotlin.test.assertSame
+import kotlin.test.assertTrue
 
 /**
  * Xodus iterates a link in ascending target `(typeId, localId)` order, which for same-type targets
@@ -51,9 +72,23 @@ class LinkOrderTest : DBTest() {
         val notes by xdLink0_N(Note)
     }
 
+    class PolyTeam(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<PolyTeam>()
+        val members by xdChildren0_N(PolyMember::polyTeam)
+    }
+
+    abstract class PolyMember(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<PolyMember>()
+        var polyTeam: PolyTeam by xdParent(PolyTeam::members)
+    }
+
+    class ConcreteMember(entity: Entity) : PolyMember(entity) {
+        companion object : XdNaturalEntityType<ConcreteMember>()
+    }
+
     override fun registerEntityTypes() {
         super.registerEntityTypes()
-        XdModel.registerNodes(Board, Note)
+        XdModel.registerNodes(Board, Note, PolyTeam, PolyMember, ConcreteMember)
     }
 
     private val names = listOf("A", "B", "C", "D", "E")
@@ -148,6 +183,225 @@ class LinkOrderTest : DBTest() {
         store.transactional {
             assertThat(group.users.toList().map { it.login })
                 .containsExactlyElementsIn(names).inOrder()
+        }
+    }
+
+    @Test
+    fun `children iterator sees the current transaction after a flush or revert`() = withBothLinkModes { direct ->
+        for (boundary in listOf("none", "clean", "dirty", "add", "revert")) {
+            val (team, childId) = transactional {
+                val team = Team.new { name = "$boundary-${Team.all().size()}" }
+                val child = Fellow.new { name = "first"; this.team = team }
+                team to child.entity.id
+            }
+            transactional { session ->
+                val before = store.persistentStore.requireActiveTransaction()
+                val iterator = team.fellows.iterator()
+                val expected = mutableListOf(childId)
+                when (boundary) {
+                    "clean" -> session.flush()
+                    "dirty", "revert" -> {
+                        Team.new { name = "unrelated-$boundary-${Team.all().size()}" }
+                        if (boundary == "dirty") session.flush() else session.revert()
+                        assertNotSame(before, store.persistentStore.requireActiveTransaction())
+                    }
+                    "add" -> {
+                        val added = Fellow.new { name = "second"; this.team = team }
+                        expected.add(added.entity.id)
+                        session.flush()
+                        assertNotSame(before, store.persistentStore.requireActiveTransaction())
+                    }
+                }
+                observeTraversals { count ->
+                    assertEquals(expected, iterator.asSequence().map { it.entity.id }.toList(), boundary)
+                    assertEquals(if (direct) 0 else 1, count(), boundary)
+                }
+            }
+        }
+    }
+
+    @Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
+    private fun withBothLinkModes(run: (Boolean) -> Unit) {
+        val property = "dnq.query.directReads.enabled"
+        val previous = System.getProperty(property)
+        val scan = FullScanDetection.testMode
+        val collector = GremlinQueryCollector.setEnabledForTests(false)
+        FullScanDetection.disable()
+        try {
+            for (enabled in listOf(false, true)) {
+                System.setProperty(property, enabled.toString())
+                run(enabled && !FullScanDetection.enabled && !GremlinQueryCollector.enabled)
+            }
+        } finally {
+            if (scan) FullScanDetection.enableForTests() else FullScanDetection.disable()
+            GremlinQueryCollector.setEnabledForTests(collector)
+            if (previous == null) System.clearProperty(property) else System.setProperty(property, previous)
+        }
+    }
+
+    // The engine query listener does not see untranslatable vertex traversals. Observe the root
+    // strategy instead. The adapter tests intercept g() and forbid query registration directly.
+    private fun observeTraversals(run: (() -> Int) -> Unit) {
+        val graph = StaticStoreContainer.dbProvider!!.graph as YTDBGraphInternal
+        val original = GlobalCache.getStrategies(graph.javaClass)
+        var count = 0
+        val observer = object : AbstractTraversalStrategy<TraversalStrategy.VerificationStrategy>(),
+            TraversalStrategy.VerificationStrategy {
+            override fun apply(traversal: Traversal.Admin<*, *>) {
+                if (traversal.isRoot) count++
+            }
+        }
+        GlobalCache.registerStrategies(graph.javaClass, original.clone().addStrategies(observer))
+        try {
+            run { count }
+        } finally {
+            GlobalCache.registerStrategies(graph.javaClass, original)
+        }
+    }
+
+    @Test
+    fun `direct children keep session removal filtering and iterator backed terminals`() = withBothLinkModes { direct ->
+        val (team, child) = transactional {
+            val team = Team.new { name = "team-$direct-${Team.all().size()}" }
+            team to Fellow.new { name = "child"; this.team = team }
+        }
+        transactional { session ->
+            observeTraversals { count ->
+                fun <T> checkForm(traversals: Int, read: () -> T): T {
+                    val before = count()
+                    return read().also { assertEquals(traversals, count() - before) }
+                }
+                val expected = if (direct) 0 else 1
+                val link = team.fellows
+                val wrapped = link.entityIterable as YTDBEntityIterable
+                val id = child.entity.id
+                assertEquals(id, checkForm(expected) { link.single().entity.id })
+                assertEquals(id, checkForm(expected) { link.singleOrNull()?.entity?.id })
+                assertTrue(checkForm(expected) { wrapped.idSet().contains(id) })
+                assertEquals(id, checkForm(1) { link.firstOrNull()?.entity?.id })
+                assertEquals(emptyList(), checkForm(1) { link.query(Fellow::name eq "excluded").toIdList() })
+                val raw = wrapped.unwrap()
+                val empty = YTDBEntityIterable.EMPTY
+                val engine = QueryEngine(null, store.persistentStore)
+                val identities = listOf(engine.intersect(raw, raw), engine.union(raw, raw),
+                    engine.union(empty, raw), engine.union(raw, empty), engine.concat(empty, raw),
+                    engine.concat(raw, empty), engine.exclude(raw, empty))
+                for (identity in identities) {
+                    assertSame(raw, identity)
+                    assertEquals(listOf(id), checkForm(expected) { identity.map { it.id } })
+                }
+
+                // Mark the entity removed without applying the high-level delete's link constraints.
+                child.reattach(session).delete()
+                val tx = session.transactionInternal as YTDBStoreTransactionImpl
+                assertTrue(tx.entityExists(id))
+                assertEquals(listOf(id), checkForm(expected) { raw.map { it.id } })
+                assertEquals(emptyList(), checkForm(expected) { link.toIdList() })
+                assertEquals(1L, checkForm(1) { wrapped.size() })
+                assertEquals(false, checkForm(1) { wrapped.isEmpty })
+                assertEquals(id, checkForm(1) { wrapped.first?.id })
+            }
+            session.abort()
+        }
+    }
+
+    @Test
+    fun `children idSet includes every child in either iteration form`() = withBothLinkModes { direct ->
+        transactional {
+            observeTraversals { count ->
+                val suffix = Team.all().size()
+                val team = Team.new { name = "id-set-team-$suffix" }
+                val first = Fellow.new { name = "first-$suffix"; this.team = team }
+                val second = Fellow.new { name = "second-$suffix"; this.team = team }
+                val wrapped = team.fellows.entityIterable as YTDBEntityIterable
+                val before = count()
+                val ids = wrapped.idSet()
+                assertEquals(if (direct) 0 else 1, count() - before)
+                assertEquals(2, ids.count())
+                assertEquals(setOf(first.entity.id, second.entity.id), ids.toSet())
+            }
+        }
+    }
+
+    @Test
+    fun `children first pull without a current transaction fails at hasNext`() = withBothLinkModes {
+        val iterator = transactional {
+            val team = Team.new { name = "team-${Team.all().size()}" }
+            Fellow.new { name = "child"; this.team = team }
+            team.fellows.iterator()
+        }
+        assertEquals(null, store.persistentStore.getCurrentTransaction())
+        assertEquals("No active transactions on the current thread", assertFailsWith<IllegalStateException> {
+            iterator.hasNext()
+        }.message)
+    }
+
+    @Test
+    fun `snapshot children retain the old rows after moving a child away`() = withBothLinkModes {
+        val (source, target, child) = transactional {
+            val serial = Team.all().size()
+            val source = Team.new { name = "source-$serial" }
+            val target = Team.new { name = "target-$serial" }
+            Triple(source, target, Fellow.new { name = "child"; team = source })
+        }
+        transactional { session ->
+            child.team = target
+            val snapshot = session.transientChangesTracker.getSnapshotEntity(source.reattach() as TransientEntity)
+            assertEquals(emptyList(), source.fellows.toIdList())
+            assertEquals(listOf(child.entityId), Team.wrap(snapshot).fellows.toIdList())
+            session.abort()
+        }
+    }
+
+    @Test
+    fun `live children without subtype metadata retain the traversal`() = withBothLinkModes {
+        val (team, child) = transactional {
+            val team = Team.new { name = "team-${Team.all().size()}" }
+            team to Fellow.new { name = "child"; this.team = team }
+        }
+        transactional {
+            val metadata = Fellow.entityStore.queryEngine.modelMetaData as ModelMetaDataImpl
+            // Hide only the DNQ type entry. Keep the schema and associations used by the stored link.
+            val field = ModelMetaDataImpl::class.java.getDeclaredField("typeToEntityMetaDatas")
+            field.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val original = field.get(metadata) as Map<String, EntityMetaData>
+            field.set(metadata, original - Fellow.entityType)
+            try {
+                assertEquals(null, metadata.getEntityMetaData(Fellow.entityType))
+                observeTraversals { count ->
+                    val before = count()
+                    assertEquals(listOf(child.entityId), team.fellows.toIdList())
+                    assertEquals(1, count() - before)
+                }
+            } finally {
+                field.set(metadata, original)
+            }
+        }
+    }
+
+    @Test
+    fun `polymorphic children and other two ended links keep their query forms`() = withBothLinkModes {
+        val (team, root, expected) = transactional {
+            val serial = Group.all().size()
+            val team = PolyTeam.new()
+            val member = ConcreteMember.new { polyTeam = team }
+            val user = createUser("user-$serial")
+            val root = RootGroup.new { name = "root-$serial" }
+            val nested = NestedGroup.new { name = "nested-$serial"; owner = user; parentGroup = root }
+            root.users.add(user)
+            Triple(team, root, listOf(member.entityId, nested.entityId, user.entityId))
+        }
+        transactional {
+            observeTraversals { count ->
+                val reads = listOf<() -> List<*>>({ team.members.toIdList() },
+                    { root.nestedGroups.toIdList() }, { root.users.toIdList() })
+                reads.forEachIndexed { i, read ->
+                    val before = count()
+                    assertEquals(listOf(expected[i]), read())
+                    assertEquals(1, count() - before)
+                }
+            }
         }
     }
 

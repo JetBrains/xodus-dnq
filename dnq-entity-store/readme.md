@@ -22,6 +22,43 @@ The **Entity Stores** layer is designed to access data as [entities](https://git
 <br>&nbsp;&nbsp;&nbsp;&nbsp;[Other Goodies](https://github.com/JetBrains/xodus/wiki/Entity-Stores#other-goodies)
 <br>[Sequences](https://github.com/JetBrains/xodus/wiki/Entity-Stores#sequences)
 
+## YouTrackDB adapter configuration
+
+A direct read returns query rows without a Gremlin traversal. The property
+`dnq.query.directReads.enabled` selects the execution path. Both paths return
+the same query result.
+
+Iteration can use a direct read for an equality on a unique string property.
+This includes `singleOrNull` and iteration with one positive limit directly
+on the equality. The transaction must have no pending record, index or schema
+changes. Full scan detection and query collection must both be off.
+
+The adapter checks the schema and requires a plan that reads an index.
+It uses a traversal for other query forms or when a check fails.
+It also uses a traversal if the direct read finds two rows.
+A read failure reaches the caller without a retry.
+
+A children link connects a parent to its children. Iteration can use a direct
+read for a live parent when the child type has no subtypes. The link must
+store at most 32 incoming entries before filtering. The adapter must be able
+to count the entries in a single incoming field without walking the link.
+The adapter uses a traversal if it cannot load the parent as a vertex.
+It also uses a traversal if a child lacks a sort key or distinct children
+share a key.
+
+The adapter chooses the path at the first pull, using the transaction on the
+current thread. This rule also applies to unique string equality. Full scan
+detection and query collection force a traversal. Operations such as size,
+emptiness, and first row still use a traversal for children links.
+
+Direct reads are on by default. Set
+`-Ddnq.query.directReads.enabled=false` on the application Java Virtual Machine
+(JVM) to use a Gremlin traversal instead. Only `false`, in any letter case,
+disables direct reads.
+
+The property does not control the existing unique string lookup for
+`firstOrNull`.
+
 ## PersistentEntityStore
 
 To open or create an entity store, create an instance of [PersistentEntityStore](https://github.com/JetBrains/xodus/blob/master/openAPI/src/main/java/jetbrains/exodus/entitystore/PersistentEntityStore.java) with the help of the [PersistentEntityStores](https://github.com/JetBrains/xodus/blob/master/entity-store/src/main/java/jetbrains/exodus/entitystore/PersistentEntityStores.java) utility class:
