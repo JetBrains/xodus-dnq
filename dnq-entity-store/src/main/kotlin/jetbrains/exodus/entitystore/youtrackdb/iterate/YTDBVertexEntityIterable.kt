@@ -180,7 +180,7 @@ class YTDBVertexEntityIterable(
      * unwrapping a link read, which callers do routinely, silently loses it. `SortBy` is understood
      * by the optimizer: intersect/difference keep the left operand's sort, union strips it.
      */
-    private fun asQueryIterable() = buildOutgoingQuery(tx, targetEntityID, linkName)
+    private fun asQueryIterable() = YTDBEntityIterable.query(tx.getStore(), linkQuery(tx, targetEntityID, linkName))
 
     companion object {
         /**
@@ -193,14 +193,11 @@ class YTDBVertexEntityIterable(
          * Results sort by local ID without a tie-breaker for equal IDs across concrete types.
          */
         fun outgoingQuery(tx: YTDBStoreTransaction, sourceId: YTDBEntityId, linkName: String): YTDBEntityIterable =
-            buildOutgoingQuery(tx, sourceId, linkName)
+            YTDBEntityIterableImpl.liveOutgoing(tx.getStore(), linkQuery(tx, sourceId, linkName))
 
-        private fun buildOutgoingQuery(tx: YTDBStoreTransaction, sourceId: YTDBEntityId, linkName: String) =
-            YTDBEntityIterable.query(
-                tx.getStore(),
-                GremlinQuery.ByIds(listOf(sourceId.asOId()), sourceId.resolveTypeName(tx))
-                    .then(GremlinBlock.OutLink(linkName))
-                    .then(GremlinBlock.LocalIdAsc)
-            )
+        private fun linkQuery(tx: YTDBStoreTransaction, sourceId: YTDBEntityId, linkName: String) =
+            GremlinQuery.ByIds(listOf(sourceId.asOId()), sourceId.resolveTypeName(tx))
+                .then(GremlinBlock.OutLink(linkName))
+                .then(GremlinBlock.LocalIdAsc)
     }
 }

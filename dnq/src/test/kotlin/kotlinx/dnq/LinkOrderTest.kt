@@ -570,6 +570,126 @@ class LinkOrderTest : DBTest() {
         }
     }
 
+    @Test
+    fun `direct outgoing singleton union agrees with Gremlin membership and keeps composition in Gremlin`() {
+        val (user, registered, first, second) = transactional {
+            val user = createUser("direct-union")
+            val first = RootGroup.new { name = "first" }
+            val second = RootGroup.new { name = "second" }
+            val registered = RootGroup.new { name = "registered" }
+            user.groups.add(second)
+            user.groups.add(first)
+            UnionFixture(user, registered, first, second)
+        }
+        withDirectSingletonUnion { direct ->
+            transactional {
+                fun check(extra: RootGroup, expected: List<RootGroup>) {
+                    val query = user.groups union extra
+                    observeTraversals { traversals ->
+                        val ids = query.useSequence { rows -> rows.map { it.entityId }.toList() }
+                        assertThat(ids).containsExactlyElementsIn(expected.map { it.entityId })
+                        assertEquals(if (direct) 0 else 1, traversals())
+                    }
+                    observeTraversals { traversals ->
+                        val limited = query.take(1).useSequence { rows -> rows.map { it.entityId }.toList() }
+                        assertEquals(listOf(expected.first().entityId), limited)
+                        assertEquals(1, traversals())
+                    }
+                }
+                check(registered, listOf(first, second, registered))
+                check(first, listOf(first, second))
+                user.groups.remove(first)
+                check(registered, listOf(second, registered))
+                user.groups.remove(second)
+                check(registered, listOf(registered))
+                user.groups.add(second)
+                user.groups.add(first)
+            }
+        }
+    }
+
+    @Test
+    fun `direct singleton union resolves the transaction on first pull`() = withDirectSingletonUnion { direct ->
+        val (user, registered) = transactional {
+            createUser("first-pull-union-$direct") to RootGroup.new { name = "registered-$direct" }
+        }
+        transactional { session ->
+            val pending = (user.groups union registered).iterator()
+            val before = store.persistentStore.requireActiveTransaction()
+            val added = RootGroup.new { name = "added-$direct" }
+            user.groups.add(added)
+            session.flush()
+            assertNotSame(before, store.persistentStore.requireActiveTransaction())
+            observeTraversals { traversals ->
+                assertEquals(listOf(added.entityId, registered.entityId), pending.asSequence().map { it.entityId }.toList())
+                assertEquals(if (direct) 0 else 1, traversals())
+            }
+        }
+    }
+
+    @Test
+    fun `direct singleton union keeps both distinct targets that tie on local ID`() = withDirectSingletonUnion { direct ->
+        transactional {
+            val user = createUser("tied-union-$direct")
+            val roots = List(5) { i -> RootGroup.new { name = "root-$direct-$i" } }
+            val nested = List(5) { i ->
+                NestedGroup.new { name = "nested-$direct-$i"; owner = user; parentGroup = roots.first() }
+            }
+            val rootsById = roots.associateBy { it.entityId.localId }
+            val tied = nested.first { it.entityId.localId in rootsById }
+            val first = rootsById.getValue(tied.entityId.localId)
+            val registered = RootGroup.new { name = "registered-$direct" }
+            user.groups.add(tied)
+            user.groups.add(first)
+            observeTraversals { traversals ->
+                val ids = (user.groups union registered).useSequence { rows -> rows.map { it.entityId }.toList() }
+                assertThat(ids).containsExactly(first.entityId, tied.entityId, registered.entityId)
+                assertEquals(if (direct) 0 else 1, traversals())
+            }
+        }
+    }
+
+    @Test
+    fun `direct singleton union can stop early and fully read more than 128 stored links`() {
+        val (user, groups, registered) = transactional {
+            val user = createUser("large-union")
+            val groups = List(256) { i -> RootGroup.new { name = "large-union-$i" } }
+            groups.asReversed().forEach(user.groups::add)
+            Triple(user, groups, RootGroup.new { name = "large-union-registered" })
+        }
+        withDirectSingletonUnion { direct ->
+            transactional {
+                val query = user.groups union registered
+                val ids = groups.map { it.entityId }
+                observeTraversals { traversals ->
+                    val first = query.useSequence { it.first().entityId }
+                    assertTrue(first in ids)
+                    assertEquals(if (direct) 0 else 1, traversals())
+                }
+                observeTraversals { traversals ->
+                    val all = query.useSequence { rows -> rows.map { it.entityId }.toList() }
+                    assertThat(all).containsExactlyElementsIn(ids + registered.entityId)
+                    assertEquals(if (direct) 0 else 1, traversals())
+                }
+            }
+        }
+    }
+
+    private fun withDirectSingletonUnion(run: (Boolean) -> Unit) {
+        val property = "dnq.query.directLinkSingletonUnion.enabled"
+        val previous = System.getProperty(property)
+        try {
+            withBothLinkModes { direct ->
+                System.setProperty(property, direct.toString())
+                run(direct)
+            }
+        } finally {
+            if (previous == null) System.clearProperty(property) else System.setProperty(property, previous)
+        }
+    }
+
+    private data class UnionFixture(val user: User, val registered: RootGroup, val first: RootGroup, val second: RootGroup)
+
     /**
      * Case 7: derived operations keep the link order. `skip`/`take`/`intersect` are served by a
      * query, so they only agree with a plain read if that query declares the same sort.

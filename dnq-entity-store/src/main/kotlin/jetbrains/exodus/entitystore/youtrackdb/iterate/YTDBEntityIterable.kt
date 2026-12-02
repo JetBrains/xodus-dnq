@@ -153,9 +153,14 @@ class YTDBEntityIterableImpl private constructor(
     override val query: GremlinQuery,
     override val polymorphic: Boolean,
     private val liveChildren: Boolean,
+    private val liveOutgoing: Boolean = false,
+    private val singletonUnion: SingletonLinkUnionRead? = null,
 ) : YTDBEntityIterable {
 
     internal companion object {
+        fun liveOutgoing(store: YTDBEntityStore, query: GremlinQuery) =
+            YTDBEntityIterableImpl(store, query, true, liveChildren = false, liveOutgoing = true)
+
         fun liveChildren(store: YTDBEntityStore, parent: RID, parentType: String, inverseLink: String, childType: String) =
             YTDBEntityIterableImpl(
                 store,
@@ -222,6 +227,13 @@ class YTDBEntityIterableImpl private constructor(
     }
 
     override fun iterator(): YTDBEntityIterator {
+        if (singletonUnion != null) {
+            return FirstPullVertices(oStore) { transaction ->
+                (transaction as? YTDBStoreTransactionImpl)?.let {
+                    if (SingletonLinkUnionRead.enabled && DirectReads.canReadDirectly()) singletonUnion.read(it) else null
+                } ?: iterator(traversal(false, transaction))
+            }.asEntityIterator()
+        }
         if (liveChildren) {
             return FirstPullVertices(oStore) { transaction ->
                 (transaction as? YTDBStoreTransactionImpl)?.let {
@@ -339,7 +351,13 @@ class YTDBEntityIterableImpl private constructor(
         val rightIterable = right.operand()
         if (rightIterable === YTDBEntityIterable.EMPTY) return this
         requirePolymorphicMatch(rightIterable)
-        return YTDBEntityIterableImpl(oStore, query.union(rightIterable.query), polymorphic, linkTargets + rightIterable.executionLinkTargets())
+        val rightQuery = rightIterable.query
+        val union = query.union(rightQuery)
+        val targets = linkTargets + rightIterable.executionLinkTargets()
+        val direct = if (liveOutgoing && targets.isEmpty()) SingletonLinkUnionRead.match(query, rightQuery, union) else null
+        if (direct == null) return YTDBEntityIterableImpl(oStore, union, polymorphic, targets)
+        // Only this iterator gets the direct plan. Derived operators retain the same Gremlin tree.
+        return YTDBEntityIterableImpl(oStore, union, polymorphic, liveChildren = false, singletonUnion = direct)
     }
 
     override fun minus(right: EntityIterable): EntityIterable {
