@@ -338,6 +338,30 @@ class YTDBStoreTransactionImpl(
     /** A null helper result means use Gremlin. A null entity means the query found no match. */
     internal class FirstLookup(val entity: YTDBVertexEntity?)
 
+    /** Unsorted class reads do not promise which visible row comes first. */
+    internal fun readFirstFromClass(entityType: String): FirstLookup? {
+        if (!isSimpleQueryIdentifier(entityType)) return null
+        val session = activeYtdbSession()
+        val internalGraph = graph as YTDBGraphInternal
+        if (internalGraph.tx().isQueryMetricsEnabled()) return null
+        val config = session.configuration ?: return null
+        val tx = session.activeTransaction
+        if (session.txSchemaState != null || tx.recordOperationsCount != 0 || tx.indexOperations.isNotEmpty() ||
+            tx.isCallBackProcessingInProgress ||
+            !config.getValueAsBoolean(GlobalConfiguration.QUERY_GREMLIN_POLYMORPHIC_BY_DEFAULT)
+        ) return null
+        val type = session.metadata.immutableSchemaSnapshot?.getClassInternal(entityType) ?: return null
+        if (type.name != entityType || !type.isVertexType) return null
+
+        return session.query("SELECT FROM `$entityType` LIMIT 1", emptyMap<String, Any>()).use { rows ->
+            if (!rows.hasNext()) return@use FirstLookup(null)
+            val row = rows.next()
+            // Exhaustion closes the cached execution stream and plan before returning.
+            check(!rows.hasNext()) { "LIMIT 1 returned more than one row" }
+            FirstLookup(YTDBVertexEntity(YTDBVertexImpl(internalGraph, row.asVertex()), store))
+        }
+    }
+
     internal fun tryFirstByUniqueString(entityType: String, propertyName: String, key: String): FirstLookup? =
         lookupUniqueString(entityType, propertyName, key, probe = false)
 

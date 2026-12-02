@@ -158,6 +158,8 @@ class YTDBEntityIterableImpl private constructor(
 ) : YTDBEntityIterable {
 
     internal companion object {
+        const val DIRECT_CLASS_FIRST_PROPERTY = "dnq.query.directClassFirst.enabled"
+
         fun liveOutgoing(store: YTDBEntityStore, query: GremlinQuery) =
             YTDBEntityIterableImpl(store, query, true, liveChildren = false, liveOutgoing = true)
 
@@ -445,6 +447,12 @@ class YTDBEntityIterableImpl private constructor(
             if (labeled != null && equality != null && key != null) {
                 val tx = oStore.requireActiveTransaction() as? YTDBStoreTransactionImpl
                 tx?.tryFirstByUniqueString(labeled.label, equality.property, key)?.let { return it.entity }
+            }
+            if (labeled != null && labeled.inner == GremlinQuery.all && DirectReads.enabled &&
+                !System.getProperty(DIRECT_CLASS_FIRST_PROPERTY).equals("false", ignoreCase = true)
+            ) {
+                val tx = oStore.requireActiveTransaction() as? YTDBStoreTransactionImpl
+                tx?.readFirstFromClass(labeled.label)?.let { return it.entity }
             }
         }
         return iterator(traversal(true).limit(1)).use {
