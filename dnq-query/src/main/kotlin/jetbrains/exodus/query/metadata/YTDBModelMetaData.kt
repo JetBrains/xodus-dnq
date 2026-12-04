@@ -54,6 +54,7 @@ class YTDBModelMetaData(
                 initialize(session)
                 return@withSession
             }
+            val additionalValidationRequests = ArrayList<DeferredIndex>()
             val result = session.withTx {
                 it.applySchema(
                     entitiesMetaData,
@@ -64,11 +65,13 @@ class YTDBModelMetaData(
                     // unaffected, so it is a query-plan trade, for test databases only.
                     indexForEverySimpleProperty = dbProvider.autoIndexSimpleProperties,
                     applyLinkCardinality = true,
-                    useBatchedSequenceAcquisition = dbProvider.useBatchedSequenceAcquisition
+                    useBatchedSequenceAcquisition = dbProvider.useBatchedSequenceAcquisition,
+                    additionalValidationRequests = additionalValidationRequests
                 )
             }
             session.initializeComplementaryPropertiesForNewIndexedLinks(result.newIndexedLinks)
             val plan = session.withTx {
+                it.validateInstalledStartupIndexes(result.indices, additionalValidationRequests)
                 val indexPlan = it.planIndexCreation(
                     result,
                     dbProvider.allowNonTransactionalIndexFallback

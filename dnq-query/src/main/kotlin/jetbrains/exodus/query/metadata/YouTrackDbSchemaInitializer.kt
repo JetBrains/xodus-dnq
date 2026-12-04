@@ -91,7 +91,8 @@ internal fun DatabaseSessionEmbedded.applySchema(
     entitiesMetaData: Iterable<EntityMetaData>,
     indexForEverySimpleProperty: Boolean = false,
     applyLinkCardinality: Boolean = true,
-    useBatchedSequenceAcquisition: Boolean = false
+    useBatchedSequenceAcquisition: Boolean = false,
+    additionalValidationRequests: MutableList<DeferredIndex>? = null
 ): SchemaApplicationResult {
     val initializer =
         YouTrackDbSchemaInitializer(
@@ -99,7 +100,8 @@ internal fun DatabaseSessionEmbedded.applySchema(
             this,
             indexForEverySimpleProperty,
             applyLinkCardinality,
-            useBatchedSequenceAcquisition
+            useBatchedSequenceAcquisition,
+            additionalValidationRequests
         )
     return initializer.apply()
 }
@@ -195,7 +197,8 @@ internal class YouTrackDbSchemaInitializer(
     private val oSession: DatabaseSessionEmbedded,
     private val indexForEverySimpleProperty: Boolean,
     private val applyLinkCardinality: Boolean,
-    private val useBatchedSequenceAcquisition: Boolean
+    private val useBatchedSequenceAcquisition: Boolean,
+    private val additionalValidationRequests: MutableList<DeferredIndex>? = null
 ) {
     private val paddedLogger = PaddedLogger.logger(log)
 
@@ -221,7 +224,11 @@ internal class YouTrackDbSchemaInitializer(
     private val recordlessClasses = HashMap<String, Boolean>()
 
     private fun addIndex(index: DeferredIndex) {
-        indices.getOrPut(index.ownerVertexName) { HashSet() }.add(index)
+        val added = indices.getOrPut(index.ownerVertexName) { HashSet() }.add(index)
+        // Set equality ignores field order. Keep possible alternative orders for validation only.
+        if (!added && index.properties.size > 1) {
+            additionalValidationRequests?.add(index)
+        }
     }
 
     private fun simplePropertyIndex(entityName: String, propertyName: String): DeferredIndex {
