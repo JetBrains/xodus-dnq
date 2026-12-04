@@ -43,11 +43,15 @@ class YouTrackDbMigrationEvidenceReaderTest {
     private val hidden = Request("A", "$" + "secret")
     private val reader = YouTrackDbMigrationEvidenceReader()
 
-    private fun DatabaseSessionEmbedded.vertex(type: String, id: Long): EntityImpl =
-        (newVertex(type) as EntityImpl).also { it.setProperty("localEntityId", id) }
+    private fun seed() = seedMigrationFixture(db)
+    companion object {
+        private val ABSENT_ID = Any()
 
-    private fun seed() {
-        db.withTxSession { s ->
+        private fun DatabaseSessionEmbedded.vertex(type: String, id: Long): EntityImpl =
+            (newVertex(type) as EntityImpl).also { it.setProperty("localEntityId", id) }
+
+        internal fun seedMigrationFixture(db: InMemoryYouTrackDB) = db.withTxSession { s ->
+            val hidden = Request("A", "$" + "secret")
             val a = s.schema.createVertexClass("A").setCustom("classId", "0")
             a.createProperty("p", PropertyType.STRING)
             a.createProperty("flags", PropertyType.STRING).setNotNull(true)
@@ -687,7 +691,4 @@ class YouTrackDbMigrationEvidenceReaderTest {
     private fun Evidence.member(name: String, id: Long): Member = row(name, id).members.getValue(p)
     private fun fail(message: String) = DatabaseException(message)
 
-    private companion object {
-        val ABSENT_ID = Any()
-    }
 }
