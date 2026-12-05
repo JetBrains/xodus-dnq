@@ -366,3 +366,33 @@ private fun getTargetEnd(
         it.property.name == sourceProperty.oppositeField?.name
     }
 }
+
+// Only the opted-in schema fixture collects this evidence, before ordinary metadata construction.
+private fun inheritedIntegerDeclarationsForFixture(
+    hierarchy: Map<String, XdHierarchyNode>
+): Map<String, Map<String, String>> = buildMap {
+    for ((owner, node) in hierarchy) {
+        if (node.entityType !is XdNaturalEntityType<*>) continue
+        val seen = HashSet<String>()
+        val declarations = HashMap<String, String>()
+        for (ancestor in generateSequence(node) { it.parentNode }) {
+            for (property in ancestor.simpleProperties.values) {
+                val field = property.dbPropertyName
+                if (!seen.add(field)) {
+                    declarations.remove(field)
+                } else if (property.delegate.requirement == XdPropertyRequirement.UNIQUE &&
+                    property.delegate.propertyType == PropertyType.PRIMITIVE &&
+                    property.property.returnType.javaType == Int::class.javaPrimitiveType
+                ) {
+                    declarations[field] = ancestor.entityType.entityType
+                }
+            }
+        }
+        for (index in node.getCompositeIndices()) {
+            val first = index.fields.firstOrNull() ?: continue
+            // Explicit repeated fields can collapse to one exact database name.
+            if (index.fields.all { it.isProperty && it.name == first.name }) declarations.remove(first.name)
+        }
+        put(owner, declarations)
+    }
+}

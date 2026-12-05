@@ -27,6 +27,20 @@ class YTDBModelMetaData(
     private val schemaBuddy: YTDBSchemaBuddy = YTDBSchemaBuddyImpl(dbProvider, autoInitialize = false)
 ) : ModelMetaDataImpl(), YTDBSchemaBuddy by schemaBuddy {
 
+    private var integerDeclarations: Map<String, Map<String, String>>? = null
+    private var beforeStartupIndices: (() -> Unit)? = null
+
+    // The fixture supplies evidence before model preparation. Public construction leaves it absent.
+    private constructor(
+        dbProvider: YTDBDatabaseProvider,
+        schemaBuddy: YTDBSchemaBuddy,
+        integerDeclarations: Map<String, Map<String, String>>?,
+        beforeStartupIndices: (() -> Unit)?
+    ) : this(dbProvider, schemaBuddy) {
+        this.integerDeclarations = integerDeclarations
+        this.beforeStartupIndices = beforeStartupIndices
+    }
+
     override fun onPrepared(entitiesMetaData: MutableCollection<EntityMetaData>) {
         dbProvider.withSession { session ->
             /*
@@ -70,10 +84,18 @@ class YTDBModelMetaData(
                 )
             }
             session.initializeComplementaryPropertiesForNewIndexedLinks(result.newIndexedLinks)
+            beforeStartupIndices?.invoke()
             val plan = session.withTx {
-                it.validateInstalledStartupIndexes(result.indices, additionalValidationRequests)
+                val declarations = integerDeclarations
+                val omissionCheck = declarations?.let { StartupIndexOmissionCheck() }
+                it.validateInstalledStartupIndexes(result.indices, additionalValidationRequests, omissionCheck)
+                val required = if (declarations != null && omissionCheck != null) {
+                    it.requiredInheritedIntegerIndices(
+                        entitiesMetaData, result, additionalValidationRequests, omissionCheck, declarations
+                    )
+                } else result
                 val indexPlan = it.planIndexCreation(
-                    result,
+                    required,
                     dbProvider.allowNonTransactionalIndexFallback
                 )
                 it.applyIndices(indexPlan.transactional)
