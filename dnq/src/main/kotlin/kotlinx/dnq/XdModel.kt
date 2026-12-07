@@ -204,8 +204,10 @@ object XdModel : KLogging() {
             return this
         }
 
-    private val TransientEntityImpl.cacheKey get() = (store.persistentStore.hashCode() shl 32) + entity.hashCode().toLong()
+    private val TransientEntityImpl.cacheKey get() = toXdCacheKey(store.persistentStore.hashCode(), entity.hashCode())
 
     private class ToXdCachedValue(val entity: TransientEntityImpl, val xdEntity: XdEntity)
 }
 
+internal fun toXdCacheKey(storeHash: Int, entityHash: Int): Long =
+        (storeHash.toLong() shl 32) or (entityHash.toLong() and 0xFFFF_FFFFL)
