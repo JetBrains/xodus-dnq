@@ -209,5 +209,8 @@ object XdModel : KLogging() {
     private class ToXdCachedValue(val entity: TransientEntityImpl, val xdEntity: XdEntity)
 }
 
+// Move the store hash to the upper 32 bits. Convert to Long first because
+// shifting an Int by 32 leaves it unchanged.
+// Mask the entity hash to keep a negative value from setting bits in the upper half.
 internal fun toXdCacheKey(storeHash: Int, entityHash: Int): Long =
         (storeHash.toLong() shl 32) or (entityHash.toLong() and 0xFFFF_FFFFL)
