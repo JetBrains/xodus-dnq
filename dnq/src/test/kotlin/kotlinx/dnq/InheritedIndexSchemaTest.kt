@@ -24,13 +24,20 @@ import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
 import com.jetbrains.youtrackdb.internal.core.index.CompositeIndexDefinition
 import com.jetbrains.youtrackdb.internal.core.index.IndexException
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
+import com.sun.management.ThreadMXBean
 import jetbrains.exodus.entitystore.Entity
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProvider
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProviderImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBSchemaBuddy
 import jetbrains.exodus.entitystore.youtrackdb.YTDBSchemaBuddyImpl
+import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_CUSTOM_PROPERTY_NAME
+import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_SEQUENCE_NAME
+import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.localEntityIdSequenceName
+import jetbrains.exodus.entitystore.youtrackdb.createSequencesIfAbsent
+import jetbrains.exodus.entitystore.youtrackdb.withTx
 import jetbrains.exodus.query.metadata.YTDBModelMetaData
 import kotlinx.dnq.simple.xdNullableProp
 import kotlinx.dnq.simple.xdProp
@@ -40,6 +47,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.lang.management.ManagementFactory
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -219,6 +227,82 @@ class InheritedIndexSchemaTest {
     private val reduced = full - setOf("${child}_k_unique", "${sibling}_k_unique")
 
     @Test
+    fun firstOrdinarySetupAfterImport() = withModel {
+        withStore("first-after-import") { provider, store ->
+            val keys = mapOf(child to 42, sibling to 43)
+            val classIds = owners.withIndex().associate { (n, owner) -> owner to n + 10 }
+            val allocators = owners.associate { localEntityIdSequenceName(it) to 20L } +
+                (CLASS_ID_SEQUENCE_NAME to classIds.values.max().toLong())
+            provider.withSession { session ->
+                session.createSequencesIfAbsent(allocators)
+                session.withTx {
+                    for ((owner, id) in classIds) {
+                        val cls = session.schema.createVertexClass(owner)
+                        cls.setCustom(CLASS_ID_CUSTOM_PROPERTY_NAME, id.toString())
+                        cls.createProperty("localEntityId", PropertyType.LONG)
+                        assertEquals(listOf("V"), cls.superClassesNames)
+                    }
+                }
+                session.withTx {
+                    for ((owner, key) in keys) {
+                        session.activeTransaction.newVertex(owner).apply {
+                            setProperty("localEntityId", 20L)
+                            setProperty("k", key)
+                        }
+                    }
+                }
+            }
+            assertCatalog(provider, "after import before DNQ setup", emptySet())
+
+            val allocation = ManagementFactory.getPlatformMXBean(ThreadMXBean::class.java)
+            check(allocation.isThreadAllocatedMemorySupported && allocation.isThreadAllocatedMemoryEnabled)
+            val bytesBefore = allocation.currentThreadAllocatedBytes
+            val start = System.nanoTime()
+            initMetaData(XdModel.hierarchy, store)
+            val elapsed = System.nanoTime() - start
+            val allocated = allocation.currentThreadAllocatedBytes - bytesBefore
+            println("first post-import startup: netNs=$elapsed startupThreadBytes=$allocated")
+
+            // The imported localEntityId declarations remain local on this pin.
+            assertCatalog(provider, "ordinary post-import setup", full)
+            val actual = inventory(provider, "ordinary post-import setup", full, importedIds = true)
+            println("post-import definitions: ${actual.definitions}")
+            provider.withSession { session ->
+                session.withTx {
+                    for ((owner, id) in classIds) {
+                        assertEquals(id.toString(), session.schema.getClass(owner).getCustom(CLASS_ID_CUSTOM_PROPERTY_NAME))
+                    }
+                    for ((name, value) in allocators) {
+                        assertEquals(value, session.metadata.sequenceLibrary.getSequence(name).current(session))
+                    }
+                }
+            }
+            assertRecoveredKeys(provider)
+            val duplicate = assertFailsWith<RecordDuplicatedException> {
+                provider.withSession { session ->
+                    session.withTx {
+                        session.activeTransaction.newVertex(sibling).apply {
+                            setProperty("localEntityId", 21L)
+                            setProperty("k", keys.getValue(child))
+                        }
+                    }
+                }
+            }
+            assertEquals("${root}_k_unique", duplicate.indexName)
+            assertEquals(42, duplicate.key)
+            assertRecoveredKeys(provider)
+            store.transactional {
+                for ((owner, key) in keys) {
+                    assertEquals(listOf(key to 20L), store.queryEngine.queryGetAll(owner, false)
+                        .map { (it.getProperty("k") as Int) to it.id.localId })
+                }
+                assertEquals(listOf(42, 43), store.queryEngine.queryGetAll(root)
+                    .map { it.getProperty("k") as Int }.sorted())
+            }
+        }
+    }
+
+    @Test
     fun ordinaryStartupAndReopen() {
         withModel(controls = listOf(IndexRoot, IndexChild, IndexGrandchild, IndexOverride)) {
             withStore("deeper-and-redeclared") { provider, store ->
@@ -246,7 +330,7 @@ class InheritedIndexSchemaTest {
         val names = listOf(QuotedRoot, QuotedChild, QuotedSibling).map { it.entityType }
         val expected = names.flatMap { listOf("${it}_localEntityId", "${it}_`other`_unique") }.toSet()
         for (candidate in listOf(false, true)) withStore("quoted-$candidate") { provider, store ->
-            initialize(store, provider.takeIf { candidate }, candidate)
+            initialize(store, provider, candidate)
             assertCatalog(provider, "quoted candidate=$candidate", expected + if (candidate) reduced else full)
             provider.withSession { session ->
                 for (owner in names) {
@@ -273,7 +357,7 @@ class InheritedIndexSchemaTest {
     private fun verifyQualifiedStartupAndReopen() = withModel {
         println("engineJar=${DatabaseSessionEmbedded::class.java.protectionDomain.codeSource.location}")
         val original = withStore("original") { provider, store ->
-            initialize(store)
+            initialize(store, provider)
             assertCatalog(provider, "fresh full", full)
             inventory(provider, "fresh full", full)
         }
@@ -410,7 +494,7 @@ class InheritedIndexSchemaTest {
             for ((i, directory) in directories.withIndex()) withStore(directory) { provider, store ->
                 assertEquals(seeded.getValue(directory), snapshot(provider, seed))
                 val candidate = i == 1
-                initialize(store, provider.takeIf { candidate }, candidate)
+                initialize(store, provider, candidate)
                 val controls = if (candidate) reduced else full
                 inventory(provider, directory, controls)
                 val after = snapshot(provider, history + controls)
@@ -582,7 +666,7 @@ class InheritedIndexSchemaTest {
                 ) { provider, store ->
                     println("collision start $name fallback=$allowLegacy candidate=$candidate")
                     val failure = assertFailsWith<IndexException> {
-                        initialize(store, provider.takeIf { candidate }, candidate)
+                        initialize(store, provider, candidate)
                     }
                     assertTrue(failure.message.orEmpty().contains(name))
                     assertCatalog(provider, "collision rollback", emptySet())
@@ -657,7 +741,7 @@ class InheritedIndexSchemaTest {
                         assertTrue(error.message.orEmpty().contains("'$uniqueName'"))
                     } else {
                         val error = assertFailsWith<RecordDuplicatedException> {
-                            initialize(store, provider.takeIf { candidate }, candidate)
+                            initialize(store, provider, candidate)
                         }
                         assertEquals(uniqueName, error.indexName)
                         assertEquals(42, error.key)
@@ -686,7 +770,7 @@ class InheritedIndexSchemaTest {
                     }
                     session.commit()
                 }
-                initialize(store, provider.takeIf { candidate }, candidate)
+                initialize(store, provider, candidate)
                 assertCatalog(provider, "$directory corrected retry", expected)
                 val actual = inventory(provider, "$directory corrected retry", expected)
                 val survivors = checkNotNull(partial)
@@ -739,33 +823,17 @@ class InheritedIndexSchemaTest {
         candidate: Boolean = false,
         beforeIndices: (() -> Unit)? = null
     ) {
-        if (candidate) checkNotNull(provider)
-        val declarations = if (candidate) fixtureIntegerDeclarations() else null
-        if (provider != null) {
-            // The fixture accesses the private startup seam without publishing a schema mode.
+        if (provider != null && (!candidate || beforeIndices != null)) {
+            // Only the full-inventory and interrupted-DDL controls need the private seam.
             val constructor = YTDBModelMetaData::class.java.getDeclaredConstructor(
-                YTDBDatabaseProvider::class.java, YTDBSchemaBuddy::class.java,
-                Map::class.java, Function0::class.java
+                YTDBDatabaseProvider::class.java, YTDBSchemaBuddy::class.java, Function0::class.java
             )
             constructor.isAccessible = true
             store.modelMetaData = constructor.newInstance(
-                provider, YTDBSchemaBuddyImpl(provider, autoInitialize = false), declarations, beforeIndices
+                provider, YTDBSchemaBuddyImpl(provider, autoInitialize = false), beforeIndices
             )
         }
         initMetaData(XdModel.hierarchy, store)
-    }
-
-    @Suppress("UNCHECKED_CAST")
-    private fun fixtureIntegerDeclarations(): Map<String, Map<String, String>> {
-        val collector = Class.forName("kotlinx.dnq.util.DNQMetaDataUtilKt").getDeclaredMethod(
-            "inheritedIntegerDeclarationsForFixture", Map::class.java
-        )
-        collector.isAccessible = true
-        return try {
-            collector.invoke(null, XdModel.hierarchy) as Map<String, Map<String, String>>
-        } catch (e: java.lang.reflect.InvocationTargetException) {
-            throw e.targetException
-        }
     }
 
     private fun <T> withStore(
@@ -813,7 +881,8 @@ class InheritedIndexSchemaTest {
         provider: YTDBDatabaseProvider,
         phase: String,
         expected: Set<String>,
-        existingField: String = "k"
+        existingField: String = "k",
+        importedIds: Boolean = false
     ): Inventory = provider.withSession { session ->
         val indexes = session.sharedContext.indexManager
         val names = session.schema.indexes.filter { name -> owners.any { name.startsWith("${it}_") } }.toSortedSet()
@@ -850,7 +919,9 @@ class InheritedIndexSchemaTest {
             val cls = session.schema.getClass(owner)
             for ((field, type) in listOf("k" to "INTEGER", "other" to "INTEGER", "localEntityId" to "LONG")) {
                 val property = cls.getProperty(field)
-                assertEquals(root, property.ownerClass.name)
+                val expectedOwner = if (importedIds && field == "localEntityId") owner else root
+                assertEquals(expectedOwner, property.ownerClass.name, "$owner.$field")
+                if (importedIds) println("post-import $owner.$field owner=${property.ownerClass.name}")
                 assertEquals(type, property.type.name)
                 assertEquals("default", property.collate.name)
                 assertEquals(field != "other", property.isMandatory)

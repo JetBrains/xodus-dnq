@@ -27,18 +27,31 @@ class YTDBModelMetaData(
     private val schemaBuddy: YTDBSchemaBuddy = YTDBSchemaBuddyImpl(dbProvider, autoInitialize = false)
 ) : ModelMetaDataImpl(), YTDBSchemaBuddy by schemaBuddy {
 
-    private var integerDeclarations: Map<String, Map<String, String>>? = null
+    private val assemblyDeclarations = ThreadLocal<Map<String, Map<String, String>>>()
+    private var fixtureStartup = false
     private var beforeStartupIndices: (() -> Unit)? = null
 
-    // The fixture supplies evidence before model preparation. Public construction leaves it absent.
+    // Full-inventory and interrupted-DDL controls use the ordinary schema path without omission.
     private constructor(
         dbProvider: YTDBDatabaseProvider,
         schemaBuddy: YTDBSchemaBuddy,
-        integerDeclarations: Map<String, Map<String, String>>?,
         beforeStartupIndices: (() -> Unit)?
     ) : this(dbProvider, schemaBuddy) {
-        this.integerDeclarations = integerDeclarations
+        fixtureStartup = true
         this.beforeStartupIndices = beforeStartupIndices
+    }
+
+    internal fun buildModelWithIntegerDeclarations(assemble: (Boolean) -> Map<String, Map<String, String>>) {
+        if (fixtureStartup || dbProvider.skipSchemaApplication) {
+            buildModel { assemble(false) }
+            return
+        }
+        try {
+            // buildModel applies the schema on this thread after the assembly callback returns.
+            buildModel { assemble(true).takeIf { it.isNotEmpty() }?.let(assemblyDeclarations::set) }
+        } finally {
+            assemblyDeclarations.remove()
+        }
     }
 
     override fun onPrepared(entitiesMetaData: MutableCollection<EntityMetaData>) {
@@ -86,7 +99,7 @@ class YTDBModelMetaData(
             session.initializeComplementaryPropertiesForNewIndexedLinks(result.newIndexedLinks)
             beforeStartupIndices?.invoke()
             val plan = session.withTx {
-                val declarations = integerDeclarations
+                val declarations = assemblyDeclarations.get()
                 val omissionCheck = declarations?.let { StartupIndexOmissionCheck() }
                 it.validateInstalledStartupIndexes(result.indices, additionalValidationRequests, omissionCheck)
                 val required = if (declarations != null && omissionCheck != null) {

@@ -22,6 +22,11 @@ dependencies {
     testImplementation "org.jetbrains.kotlin:kotlin-test-junit:$kotlin_version"
 }
 
+// DNQ model assembly uses the internal startup evidence bridge in dnq-query.
+tasks.named('compileKotlin') {
+    friendPaths.from(project(':dnq-query').tasks.named('jar').flatMap { it.archiveFile })
+}
+
 test {
     if (project.hasProperty('collectQueryShapes')) {
         jvmArgs "-Ddnq.query.collector.enabled=true",

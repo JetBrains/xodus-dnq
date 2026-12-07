@@ -49,10 +49,11 @@ fun initMetaData(hierarchy: Map<String, XdHierarchyNode>, entityStore: Transient
      * onAddAssociation - i.e. one schema transaction, one tx-local schema copy and one index pass
      * per link, which on a model with hundreds of types dominates startup.
      */
-    modelMetaData.buildModel {
+    fun assemble(declarations: MutableMap<String, Map<String, String>>? = null) {
+        val evidenceOwners = if (declarations != null) integerEvidenceOwners(naturalNodes) else emptySet()
         naturalNodes.forEach { (entityTypeName, node) ->
             entityStore.registerCustomTypes(node)
-            modelMetaData.addEntityMetaData(entityTypeName, node)
+            modelMetaData.addEntityMetaData(entityTypeName, node, declarations?.takeIf { entityTypeName in evidenceOwners })
         }
 
         naturalNodes.forEach { (entityTypeName, node) ->
@@ -75,6 +76,13 @@ fun initMetaData(hierarchy: Map<String, XdHierarchyNode>, entityStore: Transient
                 }
             }
         }
+    }
+    if (modelMetaData is YTDBModelMetaData) {
+        modelMetaData.buildModelWithIntegerDeclarations { collect ->
+            buildMap { assemble(if (collect) this else null) }
+        }
+    } else {
+        modelMetaData.buildModel { assemble() }
     }
     linkValidator.validate()
     entityStore.entityLifecycle = EntityLifecycleImpl()
@@ -122,13 +130,38 @@ private fun TransientEntityStore.registerCustomTypes(node: XdHierarchyNode) {
         .forEach { it.register(this) }
 }
 
-private fun ModelMetaDataImpl.addEntityMetaData(entityTypeName: String, node: XdHierarchyNode) {
+// Use the same modeled parent names as entity assembly, without walking ancestor chains.
+private fun integerEvidenceOwners(nodes: Map<String, XdHierarchyNode>): Set<String> {
+    val children = nodes.entries.groupBy { it.value.parentNode?.entityType?.entityType }
+    return buildSet {
+        for ((name, _) in children[null].orEmpty()) {
+            val leaves = children[name].orEmpty()
+            if (leaves.size != 2 || leaves.any { it.key in children }) continue
+            add(name)
+            leaves.forEach { add(it.key) }
+        }
+    }
+}
+
+private fun ModelMetaDataImpl.addEntityMetaData(
+    entityTypeName: String,
+    node: XdHierarchyNode,
+    declarations: MutableMap<String, Map<String, String>>?
+) {
     addEntityMetaData(EntityMetaDataImpl().apply {
         type = entityTypeName
         superType = node.parentNode?.entityType?.entityType
         isAbstract = Modifier.isAbstract(node.entityType.javaClass.enclosingClass.modifiers)
-        propertiesMetaData = node.getAllProperties().map {
+        var integerKey: String? = null
+        var sawUnique = false
+        val simpleProperties = node.getAllProperties().map {
             val (simpleTypeName, typeParameters) = it.property.returnType.javaType.let { propertyJavaType ->
+                if (declarations != null && it.delegate.requirement == XdPropertyRequirement.UNIQUE) {
+                    integerKey = if (!sawUnique && propertyJavaType == Int::class.javaPrimitiveType &&
+                        it.delegate.propertyType == PropertyType.PRIMITIVE
+                    ) it.dbPropertyName else null
+                    sawUnique = true
+                }
                 when (propertyJavaType) {
                     is Class<*> -> propertyJavaType.simpleName to null
                     is ParameterizedType ->
@@ -152,6 +185,7 @@ private fun ModelMetaDataImpl.addEntityMetaData(entityTypeName: String, node: Xd
                 isAutoIndexed = it.delegate.isAutoIndexed
             }
         }.toList()
+        propertiesMetaData = simpleProperties
 
         requiredProperties = node.getAllProperties().filter {
             it.delegate.requirement == XdPropertyRequirement.REQUIRED
@@ -176,8 +210,17 @@ private fun ModelMetaDataImpl.addEntityMetaData(entityTypeName: String, node: Xd
                 })
             }
         }
+        var key = integerKey?.takeIf { field ->
+            simpleProperties.singleOrNull { it.name == field } != null &&
+                (node.parentNode == null || node.simpleProperties.values.none { it.dbPropertyName == field })
+        }
         val compositeIndices = node.getCompositeIndices()
-        ownIndexes = (uniqueProperties + compositeIndices).toSet()
+        // Check explicit declarations before equal requests can collapse together.
+        val checkedIndices = if (key == null) compositeIndices else compositeIndices.onEach { index ->
+            if (index.fields.isNotEmpty() && index.fields.all { it.isProperty && it.name == key }) key = null
+        }
+        ownIndexes = (uniqueProperties + checkedIndices).toSet()
+        key?.let { declarations?.put(entityTypeName, mapOf(it to (superType ?: entityTypeName))) }
     })
 
 }
@@ -364,35 +407,5 @@ private fun getTargetEnd(
 ): XdHierarchyNode.LinkProperty? {
     return hierarchy[sourceProperty.oppositeEntityType.entityType]?.linkProperties?.values?.firstOrNull {
         it.property.name == sourceProperty.oppositeField?.name
-    }
-}
-
-// Only the opted-in schema fixture collects this evidence, before ordinary metadata construction.
-private fun inheritedIntegerDeclarationsForFixture(
-    hierarchy: Map<String, XdHierarchyNode>
-): Map<String, Map<String, String>> = buildMap {
-    for ((owner, node) in hierarchy) {
-        if (node.entityType !is XdNaturalEntityType<*>) continue
-        val seen = HashSet<String>()
-        val declarations = HashMap<String, String>()
-        for (ancestor in generateSequence(node) { it.parentNode }) {
-            for (property in ancestor.simpleProperties.values) {
-                val field = property.dbPropertyName
-                if (!seen.add(field)) {
-                    declarations.remove(field)
-                } else if (property.delegate.requirement == XdPropertyRequirement.UNIQUE &&
-                    property.delegate.propertyType == PropertyType.PRIMITIVE &&
-                    property.property.returnType.javaType == Int::class.javaPrimitiveType
-                ) {
-                    declarations[field] = ancestor.entityType.entityType
-                }
-            }
-        }
-        for (index in node.getCompositeIndices()) {
-            val first = index.fields.firstOrNull() ?: continue
-            // Explicit repeated fields can collapse to one exact database name.
-            if (index.fields.all { it.isProperty && it.name == first.name }) declarations.remove(first.name)
-        }
-        put(owner, declarations)
     }
 }
