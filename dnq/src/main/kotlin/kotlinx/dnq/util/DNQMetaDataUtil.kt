@@ -20,6 +20,7 @@ import jetbrains.exodus.database.TransientEntityStore
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME
 import jetbrains.exodus.query.metadata.*
 import kotlinx.dnq.XdEnumEntityType
+import kotlinx.dnq.XdInheritedScalarIndexes
 import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.link.OnDeletePolicy
@@ -31,11 +32,13 @@ import kotlinx.dnq.simple.XdWrappedProperty
 import kotlinx.dnq.simple.custom.type.XdCustomTypeProperty
 import kotlinx.dnq.singleton.XdSingletonEntityType
 import kotlinx.dnq.store.EntityLifecycleImpl
+import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.lang.reflect.ParameterizedType
+import java.util.IdentityHashMap
+import kotlin.jvm.internal.CallableReference
 import kotlin.reflect.KClass
 import kotlin.reflect.KProperty1
-import kotlin.reflect.full.memberProperties
 import kotlin.reflect.jvm.javaGetter
 import kotlin.reflect.jvm.javaType
 
@@ -57,18 +60,15 @@ fun initMetaData(hierarchy: Map<String, XdHierarchyNode>, entityStore: Transient
     fun assemble(collect: Boolean = false): StartupIndexDeclarations {
         val inherited = HashMap<String, InheritedScalarDeclaration>()
         val scalars = HashMap<String, Set<String>>()
-        val explicit = HashMap<String, List<InheritedScalarDeclaration>>()
-        val modeledOwners: Map<Class<*>, String> by lazy {
-            naturalNodes.entries.associate { it.value.entityType.enclosingEntityClass to it.key }
-        }
+        val bindings by lazy { InheritedScalarBindings(naturalNodes) }
         val evidenceOwners = if (collect) inheritedEvidenceOwners(naturalNodes) else emptySet()
         naturalNodes.forEach { (entityTypeName, node) ->
             entityStore.registerCustomTypes(node)
+            val references = (node.entityType as? XdInheritedScalarIndexes<*>)?.nonUniqueIndexedProperties.orEmpty()
+            val explicit = if (references.isEmpty()) emptyList() else bindings.resolve(node, references)
             modelMetaData.addEntityMetaData(
-                entityTypeName, node, inherited.takeIf { entityTypeName in evidenceOwners }, scalars.takeIf { collect }
+                entityTypeName, node, inherited.takeIf { entityTypeName in evidenceOwners }, scalars.takeIf { collect }, explicit
             )
-            val references = (node.entityType as XdNaturalEntityType<*>).nonUniqueIndexedProperties
-            if (references.isNotEmpty()) explicit[entityTypeName] = node.resolveNonUniqueIndexes(references, modeledOwners)
         }
 
         naturalNodes.forEach { (entityTypeName, node) ->
@@ -91,7 +91,7 @@ fun initMetaData(hierarchy: Map<String, XdHierarchyNode>, entityStore: Transient
                 }
             }
         }
-        return StartupIndexDeclarations(inherited, scalars, explicit)
+        return StartupIndexDeclarations(inherited, scalars)
     }
     if (modelMetaData is YTDBModelMetaData) {
         modelMetaData.buildModelWithIndexDeclarations(::assemble)
@@ -161,11 +161,13 @@ private fun ModelMetaDataImpl.addEntityMetaData(
     entityTypeName: String,
     node: XdHierarchyNode,
     declarations: MutableMap<String, InheritedScalarDeclaration>?,
-    scalarDeclarations: MutableMap<String, Set<String>>?
+    scalarDeclarations: MutableMap<String, Set<String>>?,
+    explicit: List<InheritedScalarDeclaration>
 ) {
     addEntityMetaData(EntityMetaDataImpl().apply {
         type = entityTypeName
         superType = node.parentNode?.entityType?.entityType
+        if (explicit.isNotEmpty()) inheritedScalarIndexes = explicit
         isAbstract = Modifier.isAbstract(node.entityType.javaClass.enclosingClass.modifiers)
         var inheritedKey: InheritedScalarDeclaration? = null
         var sawUnique = false
@@ -256,32 +258,108 @@ private fun ModelMetaDataImpl.addEntityMetaData(
 
 }
 
-private fun XdHierarchyNode.resolveNonUniqueIndexes(
-    references: List<KProperty1<*, *>>,
-    modeledOwners: Map<Class<*>, String>
-): List<InheritedScalarDeclaration> {
-    val entityClass = entityType.enclosingEntityClass
-    val members = entityClass.kotlin.memberProperties.associateBy { it.name }
-    val modeled = getAllProperties().toList()
-    val byName = modeled.associateBy { it.property.name }
-    val byField = modeled.groupingBy { it.dbPropertyName }.eachCount()
-    return references.map { reference ->
-        fun invalid(): Nothing = throw IllegalArgumentException(
-            "Cannot declare non-unique index on ${entityType.entityType}::${reference.name}: expected an unambiguous inherited scalar"
+/** Assembly-local evidence. Negative lookups are memoized as well as hits. */
+internal class InheritedScalarBindings(
+    private val modeled: Map<String, XdHierarchyNode>,
+    private val work: Work? = null
+) {
+    internal class Work {
+        var modeledVisits = 0
+        var reflectedMembers = 0
+        var coldReferences = 0
+    }
+
+    private data class ReferenceKey(val owner: KClass<*>, val name: String, val signature: String)
+    private data class ReflectedReference(val receiver: Class<*>?, val getter: Method?)
+    private data class DeclaredProperty(val node: XdHierarchyNode, val property: XdHierarchyNode.SimpleProperty)
+
+    private val references = HashMap<ReferenceKey, ReflectedReference>()
+    private val otherReferences = IdentityHashMap<KProperty1<*, *>, ReflectedReference>()
+    private val properties = HashMap<Pair<XdHierarchyNode, String>, DeclaredProperty?>()
+    private val localAliases = HashMap<XdHierarchyNode, Map<String, Int>>()
+    private val aliasCounts = HashMap<Pair<XdHierarchyNode, String>, Int>()
+    private val getters = IdentityHashMap<KProperty1<*, *>, Method?>()
+    private val localMethods = HashMap<Class<*>, Map<String, List<Method>>>()
+    private val effectiveGetters = HashMap<Pair<Class<*>, Method>, Method?>()
+
+    private fun getter(property: KProperty1<*, *>) = getters.memo(property) { property.javaGetter }
+
+    private fun reflect(reference: KProperty1<*, *>): ReflectedReference {
+        work?.let { it.coldReferences++ }
+        return ReflectedReference(
+            (reference.parameters.singleOrNull()?.type?.classifier as? KClass<*>)?.java,
+            getter(reference)
         )
-        val getter = reference.javaGetter ?: invalid()
-        val receiver = reference.parameters.singleOrNull()?.type?.classifier as? KClass<*> ?: invalid()
-        val owner = modeledOwners[getter.declaringClass] ?: invalid()
-        val property = byName[reference.name] ?: invalid()
-        val field = property.dbPropertyName
-        val scalar = property.property.returnType.javaType as? Class<*> ?: invalid()
-        if (!receiver.java.isAssignableFrom(entityClass) || getter.declaringClass == entityClass ||
-            members[reference.name]?.javaGetter != getter || property.property.javaGetter != getter ||
-            byField[field] != 1 || field == LOCAL_ENTITY_ID_PROPERTY_NAME ||
-            property.delegate.propertyType != PropertyType.PRIMITIVE
-        ) invalid()
-        InheritedScalarDeclaration(field, owner, scalar.simpleName)
-    }.distinct()
+    }
+
+    private fun reference(reference: KProperty1<*, *>): ReflectedReference {
+        val callable = reference as? CallableReference
+        val owner = callable?.owner as? KClass<*>
+        return if (owner != null && callable.boundReceiver === CallableReference.NO_RECEIVER) {
+            // The generated reference owner distinguishes receiver forms of the same getter.
+            references.getOrPut(ReferenceKey(owner, callable.name, callable.signature)) { reflect(reference) }
+        } else otherReferences.getOrPut(reference) { reflect(reference) }
+    }
+
+    private fun property(node: XdHierarchyNode, name: String): DeclaredProperty? =
+        properties.memo(node to name) {
+            work?.let { it.modeledVisits++ }
+            node.simpleProperties[name]?.let { DeclaredProperty(node, it) }
+                ?: node.parentNode?.let { property(it, name) }
+        }
+
+    private fun aliasCount(node: XdHierarchyNode, field: String): Int =
+        aliasCounts.getOrPut(node to field) {
+            work?.let { it.modeledVisits++ }
+            val local = localAliases.getOrPut(node) { node.simpleProperties.values.groupingBy { it.dbPropertyName }.eachCount() }
+            (local[field] ?: 0) + (node.parentNode?.let { aliasCount(it, field) } ?: 0)
+        }
+
+    private fun effectiveGetter(receiver: Class<*>, getter: Method): Method? =
+        effectiveGetters.memo(receiver to getter) {
+            if (receiver == getter.declaringClass) getter
+            else {
+                val methods = localMethods.getOrPut(receiver) {
+                    val declared = receiver.declaredMethods
+                    work?.let { it.reflectedMembers += declared.size }
+                    declared.filter {
+                        it.parameterCount == 0 && !Modifier.isStatic(it.modifiers) && !Modifier.isPrivate(it.modifiers)
+                    }.groupBy { it.name }
+                }
+                // A covariant override also has a bridge with the ancestor's return type.
+                methods[getter.name]?.firstOrNull { getter.returnType.isAssignableFrom(it.returnType) }
+                    ?: receiver.superclass?.let { effectiveGetter(it, getter) }
+            }
+        }
+
+    fun resolve(node: XdHierarchyNode, references: List<KProperty1<*, *>>): List<InheritedScalarDeclaration> {
+        val entityClass = node.entityType.enclosingEntityClass
+        return references.map { reference ->
+            fun invalid(): Nothing = throw IllegalArgumentException(
+                "Cannot declare non-unique index on ${node.entityType.entityType}::${reference.name}: expected an unambiguous inherited scalar"
+            )
+            val (receiver, referenceGetter) = reference(reference)
+            val declaration = property(node, reference.name) ?: invalid()
+            val owner = declaration.node.entityType
+            val property = declaration.property
+            val getter = getter(property.property) ?: invalid()
+            val field = property.dbPropertyName
+            val scalar = property.property.returnType.javaType as? Class<*> ?: invalid()
+            if (receiver == null || !receiver.isAssignableFrom(entityClass) ||
+                declaration.node === node || modeled[owner.entityType] !== declaration.node ||
+                getter.declaringClass != owner.enclosingEntityClass || Modifier.isPrivate(getter.modifiers) ||
+                Modifier.isStatic(getter.modifiers) || referenceGetter != getter ||
+                effectiveGetter(entityClass, getter) != getter || aliasCount(node, field) != 1 ||
+                field == LOCAL_ENTITY_ID_PROPERTY_NAME || property.delegate.propertyType != PropertyType.PRIMITIVE
+            ) invalid()
+            InheritedScalarDeclaration(field, owner.entityType, scalar.simpleName)
+        }.distinct()
+    }
+
+    private inline fun <K, V : Any> MutableMap<K, V?>.memo(key: K, compute: () -> V?): V? {
+        if (!containsKey(key)) put(key, compute())
+        return get(key)
+    }
 }
 
 private fun XdHierarchyNode.getCompositeIndices(): Sequence<IndexImpl> {

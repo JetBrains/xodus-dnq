@@ -42,6 +42,7 @@ public class EntityMetaDataImpl implements EntityMetaData {
     private Set<AssociationEndMetaData> externalAssociationEnds = null;
     private final Map<String, PropertyMetaData> properties = new HashMapDecorator<>();
     private Set<Index> ownIndexes = Collections.emptySet();
+    private List<InheritedScalarDeclaration> inheritedScalarIndexes = Collections.emptyList();
     private Set<String> requiredProperties = Collections.emptySet();
     private Set<String> requiredIfProperties = Collections.emptySet();
 
@@ -421,6 +422,15 @@ public class EntityMetaDataImpl implements EntityMetaData {
 
     public void setOwnIndexes(Set<Index> ownIndexes) {
         this.ownIndexes = ownIndexes;
+    }
+
+    @NotNull
+    public List<InheritedScalarDeclaration> getInheritedScalarIndexes() {
+        return inheritedScalarIndexes;
+    }
+
+    public void setInheritedScalarIndexes(@NotNull List<InheritedScalarDeclaration> declarations) {
+        inheritedScalarIndexes = List.copyOf(declarations);
     }
 
     @Override

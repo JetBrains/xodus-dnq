@@ -53,7 +53,8 @@ internal data class SchemaApplicationResult(
     val indices: Map<String, Set<DeferredIndex>>,
     val newIndexedLinks: Map<String, Set<String>>, // ClassName -> set of link names
     /** Classes created by this schema pass, used by the temporary index-mode preflight. */
-    val createdClasses: Set<String> = emptySet()
+    val createdClasses: Set<String> = emptySet(),
+    val explicitIndexes: Map<String, List<InheritedScalarDeclaration>> = emptyMap()
 )
 
 /**
@@ -332,8 +333,7 @@ internal fun DatabaseSessionEmbedded.applySchema(
     applyLinkCardinality: Boolean = true,
     useBatchedSequenceAcquisition: Boolean = false,
     additionalValidationRequests: MutableList<DeferredIndex>? = null,
-    scalarRequests: SameClassScalarRequests? = null,
-    explicitIndexes: Map<String, List<InheritedScalarDeclaration>> = emptyMap()
+    scalarRequests: SameClassScalarRequests? = null
 ): SchemaApplicationResult {
     val initializer =
         YouTrackDbSchemaInitializer(
@@ -343,8 +343,7 @@ internal fun DatabaseSessionEmbedded.applySchema(
             applyLinkCardinality,
             useBatchedSequenceAcquisition,
             additionalValidationRequests,
-            scalarRequests,
-            explicitIndexes
+            scalarRequests
         )
     return initializer.apply()
 }
@@ -442,8 +441,7 @@ internal class YouTrackDbSchemaInitializer(
     private val applyLinkCardinality: Boolean,
     private val useBatchedSequenceAcquisition: Boolean,
     private val additionalValidationRequests: MutableList<DeferredIndex>? = null,
-    private val scalarRequests: SameClassScalarRequests? = null,
-    private val explicitIndexes: Map<String, List<InheritedScalarDeclaration>> = emptyMap()
+    private val scalarRequests: SameClassScalarRequests? = null
 ) {
     private val paddedLogger = PaddedLogger.logger(log)
 
@@ -567,8 +565,14 @@ internal class YouTrackDbSchemaInitializer(
                 }
             }
 
-            for ((owner, declarations) in explicitIndexes) {
-                declarations.forEach { addIndex(it.nonUniqueIndex(owner)) }
+            val explicit = buildMap {
+                for (entity in sortedEntities) {
+                    val declarations = (entity as? EntityMetaDataImpl)?.inheritedScalarIndexes.orEmpty()
+                    if (declarations.isNotEmpty()) {
+                        put(entity.type, declarations)
+                        declarations.forEach { addIndex(it.nonUniqueIndex(entity.type)) }
+                    }
+                }
             }
 
             // initialize enums and singletons
@@ -588,7 +592,8 @@ internal class YouTrackDbSchemaInitializer(
             return SchemaApplicationResult(
                 indices = indices,
                 newIndexedLinks = newIndexedLinks,
-                createdClasses = createdClasses
+                createdClasses = createdClasses,
+                explicitIndexes = explicit
             )
         } finally {
             paddedLogger.flush()

@@ -61,21 +61,31 @@ Declare a single-field index on a subclass companion:
 
 ```kotlin
 class PriorityTask(entity: Entity) : Task(entity) {
-    companion object : XdNaturalEntityType<PriorityTask>() {
+    companion object : XdNaturalEntityType<PriorityTask>(), XdInheritedScalarIndexes<PriorityTask> {
         override val nonUniqueIndexedProperties = listOf(PriorityTask::priority)
     }
 }
 ```
 
-Here `priority` is a modeled scalar inherited from `Task`. Use an unambiguous
-property reference. The index uses the property's database name, including any
-`dbName` alias. It covers `PriorityTask` and its descendants, not its parent or
+Only entity types that implement `XdInheritedScalarIndexes` declare these
+indexes. The reference must resolve to an unambiguous scalar inherited from
+`Task`. An alias set by `dbName` must identify the exact live field on the modeled
+ancestor. The index covers `PriorityTask` and its descendants, not its parent or
 siblings. It does not make the property required or unique.
 
-This declaration works with automatic indexing off. It does not change what
-`indexed = true` does. Startup reuses a compatible index and rejects conflicting
-definitions. Adding a missing index over stored rows can fail with YTDB-1064 in
-strict startup. The ordinary non-transactional fallback can build and fill it.
+The declaration still applies with automatic indexing off, independently of
+`indexed = true`. Startup reuses a compatible exact-name index. Under the
+ordinary policy that indexes nulls, empty index metadata and the sole Boolean
+setting `ignoreNullValues = false` are equivalent. Other metadata and
+definitions that skip nulls are not compatible. Adding a missing index over
+stored rows can fail with YTDB-1064 in strict startup. The non-transactional
+fallback can build and fill it.
+
+After successful schema application, a modeled association cannot add an
+incompatible index with the same exact name. A conflict rejects the current
+association end or the whole explicit association batch in the database.
+An earlier end committed outside a batch can remain. Correct the model and
+apply it again with ordinary setup.
 
 #### Byte
 
