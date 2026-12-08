@@ -22,12 +22,17 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBSchemaBuddy
 import jetbrains.exodus.entitystore.youtrackdb.YTDBSchemaBuddyImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity
 
+internal data class StartupIndexDeclarations(
+    val integers: Map<String, Map<String, String>>,
+    val scalars: Map<String, Set<String>>
+)
+
 class YTDBModelMetaData(
     private val dbProvider: YTDBDatabaseProvider,
     private val schemaBuddy: YTDBSchemaBuddy = YTDBSchemaBuddyImpl(dbProvider, autoInitialize = false)
 ) : ModelMetaDataImpl(), YTDBSchemaBuddy by schemaBuddy {
 
-    private val assemblyDeclarations = ThreadLocal<Map<String, Map<String, String>>>()
+    private val assemblyDeclarations = ThreadLocal<StartupIndexDeclarations>()
     private var fixtureStartup = false
     private var beforeStartupIndices: (() -> Unit)? = null
 
@@ -41,14 +46,17 @@ class YTDBModelMetaData(
         this.beforeStartupIndices = beforeStartupIndices
     }
 
-    internal fun buildModelWithIntegerDeclarations(assemble: (Boolean) -> Map<String, Map<String, String>>) {
+    internal fun buildModelWithIndexDeclarations(assemble: (Boolean) -> StartupIndexDeclarations) {
         if (fixtureStartup || dbProvider.skipSchemaApplication) {
             buildModel { assemble(false) }
             return
         }
         try {
             // buildModel applies the schema on this thread after the assembly callback returns.
-            buildModel { assemble(true).takeIf { it.isNotEmpty() }?.let(assemblyDeclarations::set) }
+            buildModel {
+                assemble(true).takeIf { it.integers.isNotEmpty() || it.scalars.isNotEmpty() }
+                    ?.let(assemblyDeclarations::set)
+            }
         } finally {
             assemblyDeclarations.remove()
         }
@@ -81,6 +89,9 @@ class YTDBModelMetaData(
                 initialize(session)
                 return@withSession
             }
+            val declarations = assemblyDeclarations.get()
+            val scalarRequests = declarations?.scalars?.takeIf { it.isNotEmpty() && dbProvider.autoIndexSimpleProperties }
+                ?.let(::SameClassScalarRequests)
             val additionalValidationRequests = ArrayList<DeferredIndex>()
             val result = session.withTx {
                 it.applySchema(
@@ -93,23 +104,17 @@ class YTDBModelMetaData(
                     indexForEverySimpleProperty = dbProvider.autoIndexSimpleProperties,
                     applyLinkCardinality = true,
                     useBatchedSequenceAcquisition = dbProvider.useBatchedSequenceAcquisition,
-                    additionalValidationRequests = additionalValidationRequests
+                    additionalValidationRequests = additionalValidationRequests,
+                    scalarRequests = scalarRequests
                 )
             }
             session.initializeComplementaryPropertiesForNewIndexedLinks(result.newIndexedLinks)
             beforeStartupIndices?.invoke()
             val plan = session.withTx {
-                val declarations = assemblyDeclarations.get()
                 val omissionCheck = declarations?.let { StartupIndexOmissionCheck() }
                 it.validateInstalledStartupIndexes(result.indices, additionalValidationRequests, omissionCheck)
-                val required = if (declarations != null && omissionCheck != null) {
-                    it.requiredInheritedIntegerIndices(
-                        entitiesMetaData, result, additionalValidationRequests, omissionCheck, declarations
-                    )
-                } else result
-                val indexPlan = it.planIndexCreation(
-                    required,
-                    dbProvider.allowNonTransactionalIndexFallback
+                val indexPlan = it.planStartupIndices(
+                    entitiesMetaData, result, additionalValidationRequests, declarations, scalarRequests, omissionCheck
                 )
                 it.applyIndices(indexPlan.transactional)
                 indexPlan
@@ -122,6 +127,36 @@ class YTDBModelMetaData(
             }
             initialize(session)
         }
+    }
+
+    private fun DatabaseSessionEmbedded.planStartupIndices(
+        entities: Collection<EntityMetaData>,
+        original: SchemaApplicationResult,
+        alternateOrders: List<DeferredIndex>,
+        declarations: StartupIndexDeclarations?,
+        scalarRequests: SameClassScalarRequests?,
+        check: StartupIndexOmissionCheck?
+    ): IndexCreationPlan {
+        fun originalPlan() = planIndexCreation(original, dbProvider.allowNonTransactionalIndexFallback)
+        if (declarations == null || check == null || check.uncertain) return originalPlan()
+        val requestsByName = groupStartupRequests(original, alternateOrders) ?: return originalPlan()
+        val batch = StartupIndexBatch(this)
+        val omitted = if (scalarRequests == null) emptySet()
+            else omittedSameClassScalarIndices(scalarRequests, batch, check) ?: return originalPlan()
+        val required = if (declarations.integers.isEmpty()) original else
+            requiredInheritedIntegerIndices(entities, original, requestsByName, batch, check, declarations.integers)
+                ?: return originalPlan()
+        val plan = planIndexCreation(required, dbProvider.allowNonTransactionalIndexFallback)
+        if (omitted.isEmpty()) return plan
+
+        // Keep the inherited decision independent and preserve routing and iteration order.
+        fun withoutOmissions(indices: Map<String, Set<DeferredIndex>>) = buildMap {
+            for ((owner, pending) in indices) {
+                val retained = pending.filterNot { it in omitted }.toSet()
+                if (retained.isNotEmpty()) put(owner, retained)
+            }
+        }
+        return IndexCreationPlan(withoutOmissions(plan.transactional), withoutOmissions(plan.nonTransactional))
     }
 
     override fun onAddAssociation(entityMetaData: EntityMetaData, association: AssociationEndMetaData) {

@@ -13,6 +13,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+// The planning regressions exercise internal dnq-query decisions without a production test hook.
+@file:Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
+
 package kotlinx.dnq
 
 import YouTrackDBFactory
@@ -21,7 +24,9 @@ import com.jetbrains.youtrackdb.api.DatabaseType
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration
 import com.jetbrains.youtrackdb.api.exception.RecordDuplicatedException
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+import com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
+import com.jetbrains.youtrackdb.internal.core.exception.ValidationException
 import com.jetbrains.youtrackdb.internal.core.index.CompositeIndexDefinition
 import com.jetbrains.youtrackdb.internal.core.index.IndexException
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
@@ -38,7 +43,15 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.localEntityIdSequenceName
 import jetbrains.exodus.entitystore.youtrackdb.createSequencesIfAbsent
 import jetbrains.exodus.entitystore.youtrackdb.withTx
+import jetbrains.exodus.query.metadata.SameClassScalarRequests
+import jetbrains.exodus.query.metadata.StartupIndexBatch
+import jetbrains.exodus.query.metadata.StartupIndexOmissionCheck
 import jetbrains.exodus.query.metadata.YTDBModelMetaData
+import jetbrains.exodus.query.metadata.applySchema
+import jetbrains.exodus.query.metadata.groupStartupRequests
+import jetbrains.exodus.query.metadata.omittedSameClassScalarIndices
+import jetbrains.exodus.query.metadata.requiredInheritedIntegerIndices
+import jetbrains.exodus.query.metadata.validateInstalledStartupIndexes
 import kotlinx.dnq.simple.xdNullableProp
 import kotlinx.dnq.simple.xdProp
 import kotlinx.dnq.store.container.createTransientEntityStore
@@ -76,6 +89,40 @@ class InheritedIndexSchemaTest {
         companion object : XdNaturalEntityType<IndexOverride>()
 
         var explicitlyDeclaredKey by xdRequiredIntProp(dbName = "k", unique = true)
+    }
+
+    class ScalarKeys(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<ScalarKeys>() {
+            override val compositeIndices = listOf(listOf(ScalarKeys::text))
+        }
+
+        var flag by xdProp<ScalarKeys, Boolean>(unique = true, default = { _, _ -> false })
+        var byteKey by xdProp<ScalarKeys, Byte>(unique = true, default = { _, _ -> 0 })
+        var shortKey by xdProp<ScalarKeys, Short>(unique = true, default = { _, _ -> 0 })
+        var intKey by xdRequiredIntProp(unique = true)
+        var longKey by xdProp<ScalarKeys, Long>(unique = true, default = { _, _ -> 0L })
+        var floatKey by xdProp<ScalarKeys, Float>(unique = true, default = { _, _ -> 0f })
+        var doubleKey by xdProp<ScalarKeys, Double>(unique = true, default = { _, _ -> 0.0 })
+        var text by xdStringProp()
+    }
+
+    class BadFields(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<BadFields>()
+        var key by xdRequiredIntProp(dbName = "a b", unique = true)
+    }
+
+    open class EarlierParent(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<EarlierParent>("ScalarParent")
+        var key by xdNullableProp<EarlierParent, Int>(dbName = "k", indexed = false)
+    }
+
+    open class LaterParent(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<LaterParent>("ScalarParent")
+    }
+
+    class LaterChild(entity: Entity) : LaterParent(entity) {
+        companion object : XdNaturalEntityType<LaterChild>("ScalarChild")
+        var key by xdRequiredIntProp(dbName = "k", unique = true)
     }
 
     open class RefillRoot(entity: Entity) : XdEntity(entity) {
@@ -176,6 +223,7 @@ class InheritedIndexSchemaTest {
 
         var text by xdStringProp()
         var code by xdIntProp()
+        var safe by xdRequiredIntProp(unique = true)
     }
 
     open class HistoryBaseV1(entity: Entity) : XdEntity(entity) {
@@ -310,7 +358,7 @@ class InheritedIndexSchemaTest {
                 val expected = listOf(IndexRoot, IndexChild, IndexGrandchild, IndexOverride).flatMap {
                     listOf("k", "k_unique", "other", "localEntityId").map { field -> "${it.entityType}_$field" }
                 }.toSet()
-                assertCatalog(provider, "deeper and redeclared", expected)
+                assertCatalog(provider, "deeper and redeclared", expected - "IndexRoot_k")
             }
         }
         verifyQualifiedStartupAndReopen()
@@ -322,6 +370,289 @@ class InheritedIndexSchemaTest {
                     initialize(store, provider, candidate = true)
                     assertCatalog(provider, "ambiguous ${leaf.entityType}", familyNames(family.map { it.entityType }))
                 }
+            }
+        }
+    }
+
+    private val scalarTypes = mapOf(
+        "flag" to PropertyType.BOOLEAN, "byteKey" to PropertyType.BYTE, "shortKey" to PropertyType.SHORT,
+        "intKey" to PropertyType.INTEGER, "longKey" to PropertyType.LONG, "floatKey" to PropertyType.FLOAT,
+        "doubleKey" to PropertyType.DOUBLE, "text" to PropertyType.STRING
+    )
+    private val scalarOwner = ScalarKeys.entityType
+    private val scalarIndexes = scalarTypes.keys.map { "${scalarOwner}_${it}_unique" }.toSet() +
+        "${scalarOwner}_localEntityId"
+
+    @Test
+    fun sameClassScalarStartupAndReopen() = withModel(ScalarKeys, controls = emptyList()) {
+        val first = scalarValues(1, false, "Alpha")
+        val second = scalarValues(2, true, "Beta")
+        for (allowLegacy in listOf(false, true)) {
+            val directory = "scalar-keys-$allowLegacy"
+            val installed = withStore(directory, allowLegacy = allowLegacy) { provider, store ->
+                initialize(store)
+                val ids = scalarInventory(provider, scalarIndexes)
+                provider.withSession { session ->
+                    // Omitted input can become the first valid false. Check duplicate false separately.
+                    insertScalar(session, first - "flag", 1)
+                    assertScalarRows(session, listOf(first))
+                    for (field in scalarTypes.keys) {
+                        val duplicate = if (field == "text") "ALPHA" else first.getValue(field)
+                        val error = assertFailsWith<RecordDuplicatedException> {
+                            insertScalar(session, second + (field to duplicate), 2)
+                        }
+                        assertEquals("${scalarOwner}_${field}_unique", error.indexName)
+                    }
+                    for (field in scalarTypes.keys) {
+                        val missing = assertFailsWith<ValidationException> {
+                            insertScalar(session, second, 2) { it.removeProperty(field) }
+                        }
+                        assertTrue(missing.message.orEmpty().contains(".$field' is mandatory"))
+                        val explicitNull = assertFailsWith<ValidationException> {
+                            insertScalar(session, second + (field to null), 2)
+                        }
+                        assertTrue(explicitNull.message.orEmpty().contains(".$field' cannot be null"))
+                    }
+                    insertScalar(session, second, 2)
+                    assertScalarRows(session, listOf(first, second))
+                }
+                ids
+            }
+            withStore(directory, allowLegacy = allowLegacy) { provider, store ->
+                initialize(store)
+                assertEquals(installed, scalarInventory(provider, scalarIndexes))
+                provider.withSession { assertScalarRows(it, listOf(first, second)) }
+            }
+        }
+    }
+
+    @Test
+    fun sameClassInstalledRequests() = withModel(ScalarKeys, controls = emptyList()) {
+        val automatic = "${scalarOwner}_intKey"
+        val unique = "${automatic}_unique"
+        val compatible = withStore("scalar-installed") { provider, store ->
+            interruptAfterDdl(store, provider)
+            seedIndex(provider, scalarOwner, automatic, "NOTUNIQUE", listOf("intKey"))
+            seedIndex(provider, scalarOwner, unique, "UNIQUE", listOf("intKey"))
+        }
+        val conflict = withStore("scalar-conflict") { provider, store ->
+            interruptAfterDdl(store, provider)
+            seedIndex(provider, scalarOwner, automatic, "NOTUNIQUE", listOf("longKey"))
+        }
+        for (allowLegacy in listOf(false, true)) {
+            withStore("scalar-installed", allowLegacy = allowLegacy) { provider, store ->
+                initialize(store)
+                scalarInventory(provider, scalarIndexes + automatic)
+                assertEquals(compatible, indexSnapshot(provider).filterKeys { it in compatible })
+            }
+            withStore("scalar-conflict", allowLegacy = allowLegacy) { provider, store ->
+                assertStartupConflict(automatic, "fields requested [intKey], installed [longKey]") { initialize(store) }
+                assertEquals(conflict, indexSnapshot(provider))
+            }
+        }
+    }
+
+    @Test
+    fun sameClassRequestOnEarlierParentFieldStays() {
+        withModel(EarlierParent, controls = emptyList()) {
+            withStore("earlier-parent") { provider, store ->
+                initialize(store)
+                assertCatalog(provider, "earlier parent unindexed key", setOf("ScalarParent_localEntityId"))
+            }
+        }
+        withModel(LaterParent, LaterChild, controls = emptyList()) {
+            withStore("earlier-parent") { provider, store ->
+                initialize(store)
+                assertCatalog(provider, "live inherited field", setOf(
+                    "ScalarParent_localEntityId", "ScalarChild_localEntityId", "ScalarChild_k", "ScalarChild_k_unique"
+                ))
+                provider.withSession { session ->
+                    val owner = session.schema.getClass("ScalarChild")
+                    val property = owner.getProperty("k")
+                    assertEquals("ScalarParent", property.ownerClass.name)
+                    assertTrue(property.isMandatory && property.isNotNull)
+                    val unique = checkNotNull(session.sharedContext.indexManager.getIndex(session, "ScalarChild_k_unique"))
+                    assertEquals(listOf("k"), unique.definition.properties)
+                    assertEquals("ScalarChild", unique.definition.className)
+                    assertEquals(owner.polymorphicCollectionIds.map { session.getCollectionNameById(it) }.toSet(), unique.collections)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun unconstructibleReplacementUniqueRequiresOriginalBatch() = withModel(ScalarKeys, BadFields, controls = emptyList()) {
+        withStore("unconstructible-unique") { provider, store ->
+            interruptAfterDdl(store, provider)
+            val badOwner = BadFields.entityType
+            val scalars = SameClassScalarRequests(mapOf(scalarOwner to setOf("intKey"), badOwner to setOf("a b")))
+            val entities = checkNotNull(store.modelMetaData).entitiesMetaData
+            provider.withSession { session ->
+                val original = session.withTx {
+                    it.applySchema(entities, indexForEverySimpleProperty = true, scalarRequests = scalars)
+                }
+                session.withTx {
+                    val check = StartupIndexOmissionCheck()
+                    it.validateInstalledStartupIndexes(original.indices, emptyList(), check)
+                    assertFalse(check.uncertain)
+                    val bad = scalars.automatic.getValue(badOwner).keys.single()
+                    assertEquals(setOf("a b"), bad.properties)
+                    assertTrue(original.indices.getValue(badOwner).any { request -> request.unique && request.properties == bad.properties })
+                    val property = it.schema.getClass(badOwner).getProperty("a b")
+                    assertEquals(badOwner, property.ownerClass.name)
+                    assertEquals(PropertyType.INTEGER, property.type)
+                    assertTrue(property.isMandatory && property.isNotNull)
+
+                    val batch = StartupIndexBatch(it)
+                    assertEquals(null, it.omittedSameClassScalarIndices(scalars, batch, check))
+                    scalars.automatic.remove(badOwner)
+                    assertEquals(setOf("${scalarOwner}_intKey"),
+                        it.omittedSameClassScalarIndices(scalars, batch, check)?.map { request -> request.indexName }?.toSet())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun unresolvedInheritedCollectionNameRequiresOriginalBatch() = withModel(ScalarKeys) {
+        withStore("unresolved-inherited-collection") { provider, store ->
+            interruptAfterDdl(store, provider)
+            val entities = checkNotNull(store.modelMetaData).entitiesMetaData.toList()
+            val scalars = SameClassScalarRequests(mapOf(scalarOwner to setOf("intKey")))
+            val declarations = owners.associateWith { mapOf("k" to root) }
+            provider.withSession { session ->
+                val original = session.withTx {
+                    it.applySchema(entities, indexForEverySimpleProperty = true, scalarRequests = scalars)
+                }
+                session.withTx {
+                    val requests = checkNotNull(groupStartupRequests(original, emptyList()))
+                    val batch = StartupIndexBatch(it)
+                    fun verifyValidScalar(check: StartupIndexOmissionCheck) {
+                        it.validateInstalledStartupIndexes(original.indices, emptyList(), check)
+                        assertFalse(check.uncertain)
+                        assertEquals(setOf("${scalarOwner}_intKey"),
+                            it.omittedSameClassScalarIndices(scalars, batch, check)?.map { request -> request.indexName }?.toSet())
+                    }
+                    fun required(check: StartupIndexOmissionCheck) =
+                        it.requiredInheritedIntegerIndices(entities, original, requests, batch, check, declarations)
+
+                    val resolved = checkNotNull(required(StartupIndexOmissionCheck().also(::verifyValidScalar)))
+                    assertEquals(reduced, owners.flatMap { owner -> resolved.indices.getValue(owner) }
+                        .map { request -> request.indexName }.toSet())
+
+                    val missingName = StartupIndexOmissionCheck()
+                    verifyValidScalar(missingName)
+                    val owner = it.schema.getClass(root)
+                    val collections = owner.polymorphicCollectionIds.map { id -> checkNotNull(it.getCollectionNameById(id)) }
+                    // Replace one lookup result in the existing evidence cache, not in the database.
+                    missingName.coverageByOwner[root] = (collections.drop(1) + listOf(null)).toSet()
+                    assertEquals(null, required(missingName))
+                    assertTrue(missingName.uncertain)
+
+                    // An actual extra subclass proves a local topology mismatch, not missing evidence.
+                    it.schema.createVertexClass("ExtraRefillLeaf").addSuperClass(owner)
+                    val mismatch = StartupIndexOmissionCheck()
+                    verifyValidScalar(mismatch)
+                    assertEquals(original, required(mismatch))
+                    assertFalse(mismatch.uncertain)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun sameClassPopulatedBuildFailureAndRetry() = withModel(ScalarKeys, controls = emptyList()) {
+        val directory = "scalar-retry"
+        val first = scalarValues(1, false, "Alpha")
+        val corrected = scalarValues(2, true, "Beta")
+        val failedName = "${scalarOwner}_intKey_unique"
+        withStore(directory) { provider, store ->
+            interruptAfterDdl(store, provider)
+            provider.withSession {
+                insertScalar(it, first, 1)
+                insertScalar(it, corrected + ("intKey" to 1), 2)
+            }
+        }
+        withStore(directory, allowLegacy = false) { provider, store ->
+            val error = assertFailsWith<IndexException> { initialize(store) }
+            assertTrue(error.message.orEmpty().contains("YTDB-1064"))
+            assertCatalog(provider, "strict populated rollback", emptySet())
+        }
+        withStore(directory) { provider, store ->
+            val error = assertFailsWith<RecordDuplicatedException> { initialize(store) }
+            assertEquals(failedName, error.indexName)
+            assertEquals(1, error.key)
+            assertTrue(error.suppressed.isEmpty())
+            provider.withSession { session ->
+                assertFalse(session.schema.indexExists(failedName))
+                assertEquals(null, session.sharedContext.indexManager.getIndex(session, failedName))
+                assertTrue((session.schema.indexes - system).all { it in scalarIndexes })
+                session.withTx { it.activeTransaction.command("update $scalarOwner set intKey = 2 where localEntityId = 2") }
+            }
+        }
+        withStore(directory) { provider, store ->
+            initialize(store)
+            scalarInventory(provider, scalarIndexes)
+            provider.withSession { assertScalarRows(it, listOf(first, corrected)) }
+        }
+    }
+
+    private fun scalarValues(n: Int, flag: Boolean, text: String): Map<String, Any> = mapOf(
+        "flag" to flag, "byteKey" to n.toByte(), "shortKey" to n.toShort(), "intKey" to n, "longKey" to n.toLong(),
+        "floatKey" to n.toFloat(), "doubleKey" to n.toDouble(), "text" to text
+    )
+
+    private fun insertScalar(
+        session: DatabaseSessionEmbedded, values: Map<String, Any?>, id: Long,
+        beforeValidation: (Vertex) -> Unit = {}
+    ) {
+        session.begin()
+        try {
+            val row = session.activeTransaction.newVertex(scalarOwner)
+            row.setProperty("localEntityId", id)
+            values.forEach { (field, value) -> row.setProperty(field, value) }
+            beforeValidation(row)
+            session.commit()
+        } finally {
+            if (session.isTxActive) session.rollback()
+        }
+    }
+
+    private fun assertScalarRows(session: DatabaseSessionEmbedded, expected: List<Map<String, Any>>) {
+        session.withTx {
+            it.activeTransaction.query("select from $scalarOwner order by localEntityId").use { result ->
+                val rows = result.vertexStream().map { row ->
+                    scalarTypes.keys.associateWith { field -> row.getProperty<Any>(field) }
+                }.toList()
+                assertEquals(expected, rows)
+            }
+        }
+    }
+
+    private fun scalarInventory(provider: YTDBDatabaseProvider, expected: Set<String>): Map<String, Int> {
+        assertCatalog(provider, "same-class scalar inventory", expected)
+        return provider.withSession { session ->
+            val owner = session.schema.getClass(scalarOwner)
+            val coverage = owner.polymorphicCollectionIds.map { session.getCollectionNameById(it) }.toSet()
+            expected.associateWith { name ->
+                val index = checkNotNull(session.sharedContext.indexManager.getIndex(session, name))
+                val field = name.removePrefix("${scalarOwner}_").removeSuffix("_unique")
+                val type = scalarTypes[field] ?: PropertyType.LONG
+                val collate = if (type == PropertyType.STRING) "ci" else "default"
+                val property = owner.getProperty(field)
+                assertEquals(scalarOwner, property.ownerClass.name, name)
+                assertEquals(type, property.type, name)
+                assertEquals(collate, property.collate.name, name)
+                assertTrue(property.isMandatory && property.isNotNull, name)
+                val definition = index.definition
+                assertEquals(scalarOwner, definition.className, name)
+                assertEquals(listOf(if (collate == "ci") "$field collate ci" else field), definition.fieldsToIndex, name)
+                assertEquals(type.name, definition.types.single().name, name)
+                assertEquals(collate, definition.collate.name, name)
+                assertFalse(definition.isNullValuesIgnored, name)
+                assertEquals(if (name.endsWith("_unique")) "UNIQUE" else "NOTUNIQUE", index.type, name)
+                assertEquals(coverage, index.collections, name)
+                index.indexId
             }
         }
     }
@@ -578,7 +909,7 @@ class InheritedIndexSchemaTest {
             MixedIndexes.includeReverse = true
             val both = withStore("mixed-both") { provider, store ->
                 initialize(store, provider, candidate = true)
-                assertCatalog(provider, "fresh planned-only alternate order", full + mixedInventory(provider, first).keys)
+                assertCatalog(provider, "fresh planned-only alternate order", full + mixedInventory(provider, first, retainSafeAuto = true).keys)
                 indexSnapshot(provider)
             }
             withStore("mixed-both") { provider, store ->
@@ -604,7 +935,7 @@ class InheritedIndexSchemaTest {
                         assertEquals(uncertain, indexSnapshot(provider))
                     } else {
                         initialize(store, provider, candidate = true)
-                        assertCatalog(provider, "uncertain matching order", full + mixedInventory(provider, first, true).keys)
+                        assertCatalog(provider, "uncertain matching order", full + mixedInventory(provider, first, uncertain = true, retainSafeAuto = true).keys)
                         assertEquals(uncertain, indexSnapshot(provider).filterKeys { it in uncertain })
                     }
                 }
@@ -615,7 +946,8 @@ class InheritedIndexSchemaTest {
     }
 
     private fun mixedInventory(
-        provider: YTDBDatabaseProvider, compositeFields: List<String>, uncertain: Boolean = false
+        provider: YTDBDatabaseProvider, compositeFields: List<String>, uncertain: Boolean = false,
+        retainSafeAuto: Boolean = false
     ): Map<String, Int> =
         provider.withSession { session ->
             val owner = MixedIndexes.entityType
@@ -623,8 +955,9 @@ class InheritedIndexSchemaTest {
                 "${owner}_text" to listOf("text"),
                 "${owner}_code" to listOf("code"),
                 "${owner}_localEntityId" to listOf("localEntityId"),
-                "${owner}_code_text_unique" to compositeFields
-            )
+                "${owner}_code_text_unique" to compositeFields,
+                "${owner}_safe_unique" to listOf("safe")
+            ) + if (retainSafeAuto) mapOf("${owner}_safe" to listOf("safe")) else emptyMap()
             assertEquals(requests.keys, session.schema.indexes.filter { it.startsWith("${owner}_") }.toSet())
             requests.mapValues { (name, fields) ->
                 val index = checkNotNull(session.sharedContext.indexManager.getIndex(session, name))
@@ -633,9 +966,9 @@ class InheritedIndexSchemaTest {
                 assertEquals(fields.map { if (it == "text") "text collate ci" else it }, definition.fieldsToIndex, name)
                 val parts = if (definition is CompositeIndexDefinition) definition.indexDefinitions else listOf(definition)
                 assertEquals(fields.map { if (it == "text") "ci" else "default" }, parts.map { it.collate.name }, name)
-                assertEquals(fields.map { mapOf("text" to "STRING", "code" to "INTEGER", "localEntityId" to "LONG").getValue(it) },
+                assertEquals(fields.map { mapOf("text" to "STRING", "code" to "INTEGER", "safe" to "INTEGER", "localEntityId" to "LONG").getValue(it) },
                     definition.types.map { it.name }, name)
-                assertEquals(if (fields.size == 1) "NOTUNIQUE" else "UNIQUE", index.type, name)
+                assertEquals(if (name.endsWith("_unique")) "UNIQUE" else "NOTUNIQUE", index.type, name)
                 assertEquals("BTREE", index.algorithm, name)
                 assertEquals(uncertain && fields.size > 1, !index.metadata.isNullOrEmpty(), name)
                 assertFalse(definition.isNullValuesIgnored, name)

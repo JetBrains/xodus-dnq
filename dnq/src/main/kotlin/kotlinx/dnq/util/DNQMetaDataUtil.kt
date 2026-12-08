@@ -49,11 +49,15 @@ fun initMetaData(hierarchy: Map<String, XdHierarchyNode>, entityStore: Transient
      * onAddAssociation - i.e. one schema transaction, one tx-local schema copy and one index pass
      * per link, which on a model with hundreds of types dominates startup.
      */
-    fun assemble(declarations: MutableMap<String, Map<String, String>>? = null) {
-        val evidenceOwners = if (declarations != null) integerEvidenceOwners(naturalNodes) else emptySet()
+    fun assemble(collect: Boolean = false): StartupIndexDeclarations {
+        val integers = HashMap<String, Map<String, String>>()
+        val scalars = HashMap<String, Set<String>>()
+        val evidenceOwners = if (collect) integerEvidenceOwners(naturalNodes) else emptySet()
         naturalNodes.forEach { (entityTypeName, node) ->
             entityStore.registerCustomTypes(node)
-            modelMetaData.addEntityMetaData(entityTypeName, node, declarations?.takeIf { entityTypeName in evidenceOwners })
+            modelMetaData.addEntityMetaData(
+                entityTypeName, node, integers.takeIf { entityTypeName in evidenceOwners }, scalars.takeIf { collect }
+            )
         }
 
         naturalNodes.forEach { (entityTypeName, node) ->
@@ -76,11 +80,10 @@ fun initMetaData(hierarchy: Map<String, XdHierarchyNode>, entityStore: Transient
                 }
             }
         }
+        return StartupIndexDeclarations(integers, scalars)
     }
     if (modelMetaData is YTDBModelMetaData) {
-        modelMetaData.buildModelWithIntegerDeclarations { collect ->
-            buildMap { assemble(if (collect) this else null) }
-        }
+        modelMetaData.buildModelWithIndexDeclarations(::assemble)
     } else {
         modelMetaData.buildModel { assemble() }
     }
@@ -146,7 +149,8 @@ private fun integerEvidenceOwners(nodes: Map<String, XdHierarchyNode>): Set<Stri
 private fun ModelMetaDataImpl.addEntityMetaData(
     entityTypeName: String,
     node: XdHierarchyNode,
-    declarations: MutableMap<String, Map<String, String>>?
+    declarations: MutableMap<String, Map<String, String>>?,
+    scalarDeclarations: MutableMap<String, Set<String>>?
 ) {
     addEntityMetaData(EntityMetaDataImpl().apply {
         type = entityTypeName
@@ -154,7 +158,15 @@ private fun ModelMetaDataImpl.addEntityMetaData(
         isAbstract = Modifier.isAbstract(node.entityType.javaClass.enclosingClass.modifiers)
         var integerKey: String? = null
         var sawUnique = false
+        // Count only candidate names from this node, in the existing declaration traversal.
+        // A local alias or ancestor with the same database name makes provenance ambiguous.
+        val scalarCounts = if (scalarDeclarations != null) {
+            node.simpleProperties.values.asSequence()
+                .filter { it.delegate.isAutoIndexed && it.delegate.propertyType == PropertyType.PRIMITIVE }
+                .associate { it.dbPropertyName to 0 }.toMutableMap()
+        } else null
         val simpleProperties = node.getAllProperties().map {
+            scalarCounts?.computeIfPresent(it.dbPropertyName) { _, count -> count + 1 }
             val (simpleTypeName, typeParameters) = it.property.returnType.javaType.let { propertyJavaType ->
                 if (declarations != null && it.delegate.requirement == XdPropertyRequirement.UNIQUE) {
                     integerKey = if (!sawUnique && propertyJavaType == Int::class.javaPrimitiveType &&
@@ -185,6 +197,9 @@ private fun ModelMetaDataImpl.addEntityMetaData(
                 isAutoIndexed = it.delegate.isAutoIndexed
             }
         }.toList()
+        scalarCounts?.filterValues { it == 1 }?.keys?.takeIf { it.isNotEmpty() }?.let {
+            scalarDeclarations?.put(entityTypeName, it)
+        }
         propertiesMetaData = simpleProperties
 
         requiredProperties = node.getAllProperties().filter {
