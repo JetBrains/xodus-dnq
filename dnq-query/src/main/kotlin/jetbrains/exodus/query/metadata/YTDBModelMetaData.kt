@@ -26,7 +26,8 @@ internal data class InheritedScalarDeclaration(val key: String, val owner: Strin
 
 internal data class StartupIndexDeclarations(
     val inherited: Map<String, InheritedScalarDeclaration>,
-    val scalars: Map<String, Set<String>>
+    val scalars: Map<String, Set<String>>,
+    val explicit: Map<String, List<InheritedScalarDeclaration>>
 )
 
 class YTDBModelMetaData(
@@ -49,14 +50,16 @@ class YTDBModelMetaData(
     }
 
     internal fun buildModelWithIndexDeclarations(assemble: (Boolean) -> StartupIndexDeclarations) {
-        if (fixtureStartup || dbProvider.skipSchemaApplication) {
+        if (dbProvider.skipSchemaApplication) {
             buildModel { assemble(false) }
             return
         }
         try {
             // buildModel applies the schema on this thread after the assembly callback returns.
             buildModel {
-                assemble(true).takeIf { it.inherited.isNotEmpty() || it.scalars.isNotEmpty() }
+                assemble(!fixtureStartup).takeIf {
+                    it.inherited.isNotEmpty() || it.scalars.isNotEmpty() || it.explicit.isNotEmpty()
+                }
                     ?.let(assemblyDeclarations::set)
             }
         } finally {
@@ -107,14 +110,18 @@ class YTDBModelMetaData(
                     applyLinkCardinality = true,
                     useBatchedSequenceAcquisition = dbProvider.useBatchedSequenceAcquisition,
                     additionalValidationRequests = additionalValidationRequests,
-                    scalarRequests = scalarRequests
+                    scalarRequests = scalarRequests,
+                    explicitIndexes = declarations?.explicit.orEmpty()
                 )
             }
             session.initializeComplementaryPropertiesForNewIndexedLinks(result.newIndexedLinks)
             beforeStartupIndices?.invoke()
             val plan = session.withTx {
-                val omissionCheck = declarations?.let { StartupIndexOmissionCheck() }
-                it.validateInstalledStartupIndexes(result.indices, additionalValidationRequests, omissionCheck)
+                val omissionCheck = declarations?.takeIf { it.inherited.isNotEmpty() || it.scalars.isNotEmpty() }
+                    ?.let { StartupIndexOmissionCheck() }
+                it.validateInstalledStartupIndexes(
+                    result.indices, additionalValidationRequests, omissionCheck, declarations?.explicit.orEmpty()
+                )
                 val indexPlan = it.planStartupIndices(
                     entitiesMetaData, result, additionalValidationRequests, declarations, scalarRequests, omissionCheck
                 )

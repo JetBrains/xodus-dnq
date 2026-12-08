@@ -55,6 +55,28 @@ Methods to create delegates for required simple properties have parameter `uniqu
 If its value is `true`, Xodus-DNQ will check on flush uniqueness of property value among instances of the persistent
 class.
 
+#### Non-unique indexes on inherited scalars
+
+Declare a single-field index on a subclass companion:
+
+```kotlin
+class PriorityTask(entity: Entity) : Task(entity) {
+    companion object : XdNaturalEntityType<PriorityTask>() {
+        override val nonUniqueIndexedProperties = listOf(PriorityTask::priority)
+    }
+}
+```
+
+Here `priority` is a modeled scalar inherited from `Task`. Use an unambiguous
+property reference. The index uses the property's database name, including any
+`dbName` alias. It covers `PriorityTask` and its descendants, not its parent or
+siblings. It does not make the property required or unique.
+
+This declaration works with automatic indexing off. It does not change what
+`indexed = true` does. Startup reuses a compatible index and rejects conflicting
+definitions. Adding a missing index over stored rows can fail with YTDB-1064 in
+strict startup. The ordinary non-transactional fallback can build and fill it.
+
 #### Byte
 
 ##### xdByteProp --- optional byte property

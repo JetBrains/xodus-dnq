@@ -332,7 +332,8 @@ internal fun DatabaseSessionEmbedded.applySchema(
     applyLinkCardinality: Boolean = true,
     useBatchedSequenceAcquisition: Boolean = false,
     additionalValidationRequests: MutableList<DeferredIndex>? = null,
-    scalarRequests: SameClassScalarRequests? = null
+    scalarRequests: SameClassScalarRequests? = null,
+    explicitIndexes: Map<String, List<InheritedScalarDeclaration>> = emptyMap()
 ): SchemaApplicationResult {
     val initializer =
         YouTrackDbSchemaInitializer(
@@ -342,7 +343,8 @@ internal fun DatabaseSessionEmbedded.applySchema(
             applyLinkCardinality,
             useBatchedSequenceAcquisition,
             additionalValidationRequests,
-            scalarRequests
+            scalarRequests,
+            explicitIndexes
         )
     return initializer.apply()
 }
@@ -440,7 +442,8 @@ internal class YouTrackDbSchemaInitializer(
     private val applyLinkCardinality: Boolean,
     private val useBatchedSequenceAcquisition: Boolean,
     private val additionalValidationRequests: MutableList<DeferredIndex>? = null,
-    private val scalarRequests: SameClassScalarRequests? = null
+    private val scalarRequests: SameClassScalarRequests? = null,
+    private val explicitIndexes: Map<String, List<InheritedScalarDeclaration>> = emptyMap()
 ) {
     private val paddedLogger = PaddedLogger.logger(log)
 
@@ -562,6 +565,10 @@ internal class YouTrackDbSchemaInitializer(
                         }
                     }
                 }
+            }
+
+            for ((owner, declarations) in explicitIndexes) {
+                declarations.forEach { addIndex(it.nonUniqueIndex(owner)) }
             }
 
             // initialize enums and singletons
@@ -1268,7 +1275,7 @@ internal class YouTrackDbSchemaInitializer(
 
 }
 
-private object PersistedScalarType {
+internal object PersistedScalarType {
     fun of(jvmTypeName: String): PropertyType {
         return when (jvmTypeName.lowercase()) {
             "boolean" -> PropertyType.BOOLEAN

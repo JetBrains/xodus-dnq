@@ -64,6 +64,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.lang.management.ManagementFactory
+import kotlin.reflect.KProperty1
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -194,6 +195,163 @@ class InheritedIndexSchemaTest {
 
     class QuotedSibling(entity: Entity) : QuotedRoot(entity) {
         companion object : XdNaturalEntityType<QuotedSibling>()
+    }
+
+    open class PinRoot(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<PinRoot>()
+        var key by xdNullableProp<PinRoot, Int>(dbName = "a_b_unique", indexed = true)
+        var quoted by xdNullableProp<PinRoot, Int>(dbName = "`other`", indexed = false)
+        var other by xdNullableProp<PinRoot, Int>(indexed = false)
+    }
+
+    open class PinChild(entity: Entity) : PinRoot(entity) {
+        companion object : XdNaturalEntityType<PinChild>() {
+            override var nonUniqueIndexedProperties = emptyList<KProperty1<in PinChild, *>>()
+            var collide = false
+            override val compositeIndices
+                get() = if (collide) listOf(listOf(PinChild::a, PinChild::b)) else emptyList()
+        }
+        var a by xdNullableProp<PinChild, Int>(indexed = false)
+        var b by xdNullableProp<PinChild, Int>(indexed = false)
+    }
+
+    class PinGrandchild(entity: Entity) : PinChild(entity) { companion object : XdNaturalEntityType<PinGrandchild>() }
+    class PinSibling(entity: Entity) : PinRoot(entity) { companion object : XdNaturalEntityType<PinSibling>() }
+
+    private val pinField = "a_b_unique"
+    private val pinName = "PinChild_$pinField"
+    private val pinOwners = listOf("PinRoot", "PinChild", "PinGrandchild", "PinSibling")
+    private val pinIds = pinOwners.map { "${it}_localEntityId" }.toSet()
+
+    private fun withPinModel(block: () -> Unit) = try {
+        withModel(PinRoot, PinChild, PinGrandchild, PinSibling, controls = emptyList(), block = block)
+    } finally {
+        PinChild.nonUniqueIndexedProperties = emptyList()
+        PinChild.collide = false
+    }
+
+    @Test
+    fun explicitInheritedIndexCreation() = withPinModel {
+        for (auto in listOf(false, true)) {
+            val reference: KProperty1<in PinChild, *> = if (auto) PinChild::key else PinRoot::key
+            PinChild.nonUniqueIndexedProperties = listOf(reference)
+            val expected = pinIds + if (auto) pinOwners.map { "${it}_$pinField" } else listOf(pinName)
+            withStore("pin-$auto", autoIndex = auto, allowLegacy = false) { provider, store ->
+                initialize(store)
+                assertCatalog(provider, "pin creation auto=$auto", expected)
+                seedPinRows(provider)
+                assertPinRows(provider)
+            }
+        }
+    }
+
+    @Test
+    fun explicitInheritedIndexPopulatedBuildRoutes() = withPinModel {
+        val before = withStore("pin-populated", autoIndex = false) { provider, store ->
+            initialize(store)
+            seedPinRows(provider)
+            assertCatalog(provider, "before adding pin", pinIds)
+            indexSnapshot(provider)
+        }
+        PinChild.nonUniqueIndexedProperties = listOf(PinRoot::key)
+        withStore("pin-populated", autoIndex = false, allowLegacy = false) { provider, store ->
+            val error = assertFailsWith<IndexException> { initialize(store) }
+            assertTrue(error.message.orEmpty().contains("YTDB-1064") && error.message.orEmpty().contains("'$pinName'"))
+            assertEquals(before, indexSnapshot(provider))
+        }
+        val built = withStore("pin-populated", autoIndex = false) { provider, store ->
+            initialize(store)
+            assertCatalog(provider, "after fallback", pinIds + pinName)
+            assertPinRows(provider)
+            indexSnapshot(provider).also { assertEquals(before, it - pinName) }
+        }
+        withStore("pin-populated", autoIndex = false, allowLegacy = false) { provider, store ->
+            initialize(store)
+            assertEquals(built, indexSnapshot(provider))
+            assertPinRows(provider)
+        }
+    }
+
+    @Test
+    fun explicitInheritedIndexRejectsInvalidBindingsAndInstalledConflict() = withPinModel {
+        val quotedName = "PinChild_`other`"
+        for ((reference, message) in listOf<Pair<KProperty1<in PinChild, *>, String>>(
+            PinChild::a to "expected an unambiguous inherited scalar",
+            PinRoot::quoted to "Cannot bind explicit index '$quotedName'"
+        )) withStore("invalid-${reference.name}", autoIndex = false) { provider, store ->
+            PinChild.nonUniqueIndexedProperties = listOf(reference)
+            assertTrue(assertFailsWith<RuntimeException> { initialize(store) }.message.orEmpty().contains(message))
+            assertCatalog(provider, "invalid declaration", emptySet())
+        }
+        val installedCases = mapOf<String, KProperty1<in PinChild, *>>(quotedName to PinRoot::quoted, pinName to PinRoot::key)
+        for ((name, reference) in installedCases) {
+            PinChild.nonUniqueIndexedProperties = emptyList()
+            val seed = withStore("wrong-${reference.name}", autoIndex = false) { provider, store ->
+                initialize(store)
+                seedIndex(provider, "PinChild", name, "NOTUNIQUE", listOf("other"))
+            }
+            PinChild.nonUniqueIndexedProperties = listOf(reference)
+            withStore("wrong-${reference.name}", autoIndex = false) { provider, store ->
+                if (name == pinName) assertStartupConflict(name, "fields requested [$pinField], installed [other]") {
+                    initialize(store)
+                } else assertTrue(assertFailsWith<IllegalStateException> { initialize(store) }
+                    .message.orEmpty().contains("Cannot bind explicit index '$name'"))
+                assertEquals(seed, indexSnapshot(provider))
+            }
+        }
+    }
+
+    @Test
+    fun explicitInheritedIndexRejectsPlannedCollisionBeforeBuilds() {
+        for (populated in listOf(false, true)) withPinModel {
+            val directory = "pin-collision-$populated"
+            val before = withStore(directory, autoIndex = false) { provider, store ->
+                if (populated) {
+                    initialize(store)
+                    seedPinRows(provider)
+                }
+                indexSnapshot(provider)
+            }
+            PinChild.nonUniqueIndexedProperties = listOf(PinRoot::key)
+            PinChild.collide = true
+            withStore(directory) { provider, store ->
+                assertEquals("Conflicting planned index requests for '$pinName'",
+                    assertFailsWith<IllegalStateException> { initialize(store) }.message)
+                assertEquals(before, indexSnapshot(provider))
+            }
+        }
+    }
+
+    private fun seedPinRows(provider: YTDBDatabaseProvider) = provider.withSession { session ->
+        for ((owner, id) in listOf("PinChild" to 1L, "PinGrandchild" to 2L, "PinSibling" to 3L, "PinChild" to 4L)) {
+            insertScalar(session, if (id == 4L) emptyMap() else mapOf(pinField to 42), id, owner)
+        }
+    }
+
+    private fun assertPinRows(provider: YTDBDatabaseProvider) = provider.withSession { session ->
+        session.withTx {
+            val index = checkNotNull(it.sharedContext.indexManager.getIndex(it, pinName))
+            val property = it.schema.getClass("PinChild").getProperty(pinField)
+            assertEquals("PinRoot", property.ownerClass.name)
+            assertFalse(property.isMandatory)
+            assertFalse(property.isNotNull)
+            assertEquals("NOTUNIQUE", index.type)
+            assertEquals("PinChild", index.definition.className)
+            assertEquals(listOf(pinField), index.definition.fieldsToIndex)
+            val expectedCoverage = listOf("PinChild", "PinGrandchild").flatMap { owner ->
+                it.schema.getClass(owner).collectionIds.map(it::getCollectionNameById)
+            }.toSet()
+            assertEquals(expectedCoverage, index.collections)
+            val rows = it.activeTransaction.query("select from PinRoot").use { result ->
+                result.vertexStream().toList().associateBy { row -> checkNotNull(row.getProperty<Long>("localEntityId")) }
+            }
+            val values: Map<Long, Int?> = rows.mapValues { it.value.getProperty(pinField) }
+            assertEquals(mapOf<Long, Int?>(1L to 42, 2L to 42, 3L to 42, 4L to null), values)
+            for ((key, ids) in mapOf(42 to listOf(1L, 2L), null to listOf(4L))) {
+                val expected = ids.map { rows.getValue(it).identity }.toSet()
+                assertEquals(expected, index.getRids(it, key).use { rids -> rids.toList().toSet() })
+            }
+        }
     }
 
     class ScalarCollision(entity: Entity) : XdEntity(entity) {

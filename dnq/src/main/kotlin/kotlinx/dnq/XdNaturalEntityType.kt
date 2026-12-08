@@ -26,6 +26,9 @@ abstract class XdNaturalEntityType<T : XdEntity>(
 
     open val compositeIndices = emptyList<List<KProperty1<T, *>>>()
 
+    /** Single-field non-unique indexes on inherited scalar properties, owned by this type. */
+    open val nonUniqueIndexedProperties: List<KProperty1<in T, *>> get() = emptyList()
+
     override val entityType = entityType ?:
             javaClass.enclosingClass?.simpleName ?:
             throw IllegalArgumentException("Cannot infer entity type for ${javaClass.canonicalName}")

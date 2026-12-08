@@ -17,6 +17,7 @@ package kotlinx.dnq.util
 
 import com.jetbrains.teamsys.dnq.database.TransientEntityStoreImpl
 import jetbrains.exodus.database.TransientEntityStore
+import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME
 import jetbrains.exodus.query.metadata.*
 import kotlinx.dnq.XdEnumEntityType
 import kotlinx.dnq.XdModel
@@ -32,6 +33,10 @@ import kotlinx.dnq.singleton.XdSingletonEntityType
 import kotlinx.dnq.store.EntityLifecycleImpl
 import java.lang.reflect.Modifier
 import java.lang.reflect.ParameterizedType
+import kotlin.reflect.KClass
+import kotlin.reflect.KProperty1
+import kotlin.reflect.full.memberProperties
+import kotlin.reflect.jvm.javaGetter
 import kotlin.reflect.jvm.javaType
 
 fun initMetaData(hierarchy: Map<String, XdHierarchyNode>, entityStore: TransientEntityStoreImpl) {
@@ -52,12 +57,18 @@ fun initMetaData(hierarchy: Map<String, XdHierarchyNode>, entityStore: Transient
     fun assemble(collect: Boolean = false): StartupIndexDeclarations {
         val inherited = HashMap<String, InheritedScalarDeclaration>()
         val scalars = HashMap<String, Set<String>>()
+        val explicit = HashMap<String, List<InheritedScalarDeclaration>>()
+        val modeledOwners: Map<Class<*>, String> by lazy {
+            naturalNodes.entries.associate { it.value.entityType.enclosingEntityClass to it.key }
+        }
         val evidenceOwners = if (collect) inheritedEvidenceOwners(naturalNodes) else emptySet()
         naturalNodes.forEach { (entityTypeName, node) ->
             entityStore.registerCustomTypes(node)
             modelMetaData.addEntityMetaData(
                 entityTypeName, node, inherited.takeIf { entityTypeName in evidenceOwners }, scalars.takeIf { collect }
             )
+            val references = (node.entityType as XdNaturalEntityType<*>).nonUniqueIndexedProperties
+            if (references.isNotEmpty()) explicit[entityTypeName] = node.resolveNonUniqueIndexes(references, modeledOwners)
         }
 
         naturalNodes.forEach { (entityTypeName, node) ->
@@ -80,7 +91,7 @@ fun initMetaData(hierarchy: Map<String, XdHierarchyNode>, entityStore: Transient
                 }
             }
         }
-        return StartupIndexDeclarations(inherited, scalars)
+        return StartupIndexDeclarations(inherited, scalars, explicit)
     }
     if (modelMetaData is YTDBModelMetaData) {
         modelMetaData.buildModelWithIndexDeclarations(::assemble)
@@ -243,6 +254,34 @@ private fun ModelMetaDataImpl.addEntityMetaData(
         evidence?.let { declarations?.put(entityTypeName, it) }
     })
 
+}
+
+private fun XdHierarchyNode.resolveNonUniqueIndexes(
+    references: List<KProperty1<*, *>>,
+    modeledOwners: Map<Class<*>, String>
+): List<InheritedScalarDeclaration> {
+    val entityClass = entityType.enclosingEntityClass
+    val members = entityClass.kotlin.memberProperties.associateBy { it.name }
+    val modeled = getAllProperties().toList()
+    val byName = modeled.associateBy { it.property.name }
+    val byField = modeled.groupingBy { it.dbPropertyName }.eachCount()
+    return references.map { reference ->
+        fun invalid(): Nothing = throw IllegalArgumentException(
+            "Cannot declare non-unique index on ${entityType.entityType}::${reference.name}: expected an unambiguous inherited scalar"
+        )
+        val getter = reference.javaGetter ?: invalid()
+        val receiver = reference.parameters.singleOrNull()?.type?.classifier as? KClass<*> ?: invalid()
+        val owner = modeledOwners[getter.declaringClass] ?: invalid()
+        val property = byName[reference.name] ?: invalid()
+        val field = property.dbPropertyName
+        val scalar = property.property.returnType.javaType as? Class<*> ?: invalid()
+        if (!receiver.java.isAssignableFrom(entityClass) || getter.declaringClass == entityClass ||
+            members[reference.name]?.javaGetter != getter || property.property.javaGetter != getter ||
+            byField[field] != 1 || field == LOCAL_ENTITY_ID_PROPERTY_NAME ||
+            property.delegate.propertyType != PropertyType.PRIMITIVE
+        ) invalid()
+        InheritedScalarDeclaration(field, owner, scalar.simpleName)
+    }.distinct()
 }
 
 private fun XdHierarchyNode.getCompositeIndices(): Sequence<IndexImpl> {

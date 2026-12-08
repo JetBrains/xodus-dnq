@@ -29,6 +29,9 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaClassImpl
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaClassInternal
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
+import java.util.Locale
+
+internal fun InheritedScalarDeclaration.nonUniqueIndex(owner: String) = DeferredIndex(owner, setOf(key), unique = false)
 
 /** Optional evidence shared with the fixture candidate in the startup index transaction. */
 internal class StartupIndexOmissionCheck {
@@ -59,14 +62,42 @@ internal class StartupIndexOmissionCheck {
 internal fun DatabaseSessionEmbedded.validateInstalledStartupIndexes(
     indices: Map<String, Set<DeferredIndex>>,
     additionalValidationRequests: List<DeferredIndex>,
-    omissionCheck: StartupIndexOmissionCheck? = null
+    omissionCheck: StartupIndexOmissionCheck? = null,
+    explicitIndexes: Map<String, List<InheritedScalarDeclaration>> = emptyMap()
 ) {
     val coverageByOwner = omissionCheck?.coverageByOwner ?: HashMap<String, Set<String?>>()
     val fieldsByOwner = omissionCheck?.fieldsByOwner ?: HashMap<String, StartupIndexFields>()
+    val explicitByName = if (explicitIndexes.isEmpty()) null else
+        buildMap<String, Pair<DeferredIndex, InheritedScalarDeclaration>> {
+            for ((owner, declarations) in explicitIndexes) for (declaration in declarations) {
+                val request = declaration.nonUniqueIndex(owner)
+                val previous = put(request.indexName.lowercase(Locale.ROOT), request to declaration)
+                check(previous == null) { "Conflicting planned index requests for '${request.indexName}'" }
+            }
+        }
     for (request in indices.values.asSequence().flatten() + additionalValidationRequests) {
+        val explicit = explicitByName?.get(request.indexName.lowercase(Locale.ROOT))
+        check(explicit == null || explicit.first == request) {
+            "Conflicting planned index requests for '${request.indexName}'"
+        }
         val installed = sharedContext.indexManager.getIndex(this, request.indexName)
+        val explicitDefinition = explicit?.second?.let { declaration ->
+            val owner = schema.getClass(request.ownerVertexName)
+            val fields = owner?.let { fieldsByOwner.getOrPut(it.name) { StartupIndexFields(it) } }
+            val field = fields?.getProperty(declaration.key)
+            val definition = fields?.definition(request, "NOTUNIQUE")
+            check(owner?.name == request.ownerVertexName &&
+                field?.name == declaration.key && field.ownerClass.name == declaration.owner &&
+                field.type == PersistedScalarType.of(declaration.primitiveTypeName) &&
+                definition?.className == request.ownerVertexName && definition.properties == listOf(declaration.key)
+            ) { "Cannot bind explicit index '${request.indexName}' to ${declaration.owner}.${declaration.key}" }
+            definition
+        }
         if (installed == null) {
-            omissionCheck?.requireEvidence { !schema.indexExists(request.indexName) }
+            check(explicit == null || !schema.indexExists(request.indexName)) {
+                "Cannot verify installed index '${request.indexName}' for explicit startup request"
+            }
+            if (explicit == null) omissionCheck?.requireEvidence { !schema.indexExists(request.indexName) }
             continue
         }
         val kind = if (request.unique) "UNIQUE" else "NOTUNIQUE"
@@ -75,7 +106,9 @@ internal fun DatabaseSessionEmbedded.validateInstalledStartupIndexes(
         if (kind != installed.type) conflict(difference("kind", kind, installed.type))
         val actual = installed.definition
         val owner = if (actual != null) schema.getClass(request.ownerVertexName) as? SchemaClassInternal else null
+        fun unverifiable(): Nothing = conflict("cannot verify the explicit definition")
         if (actual == null || owner == null) {
+            if (explicit != null) unverifiable()
             omissionCheck?.requireEvidence { false }
             continue
         }
@@ -84,9 +117,9 @@ internal fun DatabaseSessionEmbedded.validateInstalledStartupIndexes(
         val ignoreNulls = storage.contextConfiguration.getValueAsBoolean(GlobalConfiguration.INDEX_IGNORE_NULL_VALUES_DEFAULT)
         if (ignoreNulls != actual.isNullValuesIgnored) conflict(difference("ignoreNullValues", ignoreNulls, actual.isNullValuesIgnored))
         val fields = fieldsByOwner.getOrPut(owner.name) { StartupIndexFields(owner) }
-        val expected = fields.definition(request, kind)
-        // The factory does not apply the storage null policy. Match creation for optional equality checks.
-        if (omissionCheck != null && expected != null) expected.isNullValuesIgnored = ignoreNulls
+        val expected = explicitDefinition ?: fields.definition(request, kind)
+        // The factory does not apply the storage null policy. Match creation for equality checks.
+        if ((explicit != null || omissionCheck != null) && expected != null) expected.isNullValuesIgnored = ignoreNulls
         expected?.differenceFrom(actual, omissionCheck)?.let { conflict(it) }
         // Resolve post-DDL coverage once per owner. An unresolved collection name is not a mismatch.
         val coverage = omissionCheck?.coverage(this, owner) ?: coverageByOwner.getOrPut(owner.name) {
@@ -96,6 +129,13 @@ internal fun DatabaseSessionEmbedded.validateInstalledStartupIndexes(
         if (null !in coverage && (coverage.size != installedCoverage.size || !coverage.containsAll(installedCoverage))) {
             conflict(difference("covered collections", coverage, installedCoverage))
         }
+        if (explicit != null && (expected == null || expected != actual ||
+                expected.collate?.javaClass != actual.collate?.javaClass ||
+                installedOwner?.name != request.ownerVertexName || actual.className != request.ownerVertexName ||
+                coverage.isEmpty() || null in coverage || installed.name != request.indexName ||
+                installed.algorithm != Indexes.chooseDefaultIndexAlgorithm(kind) || !installed.metadata.isNullOrEmpty() ||
+                !schema.indexExists(request.indexName))
+        ) unverifiable()
         omissionCheck?.requireEvidence {
             expected != null && null !in coverage && installedOwner?.name == request.ownerVertexName &&
                 owner.name == request.ownerVertexName && installed.name == request.indexName &&
