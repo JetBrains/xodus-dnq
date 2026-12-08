@@ -79,16 +79,19 @@ internal fun Iterable<SchemaApplicationResult>.merged(): SchemaApplicationResult
     return SchemaApplicationResult(indices, newIndexedLinks, createdClasses)
 }
 
-private data class InheritedIntegerFamily(val root: String, val leaves: List<String>, val key: String) {
+private data class InheritedScalarFamily(
+    val root: String, val leaves: List<String>, val key: String, val type: PropertyType
+) {
     val owners = listOf(root) + leaves
+    val parentUnique = DeferredIndex(root, setOf(key), unique = true)
     val copies = leaves.map { DeferredIndex(it, setOf(key), unique = true) }
 }
 
-private fun modeledIntegerFamilies(
+private fun modeledScalarFamilies(
     entities: Collection<EntityMetaData>,
     requests: Map<String, Set<DeferredIndex>>,
-    declarations: Map<String, Map<String, String>>
-): List<InheritedIntegerFamily> {
+    declarations: Map<String, InheritedScalarDeclaration>
+): List<InheritedScalarFamily> {
     val children = entities.groupBy { it.superType }
     val linked = entities.flatMap { entity ->
         entity.associationEndsMetaData.flatMap { listOf(entity.type, it.oppositeEntityMetaData.type) }
@@ -98,29 +101,35 @@ private fun modeledIntegerFamilies(
         if (leaves.size != 2 || leaves.any { it.type in children }) return@mapNotNull null
         val family = listOf(root) + leaves
         if (family.any { it.isAbstract || it.type in linked || it.interfaceTypes.isNotEmpty() }) return@mapNotNull null
-        val key = root.propertiesMetaData.filterIsInstance<SimplePropertyMetaDataImpl>().singleOrNull {
-            declarations[root.type]?.get(it.name) == root.type && it.name != LOCAL_ENTITY_ID_PROPERTY_NAME
-        }?.name ?: return@mapNotNull null
+        val declaration = declarations[root.type] ?: return@mapNotNull null
+        val (key, owner, primitiveTypeName) = declaration
+        if (owner != root.type || key == LOCAL_ENTITY_ID_PROPERTY_NAME) return@mapNotNull null
         // Creation resolves the pin's extracted and decoded name, not necessarily the modeled field.
         if (key == "@rid" || IndexDefinitionFactory.extractFieldName(key) != key ||
             SchemaClassImpl.decodeClassName(key) != key
         ) return@mapNotNull null
         if (family.any { entity ->
-                entity.getPropertyMetaData(key) !is SimplePropertyMetaDataImpl ||
-                    declarations[entity.type]?.get(key) != root.type ||
+                declarations[entity.type] != declaration ||
+                    (entity.getPropertyMetaData(key) as? SimplePropertyMetaDataImpl)?.primitiveTypeName != primitiveTypeName ||
                     requests[entity.type] != setOf(
                         DeferredIndex(entity.type, setOf(key), unique = true),
                         DeferredIndex(entity.type, setOf(LOCAL_ENTITY_ID_PROPERTY_NAME), unique = false)
                     )
             }
         ) return@mapNotNull null
-        InheritedIntegerFamily(root.type, leaves.map { it.type }, key)
+        InheritedScalarFamily(root.type, leaves.map { it.type }, key, PersistedScalarType.of(primitiveTypeName))
     }
 }
 
 internal class StartupIndexBatch(private val session: DatabaseSessionEmbedded) {
     val catalog by lazy { session.sharedContext.indexManager.getIndexes(session) }
     val catalogByName by lazy { catalog.groupBy { it.name.lowercase(Locale.ROOT) } }
+    private val owners = HashMap<String, SchemaClass?>()
+
+    fun owner(name: String): SchemaClass? {
+        if (name !in owners) owners[name] = session.schema.getClass(name)
+        return owners[name]
+    }
 }
 
 internal fun groupStartupRequests(
@@ -155,7 +164,7 @@ internal fun DatabaseSessionEmbedded.omittedSameClassScalarIndices(
         }
         val omitted = HashSet<DeferredIndex>()
         for ((name, automatic) in requests.automatic) {
-            val owner = schema.getClass(name) ?: return null
+            val owner = batch.owner(name) ?: return null
             if (owner.name != name) continue
             val fields = check.fields(owner)
             for ((request, type) in automatic) {
@@ -194,34 +203,39 @@ internal fun DatabaseSessionEmbedded.omittedSameClassScalarIndices(
     }
 }
 
-/** Checks matching INTEGER families on the original batch. */
-internal fun DatabaseSessionEmbedded.requiredInheritedIntegerIndices(
+/** Checks inherited scalar families on the original batch. */
+internal fun DatabaseSessionEmbedded.omittedInheritedScalarIndices(
     entities: Collection<EntityMetaData>,
     original: SchemaApplicationResult,
     requestsByName: Map<String, DeferredIndex>,
     batch: StartupIndexBatch,
     omissionCheck: StartupIndexOmissionCheck,
-    declarations: Map<String, Map<String, String>>
-): SchemaApplicationResult? {
+    declarations: Map<String, InheritedScalarDeclaration>
+): Set<DeferredIndex>? {
     return try {
-        val families = modeledIntegerFamilies(entities, original.indices, declarations)
+        val families = modeledScalarFamilies(entities, original.indices, declarations)
         if (families.isEmpty() ||
             storage.contextConfiguration.getValueAsBoolean(GlobalConfiguration.INDEX_IGNORE_NULL_VALUES_DEFAULT)
-        ) return original
+        ) return emptySet()
 
-        val familiesByCollection = HashMap<String, InheritedIntegerFamily>()
-        val familiesByOwner = HashMap<String, InheritedIntegerFamily>()
+        val familiesByCollection = HashMap<String, InheritedScalarFamily>()
+        val familiesByOwner = HashMap<String, InheritedScalarFamily>()
+        val candidates = HashMap<InheritedScalarFamily, List<DeferredIndex>>()
         for (family in families) {
-            val coverage = integerFamilyCoverage(family, omissionCheck)
-                ?: return if (omissionCheck.uncertain) null else original
+            val missing = family.copies.filterNot { it.indexName.lowercase(Locale.ROOT) in batch.catalogByName }
+            if (missing.isEmpty()) continue
+            val coverage = scalarFamilyCoverage(family, batch, omissionCheck)
+            if (omissionCheck.uncertain) return null
+            if (coverage == null) continue
             for (collection in coverage) {
-                if (familiesByCollection.put(collection, family) != null) return original
+                if (familiesByCollection.put(collection, family) != null) return emptySet()
             }
             family.owners.forEach { familiesByOwner[it] = family }
+            candidates[family] = missing
         }
+        if (candidates.isEmpty()) return emptySet()
 
-        val blocked = HashSet<InheritedIntegerFamily>()
-        val catalogOwners = HashMap<String, SchemaClass?>()
+        val blocked = HashSet<InheritedScalarFamily>()
         var baseVertexIndex = false
         for (index in batch.catalog) {
             val definition = index.definition
@@ -229,13 +243,10 @@ internal fun DatabaseSessionEmbedded.requiredInheritedIntegerIndices(
             // Installed identity is exact. The folded key only finds a possible request.
             if (request?.indexName == index.name && definition?.className != "V") continue
             val coverage = index.collections ?: return null
-            val owner = definition?.className?.let {
-                if (!catalogOwners.containsKey(it)) catalogOwners[it] = schema.getClass(it)
-                catalogOwners[it]
-            }
+            val owner = definition?.className?.let(batch::owner)
             if (owner == null) {
                 if (definition?.isAutomatic == true) return null
-                if (coverage.any { it in familiesByCollection }) return original
+                if (coverage.any { it in familiesByCollection }) return emptySet()
                 continue
             }
             // Even an index on a different field can change a query over this family.
@@ -243,39 +254,55 @@ internal fun DatabaseSessionEmbedded.requiredInheritedIntegerIndices(
             familiesByOwner[owner.name]?.let { blocked.add(it) }
             coverage.mapNotNullTo(blocked) { familiesByCollection[it] }
         }
-        if (baseVertexIndex) return original
-        val omitted = families.filterNot { it in blocked }.flatMapTo(HashSet()) { it.copies }
-        original.copy(indices = original.indices.mapValues { (_, indices) ->
-            indices.filterNot { it in omitted }.toSet()
-        })
+        if (baseVertexIndex) return emptySet()
+        val omitted = HashSet<DeferredIndex>()
+        for ((family, missing) in candidates) {
+            if (family in blocked) continue
+            val parent = family.parentUnique
+            val installed = batch.catalogByName[parent.indexName.lowercase(Locale.ROOT)]
+            if (installed == null) {
+                val owner = batch.owner(family.root) ?: return null
+                if (omissionCheck.fields(owner).definition(parent, "UNIQUE") == null) return null
+            } else if (installed.size != 1 || installed.single().name != parent.indexName) {
+                continue
+            }
+            // The original validation proved compatible definitions for exact installed names.
+            omitted.addAll(missing)
+        }
+        omitted
     } catch (e: RuntimeException) {
-        log.debug(e) { "Could not verify inherited INTEGER index coverage" }
+        log.debug(e) { "Could not verify inherited scalar index coverage" }
         null
     }
 }
 
-private fun DatabaseSessionEmbedded.integerFamilyCoverage(
-    family: InheritedIntegerFamily,
+private fun DatabaseSessionEmbedded.scalarFamilyCoverage(
+    family: InheritedScalarFamily,
+    batch: StartupIndexBatch,
     omissionCheck: StartupIndexOmissionCheck
 ): Set<String>? {
-    val root = schema.getClass(family.root) ?: return null
-    if (root.allSuperClasses.map { it.name }.toSet() != setOf("V") ||
-        root.allSubclasses.map { it.name }.toSet() != family.leaves.toSet()
+    val root = checkNotNull(batch.owner(family.root))
+    if (root.allSuperClasses.map { it.name }.toSet() != setOf("V")) return null
+    val children = root.subclasses
+    if (children.size != family.leaves.size ||
+        children.map { it.name }.toSet() != family.leaves.toSet() ||
+        children.any { it.subclasses.isNotEmpty() }
     ) return null
     val ids = HashSet<Int>()
     for (name in family.owners) {
-        val cls = schema.getClass(name) ?: return null
+        val cls = checkNotNull(batch.owner(name))
         // DNQ creates each vertex over V before adding its modeled superclass.
         val parents = if (name == family.root) listOf("V") else listOf("V", family.root)
         if (cls.name != name || cls.isAbstract || cls.superClassesNames != parents) return null
         val own = cls.collectionIds
-        if (own.isEmpty() || own.any { schema.getClassByCollectionId(it)?.name != name || !ids.add(it) } ||
+        if (own.isEmpty() || own.any { checkNotNull(schema.getClassByCollectionId(it)).name != name || !ids.add(it) } ||
             (name != family.root && omissionCheck.collectionIds(cls).toSet() != own.toSet())
         ) return null
-        for ((field, type) in listOf(family.key to PropertyType.INTEGER, LOCAL_ENTITY_ID_PROPERTY_NAME to PropertyType.LONG)) {
-            val property = omissionCheck.fields(cls).getProperty(field) ?: return null
+        for ((field, type) in listOf(family.key to family.type, LOCAL_ENTITY_ID_PROPERTY_NAME to PropertyType.LONG)) {
+            val property = checkNotNull(omissionCheck.fields(cls).getProperty(field))
+            val collate = if (type == PropertyType.STRING) CaseInsensitiveCollate::class.java else DefaultCollate::class.java
             if (property.name != field || property.ownerClass.name != family.root || property.type != type ||
-                property.collate.name != DefaultCollate.NAME || !property.isMandatory || !property.isNotNull
+                property.collate.javaClass != collate || !property.isMandatory || !property.isNotNull
             ) return null
         }
     }
@@ -932,7 +959,7 @@ internal class YouTrackDbSchemaInitializer(
                     val typeParameter = simpleProp.typeParameterNames?.firstOrNull()
                         ?: throw IllegalStateException("$propertyName is Set but does not contain information about the type parameter")
                     val oProperty =
-                        createEmbeddedSetPropertyIfAbsent(propertyName, getOType(typeParameter))
+                        createEmbeddedSetPropertyIfAbsent(propertyName, PersistedScalarType.of(typeParameter))
 
                     /*
                     * If the value is not defined, the property returns true.
@@ -951,7 +978,7 @@ internal class YouTrackDbSchemaInitializer(
                     val index = makeDeferredIndexForEmbeddedSet(propertyName)
                     addIndex(index)
                 } else { // primitive types
-                    val expectedType = getOType(primitiveTypeName)
+                    val expectedType = PersistedScalarType.of(primitiveTypeName)
                     val oProperty = createPropertyIfAbsent(propertyName, expectedType)
                     oProperty.setRequirement(required)
                     /*
@@ -1239,7 +1266,10 @@ internal class YouTrackDbSchemaInitializer(
         return oProperty
     }
 
-    private fun getOType(jvmTypeName: String): PropertyType {
+}
+
+private object PersistedScalarType {
+    fun of(jvmTypeName: String): PropertyType {
         return when (jvmTypeName.lowercase()) {
             "boolean" -> PropertyType.BOOLEAN
             "string" -> PropertyType.STRING

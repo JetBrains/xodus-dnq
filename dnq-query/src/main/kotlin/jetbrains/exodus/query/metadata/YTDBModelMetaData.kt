@@ -22,8 +22,10 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBSchemaBuddy
 import jetbrains.exodus.entitystore.youtrackdb.YTDBSchemaBuddyImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity
 
+internal data class InheritedScalarDeclaration(val key: String, val owner: String, val primitiveTypeName: String)
+
 internal data class StartupIndexDeclarations(
-    val integers: Map<String, Map<String, String>>,
+    val inherited: Map<String, InheritedScalarDeclaration>,
     val scalars: Map<String, Set<String>>
 )
 
@@ -54,7 +56,7 @@ class YTDBModelMetaData(
         try {
             // buildModel applies the schema on this thread after the assembly callback returns.
             buildModel {
-                assemble(true).takeIf { it.integers.isNotEmpty() || it.scalars.isNotEmpty() }
+                assemble(true).takeIf { it.inherited.isNotEmpty() || it.scalars.isNotEmpty() }
                     ?.let(assemblyDeclarations::set)
             }
         } finally {
@@ -141,18 +143,18 @@ class YTDBModelMetaData(
         if (declarations == null || check == null || check.uncertain) return originalPlan()
         val requestsByName = groupStartupRequests(original, alternateOrders) ?: return originalPlan()
         val batch = StartupIndexBatch(this)
-        val omitted = if (scalarRequests == null) emptySet()
+        val sameClassOmissions = if (scalarRequests == null) emptySet()
             else omittedSameClassScalarIndices(scalarRequests, batch, check) ?: return originalPlan()
-        val required = if (declarations.integers.isEmpty()) original else
-            requiredInheritedIntegerIndices(entities, original, requestsByName, batch, check, declarations.integers)
+        val inheritedOmissions = if (declarations.inherited.isEmpty()) emptySet() else
+            omittedInheritedScalarIndices(entities, original, requestsByName, batch, check, declarations.inherited)
                 ?: return originalPlan()
-        val plan = planIndexCreation(required, dbProvider.allowNonTransactionalIndexFallback)
-        if (omitted.isEmpty()) return plan
+        val plan = originalPlan()
+        if (sameClassOmissions.isEmpty() && inheritedOmissions.isEmpty()) return plan
 
-        // Keep the inherited decision independent and preserve routing and iteration order.
+        // Filter routed work in place of regrouping it, so retained builds keep their order.
         fun withoutOmissions(indices: Map<String, Set<DeferredIndex>>) = buildMap {
             for ((owner, pending) in indices) {
-                val retained = pending.filterNot { it in omitted }.toSet()
+                val retained = pending.filterNot { it in sameClassOmissions || it in inheritedOmissions }.toSet()
                 if (retained.isNotEmpty()) put(owner, retained)
             }
         }

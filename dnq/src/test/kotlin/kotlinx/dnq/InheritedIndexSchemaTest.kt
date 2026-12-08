@@ -42,20 +42,23 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_SEQUENCE_NAME
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.localEntityIdSequenceName
 import jetbrains.exodus.entitystore.youtrackdb.createSequencesIfAbsent
+import jetbrains.exodus.entitystore.youtrackdb.setClassIdIfAbsent
 import jetbrains.exodus.entitystore.youtrackdb.withTx
+import jetbrains.exodus.query.metadata.InheritedScalarDeclaration
 import jetbrains.exodus.query.metadata.SameClassScalarRequests
 import jetbrains.exodus.query.metadata.StartupIndexBatch
 import jetbrains.exodus.query.metadata.StartupIndexOmissionCheck
 import jetbrains.exodus.query.metadata.YTDBModelMetaData
 import jetbrains.exodus.query.metadata.applySchema
 import jetbrains.exodus.query.metadata.groupStartupRequests
+import jetbrains.exodus.query.metadata.omittedInheritedScalarIndices
 import jetbrains.exodus.query.metadata.omittedSameClassScalarIndices
-import jetbrains.exodus.query.metadata.requiredInheritedIntegerIndices
 import jetbrains.exodus.query.metadata.validateInstalledStartupIndexes
 import kotlinx.dnq.simple.xdNullableProp
 import kotlinx.dnq.simple.xdProp
 import kotlinx.dnq.store.container.createTransientEntityStore
 import kotlinx.dnq.util.initMetaData
+import org.joda.time.DateTime
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -262,6 +265,74 @@ class InheritedIndexSchemaTest {
         var bucket by xdProp<ModeledBucketChild, Int>(unique = true, default = { _, _ -> 0 }, indexed = false)
     }
 
+    open class BooleanRoot(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<BooleanRoot>()
+        var key by xdProp<BooleanRoot, Boolean>(dbName = "k", unique = true, indexed = false, default = { _, _ -> false })
+    }
+    class BooleanChild(entity: Entity) : BooleanRoot(entity) { companion object : XdNaturalEntityType<BooleanChild>() }
+    class BooleanSibling(entity: Entity) : BooleanRoot(entity) { companion object : XdNaturalEntityType<BooleanSibling>() }
+
+    open class ByteRoot(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<ByteRoot>()
+        var key by xdProp<ByteRoot, Byte>(dbName = "k", unique = true, indexed = false, default = { _, _ -> 0 })
+    }
+    class ByteChild(entity: Entity) : ByteRoot(entity) { companion object : XdNaturalEntityType<ByteChild>() }
+    class ByteSibling(entity: Entity) : ByteRoot(entity) { companion object : XdNaturalEntityType<ByteSibling>() }
+
+    open class ShortRoot(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<ShortRoot>()
+        var key by xdProp<ShortRoot, Short>(dbName = "k", unique = true, indexed = false, default = { _, _ -> 0 })
+    }
+    class ShortChild(entity: Entity) : ShortRoot(entity) { companion object : XdNaturalEntityType<ShortChild>() }
+    class ShortSibling(entity: Entity) : ShortRoot(entity) { companion object : XdNaturalEntityType<ShortSibling>() }
+
+    open class DateTimeRoot(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<DateTimeRoot>()
+        var key by xdProp<DateTimeRoot, DateTime>(dbName = "k", unique = true, indexed = false, default = { _, _ -> DateTime(0L) })
+    }
+    class DateTimeChild(entity: Entity) : DateTimeRoot(entity) { companion object : XdNaturalEntityType<DateTimeChild>() }
+    class DateTimeSibling(entity: Entity) : DateTimeRoot(entity) { companion object : XdNaturalEntityType<DateTimeSibling>() }
+
+    open class FloatRoot(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<FloatRoot>()
+        var key by xdProp<FloatRoot, Float>(dbName = "k", unique = true, indexed = false, default = { _, _ -> 0f })
+    }
+    class FloatChild(entity: Entity) : FloatRoot(entity) { companion object : XdNaturalEntityType<FloatChild>() }
+    class FloatSibling(entity: Entity) : FloatRoot(entity) { companion object : XdNaturalEntityType<FloatSibling>() }
+
+    open class DoubleRoot(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<DoubleRoot>()
+        var key by xdProp<DoubleRoot, Double>(dbName = "k", unique = true, indexed = false, default = { _, _ -> 0.0 })
+    }
+    class DoubleChild(entity: Entity) : DoubleRoot(entity) { companion object : XdNaturalEntityType<DoubleChild>() }
+    class DoubleSibling(entity: Entity) : DoubleRoot(entity) { companion object : XdNaturalEntityType<DoubleSibling>() }
+
+    open class StringRoot(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<StringRoot>()
+        var key by xdProp<StringRoot, String>(dbName = "k", unique = true, indexed = false, default = { _, _ -> "" })
+    }
+    class StringChild(entity: Entity) : StringRoot(entity) { companion object : XdNaturalEntityType<StringChild>() }
+    class StringSibling(entity: Entity) : StringRoot(entity) { companion object : XdNaturalEntityType<StringSibling>() }
+
+    open class IndexedByteRoot(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<IndexedByteRoot>()
+        var key by xdProp<IndexedByteRoot, Byte>(dbName = "k", unique = true, default = { _, _ -> 0 })
+    }
+    class IndexedByteLeft(entity: Entity) : IndexedByteRoot(entity) { companion object : XdNaturalEntityType<IndexedByteLeft>() }
+    class IndexedByteRight(entity: Entity) : IndexedByteRoot(entity) { companion object : XdNaturalEntityType<IndexedByteRight>() }
+
+    @Test
+    fun originalAutomaticRequestBlocksInheritedReduction() = withModel(
+        IndexedByteRoot, IndexedByteLeft, IndexedByteRight, controls = emptyList()
+    ) {
+        withStore("indexed-byte") { provider, store ->
+            initialize(store)
+            val leaves = listOf(IndexedByteLeft.entityType, IndexedByteRight.entityType)
+            assertCatalog(provider, "original automatic key request",
+                familyNames(listOf(IndexedByteRoot.entityType) + leaves) + leaves.map { "${it}_k" })
+        }
+    }
+
     private val types = listOf(RefillRoot, RefillChild, RefillSibling)
     private val owners = types.map { it.entityType }
     private val root = RefillRoot.entityType
@@ -273,6 +344,292 @@ class InheritedIndexSchemaTest {
     }.toSet()
     private val full = familyNames(owners)
     private val reduced = full - setOf("${child}_k_unique", "${sibling}_k_unique")
+
+    private data class Family(val types: List<XdEntityType<*>>, val type: PropertyType, val first: Any, val second: Any) {
+        val owners = types.map { it.entityType }
+        val root = owners.first()
+        val leaves = owners.drop(1)
+        val unique = "${root}_k_unique"
+        val retained = owners.map { "${it}_localEntityId" }.toSet() + unique
+    }
+
+    private val scalarFamilies = listOf(
+        Family(types, PropertyType.INTEGER, 1, 2),
+        Family(listOf(BooleanRoot, BooleanChild, BooleanSibling), PropertyType.BOOLEAN, false, true),
+        Family(listOf(ByteRoot, ByteChild, ByteSibling), PropertyType.BYTE, 1.toByte(), 2.toByte()),
+        Family(listOf(ShortRoot, ShortChild, ShortSibling), PropertyType.SHORT, 1.toShort(), 2.toShort()),
+        Family(listOf(DateTimeRoot, DateTimeChild, DateTimeSibling), PropertyType.LONG, 1L, 2L),
+        Family(listOf(FloatRoot, FloatChild, FloatSibling), PropertyType.FLOAT, 1.25f, 2.5f),
+        Family(listOf(DoubleRoot, DoubleChild, DoubleSibling), PropertyType.DOUBLE, 1.25, 2.5),
+        Family(listOf(StringRoot, StringChild, StringSibling), PropertyType.STRING, "Alpha", "Beta"),
+    )
+
+    @Test
+    fun inheritedScalarStartupAndReopen() = withModel(ScalarKeys, controls = scalarFamilies.flatMap { it.types }) {
+        val expected = scalarFamilies.flatMap { it.retained }.toSet()
+        val directory = "inherited-scalar-keys"
+        val installed = withStore(directory, allowLegacy = false) { provider, store ->
+            initialize(store)
+            assertCatalog(provider, "fresh inherited scalar setup", scalarIndexes + expected)
+            provider.withSession { session ->
+                for (family in scalarFamilies) {
+                    assertFamilyDefinitions(session, family, family.retained)
+                    val (left, right) = family.leaves
+                    val firstInput = if (family.type == PropertyType.BOOLEAN) emptyMap() else mapOf("k" to family.first)
+                    insertScalar(session, firstInput, 1, left)
+                    assertFamilyRows(session, family, listOf(family.first))
+                    val duplicate = if (family.type == PropertyType.STRING) "ALPHA" else family.first
+                    val error = assertFailsWith<RecordDuplicatedException> {
+                        insertScalar(session, mapOf("k" to duplicate), 2, right)
+                    }
+                    assertEquals(family.unique, error.indexName)
+                    val missing = assertFailsWith<ValidationException> {
+                        insertScalar(session, mapOf("k" to family.second), 2, right) { it.removeProperty("k") }
+                    }
+                    assertTrue(missing.message.orEmpty().contains(".k' is mandatory"))
+                    val explicitNull = assertFailsWith<ValidationException> {
+                        insertScalar(session, mapOf("k" to null), 2, right)
+                    }
+                    assertTrue(explicitNull.message.orEmpty().contains(".k' cannot be null"))
+                    insertScalar(session, mapOf("k" to family.second), 2, right)
+                    assertFamilyRows(session, family)
+                }
+            }
+            indexSnapshot(provider)
+        }
+        for (allowLegacy in listOf(false, true)) withStore(directory, allowLegacy = allowLegacy) { provider, store ->
+            initialize(store)
+            assertCatalog(provider, "populated inherited scalar reopen", scalarIndexes + expected)
+            assertEquals(installed, indexSnapshot(provider))
+            provider.withSession { session ->
+                for (family in scalarFamilies) {
+                    assertFamilyDefinitions(session, family, family.retained)
+                    assertFamilyRows(session, family)
+                }
+            }
+        }
+    }
+
+    private fun assertFamilyDefinitions(session: DatabaseSessionEmbedded, family: Family, names: Set<String>) {
+        val ownedIds = family.owners.associateWith { owner ->
+            session.schema.getClass(owner).collectionIds.toList().also { ids ->
+                assertTrue(ids.isNotEmpty())
+                ids.forEach { assertEquals(owner, session.schema.getClassByCollectionId(it)?.name) }
+            }
+        }
+        val allIds = ownedIds.values.flatten()
+        assertEquals(allIds.size, allIds.toSet().size)
+        for (owner in family.owners) for (field in listOf("k", "localEntityId")) {
+            val type = if (field == "k") family.type else PropertyType.LONG
+            val collation = if (type == PropertyType.STRING) "ci" else "default"
+            val property = session.schema.getClass(owner).getProperty(field)
+            assertEquals(field, property.name)
+            assertEquals(family.root, property.ownerClass.name, "$owner.$field")
+            assertEquals(type, property.type)
+            assertEquals(collation, property.collate.name)
+            assertTrue(property.isMandatory && property.isNotNull)
+            val name = "${owner}_$field" + if (field == "k") "_unique" else ""
+            if (name !in names) continue
+            val index = checkNotNull(session.sharedContext.indexManager.getIndex(session, name))
+            assertEquals(if (field == "k") "UNIQUE" else "NOTUNIQUE", index.type)
+            assertEquals(owner, index.definition.className)
+            assertEquals(listOf(field), index.definition.properties)
+            assertEquals(type.name, index.definition.types.single().name)
+            assertEquals(collation, index.definition.collate.name)
+            assertFalse(index.definition.isNullValuesIgnored)
+            val ids = if (owner == family.root) allIds else ownedIds.getValue(owner)
+            assertEquals(ids.map { checkNotNull(session.getCollectionNameById(it)) }.toSet(), index.collections)
+        }
+    }
+
+    private fun assertFamilyRows(
+        session: DatabaseSessionEmbedded, family: Family, expected: List<Any> = listOf(family.first, family.second),
+        indexed: Boolean = true
+    ) = session.withTx {
+        val manager = session.sharedContext.indexManager
+        family.leaves.forEachIndexed { n, leaf ->
+            session.activeTransaction.query("select from $leaf").use { result ->
+                val rows = result.vertexStream().toList()
+                assertEquals(expected.drop(n).take(1), rows.map { it.getProperty<Any>("k") }, leaf)
+                for (row in rows) {
+                    val id = n + 1L
+                    assertEquals(id, row.getProperty<Long>("localEntityId"))
+                    if (!indexed) continue
+                    for ((name, key) in mapOf(family.unique to expected[n], "${leaf}_localEntityId" to id, "${family.root}_localEntityId" to id)) {
+                        val index = checkNotNull(manager.getIndex(session, name))
+                        val found = index.getRids(session, index.definition.collate.transform(key)).use { it.toList() }
+                        assertEquals(listOf(row.identity), found, name)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun inheritedNonIntegerInstalledAndFailureHistories() {
+        val family = scalarFamilies.single { it.type == PropertyType.BYTE }
+        val (left, right) = family.leaves
+        val leafUnique = "${left}_k_unique"
+        withModel(ScalarKeys, controls = family.types) {
+            for (kind in listOf("NOTUNIQUE", "UNIQUE", "both", "uncertain")) {
+                val directory = "inherited-leaf-$kind"
+                val seed = withStore(directory) { provider, store ->
+                    interruptAfterDdl(store, provider)
+                    if (kind == "both") seedIndex(provider, right, "${right}_k_unique", "UNIQUE", listOf("k"))
+                    if (kind == "uncertain") seedIndex(
+                        provider, family.root, family.unique, "UNIQUE", listOf("k"), mapOf("fixture" to true)
+                    ) else seedIndex(provider, left, leafUnique, if (kind == "both") "UNIQUE" else kind, listOf("k"))
+                }
+                for (legacy in listOf(false, true)) withStore(directory, allowLegacy = legacy) { provider, store ->
+                    if (kind == "NOTUNIQUE") {
+                        assertStartupConflict(leafUnique, "kind requested UNIQUE, installed NOTUNIQUE") { initialize(store) }
+                        assertEquals(seed, indexSnapshot(provider))
+                    } else {
+                        initialize(store)
+                        val expected = family.retained + leafUnique +
+                            if (kind == "UNIQUE") emptySet() else setOf("${right}_k_unique")
+                        val scalarExpected = scalarIndexes +
+                            if (kind == "uncertain") scalarTypes.keys.map { "${scalarOwner}_$it" }.toSet() else emptySet()
+                        assertCatalog(provider, "$kind inherited history", scalarExpected + expected)
+                        assertEquals(seed, indexSnapshot(provider).filterKeys { it in seed })
+                        provider.withSession { assertFamilyDefinitions(it, family, expected) }
+                    }
+                }
+            }
+        }
+        withModel(controls = family.types) {
+            val directory = "inherited-byte-retry"
+            val retained = "${left}_localEntityId"
+            val seed = withStore(directory) { provider, store ->
+                interruptAfterDdl(store, provider)
+                val snapshot = seedIndex(provider, left, retained, "NOTUNIQUE", listOf("localEntityId"))
+                provider.withSession {
+                    insertScalar(it, mapOf("k" to family.first), 1, left)
+                    insertScalar(it, mapOf("k" to family.first), 2, right)
+                }
+                snapshot
+            }
+            withStore(directory, allowLegacy = false) { provider, store ->
+                val error = assertFailsWith<IndexException> { initialize(store) }
+                assertTrue(error.message.orEmpty().contains("YTDB-1064") && error.message.orEmpty().contains("'${family.unique}'"))
+                assertCatalog(provider, "strict retained build rolls back", setOf(retained))
+                assertEquals(seed, indexSnapshot(provider))
+            }
+            val survivors = withStore(directory) { provider, store ->
+                val error = assertFailsWith<RecordDuplicatedException> { initialize(store) }
+                assertEquals(family.unique, error.indexName)
+                assertEquals(family.first, error.key)
+                assertTrue(error.suppressed.isEmpty())
+                // The legacy tail builds the sibling ID before the parent UNIQUE.
+                val expected = setOf(retained, "${right}_localEntityId")
+                assertCatalog(provider, "failed retained build", expected)
+                provider.withSession { session ->
+                    assertFamilyDefinitions(session, family, expected)
+                    assertEquals(null, session.sharedContext.indexManager.getIndex(session, family.unique))
+                    assertFamilyRows(session, family, listOf(family.first, family.first), indexed = false)
+                    session.withTx { it.activeTransaction.command("update $right set k = 2 where localEntityId = 2") }
+                }
+                indexSnapshot(provider).also { assertEquals(seed, it.filterKeys { name -> name in seed }) }
+            }
+            for (legacy in listOf(true, false)) withStore(directory, allowLegacy = legacy) { provider, store ->
+                initialize(store)
+                assertCatalog(provider, "corrected inherited startup", family.retained)
+                assertEquals(survivors, indexSnapshot(provider).filterKeys { it in survivors })
+                provider.withSession { assertFamilyRows(it, family) }
+            }
+        }
+    }
+
+    class Extra0(entity: Entity) : XdEntity(entity) { companion object : XdNaturalEntityType<Extra0>() }
+    class Extra1(entity: Entity) : XdEntity(entity) { companion object : XdNaturalEntityType<Extra1>() }
+    class Extra3(entity: Entity) : XdEntity(entity) { companion object : XdNaturalEntityType<Extra3>() }
+    class Extra4(entity: Entity) : XdEntity(entity) { companion object : XdNaturalEntityType<Extra4>() }
+    class Extra5(entity: Entity) : XdEntity(entity) { companion object : XdNaturalEntityType<Extra5>() }
+    class Extra6(entity: Entity) : XdEntity(entity) { companion object : XdNaturalEntityType<Extra6>() }
+    class Extra7(entity: Entity) : XdEntity(entity) { companion object : XdNaturalEntityType<Extra7>() }
+    class Extra8(entity: Entity) : XdEntity(entity) { companion object : XdNaturalEntityType<Extra8>() }
+    class Extra9(entity: Entity) : XdEntity(entity) { companion object : XdNaturalEntityType<Extra9>() }
+    class Extra11(entity: Entity) : XdEntity(entity) { companion object : XdNaturalEntityType<Extra11>() }
+
+    @Test
+    fun inheritedOmissionPreservesPopulatedBuildOrder() {
+        val family = scalarFamilies.single { it.type == PropertyType.BYTE }
+        val (left, right) = family.leaves
+        val extra = arrayOf(Extra0, Extra1, Extra3, Extra4, Extra5, Extra6, Extra7, Extra8, Extra9, Extra11)
+        val extraOwners = extra.map { it.entityType }
+        withModel(*extra, controls = family.types) {
+            val directory = "inherited-byte-build-order"
+            val leafIds = family.leaves.map { "${it}_localEntityId" }.toSet()
+            val seed = withStore(directory) { provider, store ->
+                interruptAfterDdl(store, provider)
+                for (leaf in family.leaves) seedIndex(provider, leaf, "${leaf}_localEntityId", "NOTUNIQUE", listOf("localEntityId"))
+                provider.withSession { session ->
+                    insertScalar(session, mapOf("k" to family.first), 1, left)
+                    insertScalar(session, mapOf("k" to family.first), 2, right)
+                    for (owner in extraOwners) insertScalar(session, emptyMap(), 1, owner)
+                }
+                indexSnapshot(provider)
+            }
+            val survivors = withStore(directory) { provider, store ->
+                val error = assertFailsWith<RecordDuplicatedException> { initialize(store) }
+                assertEquals(family.unique, error.indexName)
+                assertEquals(family.first, error.key)
+                assertTrue(error.suppressed.isEmpty())
+                // With 13 pending owners, Extra11 follows ByteRoot. In an 11-owner map it comes first.
+                val earlier = listOf("Extra3", "Extra4", "Extra5", "Extra6", "Extra7", "Extra8", "Extra9")
+                assertCatalog(provider, "retained order after failed build", leafIds + earlier.map { "${it}_localEntityId" })
+                provider.withSession { session ->
+                    assertEquals(null, session.sharedContext.indexManager.getIndex(session, family.unique))
+                    assertFamilyRows(session, family, listOf(family.first, family.first), indexed = false)
+                    session.withTx { it.activeTransaction.command("update $right set k = 2 where localEntityId = 2") }
+                }
+                indexSnapshot(provider).also { assertEquals(seed, it.filterKeys { name -> name in seed }) }
+            }
+            withStore(directory) { provider, store ->
+                initialize(store)
+                assertCatalog(
+                    provider, "corrected startup preserves retained work", family.retained + extraOwners.map { "${it}_localEntityId" }
+                )
+                assertEquals(survivors, indexSnapshot(provider).filterKeys { it in survivors })
+                provider.withSession { assertFamilyRows(it, family) }
+            }
+        }
+    }
+
+    @Test
+    fun deeperLiveByteFamilyRetainsLeafCopies() {
+        val family = scalarFamilies.single { it.type == PropertyType.BYTE }
+        val left = family.leaves.first()
+        withModel(controls = family.types) {
+            val directory = "deeper-live-byte-family"
+            withStore(directory) { provider, store ->
+                interruptAfterDdl(store, provider)
+                provider.withSession { session ->
+                    session.withTx {
+                        val grandchild = it.schema.createVertexClass("ByteGrandchild")
+                        grandchild.addSuperClass(it.schema.getClass(left))
+                        it.setClassIdIfAbsent(grandchild)
+                        val greatGrandchild = it.schema.createVertexClass("ByteGreatGrandchild")
+                        greatGrandchild.addSuperClass(grandchild)
+                        it.setClassIdIfAbsent(greatGrandchild)
+                    }
+                }
+            }
+            withStore(directory, allowLegacy = false) { provider, store ->
+                initialize(store)
+                assertCatalog(provider, "deeper live byte topology", familyNames(family.owners))
+                provider.withSession { session ->
+                    val index = checkNotNull(session.sharedContext.indexManager.getIndex(session, "${left}_k_unique"))
+                    assertEquals("UNIQUE", index.type)
+                    assertEquals(left, index.definition.className)
+                    val covered = listOf(left, "ByteGrandchild", "ByteGreatGrandchild").flatMap { owner ->
+                        session.schema.getClass(owner).collectionIds.map { id -> checkNotNull(session.getCollectionNameById(id)) }
+                    }
+                    assertEquals(covered.toSet(), index.collections)
+                }
+            }
+        }
+    }
 
     @Test
     fun firstOrdinarySetupAfterImport() = withModel {
@@ -519,7 +876,7 @@ class InheritedIndexSchemaTest {
             interruptAfterDdl(store, provider)
             val entities = checkNotNull(store.modelMetaData).entitiesMetaData.toList()
             val scalars = SameClassScalarRequests(mapOf(scalarOwner to setOf("intKey")))
-            val declarations = owners.associateWith { mapOf("k" to root) }
+            val declarations = owners.associateWith { InheritedScalarDeclaration("k", root, "int") }
             provider.withSession { session ->
                 val original = session.withTx {
                     it.applySchema(entities, indexForEverySimpleProperty = true, scalarRequests = scalars)
@@ -533,12 +890,11 @@ class InheritedIndexSchemaTest {
                         assertEquals(setOf("${scalarOwner}_intKey"),
                             it.omittedSameClassScalarIndices(scalars, batch, check)?.map { request -> request.indexName }?.toSet())
                     }
-                    fun required(check: StartupIndexOmissionCheck) =
-                        it.requiredInheritedIntegerIndices(entities, original, requests, batch, check, declarations)
+                    fun omitted(check: StartupIndexOmissionCheck) =
+                        it.omittedInheritedScalarIndices(entities, original, requests, batch, check, declarations)
 
-                    val resolved = checkNotNull(required(StartupIndexOmissionCheck().also(::verifyValidScalar)))
-                    assertEquals(reduced, owners.flatMap { owner -> resolved.indices.getValue(owner) }
-                        .map { request -> request.indexName }.toSet())
+                    val resolved = checkNotNull(omitted(StartupIndexOmissionCheck().also(::verifyValidScalar)))
+                    assertEquals(full - reduced, resolved.map { request -> request.indexName }.toSet())
 
                     val missingName = StartupIndexOmissionCheck()
                     verifyValidScalar(missingName)
@@ -546,14 +902,14 @@ class InheritedIndexSchemaTest {
                     val collections = owner.polymorphicCollectionIds.map { id -> checkNotNull(it.getCollectionNameById(id)) }
                     // Replace one lookup result in the existing evidence cache, not in the database.
                     missingName.coverageByOwner[root] = (collections.drop(1) + listOf(null)).toSet()
-                    assertEquals(null, required(missingName))
+                    assertEquals(null, omitted(missingName))
                     assertTrue(missingName.uncertain)
 
                     // An actual extra subclass proves a local topology mismatch, not missing evidence.
                     it.schema.createVertexClass("ExtraRefillLeaf").addSuperClass(owner)
                     val mismatch = StartupIndexOmissionCheck()
                     verifyValidScalar(mismatch)
-                    assertEquals(original, required(mismatch))
+                    assertEquals(emptySet(), omitted(mismatch))
                     assertFalse(mismatch.uncertain)
                 }
             }
@@ -603,12 +959,12 @@ class InheritedIndexSchemaTest {
     )
 
     private fun insertScalar(
-        session: DatabaseSessionEmbedded, values: Map<String, Any?>, id: Long,
+        session: DatabaseSessionEmbedded, values: Map<String, Any?>, id: Long, owner: String = scalarOwner,
         beforeValidation: (Vertex) -> Unit = {}
     ) {
         session.begin()
         try {
-            val row = session.activeTransaction.newVertex(scalarOwner)
+            val row = session.activeTransaction.newVertex(owner)
             row.setProperty("localEntityId", id)
             values.forEach { (field, value) -> row.setProperty(field, value) }
             beforeValidation(row)

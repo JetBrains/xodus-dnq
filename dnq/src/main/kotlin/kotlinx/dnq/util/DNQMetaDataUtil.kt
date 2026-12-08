@@ -50,13 +50,13 @@ fun initMetaData(hierarchy: Map<String, XdHierarchyNode>, entityStore: Transient
      * per link, which on a model with hundreds of types dominates startup.
      */
     fun assemble(collect: Boolean = false): StartupIndexDeclarations {
-        val integers = HashMap<String, Map<String, String>>()
+        val inherited = HashMap<String, InheritedScalarDeclaration>()
         val scalars = HashMap<String, Set<String>>()
-        val evidenceOwners = if (collect) integerEvidenceOwners(naturalNodes) else emptySet()
+        val evidenceOwners = if (collect) inheritedEvidenceOwners(naturalNodes) else emptySet()
         naturalNodes.forEach { (entityTypeName, node) ->
             entityStore.registerCustomTypes(node)
             modelMetaData.addEntityMetaData(
-                entityTypeName, node, integers.takeIf { entityTypeName in evidenceOwners }, scalars.takeIf { collect }
+                entityTypeName, node, inherited.takeIf { entityTypeName in evidenceOwners }, scalars.takeIf { collect }
             )
         }
 
@@ -80,7 +80,7 @@ fun initMetaData(hierarchy: Map<String, XdHierarchyNode>, entityStore: Transient
                 }
             }
         }
-        return StartupIndexDeclarations(integers, scalars)
+        return StartupIndexDeclarations(inherited, scalars)
     }
     if (modelMetaData is YTDBModelMetaData) {
         modelMetaData.buildModelWithIndexDeclarations(::assemble)
@@ -134,7 +134,7 @@ private fun TransientEntityStore.registerCustomTypes(node: XdHierarchyNode) {
 }
 
 // Use the same modeled parent names as entity assembly, without walking ancestor chains.
-private fun integerEvidenceOwners(nodes: Map<String, XdHierarchyNode>): Set<String> {
+private fun inheritedEvidenceOwners(nodes: Map<String, XdHierarchyNode>): Set<String> {
     val children = nodes.entries.groupBy { it.value.parentNode?.entityType?.entityType }
     return buildSet {
         for ((name, _) in children[null].orEmpty()) {
@@ -149,14 +149,14 @@ private fun integerEvidenceOwners(nodes: Map<String, XdHierarchyNode>): Set<Stri
 private fun ModelMetaDataImpl.addEntityMetaData(
     entityTypeName: String,
     node: XdHierarchyNode,
-    declarations: MutableMap<String, Map<String, String>>?,
+    declarations: MutableMap<String, InheritedScalarDeclaration>?,
     scalarDeclarations: MutableMap<String, Set<String>>?
 ) {
     addEntityMetaData(EntityMetaDataImpl().apply {
         type = entityTypeName
         superType = node.parentNode?.entityType?.entityType
         isAbstract = Modifier.isAbstract(node.entityType.javaClass.enclosingClass.modifiers)
-        var integerKey: String? = null
+        var inheritedKey: InheritedScalarDeclaration? = null
         var sawUnique = false
         // Count only candidate names from this node, in the existing declaration traversal.
         // A local alias or ancestor with the same database name makes provenance ambiguous.
@@ -168,12 +168,6 @@ private fun ModelMetaDataImpl.addEntityMetaData(
         val simpleProperties = node.getAllProperties().map {
             scalarCounts?.computeIfPresent(it.dbPropertyName) { _, count -> count + 1 }
             val (simpleTypeName, typeParameters) = it.property.returnType.javaType.let { propertyJavaType ->
-                if (declarations != null && it.delegate.requirement == XdPropertyRequirement.UNIQUE) {
-                    integerKey = if (!sawUnique && propertyJavaType == Int::class.javaPrimitiveType &&
-                        it.delegate.propertyType == PropertyType.PRIMITIVE
-                    ) it.dbPropertyName else null
-                    sawUnique = true
-                }
                 when (propertyJavaType) {
                     is Class<*> -> propertyJavaType.simpleName to null
                     is ParameterizedType ->
@@ -186,6 +180,14 @@ private fun ModelMetaDataImpl.addEntityMetaData(
 
                     else -> throw IllegalArgumentException("Cannot identify simple property type name")
                 }
+            }
+
+            if (declarations != null && it.delegate.requirement == XdPropertyRequirement.UNIQUE) {
+                inheritedKey = if (!sawUnique && typeParameters == null &&
+                    it.delegate.propertyType == PropertyType.PRIMITIVE
+                ) InheritedScalarDeclaration(it.dbPropertyName, superType ?: entityTypeName, simpleTypeName)
+                else null
+                sawUnique = true
             }
 
             SimplePropertyMetaDataImpl(
@@ -225,17 +227,20 @@ private fun ModelMetaDataImpl.addEntityMetaData(
                 })
             }
         }
-        var key = integerKey?.takeIf { field ->
+        // Candidate leaves have one modeled parent and no local declaration of the key.
+        var evidence = inheritedKey?.takeIf { (field) ->
             simpleProperties.singleOrNull { it.name == field } != null &&
                 (node.parentNode == null || node.simpleProperties.values.none { it.dbPropertyName == field })
         }
         val compositeIndices = node.getCompositeIndices()
         // Check explicit declarations before equal requests can collapse together.
-        val checkedIndices = if (key == null) compositeIndices else compositeIndices.onEach { index ->
-            if (index.fields.isNotEmpty() && index.fields.all { it.isProperty && it.name == key }) key = null
+        val checkedIndices = if (evidence == null) compositeIndices else compositeIndices.onEach { index ->
+            if (index.fields.isNotEmpty() && index.fields.all { it.isProperty && it.name == evidence?.key }) {
+                evidence = null
+            }
         }
         ownIndexes = (uniqueProperties + checkedIndices).toSet()
-        key?.let { declarations?.put(entityTypeName, mapOf(it to (superType ?: entityTypeName))) }
+        evidence?.let { declarations?.put(entityTypeName, it) }
     })
 
 }
