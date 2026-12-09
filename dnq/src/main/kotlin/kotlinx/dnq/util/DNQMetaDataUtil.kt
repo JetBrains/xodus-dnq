@@ -267,6 +267,8 @@ internal class InheritedScalarBindings(
         var modeledVisits = 0
         var reflectedMembers = 0
         var coldReferences = 0
+        var enclosingClassResolutions = 0
+        var getterSearches = 0
     }
 
     private data class ReferenceKey(val owner: KClass<*>, val name: String, val signature: String)
@@ -281,6 +283,12 @@ internal class InheritedScalarBindings(
     private val getters = IdentityHashMap<KProperty1<*, *>, Method?>()
     private val localMethods = HashMap<Class<*>, Map<String, List<Method>>>()
     private val effectiveGetters = HashMap<Pair<Class<*>, Method>, Method?>()
+    private val enclosingClasses = HashMap<XdHierarchyNode, Class<*>>()
+
+    private fun enclosingClass(node: XdHierarchyNode): Class<*> = enclosingClasses.getOrPut(node) {
+        work?.let { it.enclosingClassResolutions++ }
+        node.entityType.enclosingEntityClass
+    }
 
     private fun getter(property: KProperty1<*, *>) = getters.memo(property) { property.javaGetter }
 
@@ -326,6 +334,7 @@ internal class InheritedScalarBindings(
                         it.parameterCount == 0 && !Modifier.isStatic(it.modifiers) && !Modifier.isPrivate(it.modifiers)
                     }.groupBy { it.name }
                 }
+                work?.let { it.getterSearches++ }
                 // A covariant override also has a bridge with the ancestor's return type.
                 methods[getter.name]?.firstOrNull { getter.returnType.isAssignableFrom(it.returnType) }
                     ?: receiver.superclass?.let { effectiveGetter(it, getter) }
@@ -333,7 +342,7 @@ internal class InheritedScalarBindings(
         }
 
     fun resolve(node: XdHierarchyNode, references: List<KProperty1<*, *>>): List<InheritedScalarDeclaration> {
-        val entityClass = node.entityType.enclosingEntityClass
+        val entityClass = enclosingClass(node)
         return references.map { reference ->
             fun invalid(): Nothing = throw IllegalArgumentException(
                 "Cannot declare non-unique index on ${node.entityType.entityType}::${reference.name}: expected an unambiguous inherited scalar"
@@ -347,7 +356,7 @@ internal class InheritedScalarBindings(
             val scalar = property.property.returnType.javaType as? Class<*> ?: invalid()
             if (receiver == null || !receiver.isAssignableFrom(entityClass) ||
                 declaration.node === node || modeled[owner.entityType] !== declaration.node ||
-                getter.declaringClass != owner.enclosingEntityClass || Modifier.isPrivate(getter.modifiers) ||
+                getter.declaringClass != enclosingClass(declaration.node) || Modifier.isPrivate(getter.modifiers) ||
                 Modifier.isStatic(getter.modifiers) || referenceGetter != getter ||
                 effectiveGetter(entityClass, getter) != getter || aliasCount(node, field) != 1 ||
                 field == LOCAL_ENTITY_ID_PROPERTY_NAME || property.delegate.propertyType != PropertyType.PRIMITIVE

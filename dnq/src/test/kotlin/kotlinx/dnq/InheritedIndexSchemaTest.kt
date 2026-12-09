@@ -23,12 +23,16 @@ import com.jetbrains.teamsys.dnq.database.TransientEntityStoreImpl
 import com.jetbrains.youtrackdb.api.DatabaseType
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration
 import com.jetbrains.youtrackdb.api.exception.RecordDuplicatedException
+import com.jetbrains.youtrackdb.internal.core.collate.DefaultCollate
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
 import com.jetbrains.youtrackdb.internal.core.exception.ValidationException
 import com.jetbrains.youtrackdb.internal.core.index.CompositeIndexDefinition
+import com.jetbrains.youtrackdb.internal.core.index.Index
 import com.jetbrains.youtrackdb.internal.core.index.IndexException
+import com.jetbrains.youtrackdb.internal.core.index.PropertyIndexDefinition
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
@@ -43,17 +47,21 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_SEQUENCE_NAME
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.localEntityIdSequenceName
 import jetbrains.exodus.entitystore.youtrackdb.createSequencesIfAbsent
+import jetbrains.exodus.entitystore.youtrackdb.getTargetLocalEntityIds
 import jetbrains.exodus.entitystore.youtrackdb.setClassIdIfAbsent
 import jetbrains.exodus.entitystore.youtrackdb.withTx
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
 import jetbrains.exodus.query.metadata.AssociationType
+import jetbrains.exodus.query.metadata.BoundExplicitIndex
 import jetbrains.exodus.query.metadata.DeferredIndex
+import jetbrains.exodus.query.metadata.SchemaApplicationResult
 import jetbrains.exodus.query.metadata.EntityMetaDataImpl
 import jetbrains.exodus.query.metadata.IndexFieldImpl
 import jetbrains.exodus.query.metadata.IndexImpl
 import jetbrains.exodus.query.metadata.InheritedScalarDeclaration
 import jetbrains.exodus.query.metadata.SameClassScalarRequests
 import jetbrains.exodus.query.metadata.StartupIndexBatch
+import jetbrains.exodus.query.metadata.StartupIndexDeclarations
 import jetbrains.exodus.query.metadata.StartupIndexFields
 import jetbrains.exodus.query.metadata.StartupIndexOmissionCheck
 import jetbrains.exodus.query.metadata.YTDBModelMetaData
@@ -211,6 +219,7 @@ class InheritedIndexSchemaTest {
         open var key by xdNullableProp<PinRoot, Int>(dbName = "a_b_unique", indexed = true)
         var quoted by xdNullableProp<PinRoot, Int>(dbName = "`other`", indexed = false)
         var other by xdNullableProp<PinRoot, Int>(indexed = false)
+        var ridAlias by xdNullableProp<PinRoot, Int>(dbName = "@rid", indexed = false)
         var capitalized by xdNullableProp<PinRoot, Int>(dbName = "LocalEntityId", indexed = false)
     }
 
@@ -234,7 +243,7 @@ class InheritedIndexSchemaTest {
     class PinSibling(entity: Entity) : PinRoot(entity) {
         companion object : XdNaturalEntityType<PinSibling>() {
             @Suppress("unused")
-            val nonUniqueIndexedProperties: List<String> get() = error("Unopted getter must not run")
+            val nonUniqueIndexedProperties: List<KProperty1<in PinSibling, *>> get() = error("Unopted getter must not run")
         }
     }
 
@@ -243,8 +252,8 @@ class InheritedIndexSchemaTest {
     private val pinOwners = listOf("PinRoot", "PinChild", "PinGrandchild", "PinSibling")
     private val pinIds = pinOwners.map { "${it}_localEntityId" }.toSet()
 
-    private fun withPinModel(block: () -> Unit) = try {
-        withModel(PinRoot, PinChild, PinGrandchild, PinSibling, controls = emptyList(), block = block)
+    private fun withPinModel(vararg extra: XdEntityType<*>, block: () -> Unit) = try {
+        withModel(PinRoot, PinChild, PinGrandchild, PinSibling, *extra, controls = emptyList(), block = block)
     } finally {
         PinChild.nonUniqueIndexedProperties = emptyList()
         PinChild.collide = false
@@ -260,6 +269,8 @@ class InheritedIndexSchemaTest {
                 withStore("pin-$i-$auto", autoIndex = auto, allowLegacy = false) { provider, store ->
                     val work = observeWork(store)
                     initialize(store)
+                    assertEquals(if (auto) listOf(false, true) else listOf(true),
+                        work.submissions.filter { it.first == pinName }.map { it.second })
                     assertEquals(1, work.builds.count { it == pinName })
                     assertEquals(listOf(pinName), work.active)
                     assertCatalog(provider, "pin creation auto=$auto", expected)
@@ -271,11 +282,16 @@ class InheritedIndexSchemaTest {
     }
 
     private class SchemaWork : YTDBModelMetaData.SchemaWorkObserver {
+        val submissions = ArrayList<Pair<String, Boolean>>()
         val builds = ArrayList<String>()
         var buildCalls = 0
         val backfills = ArrayList<Map<String, Set<String>>>()
         val active = ArrayList<String>()
         val lookups = ArrayList<Pair<String, Boolean>>()
+
+        override fun startupIndexRequest(request: DeferredIndex, explicit: Boolean) {
+            submissions.add(request.indexName to explicit)
+        }
 
         override fun build(indices: Map<String, Set<DeferredIndex>>, transactional: Boolean) {
             buildCalls++
@@ -359,6 +375,108 @@ class InheritedIndexSchemaTest {
     }
 
     @Test
+    fun declarationOnlyBackingPreservesIndependentOmissionOnStrictReopen() {
+        for (reference in listOf(PinRoot::other, PinRoot::capitalized)) withPinModel(ScalarKeys) {
+            val field = if (reference == PinRoot::other) "other" else "LocalEntityId"
+            val name = "PinChild_$field"
+            val row = scalarValues(1, false, "Alpha")
+            val expected = scalarIndexes + pinIds + pinOwners.map { "${it}_$pinField" } + name
+            val before = withStore("reopen-$field", allowLegacy = false) { provider, store ->
+                initialize(store)
+                provider.withSession { insertScalar(it, row, 1) }
+                val metadata = if (field == "other") mapOf("ignoreNullValues" to false) else null
+                seedIndex(provider, "PinChild", name, "NOTUNIQUE", listOf(field), metadata)
+            }
+            PinChild.nonUniqueIndexedProperties = listOf(reference)
+            withStore("reopen-$field", allowLegacy = false) { provider, store ->
+                val work = observeWork(store)
+                initialize(store)
+                assertEquals(listOf(name), work.active)
+                assertCatalog(provider, "strict reopen with $name", expected)
+                assertEquals(before, indexSnapshot(provider))
+                assertEquals(scalarIndexes, work.builds.filter { it.startsWith("${scalarOwner}_") }.toSet())
+                provider.withSession { assertScalarRows(it, listOf(row)) }
+            }
+        }
+    }
+
+    @Test
+    fun sharedBackingWithFalseMetadataRetainsOrdinaryBatch() = withPinModel(ScalarKeys) {
+        withStore("shared-false", allowLegacy = false) { provider, store ->
+            interruptAfterDdl(store, provider)
+            seedIndex(provider, "PinChild", pinName, "NOTUNIQUE", listOf(pinField), mapOf("ignoreNullValues" to false))
+        }
+        PinChild.nonUniqueIndexedProperties = listOf(PinRoot::key)
+        withStore("shared-false", allowLegacy = false) { provider, store ->
+            val work = observeWork(store)
+            initialize(store)
+            assertEquals(listOf(pinName), work.active)
+            val ordinary = scalarTypes.keys.map { "${scalarOwner}_$it" }.toSet()
+            assertEquals(scalarIndexes + ordinary, work.builds.filter { it.startsWith("${scalarOwner}_") }.toSet())
+            assertCatalog(provider, "shared backing keeps ordinary work",
+                scalarIndexes + ordinary + pinIds + pinOwners.map { "${it}_$pinField" })
+        }
+    }
+
+    private class CustomCollate : DefaultCollate() {
+        override fun equals(other: Any?) = other is CustomCollate
+        override fun hashCode() = 1
+    }
+
+    @Test
+    fun explicitCollationCompatibilityDoesNotProveOmission() = withPinModel(ScalarKeys) {
+        PinChild.nonUniqueIndexedProperties = listOf(PinRoot::key)
+        withStore("collation-evidence", allowLegacy = false) { provider, store ->
+            initialize(store)
+            val model = store.modelMetaData as YTDBModelMetaData
+            val entities = model.entitiesMetaData
+            val fields = mapOf(scalarOwner to setOf("intKey"))
+            val declarations = StartupIndexDeclarations(emptyMap(), fields)
+            val scalarRequests = SameClassScalarRequests(fields)
+            val redundant = DeferredIndex(scalarOwner, setOf("intKey"), unique = false)
+            provider.withSession { session ->
+                val original = session.withTx {
+                    it.applySchema(entities, indexForEverySimpleProperty = true, scalarRequests = scalarRequests)
+                }
+                val installed = checkNotNull(session.sharedContext.indexManager.getIndex(session, pinName))
+                assertTrue(installed.metadata.isNullOrEmpty())
+                val shared = CustomCollate()
+                fun definition(collation: CustomCollate) =
+                    PropertyIndexDefinition("PinChild", pinField, PropertyTypeInternal.INTEGER).apply {
+                        collate = collation
+                        isNullValuesIgnored = false
+                    }
+                val evidence = BoundExplicitIndex(DeferredIndex("PinChild", setOf(pinField), false), definition(shared))
+                for (candidate in listOf(shared, CustomCollate())) {
+                    val actual = definition(candidate)
+                    assertEquals(evidence.definition, actual)
+                    val index = object : Index by installed {
+                        override fun getDefinition() = actual
+                    }
+                    session.withTx {
+                        val check = StartupIndexOmissionCheck()
+                        it.validateInstalledStartupIndexes(
+                            original.indices, emptyList(), check, original.explicitIndexes, original.declarationOnlyNames
+                        )
+                        assertFalse(check.uncertain)
+                        evidence.verifyInstalled(it, index, check, check)
+                        val uncertain = candidate !== shared
+                        assertEquals(uncertain, check.uncertain)
+                        val plan = with(model) {
+                            it.planStartupIndices(entities, original, emptyList(), declarations, scalarRequests, check)
+                        }
+                        val expected = if (uncertain) original.indices else original.indices +
+                            (scalarOwner to (original.indices.getValue(scalarOwner) - redundant))
+                        assertEquals(expected, plan.transactional)
+                        assertTrue(plan.nonTransactional.isEmpty())
+                        evidence.verifyInstalled(it, index, StartupIndexOmissionCheck())
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     fun explicitInheritedIndexPopulatedBuildRoutes() = withPinModel {
         val before = withStore("pin-populated", autoIndex = false) { provider, store ->
             initialize(store)
@@ -390,13 +508,24 @@ class InheritedIndexSchemaTest {
         val quotedName = "PinChild_`other`"
         for ((reference, message) in listOf<Pair<KProperty1<in PinChild, *>, String>>(
             PinChild::a to "expected an unambiguous inherited scalar",
-            PinRoot::quoted to "Cannot bind explicit index '$quotedName'"
+            PinRoot::quoted to "Cannot bind explicit index '$quotedName'",
+            PinRoot::ridAlias to "Cannot bind explicit index 'PinChild_@rid'"
         )) withStore("invalid-${reference.name}", autoIndex = false) { provider, store ->
             PinChild.nonUniqueIndexedProperties = listOf(reference)
+            val work = observeWork(store)
             assertTrue(assertFailsWith<RuntimeException> { initialize(store) }.message.orEmpty().contains(message))
+            work.assertNoBuildOrBackfill()
+            assertTrue(work.active.isEmpty())
+            if (reference == PinRoot::ridAlias) provider.withSession { session ->
+                val field = session.schema.getClass("PinChild").getProperty("@rid")
+                assertEquals("PinRoot", field.ownerClass.name)
+                assertEquals(PropertyType.INTEGER, field.type)
+            }
             assertCatalog(provider, "invalid declaration", emptySet())
         }
-        val installedCases = mapOf<String, KProperty1<in PinChild, *>>(quotedName to PinRoot::quoted, pinName to PinRoot::key)
+        val installedCases = mapOf<String, KProperty1<in PinChild, *>>(
+            quotedName to PinRoot::quoted, pinName to PinRoot::key, "PinChild_LocalEntityId" to PinRoot::capitalized
+        )
         for ((name, reference) in installedCases) {
             PinChild.nonUniqueIndexedProperties = emptyList()
             val seed = withStore("wrong-${reference.name}", autoIndex = false) { provider, store ->
@@ -405,10 +534,13 @@ class InheritedIndexSchemaTest {
             }
             PinChild.nonUniqueIndexedProperties = listOf(reference)
             withStore("wrong-${reference.name}", autoIndex = false) { provider, store ->
-                if (name == pinName) assertStartupConflict(name, "fields requested [$pinField], installed [other]") {
+                val work = observeWork(store)
+                val field = if (name == pinName) pinField else "LocalEntityId"
+                if (name != quotedName) assertStartupConflict(name, "fields requested [$field], installed [other]") {
                     initialize(store)
                 } else assertTrue(assertFailsWith<IllegalStateException> { initialize(store) }
                     .message.orEmpty().contains("Cannot bind explicit index '$name'"))
+                work.assertNoBuildOrBackfill()
                 assertEquals(seed, indexSnapshot(provider))
             }
         }
@@ -487,11 +619,15 @@ class InheritedIndexSchemaTest {
         val child = nodes.getValue("PinChild")
         val declaration = InheritedScalarDeclaration(pinField, "PinRoot", "Integer")
         assertEquals(listOf(declaration), bindings.resolve(child, cold))
+        assertEquals(2, work.enclosingClassResolutions)
+        assertEquals(1, work.getterSearches)
         val initial = Triple(work.modeledVisits, work.reflectedMembers, work.coldReferences)
         assertEquals(2, initial.third)
         assertEquals(listOf(declaration), bindings.resolve(child, cold))
         assertEquals(initial, Triple(work.modeledVisits, work.reflectedMembers, work.coldReferences))
-        for (name in listOf("PinGrandchild", "PinSibling")) {
+        assertEquals(2, work.enclosingClassResolutions)
+        assertEquals(1, work.getterSearches)
+        for ((i, name) in listOf("PinGrandchild", "PinSibling").withIndex()) {
             val node = nodes.getValue(name)
             val visits = work.modeledVisits
             val members = work.reflectedMembers
@@ -499,6 +635,8 @@ class InheritedIndexSchemaTest {
             assertEquals(visits + 2, work.modeledVisits)
             assertEquals(members + node.entityType.javaClass.enclosingClass.declaredMethods.size, work.reflectedMembers)
             assertEquals(2, work.coldReferences)
+            assertEquals(3 + i, work.enclosingClassResolutions)
+            assertEquals(2 + i, work.getterSearches)
         }
         assertFailsWith<IllegalArgumentException> {
             bindings.resolve(nodes.getValue("PinSibling"), listOf(PinChild::key))
@@ -569,7 +707,18 @@ class InheritedIndexSchemaTest {
             withStore("target-$legacy-$composite", autoIndex = false, allowLegacy = legacy) { provider, store ->
                 initialize(store)
                 val model = store.modelMetaData as YTDBModelMetaData
-                if (composite) model.composite("a", "b")
+                val edge = if (composite) provider.withSession { session ->
+                    model.getOrCreateEdgeClass(session, "a", "Back", "Back")
+                    val ids = session.withTx {
+                        val source = it.activeTransaction.newVertex("Back").apply { setProperty("localEntityId", 1L) }
+                        val target = it.activeTransaction.newVertex("Back").apply { setProperty("localEntityId", 2L) }
+                        source.addEdge(target, "a_link")
+                        source.identity to target.identity
+                    }
+                    assertTrue("a_link_in_out_unique" in indexSnapshot(session))
+                    model.composite("a", "b")
+                    ids
+                } else null
                 val work = observeWork(store)
                 val rejected = if (composite) "b" else "Back"
                 val hit = if (composite) compositeIndex else endpointIndex
@@ -577,14 +726,21 @@ class InheritedIndexSchemaTest {
                     model.link("a", rejected, if (composite) AssociationType.Undirected else AssociationType.Aggregation)
                 }
                 assertEquals(hit to true, work.lookups.single { it.second })
-                assertEquals(listOf("a_link_in_out_unique"), work.builds)
+                assertEquals(if (composite && legacy) emptyList() else listOf("a_link_in_out_unique"), work.builds)
                 assertEquals(if (composite) listOf(mapOf("Back" to setOf("a"))) else emptyList(), work.backfills)
                 val (schema, catalog) = lateState(provider)
                 assertTrue("a_link" in schema)
                 assertFalse("${rejected}_link" in schema)
                 assertTrue("a_link_in_out_unique" in catalog)
                 assertFalse("b_targetEntityId" in schema.getValue("Back"))
-                if (composite) assertTrue("a_targetEntityId" in schema.getValue("Back"))
+                if (edge != null) provider.withSession { session ->
+                    assertTrue("a_targetEntityId" in schema.getValue("Back"))
+                    session.withTx {
+                        val bag = it.activeTransaction.loadVertex(edge.first).getTargetLocalEntityIds("a")
+                        assertEquals(1, bag.size())
+                        assertTrue(bag.contains(edge.second))
+                    }
+                }
             }
         }
     }
@@ -612,8 +768,14 @@ class InheritedIndexSchemaTest {
                     expectAssociationConflict(endpointIndex) { model.link("Back") }
                     model.link("BACK")
                 }.also { task ->
-                    Thread(task, "late-index-application").start()
-                    task.get(30, java.util.concurrent.TimeUnit.SECONDS)
+                    val worker = Thread(task, "late-index-application")
+                    worker.start()
+                    try {
+                        task.get(30, java.util.concurrent.TimeUnit.SECONDS)
+                    } finally {
+                        task.cancel(true)
+                        worker.join()
+                    }
                 }
                 assertEquals(12, work.lookups.size)
                 assertEquals(listOf(endpointIndex to true), work.lookups.filter { it.second })
@@ -629,13 +791,42 @@ class InheritedIndexSchemaTest {
     }
 
     @Test
+    fun associationGuardProbesWithoutTraversingBacking() = withLateModel {
+        withStore("guard-work", autoIndex = false) { _, store ->
+            val model = store.modelMetaData as YTDBModelMetaData
+            val miss = DeferredIndex("extra_link", setOf("in", "out"), true)
+            val hit = DeferredIndex("Back_link", setOf("in", "out"), true)
+            assertEquals(endpointIndex, hit.indexName)
+            val requests = SchemaApplicationResult(linkedMapOf(
+                miss.ownerVertexName to setOf(miss), hit.ownerVertexName to setOf(hit)
+            ), emptyMap())
+            for (size in listOf(0, 1, 128)) {
+                val names = if (size == 0) emptySet() else (1 until size).map { "untouched$it" }.toSet() + endpointIndex
+                val probes = mutableListOf<String>()
+                val backing = object : Set<String> by names {
+                    override fun contains(element: String): Boolean {
+                        probes += element
+                        return element in names
+                    }
+                    override fun iterator(): Iterator<String> = error("Association guard traversed the proof set")
+                }
+                if (size == 0) model.checkAssociationIndexes(requests, backing)
+                else expectAssociationConflict(endpointIndex) { model.checkAssociationIndexes(requests, backing) }
+                assertEquals(if (size == 0) emptyList() else listOf(miss.indexName, hit.indexName), probes)
+            }
+        }
+    }
+
+    @Test
     fun skippedOrFailedApplicationDoesNotPublishOrReuseBacking() = withLateModel {
-        for (skip in listOf(false, true)) {
-            withStore("late-no-proof-$skip", autoIndex = false) { provider, store ->
+        for (mode in listOf("skip", "fail", "drop")) {
+            val skip = mode == "skip"
+            withStore("late-no-proof-$mode", autoIndex = false) { provider, store ->
                 initialize(store)
                 val delegate = YTDBSchemaBuddyImpl(provider, autoInitialize = false)
                 var skipApplication = false
                 var failInitialization = false
+                var dropBeforeVerification = false
                 val config = object : YTDBDatabaseProvider by provider {
                     override val skipSchemaApplication: Boolean get() = skipApplication
                 }
@@ -643,6 +834,9 @@ class InheritedIndexSchemaTest {
                     override fun initialize(session: DatabaseSessionEmbedded) {
                         if (failInitialization) throw InterruptedSetup()
                         delegate.initialize(session)
+                        if (dropBeforeVerification) session.withTx {
+                            it.sharedContext.indexManager.dropIndex(it, compositeIndex)
+                        }
                     }
                 }
                 val model = YTDBModelMetaData(config, buddy)
@@ -652,8 +846,18 @@ class InheritedIndexSchemaTest {
                 assertEquals(setOf(endpointIndex, compositeIndex), work.active.toSet())
                 work.active.clear()
                 skipApplication = skip
-                failInitialization = !skip
-                if (skip) model.init() else assertFailsWith<InterruptedSetup> { model.init() }
+                failInitialization = mode == "fail"
+                dropBeforeVerification = mode == "drop"
+                when (mode) {
+                    "skip" -> model.init()
+                    "fail" -> assertFailsWith<InterruptedSetup> { model.init() }
+                    else -> {
+                        assertEquals("Missing installed explicit index '$compositeIndex' after schema application",
+                            assertFailsWith<IllegalStateException> { model.init() }.message)
+                        assertFalse(compositeIndex in indexSnapshot(provider))
+                        assertTrue(endpointIndex in indexSnapshot(provider))
+                    }
+                }
                 assertEquals(emptyList(), work.active)
                 skipApplication = false
                 failInitialization = false
@@ -758,6 +962,7 @@ class InheritedIndexSchemaTest {
             assertFalse(property.isMandatory)
             assertFalse(property.isNotNull)
             assertEquals("NOTUNIQUE", index.type)
+            assertEquals(listOf(PropertyTypeInternal.INTEGER), index.definition.types.toList())
             assertEquals("PinChild", index.definition.className)
             assertEquals(listOf(pinField), index.definition.fieldsToIndex)
             val expectedCoverage = listOf("PinChild", "PinGrandchild").flatMap { owner ->

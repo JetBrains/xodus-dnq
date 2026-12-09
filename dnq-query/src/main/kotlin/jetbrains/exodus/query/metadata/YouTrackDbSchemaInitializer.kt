@@ -54,7 +54,8 @@ internal data class SchemaApplicationResult(
     val newIndexedLinks: Map<String, Set<String>>, // ClassName -> set of link names
     /** Classes created by this schema pass, used by the temporary index-mode preflight. */
     val createdClasses: Set<String> = emptySet(),
-    val explicitIndexes: Map<String, List<InheritedScalarDeclaration>> = emptyMap()
+    val explicitIndexes: Map<String, List<InheritedScalarDeclaration>> = emptyMap(),
+    val declarationOnlyNames: Set<String> = emptySet()
 )
 
 /**
@@ -140,6 +141,8 @@ internal fun groupStartupRequests(
     // Each original request and field occurrence is inspected at most a constant number of times.
     val requestsByName = HashMap<String, DeferredIndex>()
     for (request in original.indices.values.asSequence().flatten() + additionalValidationRequests) {
+        // Exact preflight already checked conflicts for declaration-only requests.
+        if (request.indexName in original.declarationOnlyNames) continue
         val previous = requestsByName.putIfAbsent(request.indexName.lowercase(Locale.ROOT), request)
         if (previous != null && (previous != request ||
                 previous.properties.toList() != request.properties.toList())
@@ -242,7 +245,9 @@ internal fun DatabaseSessionEmbedded.omittedInheritedScalarIndices(
             val definition = index.definition
             val request = requestsByName[index.name.lowercase(Locale.ROOT)]
             // Installed identity is exact. The folded key only finds a possible request.
-            if (request?.indexName == index.name && definition?.className != "V") continue
+            if ((request?.indexName == index.name || index.name in original.declarationOnlyNames) &&
+                definition?.className != "V"
+            ) continue
             val coverage = index.collections ?: return null
             val owner = definition?.className?.let(batch::owner)
             if (owner == null) {
@@ -333,7 +338,8 @@ internal fun DatabaseSessionEmbedded.applySchema(
     applyLinkCardinality: Boolean = true,
     useBatchedSequenceAcquisition: Boolean = false,
     additionalValidationRequests: MutableList<DeferredIndex>? = null,
-    scalarRequests: SameClassScalarRequests? = null
+    scalarRequests: SameClassScalarRequests? = null,
+    onIndexRequest: ((DeferredIndex, Boolean) -> Unit)? = null
 ): SchemaApplicationResult {
     val initializer =
         YouTrackDbSchemaInitializer(
@@ -343,7 +349,8 @@ internal fun DatabaseSessionEmbedded.applySchema(
             applyLinkCardinality,
             useBatchedSequenceAcquisition,
             additionalValidationRequests,
-            scalarRequests
+            scalarRequests,
+            onIndexRequest
         )
     return initializer.apply()
 }
@@ -441,7 +448,8 @@ internal class YouTrackDbSchemaInitializer(
     private val applyLinkCardinality: Boolean,
     private val useBatchedSequenceAcquisition: Boolean,
     private val additionalValidationRequests: MutableList<DeferredIndex>? = null,
-    private val scalarRequests: SameClassScalarRequests? = null
+    private val scalarRequests: SameClassScalarRequests? = null,
+    private val onIndexRequest: ((DeferredIndex, Boolean) -> Unit)? = null
 ) {
     private val paddedLogger = PaddedLogger.logger(log)
 
@@ -466,12 +474,14 @@ internal class YouTrackDbSchemaInitializer(
      */
     private val recordlessClasses = HashMap<String, Boolean>()
 
-    private fun addIndex(index: DeferredIndex) {
+    private fun addIndex(index: DeferredIndex, explicit: Boolean = false): Boolean {
+        onIndexRequest?.invoke(index, explicit)
         val added = indices.getOrPut(index.ownerVertexName) { HashSet() }.add(index)
         // Set equality ignores field order. Keep possible alternative orders for validation only.
         if (!added && index.properties.size > 1) {
             additionalValidationRequests?.add(index)
         }
+        return added
     }
 
     private fun simplePropertyIndex(entityName: String, propertyName: String): DeferredIndex {
@@ -565,12 +575,16 @@ internal class YouTrackDbSchemaInitializer(
                 }
             }
 
+            val declarationOnlyNames = HashSet<String>()
             val explicit = buildMap {
                 for (entity in sortedEntities) {
                     val declarations = (entity as? EntityMetaDataImpl)?.inheritedScalarIndexes.orEmpty()
                     if (declarations.isNotEmpty()) {
                         put(entity.type, declarations)
-                        declarations.forEach { addIndex(it.nonUniqueIndex(entity.type)) }
+                        for (declaration in declarations) {
+                            val request = declaration.nonUniqueIndex(entity.type)
+                            if (addIndex(request, explicit = true)) declarationOnlyNames.add(request.indexName)
+                        }
                     }
                 }
             }
@@ -593,7 +607,8 @@ internal class YouTrackDbSchemaInitializer(
                 indices = indices,
                 newIndexedLinks = newIndexedLinks,
                 createdClasses = createdClasses,
-                explicitIndexes = explicit
+                explicitIndexes = explicit,
+                declarationOnlyNames = declarationOnlyNames
             )
         } finally {
             paddedLogger.flush()

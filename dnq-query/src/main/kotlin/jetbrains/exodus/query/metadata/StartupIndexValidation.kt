@@ -61,7 +61,8 @@ internal class StartupIndexOmissionCheck {
 
 internal class BoundExplicitIndex(val request: DeferredIndex, val definition: IndexDefinition) {
     fun verifyInstalled(
-        session: DatabaseSessionEmbedded, installed: Index, coverage: StartupIndexOmissionCheck, ready: Boolean
+        session: DatabaseSessionEmbedded, installed: Index, coverage: StartupIndexOmissionCheck,
+        omissionCheck: StartupIndexOmissionCheck? = null
     ) {
         val name = request.indexName
         fun conflict(detail: String): Nothing =
@@ -69,14 +70,14 @@ internal class BoundExplicitIndex(val request: DeferredIndex, val definition: In
         val actual = installed.definition ?: conflict("cannot verify the explicit definition")
         val owner = session.schema.getClass(request.ownerVertexName)
         if (installed.type != "NOTUNIQUE") conflict(difference("kind", "NOTUNIQUE", installed.type))
-        definition.differenceFrom(actual, null)?.let { conflict(it) }
+        definition.differenceFrom(actual, omissionCheck)?.let { conflict(it) }
         val metadata = installed.metadata
         if (installed.name != name || owner?.name != request.ownerVertexName ||
             actual.className != request.ownerVertexName || definition != actual ||
             definition.collate?.javaClass != actual.collate?.javaClass || actual.isNullValuesIgnored ||
             installed.algorithm != Indexes.chooseDefaultIndexAlgorithm("NOTUNIQUE") ||
             (!metadata.isNullOrEmpty() && metadata != mapOf("ignoreNullValues" to false)) ||
-            !session.schema.indexExists(name) || (ready && (installed.isRebuilding || installed.indexId == -1))
+            !session.schema.indexExists(name) || installed.isRebuilding || installed.indexId == -1
         ) conflict("cannot verify the explicit definition")
         val expected = coverage.coverage(session, owner)
         if (expected.isEmpty() || null in expected || expected != installed.collections) {
@@ -89,7 +90,8 @@ internal fun DatabaseSessionEmbedded.validateInstalledStartupIndexes(
     indices: Map<String, Set<DeferredIndex>>,
     additionalValidationRequests: List<DeferredIndex>,
     omissionCheck: StartupIndexOmissionCheck? = null,
-    explicitIndexes: Map<String, List<InheritedScalarDeclaration>> = emptyMap()
+    explicitIndexes: Map<String, List<InheritedScalarDeclaration>> = emptyMap(),
+    declarationOnlyNames: Set<String> = emptySet()
 ): List<BoundExplicitIndex> {
     val coverageByOwner = omissionCheck?.coverageByOwner ?: HashMap<String, Set<String?>>()
     val fieldsByOwner = omissionCheck?.fieldsByOwner ?: HashMap<String, StartupIndexFields>()
@@ -117,7 +119,8 @@ internal fun DatabaseSessionEmbedded.validateInstalledStartupIndexes(
                 check(owner?.name == request.ownerVertexName &&
                     field?.name == declaration.key && field.ownerClass.name == declaration.owner &&
                     field.type == PersistedScalarType.of(declaration.primitiveTypeName) &&
-                    definition?.className == request.ownerVertexName && definition.properties == listOf(declaration.key)
+                    definition?.className == request.ownerVertexName && definition.properties == listOf(declaration.key) &&
+                    definition.types.singleOrNull() == PropertyTypeInternal.convertFromPublicType(field.type)
                 ) { "Cannot bind explicit index '${request.indexName}' to ${declaration.owner}.${declaration.key}" }
                 check(!storage.contextConfiguration.getValueAsBoolean(GlobalConfiguration.INDEX_IGNORE_NULL_VALUES_DEFAULT)) {
                     "Explicit index '${request.indexName}' requires the ordinary policy that indexes nulls"
@@ -126,8 +129,11 @@ internal fun DatabaseSessionEmbedded.validateInstalledStartupIndexes(
                 BoundExplicitIndex(request, definition).also { evidence ->
                     val installed = sharedContext.indexManager.getIndex(this, request.indexName)
                     if (installed != null) {
-                        evidence.verifyInstalled(this, installed, checkNotNull(explicitCoverage), ready = true)
-                        omissionCheck?.requireEvidence { installed.metadata.isNullOrEmpty() }
+                        evidence.verifyInstalled(this, installed, checkNotNull(explicitCoverage), omissionCheck)
+                        // Explicit compatibility already proved the metadata is empty or solely Boolean false.
+                        omissionCheck?.requireEvidence {
+                            request.indexName in declarationOnlyNames || installed.metadata.isNullOrEmpty()
+                        }
                     } else {
                         check(!schema.indexExists(request.indexName)) {
                             "Cannot verify installed index '${request.indexName}' for explicit startup request"
@@ -188,7 +194,7 @@ internal fun DatabaseSessionEmbedded.verifyActiveExplicitIndexes(bound: List<Bou
             val installed = checkNotNull(sharedContext.indexManager.getIndex(this@verifyActiveExplicitIndexes, name)) {
                 "Missing installed explicit index '$name' after schema application"
             }
-            evidence.verifyInstalled(this@verifyActiveExplicitIndexes, installed, coverage, ready = true)
+            evidence.verifyInstalled(this@verifyActiveExplicitIndexes, installed, coverage)
             add(name)
         }
     }

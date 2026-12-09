@@ -43,6 +43,7 @@ class YTDBModelMetaData(
     private var activeExplicitIndexes: Set<String> = emptySet()
 
     internal interface SchemaWorkObserver {
+        fun startupIndexRequest(request: DeferredIndex, explicit: Boolean) {}
         fun build(indices: Map<String, Set<DeferredIndex>>, transactional: Boolean) {}
         fun backfill(links: Map<String, Set<String>>) {}
         fun activeName(name: String) {}
@@ -128,7 +129,8 @@ class YTDBModelMetaData(
                     applyLinkCardinality = true,
                     useBatchedSequenceAcquisition = dbProvider.useBatchedSequenceAcquisition,
                     additionalValidationRequests = additionalValidationRequests,
-                    scalarRequests = scalarRequests
+                    scalarRequests = scalarRequests,
+                    onIndexRequest = schemaWorkObserver?.let { it::startupIndexRequest }
                 )
             }
             session.backfillIndexedLinks(result.newIndexedLinks)
@@ -137,7 +139,7 @@ class YTDBModelMetaData(
                 val omissionCheck = declarations?.takeIf { it.inherited.isNotEmpty() || it.scalars.isNotEmpty() }
                     ?.let { StartupIndexOmissionCheck() }
                 val explicit = it.validateInstalledStartupIndexes(
-                    result.indices, additionalValidationRequests, omissionCheck, result.explicitIndexes
+                    result.indices, additionalValidationRequests, omissionCheck, result.explicitIndexes, result.declarationOnlyNames
                 )
                 val indexPlan = it.planStartupIndices(
                     entitiesMetaData, result, additionalValidationRequests, declarations, scalarRequests, omissionCheck
@@ -170,7 +172,7 @@ class YTDBModelMetaData(
         initializeComplementaryPropertiesForNewIndexedLinks(links)
     }
 
-    private fun checkAssociationIndexes(result: SchemaApplicationResult, active: Set<String>) {
+    internal fun checkAssociationIndexes(result: SchemaApplicationResult, active: Set<String>) {
         if (active.isEmpty()) return
         for (indices in result.indices.values) for (request in indices) {
             val name = request.indexName
@@ -183,7 +185,7 @@ class YTDBModelMetaData(
         }
     }
 
-    private fun DatabaseSessionEmbedded.planStartupIndices(
+    internal fun DatabaseSessionEmbedded.planStartupIndices(
         entities: Collection<EntityMetaData>,
         original: SchemaApplicationResult,
         alternateOrders: List<DeferredIndex>,
