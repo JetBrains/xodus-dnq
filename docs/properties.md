@@ -81,6 +81,13 @@ definitions that skip nulls are not compatible. Adding a missing index over
 stored rows can fail with YTDB-1064 in strict startup. The non-transactional
 fallback can build and fill it.
 
+During fallback, the database saves the index definition before it finishes
+adding entries for existing rows. Recover the database before reuse if there
+is evidence that a process stop may have left the fallback index incomplete.
+Missing build history alone does not require recovery. A stop known to occur
+before the database saves the definition or after it adds all entries does not
+require recovery under this rule.
+
 After successful schema application, a modeled association cannot add an
 incompatible index with the same exact name. A conflict rejects the current
 association end or the whole explicit association batch in the database.
