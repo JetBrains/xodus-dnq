@@ -42,7 +42,6 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraphEmbedded
 import com.jetbrains.youtrackdb.internal.core.metadata.sequence.DBSequence
 import com.jetbrains.youtrackdb.internal.core.sql.SQLEngine
-import com.jetbrains.youtrackdb.internal.core.sql.executor.FetchFromIndexStep
 import com.jetbrains.youtrackdb.internal.core.sql.parser.LocalResultSet
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLSelectStatement
 import jetbrains.exodus.core.dataStructures.decorators.HashMapDecorator
@@ -405,7 +404,7 @@ class YTDBStoreTransactionImpl(
             setInputParameters(mapOf("key" to key))
         }
         val plan = statement.createExecutionPlan(context, false)
-        if (plan.steps.none { it is FetchFromIndexStep }) {
+        if (!plan.hasTopLevelIndexFetch()) {
             plan.close()
             return null
         }

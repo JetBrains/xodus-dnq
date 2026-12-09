@@ -117,6 +117,7 @@ class YTDBUniqueStringQueryTest {
         direct: Boolean = true,
         polymorphic: Boolean = true,
         checkIndex: Boolean = false,
+        inspect: (InternalExecutionPlan) -> Unit = {},
     ) {
         val session = tx.activeYtdbSession()
         val activeBefore = session.activeQueries.size
@@ -131,6 +132,7 @@ class YTDBUniqueStringQueryTest {
                 if (plan?.statement == sql) {
                     directCalls++
                     assertEquals(key, plan.context.inputParameters["key"])
+                    inspect(plan)
                     if (checkIndex) {
                         val text = plan.prettyPrint(0, 2)
                         assertTrue(text.contains("FETCH FROM INDEX $INDEX"), text)
@@ -510,12 +512,14 @@ class YTDBUniqueStringQueryTest {
                 val plan = mockk<InternalExecutionPlan>(relaxUnitFun = true)
                 mockkObject(statement) {
                     every { statement.createExecutionPlan(any(), false) } returns plan
-                    every { plan.steps } returns emptyList()
-                    assertEquals(listOf(id), readIds(tx, query(tx, BASE, "key"), BASE, "key", 0))
+                    every { plan.hasTopLevelIndexFetch() } returns false
+                    assertEquals(listOf(id), readIds(tx, query(tx, BASE, "key"), BASE, "key", 0, beforeTraversal = {
+                        verify(exactly = if (expectProbe) 1 else 0) { plan.close() }
+                    }))
                     verify(exactly = 0) { plan.start() }
-                    verify(exactly = if (expectProbe) 1 else 0) { plan.close() }
+                    verify(exactly = if (expectProbe) 1 else 0) { plan.hasTopLevelIndexFetch() }
 
-                    every { plan.steps } returns listOf(mockk<FetchFromIndexStep>())
+                    every { plan.hasTopLevelIndexFetch() } returns true
                     every { plan.start() } throws failure
                     if (expectProbe) {
                         mockkObject(tx) {
@@ -529,6 +533,8 @@ class YTDBUniqueStringQueryTest {
                     } else {
                         assertEquals(listOf(id), readIds(tx, query(tx, BASE, "key"), BASE, "key", 0))
                     }
+                    verify(exactly = if (expectProbe) 2 else 0) { plan.hasTopLevelIndexFetch() }
+                    verify(exactly = 0) { plan.steps }
                     assertTrue(session.activeQueries.isEmpty())
                 }
                 id
@@ -551,7 +557,7 @@ class YTDBUniqueStringQueryTest {
                     val stream = mockk<ExecutionStream>(relaxUnitFun = true)
                     val row = mockk<Result>()
                     every { row.asVertex() } returns session.loadVertex((id as YTDBEntityId).asOId())
-                    every { plan.steps } returns listOf(mockk<FetchFromIndexStep>())
+                    every { plan.hasTopLevelIndexFetch() } returns true
                     every { plan.start() } returns stream
                     every { stream.hasNext(any()) } returns true
                     if (fail) {
@@ -583,6 +589,8 @@ class YTDBUniqueStringQueryTest {
                                     assertEquals(activeBefore, session.activeQueries.keys.toSet())
                                 }))
                         }
+                        verify(exactly = if (expectProbe) 1 else 0) { plan.hasTopLevelIndexFetch() }
+                        verify(exactly = 0) { plan.steps }
                         verify(exactly = if (expectProbe) 2 else 0) { stream.next(any()) }
                         verify(exactly = if (expectProbe) 1 else 0) { stream.close(any()) }
                         verify(exactly = if (expectProbe) 1 else 0) { plan.close() }
@@ -614,6 +622,33 @@ class YTDBUniqueStringQueryTest {
                     config.setValue(flag, original)
                 }
             }
+        }
+    }
+
+    @Test
+    fun `warm shared lookups return exact hits and misses at both limits without traversal`() {
+        assumeTrue("The direct lookup requires diagnostics to be off", diagnosticsOff)
+        createSchema()
+        val hit = db.withStoreTx { tx -> create(tx, CHILD, "key", "child").id }
+        val previous = System.setProperty(DirectReads.PROPERTY, "true")
+        try {
+            db.withStoreTx { tx ->
+                assertFirst(tx, BASE, "key", "child")
+                assertEquals(listOf(hit), readIds(tx, query(tx, BASE, "key"), BASE, "key", probes = 1))
+
+                for ((key, found) in listOf("key" to true, "missing" to false)) {
+                    assertFirst(tx, BASE, key, if (found) "child" else null) { plan ->
+                        assertEquals("SharedLookupPlan", plan.javaClass.simpleName)
+                    }
+                    val ids = readIds(tx, query(tx, BASE, key), BASE, key, probes = 1) { rows ->
+                        assertEquals("SharedLookupPlan", rows.internalExecutionPlan.javaClass.simpleName)
+                    }
+                    assertEquals(if (found) listOf(hit) else emptyList(), ids)
+                }
+            }
+        } finally {
+            if (previous == null) System.clearProperty(DirectReads.PROPERTY)
+            else System.setProperty(DirectReads.PROPERTY, previous)
         }
     }
 
