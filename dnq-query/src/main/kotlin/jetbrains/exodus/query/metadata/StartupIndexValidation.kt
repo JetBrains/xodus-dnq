@@ -38,6 +38,14 @@ internal class StartupIndexOmissionCheck {
     internal val coverageByOwner = HashMap<String, Set<String?>>()
     internal val fieldsByOwner = HashMap<String, StartupIndexFields>()
     private val collectionIdsByOwner = HashMap<String, IntArray>()
+    private var installedDeclarationNames: MutableSet<String>? = null
+
+    fun recordInstalledDeclaration(name: String) {
+        val names = installedDeclarationNames ?: HashSet<String>().also { installedDeclarationNames = it }
+        names.add(name)
+    }
+
+    fun isInstalledDeclaration(name: String): Boolean = installedDeclarationNames?.contains(name) == true
     var uncertain = false
         private set
 
@@ -91,7 +99,8 @@ internal fun DatabaseSessionEmbedded.validateInstalledStartupIndexes(
     additionalValidationRequests: List<DeferredIndex>,
     omissionCheck: StartupIndexOmissionCheck? = null,
     explicitIndexes: Map<String, List<InheritedScalarDeclaration>> = emptyMap(),
-    declarationOnlyNames: Set<String> = emptySet()
+    declarationOnlyNames: Set<String> = emptySet(),
+    explicitDefinition: ((DeferredIndex, IndexDefinition?) -> IndexDefinition?)? = null
 ): List<BoundExplicitIndex> {
     val coverageByOwner = omissionCheck?.coverageByOwner ?: HashMap<String, Set<String?>>()
     val fieldsByOwner = omissionCheck?.fieldsByOwner ?: HashMap<String, StartupIndexFields>()
@@ -115,7 +124,8 @@ internal fun DatabaseSessionEmbedded.validateInstalledStartupIndexes(
                 val owner = schema.getClass(request.ownerVertexName)
                 val fields = owner?.let { fieldsByOwner.getOrPut(it.name) { StartupIndexFields(it) } }
                 val field = fields?.getProperty(declaration.key)
-                val definition = fields?.definition(request, "NOTUNIQUE")
+                val factoryDefinition = fields?.definition(request, "NOTUNIQUE")
+                val definition = if (explicitDefinition == null) factoryDefinition else explicitDefinition(request, factoryDefinition)
                 check(owner?.name == request.ownerVertexName &&
                     field?.name == declaration.key && field.ownerClass.name == declaration.owner &&
                     field.type == PersistedScalarType.of(declaration.primitiveTypeName) &&
@@ -130,9 +140,10 @@ internal fun DatabaseSessionEmbedded.validateInstalledStartupIndexes(
                     val installed = sharedContext.indexManager.getIndex(this, request.indexName)
                     if (installed != null) {
                         evidence.verifyInstalled(this, installed, checkNotNull(explicitCoverage), omissionCheck)
-                        // Explicit compatibility already proved the metadata is empty or solely Boolean false.
-                        omissionCheck?.requireEvidence {
-                            request.indexName in declarationOnlyNames || installed.metadata.isNullOrEmpty()
+                        if (request.indexName in declarationOnlyNames) {
+                            omissionCheck?.recordInstalledDeclaration(request.indexName)
+                        } else {
+                            omissionCheck?.requireEvidence { installed.metadata.isNullOrEmpty() }
                         }
                     } else {
                         check(!schema.indexExists(request.indexName)) {

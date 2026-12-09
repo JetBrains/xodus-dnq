@@ -196,7 +196,7 @@ class YTDBModelMetaData(
         fun originalPlan() = planIndexCreation(original, dbProvider.allowNonTransactionalIndexFallback)
         if (declarations == null || check == null || check.uncertain) return originalPlan()
         val requestsByName = groupStartupRequests(original, alternateOrders) ?: return originalPlan()
-        val batch = StartupIndexBatch(this)
+        val batch = StartupIndexBatch(this, check)
         val sameClassOmissions = if (scalarRequests == null) emptySet()
             else omittedSameClassScalarIndices(scalarRequests, batch, check) ?: return originalPlan()
         val inheritedOmissions = if (declarations.inherited.isEmpty()) emptySet() else

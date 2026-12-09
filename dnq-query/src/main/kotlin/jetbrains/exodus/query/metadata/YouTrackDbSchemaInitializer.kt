@@ -20,6 +20,7 @@ import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Direction
 import com.jetbrains.youtrackdb.internal.core.exception.SchemaException
 import com.jetbrains.youtrackdb.internal.core.id.RecordId
+import com.jetbrains.youtrackdb.internal.core.index.Index as YTDBIndex
 import com.jetbrains.youtrackdb.internal.core.index.IndexDefinitionFactory
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaClassImpl
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
@@ -123,9 +124,24 @@ private fun modeledScalarFamilies(
     }
 }
 
-internal class StartupIndexBatch(private val session: DatabaseSessionEmbedded) {
-    val catalog by lazy { session.sharedContext.indexManager.getIndexes(session) }
-    val catalogByName by lazy { catalog.groupBy { it.name.lowercase(Locale.ROOT) } }
+internal class StartupIndexBatch(
+    private val session: DatabaseSessionEmbedded,
+    private val check: StartupIndexOmissionCheck? = null,
+    loadCatalog: () -> Iterable<YTDBIndex> = { session.sharedContext.indexManager.getIndexes(session) }
+) {
+    val catalog by lazy(loadCatalog)
+    // A verified declaration-only NOTUNIQUE cannot also be an ordinary target or UNIQUE backing
+    // in the exact-validated batch. It can only interfere with these probes as a folded peer.
+    val catalogByName by lazy {
+        val byName = HashMap<String, MutableList<YTDBIndex>>()
+        for (index in catalog) {
+            val name = index.name
+            if (check?.isInstalledDeclaration(name) != true) {
+                byName.getOrPut(name.lowercase(Locale.ROOT)) { ArrayList() }.add(index)
+            }
+        }
+        byName
+    }
     private val owners = HashMap<String, SchemaClass?>()
 
     fun owner(name: String): SchemaClass? {
@@ -245,7 +261,7 @@ internal fun DatabaseSessionEmbedded.omittedInheritedScalarIndices(
             val definition = index.definition
             val request = requestsByName[index.name.lowercase(Locale.ROOT)]
             // Installed identity is exact. The folded key only finds a possible request.
-            if ((request?.indexName == index.name || index.name in original.declarationOnlyNames) &&
+            if ((request?.indexName == index.name || omissionCheck.isInstalledDeclaration(index.name)) &&
                 definition?.className != "V"
             ) continue
             val coverage = index.collections ?: return null

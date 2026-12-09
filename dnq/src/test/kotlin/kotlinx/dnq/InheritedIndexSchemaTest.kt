@@ -13,7 +13,6 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// The planning regressions exercise internal dnq-query decisions without a production test hook.
 @file:Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
 
 package kotlinx.dnq
@@ -52,7 +51,6 @@ import jetbrains.exodus.entitystore.youtrackdb.setClassIdIfAbsent
 import jetbrains.exodus.entitystore.youtrackdb.withTx
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
 import jetbrains.exodus.query.metadata.AssociationType
-import jetbrains.exodus.query.metadata.BoundExplicitIndex
 import jetbrains.exodus.query.metadata.DeferredIndex
 import jetbrains.exodus.query.metadata.SchemaApplicationResult
 import jetbrains.exodus.query.metadata.EntityMetaDataImpl
@@ -65,6 +63,7 @@ import jetbrains.exodus.query.metadata.StartupIndexDeclarations
 import jetbrains.exodus.query.metadata.StartupIndexFields
 import jetbrains.exodus.query.metadata.StartupIndexOmissionCheck
 import jetbrains.exodus.query.metadata.YTDBModelMetaData
+import jetbrains.exodus.query.metadata.applyIndices
 import jetbrains.exodus.query.metadata.applySchema
 import jetbrains.exodus.query.metadata.groupStartupRequests
 import jetbrains.exodus.query.metadata.omittedInheritedScalarIndices
@@ -81,6 +80,12 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.lang.management.ManagementFactory
+import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.reflect.KProperty1
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -418,16 +423,147 @@ class InheritedIndexSchemaTest {
         }
     }
 
+    open class CasePeerParent(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<CasePeerParent>()
+        var upper by xdNullableProp<CasePeerParent, Int>(dbName = "Key", indexed = false)
+        var cross by xdNullableProp<CasePeerParent, Int>(dbName = "b_Key", indexed = false)
+        var backing by xdNullableProp<CasePeerParent, Int>(dbName = "b_Key_Unique", indexed = false)
+        var suffix by xdNullableProp<CasePeerParent, Int>(dbName = "Unique", indexed = false)
+    }
+
+    class CasePeerChild(entity: Entity) : CasePeerParent(entity) {
+        companion object : XdNaturalEntityType<CasePeerChild>("Child"), XdInheritedScalarIndexes<CasePeerChild> {
+            override val nonUniqueIndexedProperties = listOf(CasePeerParent::upper)
+        }
+        var key by xdRequiredIntProp(unique = true)
+    }
+
+    class CrossPeer(entity: Entity) : CasePeerParent(entity) {
+        companion object : XdNaturalEntityType<CrossPeer>("A"), XdInheritedScalarIndexes<CrossPeer> {
+            override val nonUniqueIndexedProperties = listOf(CasePeerParent::cross, CasePeerParent::backing)
+        }
+    }
+
+    class CrossOrdinary(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<CrossOrdinary>("A_B")
+        var key by xdRequiredIntProp(unique = true)
+    }
+
+    class LeafPeer(entity: Entity) : CasePeerParent(entity) {
+        companion object : XdNaturalEntityType<LeafPeer>("RefillChild_k"), XdInheritedScalarIndexes<LeafPeer> {
+            override val nonUniqueIndexedProperties = listOf(CasePeerParent::suffix)
+        }
+    }
+
+    class ParentPeer(entity: Entity) : CasePeerParent(entity) {
+        companion object : XdNaturalEntityType<ParentPeer>("RefillRoot_k"), XdInheritedScalarIndexes<ParentPeer> {
+            override val nonUniqueIndexedProperties = listOf(CasePeerParent::suffix)
+        }
+    }
+
+    @Test
+    fun declarationOnlyCasePeersPreserveStrictPopulatedReopen() {
+        withModel(CasePeerParent, CasePeerChild, controls = emptyList()) {
+            assertStrictPeerReopen("Child", "key", mapOf("Child_Key" to ("Child" to "Key")), setOf("Child_key"))
+        }
+        withModel(CasePeerParent, CrossPeer, CrossOrdinary, controls = emptyList()) {
+            assertStrictPeerReopen("A_B", "key", mapOf("A_b_Key" to ("A" to "b_Key"),
+                "A_b_Key_Unique" to ("A" to "b_Key_Unique")), setOf("A_B_key"))
+        }
+    }
+
+    @Test
+    fun inheritedOmissionIgnoresVerifiedLeafAndParentCasePeers() = withModel(CasePeerParent, LeafPeer, ParentPeer) {
+        assertStrictPeerReopen(root, "k", mapOf(
+            "${child}_k_Unique" to ("${child}_k" to "Unique"),
+            "${root}_k_Unique" to ("${root}_k" to "Unique")
+        ), full - reduced, seedPeers = true)
+    }
+
+    private fun assertStrictPeerReopen(
+        owner: String, field: String, peers: Map<String, Pair<String, String>>, omitted: Set<String>,
+        seedPeers: Boolean = false
+    ) {
+        val unique = "${owner}_${field}_unique"
+        val expected = XdModel.hierarchy.keys.map { "${it}_localEntityId" }.toSet() + peers.keys + unique
+        val dir = "strict-peer-$owner"
+        fun inspect(provider: YTDBDatabaseProvider, populated: Boolean) = provider.withSession { session ->
+            val manager = session.sharedContext.indexManager
+            for ((name, binding) in peers + (unique to (owner to field))) {
+                val (indexOwner, key) = binding
+                val index = checkNotNull(manager.getIndex(session, name))
+                assertEquals(indexOwner, index.definition.className)
+                assertEquals(listOf(key), index.definition.properties)
+                assertEquals(PropertyTypeInternal.INTEGER, index.definition.types.single())
+                assertEquals(if (name == unique) "UNIQUE" else "NOTUNIQUE", index.type)
+                assertEquals(session.schema.getClass(indexOwner).polymorphicCollectionIds
+                    .map { session.getCollectionNameById(it) }.toSet(), index.collections)
+            }
+            if (populated) session.withTx {
+                val row = it.activeTransaction.query("select from $owner").use { result ->
+                    result.vertexStream().map { vertex -> vertex.getProperty<Int>(field) to vertex.identity }.toList().single()
+                }
+                assertEquals(42, row.first)
+                val backing = checkNotNull(manager.getIndex(it, unique))
+                assertEquals(listOf(row.second), backing.getRids(it, 42).use { ids -> ids.toList() })
+            }
+            indexSnapshot(session)
+        }
+        if (seedPeers) withStore(dir, allowLegacy = false) { provider, store ->
+            interruptAfterDdl(store, provider)
+            for ((name, binding) in peers) seedIndex(provider, binding.first, name, "NOTUNIQUE", listOf(binding.second))
+            provider.withSession { assertFoldedCatalogWork(it, peers.keys.first()) }
+        }
+        var before: Map<String, Pair<Int, List<String>>>? = null
+        for (reopen in listOf(false, true)) withStore(dir, allowLegacy = false) { provider, store ->
+            val work = observeWork(store)
+            initialize(store)
+            assertEquals(peers.keys, work.active.toSet())
+            assertTrue(unique in work.builds)
+            assertTrue(work.builds.none { it in omitted })
+            assertCatalog(provider, dir, expected)
+            val snapshot = inspect(provider, reopen)
+            if (reopen) assertEquals(before, snapshot) else {
+                before = snapshot
+                provider.withSession { insertScalar(it, mapOf(field to 42), 1, owner) }
+            }
+        }
+    }
+
+    private fun assertFoldedCatalogWork(session: DatabaseSessionEmbedded, exact: String) {
+        val installed = checkNotNull(session.sharedContext.indexManager.getIndex(session, exact))
+        for (size in listOf(1, 32)) for (probes in listOf(1, 64)) {
+            var loads = 0
+            var names = 0
+            val check = StartupIndexOmissionCheck().apply { recordInstalledDeclaration(exact) }
+            val entries = List(size) { i ->
+                object : Index by installed {
+                    override fun getName(): String {
+                        names++
+                        return if (i == 0) exact else exact.lowercase()
+                    }
+                }
+            }
+            val batch = StartupIndexBatch(session, check) { loads++; entries }
+            assertEquals(0, loads)
+            repeat(probes) {
+                assertEquals(if (size == 1) null else size - 1, batch.catalogByName[exact.lowercase()]?.size)
+            }
+            assertEquals(1, loads)
+            assertEquals(size, names)
+        }
+    }
+
     private class CustomCollate : DefaultCollate() {
         override fun equals(other: Any?) = other is CustomCollate
         override fun hashCode() = 1
     }
 
     @Test
-    fun explicitCollationCompatibilityDoesNotProveOmission() = withPinModel(ScalarKeys) {
+    fun explicitFactoryTypeAndCollationEvidence() = withPinModel(ScalarKeys) {
         PinChild.nonUniqueIndexedProperties = listOf(PinRoot::key)
         withStore("collation-evidence", allowLegacy = false) { provider, store ->
-            initialize(store)
+            interruptAfterDdl(store, provider)
             val model = store.modelMetaData as YTDBModelMetaData
             val entities = model.entitiesMetaData
             val fields = mapOf(scalarOwner to setOf("intKey"))
@@ -438,39 +574,42 @@ class InheritedIndexSchemaTest {
                 val original = session.withTx {
                     it.applySchema(entities, indexForEverySimpleProperty = true, scalarRequests = scalarRequests)
                 }
+                session.withTx {
+                    fun bind(type: PropertyTypeInternal) = it.validateInstalledStartupIndexes(
+                        original.indices, emptyList(), explicitIndexes = original.explicitIndexes
+                    ) { request, provided ->
+                        assertEquals(PropertyTypeInternal.INTEGER, checkNotNull(provided).types.single())
+                        PropertyIndexDefinition(request.ownerVertexName, pinField, type)
+                    }
+                    assertEquals(pinName, bind(PropertyTypeInternal.INTEGER).single().request.indexName)
+                    assertTrue(assertFailsWith<IllegalStateException> { bind(PropertyTypeInternal.LINK) }
+                        .message.orEmpty().contains("Cannot bind explicit index '$pinName'"))
+                }
+                // Apply the original requests on empty classes before checking installed collation.
+                val withoutRedundant = original.indices + (scalarOwner to (original.indices.getValue(scalarOwner) - redundant))
+                session.withTx { it.applyIndices(withoutRedundant) }
                 val installed = checkNotNull(session.sharedContext.indexManager.getIndex(session, pinName))
                 assertTrue(installed.metadata.isNullOrEmpty())
                 val shared = CustomCollate()
-                fun definition(collation: CustomCollate) =
-                    PropertyIndexDefinition("PinChild", pinField, PropertyTypeInternal.INTEGER).apply {
-                        collate = collation
-                        isNullValuesIgnored = false
-                    }
-                val evidence = BoundExplicitIndex(DeferredIndex("PinChild", setOf(pinField), false), definition(shared))
-                for (candidate in listOf(shared, CustomCollate())) {
-                    val actual = definition(candidate)
-                    assertEquals(evidence.definition, actual)
-                    val index = object : Index by installed {
-                        override fun getDefinition() = actual
-                    }
-                    session.withTx {
+                val actual = checkNotNull(installed.definition)
+                val saved = actual.collate
+                try {
+                    actual.collate = shared
+                    for (candidate in listOf(shared, CustomCollate())) session.withTx {
                         val check = StartupIndexOmissionCheck()
                         it.validateInstalledStartupIndexes(
                             original.indices, emptyList(), check, original.explicitIndexes, original.declarationOnlyNames
-                        )
-                        assertFalse(check.uncertain)
-                        evidence.verifyInstalled(it, index, check, check)
+                        ) { _, definition -> checkNotNull(definition).apply { collate = candidate } }
                         val uncertain = candidate !== shared
                         assertEquals(uncertain, check.uncertain)
                         val plan = with(model) {
                             it.planStartupIndices(entities, original, emptyList(), declarations, scalarRequests, check)
                         }
-                        val expected = if (uncertain) original.indices else original.indices +
-                            (scalarOwner to (original.indices.getValue(scalarOwner) - redundant))
-                        assertEquals(expected, plan.transactional)
+                        assertEquals(if (uncertain) original.indices else withoutRedundant, plan.transactional)
                         assertTrue(plan.nonTransactional.isEmpty())
-                        evidence.verifyInstalled(it, index, StartupIndexOmissionCheck())
                     }
+                } finally {
+                    actual.collate = saved
                 }
             }
         }
@@ -746,37 +885,17 @@ class InheritedIndexSchemaTest {
     }
 
     @Test
-    fun laterThreadReusesBackingAcrossPermittedAndRejectedApplications() = withLateModel {
+    fun laterThreadReusesBackingAcrossPermittedAndRejectedApplications() {
         for (legacy in listOf(false, true)) {
-            val name = "late-reopen-$legacy"
-            val before = withStore(name, autoIndex = false, allowLegacy = legacy) { provider, store ->
-                initialize(store)
-                indexSnapshot(provider)
-            }
-            withStore(name, autoIndex = false, allowLegacy = legacy) { provider, store ->
-                val work = observeWork(store)
-                initialize(store)
-                assertEquals(setOf(endpointIndex, compositeIndex), work.active.toSet())
-                assertEquals(before, indexSnapshot(provider))
+            withLateWorker(legacy) { provider, store, work, before ->
                 val model = store.modelMetaData as YTDBModelMetaData
                 model.composite("a", "b", "missing")
-                java.util.concurrent.FutureTask {
-                    for (i in 1..4) model.link("miss$i")
-                    model.batchAssociations { model.link("mixed"); model.link("a", "b") }
-                    model.composite("c", "d")
-                    model.link("c", "d")
-                    expectAssociationConflict(endpointIndex) { model.link("Back") }
-                    model.link("BACK")
-                }.also { task ->
-                    val worker = Thread(task, "late-index-application")
-                    worker.start()
-                    try {
-                        task.get(30, java.util.concurrent.TimeUnit.SECONDS)
-                    } finally {
-                        task.cancel(true)
-                        worker.join()
-                    }
-                }
+                for (i in 1..4) model.link("miss$i")
+                model.batchAssociations { model.link("mixed"); model.link("a", "b") }
+                model.composite("c", "d")
+                model.link("c", "d")
+                expectAssociationConflict(endpointIndex) { model.link("Back") }
+                model.link("BACK")
                 assertEquals(12, work.lookups.size)
                 assertEquals(listOf(endpointIndex to true), work.lookups.filter { it.second })
                 assertEquals(2, work.active.size)
@@ -788,6 +907,91 @@ class InheritedIndexSchemaTest {
                 assertEquals(before.getValue(compositeIndex), catalog.getValue(compositeIndex))
             }
         }
+    }
+
+    private fun withLateWorker(
+        legacy: Boolean,
+        callbacks: (YTDBDatabaseProvider, TransientEntityStoreImpl, SchemaWork, Map<String, Pair<Int, List<String>>>) -> Unit
+    ) {
+        val dir = Files.createTempDirectory("dnq-late-index-").toFile()
+        var owned: OpenStore? = null
+        fun clean(fixture: OpenStore?) {
+            try {
+                fixture?.close()
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
+        val worker = try {
+            val name = "late-reopen-$legacy"
+            val (work, before) = withModel(LateChild, controls = emptyList()) {
+                val snapshot = withStore(name, false, legacy, dir) { provider, store ->
+                    initialize(store)
+                    indexSnapshot(provider)
+                }
+                val (provider, store) = openStore(dir, name, false, legacy).also { owned = it }
+                val work = observeWork(store)
+                initialize(store)
+                assertEquals(setOf(endpointIndex, compositeIndex), work.active.toSet())
+                assertEquals(snapshot, indexSnapshot(provider))
+                work to snapshot
+            }
+            val fixture = checkNotNull(owned)
+            LateWorker {
+                try {
+                    callbacks(fixture.provider, fixture.store, work, before)
+                } finally {
+                    clean(fixture)
+                }
+            }.start()
+        } catch (e: Throwable) {
+            runCatching { clean(owned) }.exceptionOrNull()?.let(e::addSuppressed)
+            throw e
+        }
+        worker.await(30, TimeUnit.SECONDS)
+    }
+
+    private class LateWorker(action: () -> Unit) {
+        private val task = FutureTask({ action() }, Unit)
+        private val thread = Thread(task, "late-index-application").apply { isDaemon = true }
+
+        fun start() = apply { thread.start() }
+
+        fun await(time: Long, unit: TimeUnit) {
+            try {
+                task.get(time, unit)
+            } catch (e: TimeoutException) {
+                thread.interrupt()
+                throw e
+            } catch (e: InterruptedException) {
+                thread.interrupt()
+                Thread.currentThread().interrupt()
+                throw e
+            }
+        }
+    }
+
+    @Test
+    fun lateWorkerTimesOutBeforeCleaningUpMonitorBlockedWork() {
+        val monitor = Any()
+        val entered = CountDownLatch(1)
+        val cleanups = AtomicInteger()
+        val worker = synchronized(monitor) {
+            LateWorker {
+                try {
+                    entered.countDown()
+                    synchronized(monitor) { }
+                } finally {
+                    cleanups.incrementAndGet()
+                }
+            }.start().also {
+                assertTrue(entered.await(5, TimeUnit.SECONDS))
+                assertFailsWith<TimeoutException> { it.await(10, TimeUnit.MILLISECONDS) }
+                assertEquals(0, cleanups.get())
+            }
+        }
+        worker.await(5, TimeUnit.SECONDS)
+        assertEquals(1, cleanups.get())
     }
 
     @Test
@@ -2314,29 +2518,43 @@ class InheritedIndexSchemaTest {
         name: String,
         autoIndex: Boolean = true,
         allowLegacy: Boolean = true,
+        path: File = temporaryFolder.root,
         block: (YTDBDatabaseProvider, TransientEntityStoreImpl) -> T
-    ): T {
+    ): T = openStore(path, name, autoIndex, allowLegacy).use {
+        block(it.provider, it.store)
+    }
+
+    private data class OpenStore(
+        val provider: YTDBDatabaseProvider, val store: TransientEntityStoreImpl, val database: YouTrackDBImpl
+    ) : AutoCloseable {
+        override fun close() {
+            database.use { try { store.close() } finally { provider.close() } }
+            assertFalse(database.isOpen)
+        }
+    }
+
+    private fun openStore(path: File, name: String, autoIndex: Boolean, allowLegacy: Boolean): OpenStore {
         val params = YTDBDatabaseParams.builder()
             .withDatabaseType(DatabaseType.DISK)
-            .withDatabasePath(temporaryFolder.root.absolutePath)
+            .withDatabasePath(path.absolutePath)
             .withDatabaseName(name)
             .withAppUser("admin", "password")
             .withAutoIndexSimpleProperties(autoIndex)
             .withAllowNonTransactionalIndexFallback(allowLegacy)
             .build()
         val database = YouTrackDBFactory.createEmbedded(params) as YouTrackDBImpl
-        val result = database.use {
+        try {
             val provider = YTDBDatabaseProviderImpl(params, database)
-            val store = createTransientEntityStore(provider, name)
             try {
-                block(provider, store)
-            } finally {
-                store.close()
-                provider.close()
+                return OpenStore(provider, createTransientEntityStore(provider, name), database)
+            } catch (e: Throwable) {
+                runCatching { provider.close() }.exceptionOrNull()?.let(e::addSuppressed)
+                throw e
             }
+        } catch (e: Throwable) {
+            runCatching { database.close() }.exceptionOrNull()?.let(e::addSuppressed)
+            throw e
         }
-        assertFalse(database.isOpen)
-        return result
     }
 
     private fun assertCatalog(provider: YTDBDatabaseProvider, phase: String, expected: Set<String>) {
