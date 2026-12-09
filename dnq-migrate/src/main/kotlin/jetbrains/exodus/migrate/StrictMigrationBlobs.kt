@@ -28,10 +28,11 @@ import java.io.InputStream
 import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
 import java.nio.channels.ClosedByInterruptException
+import java.util.Arrays
 
 internal enum class BlobPhase { METADATA, COPY, VERIFY }
 internal enum class BlobSide { SOURCE, TARGET }
-internal enum class BlobProblem { METADATA, OPEN, ABSENT, READ, WRITE, LENGTH, CLOSE }
+internal enum class BlobProblem { METADATA, OPEN, ABSENT, READ, WRITE, LENGTH, CLOSE, MISMATCH }
 
 internal data class BlobIdentity(val entity: String, val name: String)
 
@@ -60,6 +61,11 @@ internal sealed interface BlobCopy {
     data class Skipped(val site: BlobSite) : BlobCopy
 }
 
+internal sealed interface BlobVerification {
+    data object Matched : BlobVerification
+    data class Skipped(val site: BlobSite) : BlobVerification
+}
+
 /** A recorded source entry. Acquire it only in the transaction that supplied its metadata. */
 internal class StrictSourceBlob(
     val identity: BlobIdentity,
@@ -78,11 +84,7 @@ internal class StrictSourceBlob(
             if (inspectFailure(error).canSkipOpen && allowOpenFailure) return BlobAcquisition.Skipped(site)
             throw site.failure(BlobProblem.OPEN)
         }
-        if (stream != null) {
-            val owned = BlobInput(stream, site)
-            if (Thread.currentThread().isInterrupted) owned.use { throw site.failure(BlobProblem.OPEN) }
-            return BlobAcquisition.Present(owned)
-        }
+        if (stream != null) return site.own(stream)
         site.requireUninterrupted(BlobProblem.OPEN)
         if (allowOpenFailure) return BlobAcquisition.Skipped(site)
         throw site.failure(BlobProblem.OPEN)
@@ -135,17 +137,119 @@ internal fun recordedSourceBlobs(entity: PersistentEntity): List<StrictSourceBlo
 internal fun acquireTargetBlob(
     entity: YTDBVertexEntity, name: String, phase: BlobPhase, allowAbsent: Boolean = false
 ): BlobAcquisition {
-    val site = BlobSite(phase, BlobSide.TARGET, BlobIdentity(entity.id.toString(), name))
-    val stream = site.guard(BlobProblem.OPEN) { entity.getBlob(name) }
-    if (stream != null) return BlobAcquisition.Present(BlobInput(stream, site))
-    val absent = site.guard(BlobProblem.OPEN) {
+    val identity = if (phase == BlobPhase.VERIFY) {
+        val lookup = BlobSite(phase, BlobSide.TARGET, BlobIdentity("<unknown>", name))
+        lookup.requireUninterrupted(BlobProblem.OPEN)
+        lookup.guard(BlobProblem.OPEN) { BlobIdentity(entity.id.toString(), name) }
+    } else BlobIdentity(entity.id.toString(), name)
+    val site = BlobSite(phase, BlobSide.TARGET, identity)
+    return acquireTargetBlob(site, allowAbsent, open = { entity.getBlob(name) }) {
         // Use the same vertex and bound session as getBlob. Visibility alone cannot prove absence.
         val record = entity.vertex.raw() as EntityImpl
         record.checkPropertyAccess(name) && !record.hasProperty(name)
     }
+}
+
+private fun acquireTargetBlob(
+    site: BlobSite, allowAbsent: Boolean, open: () -> InputStream?, isAbsent: () -> Boolean
+): BlobAcquisition {
+    site.requireVerifyUninterrupted(BlobProblem.OPEN)
+    val stream = site.guard(BlobProblem.OPEN, open)
+    if (stream != null) return site.own(stream)
+    site.requireVerifyUninterrupted(BlobProblem.OPEN)
+    val absent = site.guard(BlobProblem.OPEN, isAbsent)
+    site.requireVerifyUninterrupted(BlobProblem.OPEN)
     if (!absent) throw site.failure(BlobProblem.OPEN)
     if (!allowAbsent) throw site.failure(BlobProblem.ABSENT)
     return BlobAcquisition.Skipped(site)
+}
+
+private fun BlobSite.own(stream: InputStream): BlobAcquisition.Present {
+    val owned = BlobInput(stream, this)
+    if ((phase == BlobPhase.VERIFY || side == BlobSide.SOURCE) && Thread.currentThread().isInterrupted) {
+        owned.use { throw failure(BlobProblem.OPEN) }
+    }
+    return BlobAcquisition.Present(owned)
+}
+
+internal fun verifyStrictBlob(
+    source: StrictSourceBlob, target: YTDBVertexEntity, name: String, allowOpenFailure: Boolean = false
+): BlobVerification = verifyStrictBlob(source, allowOpenFailure) {
+    acquireTargetBlob(target, name, BlobPhase.VERIFY, allowOpenFailure)
+}
+
+internal fun verifyStrictBlob(
+    source: StrictSourceBlob, target: BlobIdentity, allowOpenFailure: Boolean = false,
+    isAbsent: () -> Boolean, open: () -> InputStream?
+): BlobVerification = verifyStrictBlob(source, allowOpenFailure) {
+    acquireTargetBlob(BlobSite(BlobPhase.VERIFY, BlobSide.TARGET, target), allowOpenFailure, open, isAbsent)
+}
+
+private inline fun verifyStrictBlob(
+    source: StrictSourceBlob, allowOpenFailure: Boolean, acquireTarget: () -> BlobAcquisition
+): BlobVerification = when (val acquired = source.acquire(BlobPhase.VERIFY, allowOpenFailure)) {
+    is BlobAcquisition.Skipped -> BlobVerification.Skipped(acquired.site)
+    is BlobAcquisition.Present -> acquired.stream.useForVerification { left ->
+        when (val peer = acquireTarget()) {
+            is BlobAcquisition.Skipped -> BlobVerification.Skipped(peer.site)
+            is BlobAcquisition.Present -> peer.stream.useForVerification { right ->
+                compareBlobs(source.recordedLength, left, right)
+            }
+        }
+    }
+}
+
+private inline fun BlobInput.useForVerification(action: (BlobInput) -> BlobVerification): BlobVerification =
+    use(action).also {
+        // A normal close can restore an interrupt it observed on entry.
+        site.requireUninterrupted(BlobProblem.CLOSE)
+    }
+
+private fun compareBlobs(recordedLength: Long?, left: BlobInput, right: BlobInput): BlobVerification {
+    val source = ComparisonChunk(left)
+    val target = ComparisonChunk(right)
+    var mismatch = false
+    while (true) {
+        source.refill()
+        target.refill()
+        if (source.remaining == 0 && target.remaining == 0) break
+        val count = minOf(source.remaining, target.remaining)
+        if (count == 0) {
+            // One side is at EOF. Drain the other without more reads on the finished side.
+            mismatch = true
+            source.consume(source.remaining)
+            target.consume(target.remaining)
+        } else {
+            if (!mismatch && !Arrays.equals(
+                    source.bytes, source.offset, source.offset + count,
+                    target.bytes, target.offset, target.offset + count
+                )
+            ) mismatch = true
+            source.consume(count)
+            target.consume(count)
+        }
+    }
+    if (recordedLength != null && left.bytesRead != recordedLength) throw left.site.failure(BlobProblem.LENGTH)
+    if (mismatch) throw right.site.failure(BlobProblem.MISMATCH)
+    return BlobVerification.Matched
+}
+
+private class ComparisonChunk(private val input: BlobInput) {
+    val bytes = ByteArray(8192)
+    var offset = 0
+        private set
+    private var end = 0
+    val remaining: Int get() = end - offset
+
+    fun refill() {
+        if (remaining != 0 || input.reachedEof) return
+        offset = 0
+        end = input.read(bytes).coerceAtLeast(0)
+    }
+
+    fun consume(count: Int) {
+        offset += count
+    }
 }
 
 internal fun copyStrictBlob(
@@ -181,7 +285,7 @@ internal fun copyStrictBlob(
 }
 
 /** One forward pass. Default InputStream bulk helpers route through these reads. */
-internal class BlobInput(private val input: InputStream, private val site: BlobSite) : InputStream() {
+internal class BlobInput(private val input: InputStream, internal val site: BlobSite) : InputStream() {
     var bytesRead: Long = 0
         private set
     var reachedEof = false
@@ -191,11 +295,17 @@ internal class BlobInput(private val input: InputStream, private val site: BlobS
     var readInterrupted = false
         private set
     private val sourceCopy = site.phase == BlobPhase.COPY && site.side == BlobSide.SOURCE
+    private val verify = site.phase == BlobPhase.VERIFY
+    private val checkInterrupt = sourceCopy || verify
 
     override fun read(): Int = readGuard { input.read().also { if (it >= 0) bytesRead++ } }
 
-    override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
-        readGuard { input.read(buffer, offset, length).also { if (it > 0) bytesRead += it } }
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int = readGuard {
+        val count = input.read(buffer, offset, length)
+        if (verify && length > 0 && count != -1 && count !in 1..length) throw site.failure(BlobProblem.READ)
+        if (count > 0) bytesRead += count
+        count
+    }
 
     override fun skip(n: Long): Long {
         if (n <= 0) return 0
@@ -204,17 +314,17 @@ internal class BlobInput(private val input: InputStream, private val site: BlobS
     }
 
     override fun close() {
-        val preserveInterrupt = site.side == BlobSide.SOURCE && Thread.currentThread().isInterrupted
+        val preserveInterrupt = (verify || site.side == BlobSide.SOURCE) && Thread.currentThread().isInterrupted
         try {
             site.guard(BlobProblem.CLOSE) { input.close() }
-            if (sourceCopy && !preserveInterrupt) site.requireUninterrupted(BlobProblem.CLOSE)
+            if (checkInterrupt && !preserveInterrupt) site.requireUninterrupted(BlobProblem.CLOSE)
         } finally {
             if (preserveInterrupt) Thread.currentThread().interrupt()
         }
     }
 
     private fun checkReadState() {
-        if (!sourceCopy) return
+        if (!checkInterrupt) return
         readInterrupted = readInterrupted || Thread.currentThread().isInterrupted
         if (readFailed || readInterrupted) {
             readFailed = true
@@ -229,13 +339,17 @@ internal class BlobInput(private val input: InputStream, private val site: BlobS
         } catch (error: Throwable) {
             readFailed = true
             val failure = inspectFailure(error)
-            if (sourceCopy && failure.interrupted) readInterrupted = true
+            if (checkInterrupt && failure.interrupted) readInterrupted = true
             throw site.failure(BlobProblem.READ)
         }
         checkReadState()
         if (count == -1) reachedEof = true
         return count
     }
+}
+
+private fun BlobSite.requireVerifyUninterrupted(problem: BlobProblem) {
+    if (phase == BlobPhase.VERIFY) requireUninterrupted(problem)
 }
 
 private fun BlobSite.requireUninterrupted(problem: BlobProblem) {

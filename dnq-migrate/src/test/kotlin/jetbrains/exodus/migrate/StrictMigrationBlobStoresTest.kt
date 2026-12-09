@@ -363,6 +363,44 @@ class StrictMigrationBlobStoresTest {
             assertEquals(BlobAcquisition.Skipped(absence.site), acquireTargetBlob(item, "missing", BlobPhase.VERIFY, true))
             val empty = assertIs<BlobAcquisition.Present>(acquireTargetBlob(item, "empty", BlobPhase.VERIFY, true))
             assertEquals(-1, empty.stream.use { stream -> stream.read() })
+
+            for (allow in listOf(false, true)) {
+                for ((name, problem) in listOf("hiddenPayload" to BlobProblem.OPEN, "scalar" to BlobProblem.OPEN,
+                    "missing" to BlobProblem.ABSENT, "empty" to null)) {
+                    var opens = 0
+                    var reads = 0
+                    var closes = 0
+                    val observed = object : YTDBVertexEntity(item.id as RIDEntityId, item.vertex, reader) {
+                        override fun getBlob(blobName: String): InputStream? {
+                            opens++
+                            return super.getBlob(blobName)
+                        }
+                    }
+                    val source = StrictSourceBlob(BlobIdentity("original-item", name), 0, {
+                        object : InputStream() {
+                            override fun read(): Int { reads++; return -1 }
+                            override fun read(bytes: ByteArray, offset: Int, length: Int) = read()
+                            override fun close() { closes++ }
+                        }
+                    })
+                    when {
+                        problem == null -> assertEquals(BlobVerification.Matched, verifyStrictBlob(source, observed, name, allow))
+                        problem == BlobProblem.ABSENT && allow -> assertEquals(
+                            BlobVerification.Skipped(BlobSite(BlobPhase.VERIFY, BlobSide.TARGET, BlobIdentity(item.id.toString(), name))),
+                            verifyStrictBlob(source, observed, name, allow)
+                        )
+                        else -> {
+                            val failure = assertFailsWith<StrictBlobFailure> { verifyStrictBlob(source, observed, name, allow) }
+                            assertEquals(problem, failure.problem)
+                            assertEquals(BlobSide.TARGET, failure.site.side)
+                            assertNull(failure.cause)
+                        }
+                    }
+                    assertEquals(1, opens)
+                    assertEquals(if (problem == null) 1 else 0, reads)
+                    assertEquals(1, closes)
+                }
+            }
         }
     }
 
