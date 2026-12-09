@@ -85,8 +85,8 @@ During fallback, the database saves the index definition before it finishes
 adding entries for existing rows. Recover the database before reuse if there
 is evidence that a process stop may have left the fallback index incomplete.
 Missing build history alone does not require recovery. A stop known to occur
-before the database saves the definition or after it adds all entries does not
-require recovery under this rule.
+before the database commits the index definition or after it commits all entries
+does not require recovery under this rule.
 
 After successful schema application, a modeled association cannot add an
 incompatible index with the same exact name. A conflict rejects the current
