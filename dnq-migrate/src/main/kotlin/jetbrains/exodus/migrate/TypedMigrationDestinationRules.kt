@@ -33,7 +33,12 @@ import org.apache.tinkerpop.gremlin.structure.Graph
 
 private val blobSizeSuffix = blobSizeProperty("").drop(1)
 
-/** Checks source metadata and selected scalar properties without opening any blob payload. */
+/**
+ * Checks planned destinations before target writes. Reads source metadata and selected properties
+ * in a read-only transaction without opening blob payloads.
+ * Checks stored names for collisions and names listed by the target for unambiguous lookup.
+ * Unchanged names claim space too, so a mapping cannot overwrite or hide data that stays put.
+ */
 internal fun preflightTypedDestinations(source: PersistentEntityStore, mappings: TypedMigrationMappings) {
     source.withReadonlyTx { tx ->
         val classes = DestinationSlots("target schema")
@@ -57,6 +62,8 @@ internal fun preflightTypedDestinations(source: PersistentEntityStore, mappings:
                                     !Graph.Hidden.isHidden(edgeClass) && isTargetClass(edgeClass))
                     }
 
+                    // Different sources can share the same edge class and incoming link field.
+                    // On one source, distinct original links must not merge under one label.
                     val originalOwner = "link $original"
                     val sharedOwner = "link $name"
                     classes.claimClass(edgeClass, persistedClass, sharedOwner, changed)
@@ -64,6 +71,7 @@ internal fun preflightTypedDestinations(source: PersistentEntityStore, mappings:
                     fields.claimField(linkTargetEntityIdPropertyName(name), originalOwner, changed)
                     fields.claimPersistedField(outKey, originalOwner, changed)
                     val targets = entity.getLinks(original).iterator()
+                    // An edge reserves fields at both ends. The incoming field can collide with data on its target.
                     val inKey = Vertex.getEdgeLinkFieldName(Direction.IN, edgeClass).persistedName()
                     while (targets.hasNext()) {
                         val id = targets.nextId() ?: continue
