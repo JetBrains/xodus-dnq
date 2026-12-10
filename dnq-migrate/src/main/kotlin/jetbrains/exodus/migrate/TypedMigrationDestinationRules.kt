@@ -28,7 +28,9 @@ import jetbrains.exodus.migrate.MigrationFieldKind.*
 import jetbrains.shaded.exodus.entitystore.Entity
 import jetbrains.shaded.exodus.entitystore.EntityId
 import jetbrains.shaded.exodus.entitystore.EntityRemovedInDatabaseException
+import jetbrains.shaded.exodus.entitystore.PersistentEntity
 import jetbrains.shaded.exodus.entitystore.PersistentEntityStore
+import jetbrains.shaded.exodus.entitystore.StoreTransaction
 import org.apache.tinkerpop.gremlin.structure.Graph
 
 private val blobSizeSuffix = blobSizeProperty("").drop(1)
@@ -40,15 +42,20 @@ private val blobSizeSuffix = blobSizeProperty("").drop(1)
  * Unchanged names claim space too, so a mapping cannot overwrite or hide data that stays put.
  */
 internal fun preflightTypedDestinations(source: PersistentEntityStore, mappings: TypedMigrationMappings) {
-    source.withReadonlyTx { tx ->
+    source.withReadonlyTx { it.preflightTypedDestinations(mappings) }
+}
+
+internal fun StoreTransaction.preflightTypedDestinations(mappings: TypedMigrationMappings, typedCopy: Boolean = false) {
+    run {
         val classes = DestinationSlots("target schema")
-        val types = tx.entityTypes
+        val types = entityTypes
         for (type in types) classes.claimClass(type, type.persistedName(), "vertex $type", changed = false)
         val incoming = HashMap<EntityId, DestinationSlots>()
         for (type in types) {
-            for (entity in tx.getAll(type)) {
+            for (entity in getAll(type)) {
                 val fields = DestinationSlots("entity ${entity.id}")
-                entity.claimDataFields(mappings, fields, incomingOnly = false)
+                val blobs = recordedSourceBlobs(entity as PersistentEntity, typedCopy).map { it.identity.name }
+                entity.claimDataFields(mappings, fields, blobs, incomingOnly = false)
                 for (original in entity.linkNames) {
                     val name = mappings.destination(type, LINK, original)
                     val changed = name != original
@@ -88,16 +95,19 @@ internal fun preflightTypedDestinations(source: PersistentEntityStore, mappings:
             val (id, fields) = targets.next()
             targets.remove()
             val entity = try {
-                tx.getEntity(id)
+                getEntity(id)
             } catch (_: EntityRemovedInDatabaseException) {
                 continue
             }
-            entity.claimDataFields(mappings, fields, incomingOnly = true)
+            // All live entities already validated their recorded names in the first pass.
+            entity.claimDataFields(mappings, fields, entity.blobNames, incomingOnly = true)
         }
     }
 }
 
-private fun Entity.claimDataFields(mappings: TypedMigrationMappings, fields: DestinationSlots, incomingOnly: Boolean) {
+private fun Entity.claimDataFields(
+    mappings: TypedMigrationMappings, fields: DestinationSlots, blobs: Iterable<String>, incomingOnly: Boolean
+) {
     fields.claimField(YTDBVertexEntity.LOCAL_ENTITY_ID_PROPERTY_NAME, "entity id", applied = false)
     for (original in propertyNames) {
         val replacement = if (mappings.hasStringMappings(type, original)) {
@@ -110,7 +120,7 @@ private fun Entity.claimDataFields(mappings: TypedMigrationMappings, fields: Des
                 name.isTargetField() && name !in YTDBVertexEntity.IGNORED_PROPERTY_NAMES &&
                         YTDBVertexEntity.IGNORED_SUFFIXES.none(name::endsWith))
         }
-        require(incomingOnly || replacement == null || replacement.isWellFormedUtf16()) {
+        requireMigrationDestination(incomingOnly || replacement == null || replacement.isWellFormedUtf16()) {
             "Unrepresentable explicit string replacement on $id: $original"
         }
         val owner = "property $original"
@@ -119,7 +129,7 @@ private fun Entity.claimDataFields(mappings: TypedMigrationMappings, fields: Des
         fields.claimField(blobSizeProperty(name), owner, applied, visibilityOnly = true)
         fields.claimField(blobHashProperty(name), owner, applied, visibilityOnly = true)
     }
-    for (original in blobNames) {
+    for (original in blobs) {
         val name = mappings.destination(type, BLOB, original)
         val changed = name != original
         val sizeField = blobSizeProperty(name)
@@ -135,7 +145,7 @@ private fun Entity.claimDataFields(mappings: TypedMigrationMappings, fields: Des
 }
 
 private fun Entity.requireValidDestination(kind: MigrationFieldKind, original: String, name: String, valid: Boolean) {
-    require(valid && name.isWellFormedUtf16()) { "Invalid $kind destination on $id: $original -> $name" }
+    requireMigrationDestination(valid && name.isWellFormedUtf16()) { "Invalid $kind destination on $id: $original -> $name" }
 }
 
 // Vertex fields also have a leading-character rule and graph-booked prefixes.
@@ -217,6 +227,6 @@ private class DestinationSlots(private val scope: String, private val trackBlobL
     }
 
     private fun rejectConflict(name: String, owner: String, conflict: String?) {
-        require(conflict == null) { "Destination collision on $scope at $name: $conflict and $owner" }
+        requireMigrationDestination(conflict == null) { "Destination collision on $scope at $name: $conflict and $owner" }
     }
 }

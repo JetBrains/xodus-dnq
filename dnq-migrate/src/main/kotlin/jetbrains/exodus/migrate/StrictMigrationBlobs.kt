@@ -22,6 +22,7 @@ import jetbrains.shaded.exodus.ExodusException
 import jetbrains.shaded.exodus.entitystore.PersistentEntity
 import jetbrains.shaded.exodus.entitystore.QueryCancellingPolicy
 import jetbrains.shaded.exodus.entitystore.tables.PropertyKey
+import jetbrains.shaded.exodus.env.Cursor
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -91,41 +92,54 @@ internal class StrictSourceBlob(
     }
 }
 
-internal fun recordedSourceBlobs(entity: PersistentEntity): List<StrictSourceBlob> {
+internal fun recordedSourceBlobs(entity: PersistentEntity, typedCopy: Boolean = false): List<StrictSourceBlob> {
     val id = entity.id
     val site = BlobSite(BlobPhase.METADATA, BlobSide.SOURCE, BlobIdentity(id.toString(), "<entries>"))
-    val tx = site.guard(BlobProblem.METADATA) {
+    fun <T> readMetadata(read: () -> T): T =
+        if (typedCopy) withTypedBlobDiagnostic(metadataOnly = true) { site.guard(BlobProblem.METADATA, read) }
+        else site.guard(BlobProblem.METADATA, read)
+
+    val tx = readMetadata {
         entity.transaction.also { check(it.isReadonly && !it.isFinished) }
     }
     val store = tx.store
-    val entries = site.guard(BlobProblem.METADATA) {
-        // Xodus getBlobs omits rows with unresolved reverse names. Validate keys before decoding handles.
-        store.getBlobsTable(tx, id.typeId).primaryIndex.openCursor(tx.environmentTransaction).use { cursor ->
-            val start = PropertyKey.propertyKeyToEntry(PropertyKey(id.localId, 0))
-            if (cursor.getSearchKeyRange(start) != null) do {
-                val key = PropertyKey.entryToPropertyKey(cursor.key)
-                if (key.entityLocalId != id.localId) break
-                val name = checkNotNull(store.getPropertyName(tx, key.propertyId))
-                check(store.getPropertyId(tx, name, false) == key.propertyId)
-            } while (cursor.next)
-        }
+    // Xodus getBlobs omits rows with unresolved reverse names. Validate keys before decoding handles.
+    val openCursor = { store.getBlobsTable(tx, id.typeId).primaryIndex.openCursor(tx.environmentTransaction) }
+    val validateKeys = { cursor: Cursor ->
+        val start = PropertyKey.propertyKeyToEntry(PropertyKey(id.localId, 0))
+        if (cursor.getSearchKeyRange(start) != null) do {
+            val key = PropertyKey.entryToPropertyKey(cursor.key)
+            if (key.entityLocalId != id.localId) break
+            val name = checkNotNull(store.getPropertyName(tx, key.propertyId))
+            check(store.getPropertyId(tx, name, false) == key.propertyId)
+        } while (cursor.next)
+    }
+    val entries = if (typedCopy) {
+        val cursor = readMetadata(openCursor)
+        withTypedRelease(cursor::close, TypedReleaseKind.BLOB_CURSOR_CLOSE) { readMetadata { validateKeys(cursor) } }
+        readMetadata { store.getBlobs(tx, entity) }
+    } else site.guard(BlobProblem.METADATA) {
+        openCursor().use(validateKeys)
         store.getBlobs(tx, entity)
     }
     return entries.map { entry ->
         val (name, handle) = entry.first to entry.second
         val identity = BlobIdentity(site.identity.entity, name)
-        val length = site.copy(identity = identity).guard(BlobProblem.METADATA) {
-            // These are the pinned Xodus empty, inline and inline-reference handles.
-            when (handle) {
-                Long.MAX_VALUE -> 0L
-                Long.MAX_VALUE - 1, Long.MAX_VALUE - 2 ->
-                    store.getBlobSize(tx, entity, name).also { check(it in 0..Int.MAX_VALUE.toLong()) }
-                else -> {
-                    check(handle >= 0)
-                    store.getBlobFileLength(handle, tx.environmentTransaction)?.also { check(it >= 0) }
+        val readLength = {
+            site.copy(identity = identity).guard(BlobProblem.METADATA) {
+                // These are the pinned Xodus empty, inline and inline-reference handles.
+                when (handle) {
+                    Long.MAX_VALUE -> 0L
+                    Long.MAX_VALUE - 1, Long.MAX_VALUE - 2 ->
+                        store.getBlobSize(tx, entity, name).also { check(it in 0..Int.MAX_VALUE.toLong()) }
+                    else -> {
+                        check(handle >= 0)
+                        store.getBlobFileLength(handle, tx.environmentTransaction)?.also { check(it >= 0) }
+                    }
                 }
             }
         }
+        val length = if (typedCopy) withTypedBlobDiagnostic(metadataOnly = true, readLength) else readLength()
         StrictSourceBlob(identity, length, open = { store.getBlob(tx, entity, name) }, checkContext = {
             check(!tx.isFinished && entity.transaction === tx)
             // Keep the entity API's cancellation hook outside the skippable store open.
