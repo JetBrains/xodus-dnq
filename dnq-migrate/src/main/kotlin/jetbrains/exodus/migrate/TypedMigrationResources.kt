@@ -16,6 +16,8 @@
 package jetbrains.exodus.migrate
 
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraphEmbedded
+import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransactionImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProvider
 import jetbrains.shaded.exodus.entitystore.PersistentEntityStore
 import jetbrains.shaded.exodus.entitystore.StoreTransaction
@@ -43,7 +45,8 @@ internal enum class TypedReleaseKind(val label: String) {
     FRESHNESS_ROLLBACK("freshness rollback"), POOLED_CLOSE("pooled session close"),
     TARGET_CLOSE("target store close"), SEQUENCE_CURSOR_CLOSE("sequence cursor close"),
     BLOB_CURSOR_CLOSE("blob metadata cursor close"), SEQUENCE_ROLLBACK("sequence rollback"),
-    SEQUENCE_RECOVERY("sequence cache recovery"), SEQUENCE_CLOSE("sequence side session close")
+    SEQUENCE_RECOVERY("sequence cache recovery"), SEQUENCE_CLOSE("sequence side session close"),
+    VERIFICATION_ABORT("verification abort"), VERIFICATION_ROWS_CLOSE("verification result close")
 }
 
 private class OwnedTypedRelease(val kind: TypedReleaseKind, val failure: Throwable) :
@@ -151,6 +154,26 @@ internal fun <R> PersistentEntityStore.withTypedSourceRead(read: (StoreTransacti
         (owned ?: currentTransaction)?.takeUnless { it === caller || it.isFinished }?.abort()
     }, TypedReleaseKind.SOURCE_ABORT) {
         read(beginReadonlyTransaction().also { owned = it })
+    }
+}
+
+internal fun YTDBDatabaseProvider.withTypedVerificationTarget(read: (DatabaseSessionEmbedded) -> Unit) {
+    val graph = graph as YTDBGraphEmbedded
+    graph.requireIdleMigrationGraph()
+    requireTypedCopyUninterrupted()
+    // Lease directly from the supplied graph's pool. Native thread activation is per session.
+    val session = graph.acquireSession()
+    withTypedRelease(session::close, TypedReleaseKind.POOLED_CLOSE) {
+        checkTypedCopy(session.activeTransactionOrNull == null, "Verification lease is not idle")
+        val owned = FrontendTransactionImpl(session, true)
+        withTypedRelease({
+            if (session.activeTransactionOrNull === owned) session.rollback()
+        }, TypedReleaseKind.VERIFICATION_ABORT) {
+            session.begin(owned)
+            checkTypedCopy(session.activeTransactionOrNull === owned, "Verification activation differs")
+            requireTypedCopyUninterrupted()
+            read(session)
+        }
     }
 }
 

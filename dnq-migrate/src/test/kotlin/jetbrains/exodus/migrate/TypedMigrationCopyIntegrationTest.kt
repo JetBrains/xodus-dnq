@@ -18,7 +18,15 @@ package jetbrains.exodus.migrate
 import YTDBDatabaseProviderFactory
 import YouTrackDBFactory
 import com.jetbrains.youtrackdb.api.DatabaseType
+import com.jetbrains.youtrackdb.api.config.GlobalConfiguration
+import com.jetbrains.youtrackdb.internal.common.profiler.metrics.TimeRate
+import com.jetbrains.youtrackdb.internal.core.config.YouTrackDBConfig
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+import com.jetbrains.youtrackdb.internal.core.db.SessionListener
+import com.jetbrains.youtrackdb.internal.core.db.SessionPool
+import com.jetbrains.youtrackdb.internal.core.db.SessionPoolImpl
+import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBConfigImpl
+import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Blob
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Direction
 import com.jetbrains.youtrackdb.internal.core.id.RecordId
@@ -26,8 +34,11 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraphEmbedded
+import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
+import com.jetbrains.youtrackdb.internal.core.tx.Transaction as NativeTransaction
 import jetbrains.exodus.entitystore.youtrackdb.*
 import jetbrains.exodus.query.metadata.YTDBModelMetaData
+import jetbrains.shaded.exodus.bindings.ComparableSet
 import jetbrains.shaded.exodus.bindings.LongBinding
 import jetbrains.shaded.exodus.entitystore.*
 import jetbrains.shaded.exodus.entitystore.tables.PropertyKey
@@ -42,6 +53,8 @@ import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.lang.reflect.Proxy
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.*
 
@@ -610,6 +623,392 @@ class TypedMigrationCopyIntegrationTest {
         f.read { s -> observeRidContent(s, rid, external) }
     }
 
+    @Test
+    fun `non-blob verifier matches reopened literal copy and rejects ordinary mismatches`() = Fixture().use { f ->
+        val copy = f.copyVerificationFixture()
+        f.reopen()
+        val (first, middle, last) = f.read { s ->
+            assertEquals(setOf("Item"), s.schema.classes.filter { it.isVertexType && it.name != "V" }
+                .map { it.name }.toSet())
+            assertEquals(3L, s.countClass("Item", false))
+            assertEquals(mapOf<String?, Long?>("counter" to 62L, "sequence_classId" to 0L, "Item_sequence_localEntityId" to 3L),
+                s.query("select name, value from OSequence").use { rows ->
+                    rows.toList().associate { it.getProperty<String>("name") to it.getProperty<Long>("value") }
+                })
+            val rows = f.items(s)
+            assertEquals(listOf(0L, 1L, 2L), rows.map { it.getProperty<Long>("localEntityId") })
+            assertEquals("0", s.schema.getClass("Item").getCustom("classId"))
+            assertEquals(listOf("changed", "middle", "exact "), rows.map { it.getProperty<String>("caption") })
+            assertEquals("alsoChanged", rows[0].getProperty<String>("kept"))
+            assertEquals(42L, rows[0].getProperty<Long>("number"))
+            assertEquals(setOf("red", "blue"), rows[0].getProperty<Set<String>>("tags"))
+            assertTrue(rows[0].hasProperty("_empty_blob_size") && rows[0].hasProperty("_marker_string_blob_hash"))
+            assertTrue(listOf("title", "external", "_external_blob_size", "out_old_link").none(rows[0]::hasProperty))
+            assertFalse(s.schema.existsClass("old_link"))
+            assertTrue(s.schema.existsClass("gone_link"))
+            assertFalse(rows[0].hasProperty("out_gone_link"))
+            val rids = rows.map { RecordId(it.identity) }
+            val link = rows[0].getEdges(Direction.OUT, "next_link").single()
+            assertEquals(rids.first() to rids.last(), link.from!!.identity to link.to!!.identity)
+            assertEquals(rids, (0L..2L).map { id ->
+                copy.stats.xEntityIdToOEntityId.entries.single { it.key.localId == id }.value.asOId()
+            })
+            rids
+        }
+        f.traceSourceControl()
+        f.reopen()
+        f.traceDirectControl(first)
+        f.reopen()
+        f.traceGenericControl(first)
+        f.reopen()
+        f.traceWarmControl(first)
+        f.writeTarget { it.loadVertex(first).setProperty("marker", "ignored-by-source-marker") }
+        f.reopen()
+        f.read { assertEquals("ignored-by-source-marker", it.loadVertex(first).getProperty<String>("marker")) }
+        f.traceVerifySuccess(copy)
+        assertEquals(1, f.opens.size)
+
+        f.writeTarget { s -> s.loadVertex(first).setProperty("caption", s.newBlob(external)) }
+        f.reopen()
+        assertContains(f.traceVerifyMismatch(copy), "incompatible stored kind")
+        f.writeTarget { it.loadVertex(first).setProperty("caption", "changed ") }
+        assertContains(f.traceVerifyMismatch(copy), "Scalar")
+        f.writeTarget { it.loadVertex(first).setProperty("caption", "changed") }
+
+        // Near-match input keeps its original value.
+        f.writeTarget { it.loadVertex(last).setProperty("caption", "exact") }
+        assertContains(f.traceVerifyMismatch(copy), "Scalar")
+        f.writeTarget { it.loadVertex(last).setProperty("caption", "exact ") }
+        f.writeTarget { s ->
+            val row = s.loadVertex(first)
+            row.getEdges(Direction.OUT, "next_link").single().delete()
+            row.addEdge(s.loadVertex(middle), "next_link")
+        }
+        f.reopen()
+        f.read { s ->
+            assertEquals(3L, s.countClass("Item", false))
+            assertEquals(1L, s.countClass("next_link", false))
+            assertEquals(middle, s.loadVertex(first).getEdges(Direction.OUT, "next_link").single().to!!.identity)
+        }
+        assertContains(f.traceVerifyLinkMismatch(copy), "Link endpoints differ")
+        f.writeTarget { s ->
+            val row = s.loadVertex(first)
+            row.getEdges(Direction.OUT, "next_link").single().delete()
+            row.addEdge(s.loadVertex(last), "next_link")
+            val substituted = s.loadVertex(middle)
+            substituted.setProperty("localEntityId", 91L)
+        }
+        f.reopen()
+        assertContains(f.traceVerifyMismatch(copy), "Stored identity differs")
+        f.writeTarget { s ->
+            s.loadVertex(middle).setProperty("localEntityId", 1L)
+            val row = s.loadVertex(first)
+            row.setProperty("number", 43L)
+            row.setProperty("_number_string_blob_hash", 123)
+        }
+        f.reopen()
+        f.read { s ->
+            assertEquals(43L, s.loadVertex(first).getProperty<Long>("number"))
+            assertTrue(s.loadVertex(first).hasProperty("_number_string_blob_hash"))
+        }
+        assertContains(f.traceVerifyMarkerMismatch(copy), "Scalar")
+        assertEquals(1, f.opens.size)
+    }
+
+    @Test
+    fun `non-blob verifier preserves literal types and UTF-8 fallback`() = Fixture().use { f ->
+        val (restrictedId, id) = f.source.computeInTransaction { tx ->
+            val restricted = tx.newEntity("ORestricted")
+            val classId = restricted.id.typeId
+            restricted.delete()
+            classId to tx.newEntity("Invoice_link_archive").apply {
+                setProperty("scalar", "a\uD800b")
+                setProperty("tags", ComparableSet<String>().apply {
+                    addItem("c\uD800d")
+                    addItem("keep")
+                })
+            }.id
+        }
+        f.source.withReadonlyTx { tx ->
+            val row = tx.getEntity(id)
+            assertEquals("a\uD800b", row.getProperty("scalar"))
+            assertEquals(setOf("c\uD800d", "keep"), (row.getProperty("tags") as ComparableSet<*>).toSet())
+            assertTrue("ORestricted" in (tx as PersistentStoreTransaction).entityTypes)
+            assertEquals(restrictedId, f.source.getEntityTypeId(tx, "ORestricted", false))
+            assertEquals(0L, tx.getAll("ORestricted").size())
+        }
+        val copy = f.copy()
+        f.reopen()
+        val rid = f.read { s ->
+            val retained = assertNotNull(s.schema.getClass("ORestricted"))
+            assertEquals("ORestricted", retained.name)
+            assertTrue(retained.isVertexType)
+            assertEquals(restrictedId.toString(), retained.getCustom("classId"))
+            assertEquals(0L, s.countClass("ORestricted", false))
+            assertEquals(1L, s.countClass("Invoice_link_archive", false))
+            val row = s.browseClass("Invoice_link_archive", false).asSequence().single() as EntityImpl
+            assertEquals("a?b", row.getProperty<String>("scalar"))
+            assertEquals(setOf("c?d", "keep"), row.getProperty<Set<String>>("tags"))
+            RecordId(row.identity)
+        }
+        verifyTypedNonBlobMigration(f.source, f.provider, copy)
+        f.writeTarget { it.loadVertex(rid).newEmbeddedSet("tags", setOf("c?x", "keep")) }
+        f.reopen()
+        f.read { assertEquals(setOf("c?x", "keep"), it.loadVertex(rid).getProperty<Set<String>>("tags")) }
+        assertContains(f.traceVerifyMismatch(copy), "Scalar")
+        f.writeTarget { it.loadVertex(rid).newEmbeddedSet("tags", setOf("c?d", "keep")) }
+        f.reopen()
+        verifyTypedNonBlobMigration(f.source, f.provider, copy)
+        f.writeTarget { it.schema.getClass("ORestricted").setCustom("classId", (restrictedId + 100).toString()) }
+        f.reopen()
+        assertContains(f.traceVerifyMismatch(copy), "Stored class ID differs")
+    }
+
+    @Test
+    fun `non-blob verifier preserves borrowed work and projects owned failures after committed copy`() = Fixture().use { f ->
+        val copy = f.copyVerificationFixture()
+        val store = f.verificationStore()
+        store.use {
+            val caller = store.beginTransaction() as YTDBStoreTransactionImpl
+            val session = caller.activeYtdbSession()
+            session.newVertex("V").setProperty("pending", "retained")
+            val first = f.items(session).first()
+            first.setProperty("caption", "private-pending-mismatch")
+            assertContains(assertFailsWith<IllegalStateException> {
+                verifyTypedNonBlobMigration(f.source, caller, copy)
+            }.message.orEmpty(), "Scalar")
+            first.setProperty("caption", "changed")
+            verifyTypedNonBlobMigration(f.source, caller, copy)
+            assertSame(caller, store.currentTransaction)
+            assertTrue(caller.commit())
+        }
+        f.reopen()
+        f.read { s -> assertEquals("retained", s.query("select pending from V where pending is not null").use {
+            it.toList().single().getProperty<String>("pending")
+        }) }
+
+        var abortAttempts = 0
+        var closeAttempts = 0
+        fun checkSafeFailure(prefix: String) {
+            f.failSourceAbort = true
+            lateinit var leased: DatabaseSessionEmbedded
+            val target = f.observeLease { session ->
+                leased = session
+                session.registerListener(object : SessionListener {
+                    override fun onAfterTxRollback(transaction: NativeTransaction) {
+                        abortAttempts++
+                        throw AssertionError("private-abort", IllegalArgumentException("private-abort-cause"))
+                    }
+
+                    override fun onClose(session: DatabaseSessionEmbedded) {
+                        session.unregisterListener(this)
+                        closeAttempts++
+                        throw AssertionError("private-close")
+                    }
+                })
+            }
+            val failure = try {
+                assertFailsWith<IllegalStateException> { verifyTypedNonBlobMigration(f.source, target, copy) }
+            } finally {
+                // A failure from onClose occurs before CLOSED. Recover the test lease after the one-shot fault.
+                if (!leased.isClosed) {
+                    leased.activateOnCurrentThread()
+                    leased.close()
+                }
+            }
+            assertTrue(failure.message.orEmpty().startsWith(prefix), failure.message)
+            val tree = generateFailureTree(failure).toList()
+            assertTrue(tree.none { it.toString().contains("private-") })
+            assertTrue(tree.all { it.javaClass == IllegalStateException::class.java })
+            assertTrue(tree.any { it.message.orEmpty().contains("source abort failed") })
+            assertTrue(tree.any { it.message.orEmpty().endsWith("IllegalArgumentException") })
+            assertTrue(tree.any { it.message.orEmpty().endsWith("IllegalStateException") })
+            assertTrue(tree.any { it.message.orEmpty().contains("verification abort failed") })
+            assertTrue(tree.any { it.message.orEmpty().contains("pooled session close failed") })
+        }
+        checkSafeFailure("Typed migration verification abort failed")
+        f.writeTarget { s -> f.items(s).first().setProperty("caption", "private-mismatch") }
+        f.reopen()
+        checkSafeFailure("Scalar")
+        assertEquals(2, abortAttempts)
+        assertEquals(2, closeAttempts)
+        assertEquals(2, f.aborts)
+        f.reopen()
+        f.read { assertEquals(3L, it.countClass("Item", false)) }
+    }
+
+    @Test
+    fun `owned verification isolates native caller work and release reentry`() = Fixture().use { f ->
+        val copy = f.copyVerificationFixture()
+        f.reopen()
+        var graphRollbacks = 0
+        var reentry: DatabaseSessionEmbedded? = null
+        val graph = f.provider.graph as YTDBGraphEmbedded
+        graph.tx().addTransactionListener { if (it == ROLLBACK) graphRollbacks++ }
+        graph.underlyingDatabaseSession.use { caller ->
+            val pending = caller.begin()
+            caller.newVertex("V").setProperty("caller", "retained")
+            assertFalse(graph.tx().isOpen)
+            verifyTypedNonBlobMigration(f.source, f.provider, copy)
+            assertSame(pending, caller.activeTransaction)
+            val target = f.observeLease { session ->
+                assertNotSame(caller, session)
+                session.registerListener(object : SessionListener {
+                    override fun onAfterTxRollback(transaction: NativeTransaction) {
+                        session.unregisterListener(this)
+                        reentry = graph.acquireSession().also {
+                            it.begin()
+                            it.newVertex("V").setProperty("reentry", "retained")
+                        }
+                    }
+                })
+            }
+            target.graph.tx().addTransactionListener { if (it == ROLLBACK) graphRollbacks++ }
+            try {
+                verifyTypedNonBlobMigration(f.source, target, copy)
+                assertEquals(0, graphRollbacks)
+                assertTrue(caller.isActiveOnCurrentThread)
+                assertSame(pending, caller.activeTransaction)
+                assertSame(caller, graph.underlyingDatabaseSession)
+                caller.commit()
+                val separate = assertNotNull(reentry)
+                assertTrue(separate.isActiveOnCurrentThread && separate.isTxActive)
+                separate.commit()
+            } finally {
+                reentry?.close()
+            }
+        }
+        f.reopen()
+        f.read { s ->
+            for (field in listOf("caller", "reentry")) {
+                assertEquals("retained", s.query("select $field from V where $field is not null").use {
+                    it.toList().single().getProperty<String>(field)
+                })
+            }
+        }
+    }
+
+    @Test
+    fun `partial native begin releases the only checkout to another thread`() = Fixture().use { f ->
+        val copy = f.copyVerificationFixture()
+        // A dedicated pool honors the explicit limit instead of using the cached pool's maximum.
+        val config = YouTrackDBConfig.builder()
+            .addGlobalConfigurationParameter(GlobalConfiguration.DB_POOL_MAX, 1)
+            .addGlobalConfigurationParameter(GlobalConfiguration.DB_POOL_ACQUIRE_TIMEOUT, 1000)
+            .build() as YouTrackDBConfigImpl
+        SessionPoolImpl(f.manager as YouTrackDBImpl, "target", "admin", "password", config).use { pool ->
+            assertPartialBeginRelease(f, copy, pool)
+        }
+    }
+
+    private fun assertPartialBeginRelease(f: Fixture, copy: TypedMigrationCopyResult, pool: SessionPool) {
+        var installed = false
+        var aborted = false
+        lateinit var leased: DatabaseSessionEmbedded
+        val target = f.observeLease(pool) { session ->
+            leased = session
+            // This metric runs after native begin installs the transaction and marks it active.
+            val field = DatabaseSessionEmbedded::class.java.getDeclaredField("transactionMeters")
+                .apply { isAccessible = true }
+            val original = session.transactionMeters()
+            val rate = Proxy.newProxyInstance(TimeRate::class.java.classLoader, arrayOf(TimeRate::class.java)) { _, method, _ ->
+                assertEquals("record", method.name)
+                field.set(session, original)
+                installed = session.activeTransactionOrNull != null
+                throw AssertionError("private-begin")
+            } as TimeRate
+            field.set(session, DatabaseSessionEmbedded.TransactionMeters(
+                rate, original.writeTransactions(), original.writeRollbackTransactions()))
+            session.registerListener(object : SessionListener {
+                override fun onBeforeTxRollback(transaction: NativeTransaction) {
+                    session.unregisterListener(this)
+                    aborted = true
+                }
+            })
+        }
+        val failure = assertFailsWith<IllegalStateException> { verifyTypedNonBlobMigration(f.source, target, copy) }
+        assertEquals("Typed migration failure: java.lang.AssertionError", failure.message)
+        assertTrue(installed && aborted)
+        assertTrue(leased.isClosed)
+        val retry = FutureTask {
+            pool.acquire().use { session ->
+                session.beginReadOnly()
+                try {
+                    session.countClass("Item", false)
+                } finally {
+                    session.rollback()
+                }
+            }
+        }
+        Thread(retry, "verification-pool-check").apply { isDaemon = true }.start()
+        assertEquals(3L, retry.get(5, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun `non-blob verifier honors supported native property visibility`() = Fixture().use { f ->
+        val copy = f.copyVerificationFixture()
+        f.writeTarget { s ->
+            s.command("CREATE USER verifier IDENTIFIED BY :password ROLE reader",
+                mapOf("password" to "verifier-password"))
+        }
+        fun reader(): YTDBDatabaseProvider {
+            val pool = (f.manager as YouTrackDBImpl).cachedPool(
+                "target", "verifier", "verifier-password", f.params.youTrackDBConfig
+            )
+            return object : YTDBDatabaseProvider by f.provider {
+                override val graph = pool.asGraph()
+            }
+        }
+        verifyTypedNonBlobMigration(f.source, reader(), copy)
+        f.writeTarget { s ->
+            val security = s.sharedContext.security
+            val role = security.getRole(s, "reader")
+            val policy = security.createSecurityPolicy(s, "denyCaption")
+            policy.setReadRule("false")
+            policy.setActive(true)
+            security.saveSecurityPolicy(s, policy)
+            security.setSecurityPolicy(s, role, "database.class.Item.caption", policy)
+        }
+        f.reopen()
+        val restricted = reader()
+        (restricted.graph as YTDBGraphEmbedded).acquireSession().use { s ->
+            s.beginReadOnly()
+            try {
+                val row = f.items(s).first()
+                assertFalse((row as EntityImpl).checkPropertyAccess("caption"))
+            } finally {
+                s.rollback()
+            }
+        }
+        val failure = assertFailsWith<IllegalStateException> {
+            verifyTypedNonBlobMigration(f.source, restricted, copy)
+        }
+        assertContains(failure.message.orEmpty(), "is not readable")
+
+        f.writeTarget { s ->
+            val security = s.sharedContext.security
+            val role = security.getRole(s, "reader")
+            val policy = security.createSecurityPolicy(s, "denyEndpointIdentity")
+            policy.setReadRule("localEntityId <> 2")
+            policy.setActive(true)
+            security.saveSecurityPolicy(s, policy)
+            security.removeSecurityPolicy(s, role, "database.class.Item.caption")
+            security.setSecurityPolicy(s, role, "database.class.Item.localEntityId", policy)
+        }
+        f.reopen()
+        val identityFailure = assertFailsWith<IllegalStateException> {
+            verifyTypedNonBlobMigration(f.source, reader(), copy)
+        }
+        assertContains(identityFailure.message.orEmpty(), "Link endpoint identity")
+        assertContains(identityFailure.message.orEmpty(), "is not readable")
+    }
+
+    private fun generateFailureTree(failure: Throwable): kotlin.sequences.Sequence<Throwable> = sequence {
+        yield(failure)
+        failure.cause?.let { yieldAll(generateFailureTree(it)) }
+        for (suppressed in failure.suppressed) yieldAll(generateFailureTree(suppressed))
+    }
+
     private fun observePropertyContent(row: Vertex, name: String, expected: ByteArray): RID {
         val blob = assertNotNull(row.getBlob(name))
         assertContentEquals(expected, blob.toStream())
@@ -735,6 +1134,86 @@ class TypedMigrationCopyIntegrationTest {
                 assertEquals(0, vaultOpens)
                 target
             }
+
+        fun copyVerificationFixture(): TypedMigrationCopyResult {
+            val ids = seed(3)
+            val removed = source.computeInTransaction { tx ->
+                val endpoint = tx.newEntity("Item")
+                tx.getEntity(ids[0]).addLink("gone", endpoint)
+                endpoint.id
+            }
+            source.executeInTransaction { tx ->
+                tx.getEntity(removed).delete()
+                tx.getEntity(ids[1]).setProperty("title", "middle")
+                tx.getEntity(ids[2]).setBlob("endpoint", external.inputStream())
+                val row = tx.getEntity(ids[0])
+                row.setProperty("number", 42L)
+                row.setProperty("tags", ComparableSet<String>().apply {
+                    addItem("red")
+                    addItem("blue")
+                 })
+                row.setProperty("marker", "legacy-marker")
+                row.setProperty("_marker_string_blob_hash", 123)
+            }
+            return copy().also { opens.clear() }
+        }
+
+        fun traceSourceControl() = source.withReadonlyTx { tx ->
+            val row = assertNotNull(tx.getAll("Item").first)
+            assertContentEquals(external, assertNotNull(row.getBlob("external")).use(InputStream::readAllBytes))
+        }
+
+        fun traceDirectControl(rid: RID) = read { s ->
+            val blob = assertNotNull(s.loadVertex(rid).getBlob("payload"))
+            assertContentEquals(external, blob.toStream())
+        }
+
+        fun traceGenericControl(rid: RID) = read { s ->
+            assertIs<Blob>(s.loadVertex(rid).getProperty<Any>("payload"))
+        }
+
+        fun traceWarmControl(rid: RID) = read { s ->
+            val row = s.loadVertex(rid)
+            assertIs<Blob>(row.getProperty<Any>("payload"))
+            repeat(2) {
+                assertContentEquals(external, assertNotNull(row.getBlob("payload")).toStream())
+                assertIs<Blob>(row.getProperty<Any>("payload"))
+            }
+        }
+
+        fun traceVerifySuccess(copy: TypedMigrationCopyResult) = verifyTypedNonBlobMigration(source, provider, copy)
+
+        fun traceVerifyMismatch(copy: TypedMigrationCopyResult) =
+            assertFailsWith<IllegalStateException> { verifyTypedNonBlobMigration(source, provider, copy) }
+                .message.orEmpty()
+
+        fun traceVerifyLinkMismatch(copy: TypedMigrationCopyResult) =
+            assertFailsWith<IllegalStateException> { verifyTypedNonBlobMigration(source, provider, copy) }
+                .message.orEmpty()
+
+        fun traceVerifyMarkerMismatch(copy: TypedMigrationCopyResult) =
+            assertFailsWith<IllegalStateException> { verifyTypedNonBlobMigration(source, provider, copy) }
+                .message.orEmpty()
+
+        fun observeLease(
+            pool: SessionPool = (manager as YouTrackDBImpl).cachedPool(
+                "target", "admin", "password", params.youTrackDBConfig),
+            observe: (DatabaseSessionEmbedded) -> Unit
+        ): YTDBDatabaseProvider {
+            val intercepted = object : SessionPool by pool {
+                override fun acquire(): DatabaseSessionEmbedded = pool.acquire().also(observe)
+            }
+            return object : YTDBDatabaseProvider by provider {
+                override val graph = YTDBGraphEmbedded(intercepted, provider.graph.configuration())
+            }
+        }
+
+        fun verificationStore() = YTDBPersistentEntityStore(provider, "verification fixture",
+            YTDBSchemaBuddyImpl(provider, autoInitialize = false))
+
+        fun writeTarget(write: (DatabaseSessionEmbedded) -> Unit) = provider.withSession { s ->
+            s.withTx { write(s) }
+        }
 
         fun externalHandle(tx: PersistentStoreTransaction, item: PersistentEntity) =
             source.getBlobs(tx, item).single { it.first == "external" }.second

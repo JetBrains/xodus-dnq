@@ -275,7 +275,7 @@ internal class DataAfterMigrationChecker(
 
         // if they are not equal, it may be because of the broken Classic Xodus string
         // let's try to fix it
-        val xFixedStr = xStr.encodeToByteArray(throwOnInvalidSequence = false).decodeToString(throwOnInvalidSequence = true)
+        val xFixedStr = migrationStringRoundTrip(xStr)
 
         require(xFixedStr == oStr) {
             val rawBytes = xGetRawBytes().toHexString()
@@ -304,7 +304,7 @@ internal class DataAfterMigrationChecker(
         // let's fix them and try again
         val fixedXSet = xSet.map {
             if (it is String) {
-                it.encodeToByteArray(throwOnInvalidSequence = false).decodeToString(throwOnInvalidSequence = true)
+                migrationStringRoundTrip(it)
             } else {
                 it
             }
@@ -340,6 +340,9 @@ internal class DataAfterMigrationChecker(
         }
     }
 }
+
+internal fun migrationStringRoundTrip(value: String): String =
+    value.encodeToByteArray(throwOnInvalidSequence = false).decodeToString(throwOnInvalidSequence = true)
 
 private val oEntityStoreExtraEntityTypes = setOf(
     "ORole",
