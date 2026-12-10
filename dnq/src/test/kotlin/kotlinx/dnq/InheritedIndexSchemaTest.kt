@@ -270,7 +270,8 @@ class InheritedIndexSchemaTest {
         for ((i, reference) in listOf<KProperty1<in PinChild, *>>(PinRoot::key, PinChild::key).withIndex()) {
             for (auto in listOf(false, true)) {
                 PinChild.nonUniqueIndexedProperties = listOf(reference)
-                val expected = pinIds + if (auto) pinOwners.map { "${it}_$pinField" } else listOf(pinName)
+                val expected = pinIds + pinName +
+                    (if (auto) listOf("PinRoot_$pinField", "PinGrandchild_$pinField") else emptyList())
                 withStore("pin-$i-$auto", autoIndex = auto, allowLegacy = false) { provider, store ->
                     val work = observeWork(store)
                     initialize(store)
