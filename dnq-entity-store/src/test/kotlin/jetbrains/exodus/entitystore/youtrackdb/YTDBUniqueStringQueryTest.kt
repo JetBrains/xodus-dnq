@@ -16,9 +16,21 @@
 package jetbrains.exodus.entitystore.youtrackdb
 
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration
+import com.jetbrains.youtrackdb.internal.common.concur.lock.ScalableRWLock
+import com.jetbrains.youtrackdb.internal.common.listener.ProgressListener
+import com.jetbrains.youtrackdb.internal.common.util.MultiKey
 import com.jetbrains.youtrackdb.internal.core.command.CommandContext
+import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.DBRecord
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RecordHook
+import com.jetbrains.youtrackdb.internal.core.exception.InvalidIndexEngineIdException
+import com.jetbrains.youtrackdb.internal.core.exception.StorageException
+import com.jetbrains.youtrackdb.internal.core.index.Index
+import com.jetbrains.youtrackdb.internal.core.index.IndexAbstract
+import com.jetbrains.youtrackdb.internal.core.index.IndexManagerAbstract
+import com.jetbrains.youtrackdb.internal.core.index.IndexUnique
+import com.jetbrains.youtrackdb.internal.core.index.engine.BaseIndexEngine
+import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeSingleValueIndexEngine
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaClassInternal
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
@@ -29,6 +41,8 @@ import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan
 import com.jetbrains.youtrackdb.internal.core.sql.executor.resultset.ExecutionStream
 import com.jetbrains.youtrackdb.internal.core.sql.parser.LocalResultSet
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLSelectStatement
+import com.jetbrains.youtrackdb.internal.core.storage.Storage
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage
 import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransactionIndexChanges.OPERATION
 import io.mockk.clearMocks
 import io.mockk.every
@@ -44,11 +58,20 @@ import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinBlock
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinQueryCollector
 import jetbrains.exodus.entitystore.youtrackdb.iterate.YTDBEntityIterable
 import jetbrains.exodus.entitystore.youtrackdb.testutil.InMemoryYouTrackDB
+import org.apache.tinkerpop.gremlin.structure.Transaction
 import org.junit.After
 import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.thread
+import kotlin.test.assertNotNull
+import kotlin.test.assertNotSame
+import kotlin.test.assertNull
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertSame
@@ -64,6 +87,28 @@ class YTDBUniqueStringQueryTest {
         private const val INDEX = "UniqueStringBase_lookupKey"
         private const val KEY = "lookupKey"
         private const val NAME = "name"
+
+        private fun field(owner: Class<*>, receiver: Any, name: String): Any =
+            owner.getDeclaredField(name).apply { isAccessible = true }.get(receiver)
+
+        private fun storageLock(storage: AbstractStorage) =
+            field(AbstractStorage::class.java, storage, "stateLock") as ScalableRWLock
+
+        private fun finishPreservingInterrupt(action: () -> Unit) {
+            var interrupted = Thread.interrupted()
+            try {
+                while (true) {
+                    try {
+                        action()
+                        return
+                    } catch (_: InterruptedException) {
+                        interrupted = true
+                    }
+                }
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt()
+            }
+        }
     }
 
     @Rule
@@ -649,6 +694,554 @@ class YTDBUniqueStringQueryTest {
         } finally {
             if (previous == null) System.clearProperty(DirectReads.PROPERTY)
             else System.setProperty(DirectReads.PROPERTY, previous)
+        }
+    }
+
+    @Test
+    fun `one scan serves hits and misses at both limits for own and inherited properties`() {
+        createSchema()
+        val hit = db.withStoreTx { tx -> create(tx, CHILD, "key", "child").id }
+        for (type in listOf(BASE, CHILD)) for (coldProbe in listOf(false, true)) for (coldKey in listOf("key", "missing")) {
+            db.withStoreTx { tx ->
+                mockkObject(tx) {
+                    assertLookup(tx, type, coldKey, coldProbe, if (coldKey == "key") hit else null)
+                    for (probe in listOf(false, true)) {
+                        assertLookup(tx, type, "key", probe, hit)
+                        assertLookup(tx, type, "missing", probe, null)
+                    }
+                    assertScans(tx, 1)
+                }
+            }
+        }
+    }
+
+    private fun assertLookup(tx: YTDBStoreTransactionImpl, type: String, key: String, probe: Boolean, id: EntityId?) {
+        val lookup = if (probe) tx.probeUniqueString(type, KEY, key) else tx.tryFirstByUniqueString(type, KEY, key)
+        assertEquals(id, assertNotNull(lookup).entity?.id)
+    }
+
+    private fun assertScans(tx: YTDBStoreTransactionImpl, count: Int) {
+        verify(exactly = count) { tx.scanUniqueStringEligibility(any(), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun `nesting keeps the witness but local schema edits and reopened activations do not`() {
+        createSchema()
+        db.withStoreTx(failOnRollback = false) { tx ->
+            val session = tx.activeYtdbSession()
+            mockkObject(tx) {
+                assertLookup(tx, BASE, "missing", false, null)
+                val outer = session.activeTransaction
+                val nested = session.begin()
+                assertSame(outer, nested)
+                assertLookup(tx, BASE, "missing", true, null)
+                nested.commit()
+                assertScans(tx, 1)
+
+                session.schema.getClass(BASE)!!.createProperty("localOnly", PropertyType.STRING)
+                assertNull(tx.tryFirstByUniqueString(BASE, KEY, "missing"))
+                assertNull(tx.probeUniqueString(BASE, KEY, "missing"))
+                assertScans(tx, 1)
+
+                tx.revert()
+                assertLookup(tx, BASE, "missing", true, null)
+                tx.flush()
+                assertLookup(tx, BASE, "missing", false, null)
+                assertScans(tx, 3)
+
+                val graphTx = db.provider.graph.tx()
+                val commitFailure = IllegalStateException("commit failed")
+                mockkObject(graphTx) {
+                    every { graphTx.commit() } throws commitFailure
+                    assertSame(commitFailure, assertFailsWith<IllegalStateException> { tx.flush() })
+                    assertTrue(!tx.isFinished)
+                }
+                assertLookup(tx, BASE, "missing", true, null)
+                assertScans(tx, 4)
+
+                val failure = IllegalStateException("open failed")
+                mockkObject(graphTx) {
+                    every { graphTx.open() } throws failure
+                    assertSame(failure, assertFailsWith<IllegalStateException> { tx.flush() })
+                    assertTrue(tx.isFinished)
+                }
+                // The next activation starts without the failed transaction's witness.
+                val replacement = db.store.beginTransaction() as YTDBStoreTransactionImpl
+                try {
+                    mockkObject(replacement) {
+                        assertLookup(replacement, BASE, "missing", true, null)
+                        assertScans(replacement, 1)
+                    }
+                } finally {
+                    replacement.abort()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `failed flush discards a witness seeded by the graph read-write callback`() {
+        createSchema()
+        db.withStoreTx { tx ->
+            val session = tx.activeYtdbSession()
+            val frontend = session.activeTransaction
+            val graphTx = db.provider.graph.tx()
+            val failure = IllegalStateException("read-write callback failed")
+            mockkObject(tx) {
+                graphTx.onReadWrite {
+                    assertSame(frontend, session.activeTransaction)
+                    assertLookup(tx, BASE, "missing", false, null)
+                    assertLookup(tx, BASE, "missing", true, null)
+                    assertScans(tx, 1)
+                    throw failure
+                }
+                try {
+                    assertSame(failure, assertFailsWith<IllegalStateException> { tx.flush() })
+                    assertSame(frontend, session.activeTransaction)
+                    assertScans(tx, 1)
+                } finally {
+                    graphTx.onReadWrite(Transaction.READ_WRITE_BEHAVIOR.AUTO)
+                }
+                assertLookup(tx, BASE, "missing", true, null)
+                assertLookup(tx, BASE, "missing", false, null)
+                assertScans(tx, 2)
+            }
+        }
+    }
+
+    @Test
+    fun `warm probe rejects record-only and index-only writes before scanning or planning`() {
+        createSchema()
+        val hit = db.withStoreTx { tx -> create(tx, BASE, "key", "base").id }
+        for (recordOnly in listOf(true, false)) {
+            db.withStoreTx(failOnRollback = false) { tx ->
+                val session = tx.activeYtdbSession()
+                val frontend = session.activeTransaction
+                val statement = SQLEngine.parse(probeSql(BASE), session) as SQLSelectStatement
+                mockkObject(tx, statement) {
+                    assertLookup(tx, BASE, "key", false, hit)
+                    assertLookup(tx, BASE, "key", true, hit)
+                    assertScans(tx, 1)
+                    clearMocks(statement, answers = false)
+                    if (recordOnly) {
+                        tx.newVertex(PLAIN).property(KEY, "pending")
+                    } else {
+                        val index = session.sharedContext.indexManager.getIndex(session, INDEX)
+                        frontend.addIndexEntry(index, INDEX, OPERATION.REMOVE, "unused", null)
+                    }
+                    assertEquals(recordOnly, frontend.recordOperationsCount > 0)
+                    assertEquals(!recordOnly, frontend.indexOperations.isNotEmpty())
+                    assertNull(tx.probeUniqueString(BASE, KEY, "key"))
+                    verify(exactly = 0) { statement.createExecutionPlan(any(), false) }
+                    assertLookup(tx, BASE, "key", false, hit)
+                    assertScans(tx, 1)
+                }
+                tx.abort()
+            }
+        }
+    }
+
+    @Test
+    fun `suspension does not transfer a witness and resume scans after the selected index is removed`() {
+        createSchema()
+        // Transactional index builds require an empty source collection.
+        db.withStoreTx { outer ->
+            val session = outer.activeYtdbSession()
+            val manager = session.sharedContext.indexManager
+            mockkObject(outer) {
+                assertLookup(outer, CHILD, "key", false, null)
+                db.store.withSuspendedTransaction {
+                    db.withStoreTx { inner ->
+                        mockkObject(inner) {
+                            assertLookup(inner, CHILD, "key", true, null)
+                            assertScans(inner, 1)
+                        }
+                    }
+                    db.withTxSession { ddl -> manager.dropIndex(ddl, INDEX) }
+                }
+                assertNull(outer.probeUniqueString(CHILD, KEY, "key"))
+                assertNull(outer.tryFirstByUniqueString(CHILD, KEY, "key"))
+                assertScans(outer, 3)
+
+                for (name in listOf(INDEX, "${INDEX}_alternate")) {
+                    db.store.withSuspendedTransaction {
+                        db.withTxSession { ddl ->
+                            if (name != INDEX) manager.dropIndex(ddl, INDEX)
+                            ddl.schema.getClass(BASE)!!.createIndex(name, SchemaClass.INDEX_TYPE.UNIQUE, KEY)
+                        }
+                    }
+                    assertLookup(outer, CHILD, "key", true, null)
+                    assertLookup(outer, CHILD, "missing", false, null)
+                }
+                assertScans(outer, 5)
+            }
+        }
+    }
+
+    @Test
+    fun `loss of only the saved property membership rescans and reuses the eligible alternative`() {
+        createSchema()
+        val alternate = "${INDEX}_alternate"
+        db.withTxSession { session ->
+            session.schema.getClass(BASE)!!.createIndex(alternate, SchemaClass.INDEX_TYPE.UNIQUE, KEY)
+        }
+        val hit = db.withStoreTx { tx -> create(tx, CHILD, "key", "child").id }
+        db.withStoreTx { tx ->
+            val session = tx.activeYtdbSession()
+            val manager = session.sharedContext.indexManager
+            val schema = session.metadata.immutableSchemaSnapshot!!
+            val child = schema.getClassInternal(CHILD)!!
+            val indexes = child.getInvolvedIndexesInternal(session, KEY).toList()
+            assertEquals(2, indexes.size)
+            val saved = indexes.first() as IndexUnique
+            val other = indexes.last()
+            val engine = saved.engineSnapshot()
+            mockkObject(tx) {
+                assertLookup(tx, CHILD, "key", false, hit)
+                assertLookup(tx, CHILD, "missing", true, null)
+                assertScans(tx, 1)
+
+                // Change only the committed bucket. The public removal path also refreshes schema.
+                @Suppress("UNCHECKED_CAST")
+                val registry = field(IndexManagerAbstract::class.java, manager, "classPropertyIndex")
+                    as MutableMap<String, Map<MultiKey, Set<Index>>>
+                val original = registry.getValue(BASE)
+                val property = MultiKey(listOf(KEY))
+                assertEquals(setOf(saved, other), original[property])
+                try {
+                    registry[BASE] = original + (property to setOf(other))
+                    assertNull(session.txSchemaState)
+                    assertSame(schema, session.metadata.immutableSchemaSnapshot)
+                    assertSame(saved, manager.getIndex(session, saved.name))
+                    assertEquals(engine, saved.engineSnapshot())
+                    assertSame(engine.engineReference(), session.storage.getIndexEngineReference(engine.engineIdentifier()))
+                    assertEquals(listOf(other), child.getInvolvedIndexesInternal(session, KEY).toList())
+
+                    assertLookup(tx, CHILD, "key", true, hit)
+                    assertScans(tx, 2)
+                    assertLookup(tx, CHILD, "missing", false, null)
+                    assertLookup(tx, CHILD, "key", false, hit)
+                    assertScans(tx, 2)
+                } finally {
+                    registry[BASE] = original
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `an eligible scan with no live engine can still reach the plan check but cannot seed`() {
+        createSchema()
+        db.withStoreTx { tx ->
+            val session = tx.activeYtdbSession()
+            val manager = session.sharedContext.indexManager
+            val index = manager.getIndex(session, INDEX) as IndexUnique
+            val statement = SQLEngine.parse(probeSql(BASE), session) as SQLSelectStatement
+            val plan = mockk<InternalExecutionPlan>(relaxed = true)
+            val slot = EngineSlot(session.storage, index)
+            mockkObject(tx, statement) {
+                every { statement.createExecutionPlan(any(), false) } returns plan
+                every { plan.hasTopLevelIndexFetch() } returns false
+                try {
+                    slot.set(null)
+                    assertNull(tx.probeUniqueString(BASE, KEY, "missing"))
+                    assertScans(tx, 1)
+                    Thread.currentThread().interrupt()
+                    try {
+                        slot.restore()
+                        assertTrue(Thread.currentThread().isInterrupted)
+                    } finally {
+                        Thread.interrupted()
+                    }
+                    assertSame(slot.original, session.storage.getIndexEngine(slot.saved.engineIdentifier()))
+                    assertEquals(slot.saved, index.engineSnapshot())
+                    assertNull(tx.probeUniqueString(BASE, KEY, "missing"))
+                    assertScans(tx, 2)
+                    assertNull(tx.probeUniqueString(BASE, KEY, "missing"))
+                    assertScans(tx, 2)
+                    verify(exactly = 3) { plan.close() }
+                    verify(exactly = 0) { plan.start() }
+                } finally {
+                    slot.restore()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `storage migration prevents proof without vetoing scans or swallowing their errors`() {
+        createSchema()
+        db.withStoreTx { tx ->
+            val session = tx.activeYtdbSession()
+            val storage = session.storage
+            val index = session.sharedContext.indexManager.getIndex(session, INDEX) as IndexUnique
+            val engine = index.engineSnapshot()
+            val status = AbstractStorage::class.java.getDeclaredField("status").apply { isAccessible = true }
+            val statement = SQLEngine.parse(probeSql(BASE), session) as SQLSelectStatement
+            val entityClass = session.metadata.immutableSchemaSnapshot!!.getClassInternal(BASE)!!
+            val plan = mockk<InternalExecutionPlan>(relaxed = true)
+            val scanFailure = IllegalStateException("involved-index scan failed")
+            mockkObject(tx, statement) {
+                every { statement.createExecutionPlan(any(), false) } returns plan
+                every { plan.hasTopLevelIndexFetch() } returns false
+                assertEquals(Storage.STATUS.OPEN, storage.status)
+                try {
+                    status.set(storage, Storage.STATUS.MIGRATION)
+                    // Exercise the old API's status check without its outer logging wrapper.
+                    val readLock = storageLock(storage).readLock()
+                    readLock.lock()
+                    try {
+                        assertFailsWith<StorageException> { storage.getIndexEngineWithStateLock(engine.engineIdentifier()) }
+                    } finally {
+                        readLock.unlock()
+                    }
+                    assertSame(engine.engineReference(), storage.getIndexEngineReference(engine.engineIdentifier()))
+                    assertNull(tx.probeUniqueString(BASE, KEY, "missing"))
+                    assertScans(tx, 1)
+
+                    status.set(storage, Storage.STATUS.OPEN)
+                    assertNull(tx.probeUniqueString(BASE, KEY, "missing"))
+                    assertScans(tx, 2)
+                    assertNull(tx.probeUniqueString(BASE, KEY, "missing"))
+                    assertScans(tx, 2)
+
+                    status.set(storage, Storage.STATUS.MIGRATION)
+                    assertNull(tx.probeUniqueString(BASE, KEY, "missing"))
+                    assertScans(tx, 3)
+                    mockkObject(entityClass) {
+                        every { entityClass.getInvolvedIndexesInternal(session, KEY) } throws scanFailure
+                        assertSame(scanFailure, assertFailsWith<IllegalStateException> {
+                            tx.probeUniqueString(BASE, KEY, "missing")
+                        })
+                    }
+                    assertScans(tx, 4)
+                    verify(exactly = 4) { plan.hasTopLevelIndexFetch() }
+                    verify(exactly = 4) { plan.close() }
+                    verify(exactly = 0) { plan.start() }
+                } finally {
+                    status.set(storage, Storage.STATUS.OPEN)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `engine reference getter failures propagate on warm and cold proof`() {
+        createSchema()
+        db.withStoreTx { tx ->
+            val session = tx.activeYtdbSession()
+            val index = session.sharedContext.indexManager.getIndex(session, INDEX) as IndexUnique
+            val slot = EngineSlot(session.storage, index)
+            val statement = SQLEngine.parse(probeSql(BASE), session) as SQLSelectStatement
+            val plan = mockk<InternalExecutionPlan>(relaxed = true)
+            val failure = IllegalStateException(
+                "reference read failed", InvalidIndexEngineIdException("delegate unavailable"),
+            )
+            mockkObject(tx, statement) {
+                every { statement.createExecutionPlan(any(), false) } returns plan
+                every { plan.hasTopLevelIndexFetch() } returns false
+                assertNull(tx.probeUniqueString(BASE, KEY, "missing"))
+                assertScans(tx, 1)
+                mockkObject(slot.original) {
+                    every { slot.original.engineReference } throws failure
+                    assertSame(slot.original, session.storage.getIndexEngine(slot.saved.engineIdentifier()))
+
+                    val warm = runCatching { tx.probeUniqueString(BASE, KEY, "missing") }
+                    verify(atLeast = 1) { slot.original.engineReference }
+                    assertSame(failure, warm.exceptionOrNull(), "Warm probe outcome: $warm")
+                    assertScans(tx, 1)
+
+                    val cold = runCatching { tx.probeUniqueString(BASE, KEY, "missing") }
+                    assertSame(failure, cold.exceptionOrNull(), "Cold probe outcome: $cold")
+                    assertScans(tx, 2)
+                }
+                verify(exactly = 1) { statement.createExecutionPlan(any(), false) }
+                verify(exactly = 1) { plan.hasTopLevelIndexFetch() }
+                verify(exactly = 1) { plan.close() }
+                verify(exactly = 0) { plan.start() }
+            }
+        }
+    }
+
+    @Test
+    fun `missing and replaced live engines defer to the scan despite unchanged index evidence`() {
+        createSchema()
+        db.withStoreTx { tx ->
+            val session = tx.activeYtdbSession()
+            val manager = session.sharedContext.indexManager
+            val index = manager.getIndex(session, INDEX) as IndexUnique
+            val entityClass = session.metadata.immutableSchemaSnapshot!!.getClassInternal(BASE)!!
+            val slot = EngineSlot(session.storage, index)
+            val statement = SQLEngine.parse(probeSql(BASE), session) as SQLSelectStatement
+            for (engine in listOf(null, slot.replacement())) {
+                mockkObject(entityClass, statement) {
+                    assertLookup(tx, BASE, "missing", true, null)
+                    clearMocks(statement, answers = false)
+                    every { entityClass.getInvolvedIndexesInternal(session, KEY) } returns emptySet()
+                    try {
+                        slot.set(engine)
+                        assertEquals(slot.saved, index.engineSnapshot())
+                        assertNull(tx.probeUniqueString(BASE, KEY, "missing"))
+                        verify(exactly = 2) { entityClass.getInvolvedIndexesInternal(session, KEY) }
+                        verify(exactly = 0) { statement.createExecutionPlan(any(), false) }
+                    } finally {
+                        slot.restore()
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `warm reader waits on the saved index and rescans after an overlapping generation change`() {
+        createSchema()
+        db.withStoreTx { tx ->
+            val session = tx.activeYtdbSession()
+            val manager = session.sharedContext.indexManager
+            val index = manager.getIndex(session, INDEX) as IndexUnique
+            val entityClass = session.metadata.immutableSchemaSnapshot!!.getClassInternal(BASE)!!
+            val slot = EngineSlot(session.storage, index)
+            val statement = SQLEngine.parse(probeSql(BASE), session) as SQLSelectStatement
+            val lock = field(IndexAbstract::class.java, index, "rwLock") as ReentrantReadWriteLock
+            val replacement = slot.replacement()
+            val reader = Thread.currentThread()
+            val locked = CountDownLatch(1)
+            val writer = FutureTask {
+                assertTrue(lock.writeLock().tryLock(10, TimeUnit.SECONDS))
+                try {
+                    locked.countDown()
+                    awaitQueuedReader(lock, reader)
+                    slot.set(replacement)
+                } finally {
+                    lock.writeLock().unlock()
+                }
+            }
+            mockkObject(entityClass, statement) {
+                assertLookup(tx, BASE, "missing", true, null)
+                clearMocks(statement, answers = false)
+                every { entityClass.getInvolvedIndexesInternal(session, KEY) } answers {
+                    assertSame(replacement, session.storage.getIndexEngine(slot.saved.engineIdentifier()))
+                    assertEquals(slot.saved, index.engineSnapshot())
+                    emptySet()
+                }
+                val worker = thread(name = "index-generation-writer") { writer.run() }
+                try {
+                    assertTrue(locked.await(10, TimeUnit.SECONDS))
+                    val lookup = tx.probeUniqueString(BASE, KEY, "missing")
+                    writer.get(12, TimeUnit.SECONDS)
+                    assertNull(lookup)
+                    verify(exactly = 2) { entityClass.getInvolvedIndexesInternal(session, KEY) }
+                    verify(exactly = 0) { statement.createExecutionPlan(any(), false) }
+                } finally {
+                    joinPreservingInterrupt(worker) { slot.set(slot.original) }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `a real rebuild overlaps the saved-index wait and eligibility reuse resumes`() {
+        createSchema()
+        val hit = db.withStoreTx { tx -> create(tx, BASE, "key", "base").id }
+        db.withStoreTx { tx ->
+            val session = tx.activeYtdbSession()
+            val index = session.sharedContext.indexManager.getIndex(session, INDEX) as IndexUnique
+            val saved = index.engineSnapshot()
+            val lock = field(IndexAbstract::class.java, index, "rwLock") as ReentrantReadWriteLock
+            val reader = Thread.currentThread()
+            val locked = CountDownLatch(1)
+            val writer = FutureTask {
+                db.withSession { rebuildSession ->
+                    assertTrue(lock.writeLock().tryLock(10, TimeUnit.SECONDS))
+                    try {
+                        locked.countDown()
+                        awaitQueuedReader(lock, reader)
+                        // Fail with a deadline if the waiting reader retained a storage read lock.
+                        val stateWrite = storageLock(rebuildSession.storage).writeLock()
+                        assertTrue(stateWrite.tryLock(10, TimeUnit.SECONDS), "Storage write lock is blocked")
+                        stateWrite.unlock()
+                        index.rebuild(rebuildSession, object : ProgressListener {
+                            override fun onBegin(task: Any, total: Long, metadata: Any) {
+                                // The replacement has been published. Do not extend the exclusive
+                                // section over fill, where the core takes only a shared lock.
+                                lock.writeLock().unlock()
+                            }
+
+                            override fun onProgress(task: Any, counter: Long, percent: Float) = true
+                            override fun onCompletition(session: DatabaseSessionEmbedded, task: Any, succeed: Boolean) = Unit
+                        })
+                    } finally {
+                        if (lock.isWriteLockedByCurrentThread) lock.writeLock().unlock()
+                    }
+                }
+            }
+            mockkObject(tx) {
+                assertLookup(tx, BASE, "key", false, hit)
+                assertScans(tx, 1)
+                val statement = SQLEngine.parse(probeSql(BASE), session) as SQLSelectStatement
+                val plan = mockk<InternalExecutionPlan>(relaxed = true)
+                // Observe admission by the real scan, not row visibility during fill.
+                mockkObject(statement) {
+                    every { statement.createExecutionPlan(any(), false) } returns plan
+                    every { plan.hasTopLevelIndexFetch() } returns false
+                    val worker = thread(name = "index-rebuild-writer") { writer.run() }
+                    try {
+                        assertTrue(locked.await(10, TimeUnit.SECONDS))
+                        assertNull(tx.probeUniqueString(BASE, KEY, "key"))
+                        verify(exactly = 1) { plan.close() }
+                        verify(exactly = 0) { plan.start() }
+                        assertScans(tx, 2)
+                        assertEquals(1L, writer.get(12, TimeUnit.SECONDS))
+                        assertNotSame(saved.engineReference(), index.engineSnapshot().engineReference())
+                    } finally {
+                        joinPreservingInterrupt(worker)
+                    }
+                }
+            }
+        }
+        db.withStoreTx { tx ->
+            mockkObject(tx) {
+                assertLookup(tx, BASE, "key", true, hit)
+                assertLookup(tx, BASE, "key", false, hit)
+                assertLookup(tx, BASE, "missing", true, null)
+                assertScans(tx, 1)
+            }
+        }
+    }
+
+    private fun awaitQueuedReader(lock: ReentrantReadWriteLock, reader: Thread) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        while (!lock.hasQueuedThread(reader) && System.nanoTime() < deadline) Thread.sleep(1)
+        assertTrue(lock.hasQueuedThread(reader), "Warm reader did not wait on the selected index")
+    }
+
+    private fun joinPreservingInterrupt(worker: Thread, afterJoin: () -> Unit = {}) {
+        finishPreservingInterrupt {
+            worker.join()
+            afterJoin()
+        }
+    }
+
+    private class EngineSlot(private val storage: AbstractStorage, index: IndexUnique) {
+        val saved = index.engineSnapshot()
+        private val slot = saved.engineReference()!!.slot()
+        // Use the real registry and restore its original entry before closing the fixture.
+        @Suppress("UNCHECKED_CAST")
+        private val engines = field(AbstractStorage::class.java, storage, "indexEngines") as MutableList<BaseIndexEngine?>
+        private val lock = storageLock(storage)
+        val original = engines[slot] as BTreeSingleValueIndexEngine
+
+        fun replacement() = BTreeSingleValueIndexEngine(slot, original.fileBaseId, original.name, storage, 4)
+
+        fun restore() = finishPreservingInterrupt { set(original) }
+
+        fun set(engine: BaseIndexEngine?) {
+            assertTrue(lock.writeLock().tryLock(10, TimeUnit.SECONDS), "Storage write lock is blocked")
+            try {
+                engines[slot] = engine
+            } finally {
+                lock.writeLock().unlock()
+            }
         }
     }
 

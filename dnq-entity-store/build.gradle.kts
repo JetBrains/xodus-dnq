@@ -1,4 +1,4 @@
-val ytdbVersion = "0.5.0-YTDB-1991-SNAPSHOT"
+val ytdbVersion = "0.5.0-YTDB-1991-membership-SNAPSHOT"
 
 val ktorVersion = "3.1.3"
 
