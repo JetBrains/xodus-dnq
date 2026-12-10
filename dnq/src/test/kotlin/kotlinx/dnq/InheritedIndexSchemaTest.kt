@@ -69,6 +69,7 @@ import jetbrains.exodus.query.metadata.omittedTwoHopNonUniqueIndices
 import jetbrains.exodus.query.metadata.applyIndices
 import jetbrains.exodus.query.metadata.applySchema
 import jetbrains.exodus.query.metadata.groupStartupRequests
+import jetbrains.exodus.query.metadata.nonUniqueIndex
 import jetbrains.exodus.query.metadata.omittedInheritedScalarIndices
 import jetbrains.exodus.query.metadata.omittedInheritedUniquePairs
 import jetbrains.exodus.query.metadata.planIndexCreation
@@ -2917,7 +2918,44 @@ class InheritedIndexSchemaTest {
                         }
                     }
                 }
+                assertReopenedSpanBackingWork(provider, store.modelMetaData as YTDBModelMetaData, allowLegacy)
             }
+        }
+    }
+
+    // Count selector work on the reopened catalog, separate from ordinary startup and exact preflight.
+    private fun assertReopenedSpanBackingWork(
+        provider: YTDBDatabaseProvider, model: YTDBModelMetaData, allowLegacy: Boolean
+    ) = provider.withSession { session ->
+        val original = session.withTx { it.applySchema(model.entitiesMetaData, indexForEverySimpleProperty = true) }
+        session.withTx { tx ->
+            val plan = tx.planIndexCreation(original, allowNonTransactionalIndexFallback = allowLegacy)
+            val check = StartupIndexOmissionCheck(trackNonUnique = true)
+            tx.validateInstalledStartupIndexes(original.indices, emptyList(), check)
+            val reads = mutableMapOf<String, Int>()
+            val requests = buildMap {
+                for ((field, type) in spanFields) {
+                    val declaration = InheritedScalarDeclaration(field, "SpanRoot", if (type == "INTEGER") "int" else "String")
+                    val backing = declaration.nonUniqueIndex("SpanRoot")
+                    val installed = checkNotNull(check.installedNonUnique(backing))
+                    check.recordInstalledNonUnique(backing, object : Index by installed {
+                        override fun getCollections(): Set<String> {
+                            reads[backing.indexName] = reads.getOrDefault(backing.indexName, 0) + 1
+                            return installed.collections
+                        }
+                    })
+                    for (owner in listOf("SpanLeaf", "SpanSibling")) {
+                        val child = declaration.nonUniqueIndex(owner)
+                        assertTrue(child in original.indices.getValue(owner))
+                        assertFalse(tx.schema.indexExists(child.indexName))
+                        put(child, TwoHopScalar("SpanMiddle", declaration))
+                    }
+                }
+            }
+            val batch = StartupIndexBatch(tx, check)
+            assertEquals(requests.keys,
+                tx.omittedTwoHopNonUniqueIndices(original, plan, requests, batch, check, emptySet(), emptySet()))
+            assertEquals(mapOf("SpanRoot_number" to 1, "SpanRoot_label" to 1), reads)
         }
     }
 
