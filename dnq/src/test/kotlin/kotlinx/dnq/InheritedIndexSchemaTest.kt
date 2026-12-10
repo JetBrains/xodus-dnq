@@ -63,7 +63,9 @@ import jetbrains.exodus.query.metadata.StartupIndexBatch
 import jetbrains.exodus.query.metadata.StartupIndexDeclarations
 import jetbrains.exodus.query.metadata.StartupIndexFields
 import jetbrains.exodus.query.metadata.StartupIndexOmissionCheck
+import jetbrains.exodus.query.metadata.TwoHopScalar
 import jetbrains.exodus.query.metadata.YTDBModelMetaData
+import jetbrains.exodus.query.metadata.omittedTwoHopNonUniqueIndices
 import jetbrains.exodus.query.metadata.applyIndices
 import jetbrains.exodus.query.metadata.applySchema
 import jetbrains.exodus.query.metadata.groupStartupRequests
@@ -72,6 +74,7 @@ import jetbrains.exodus.query.metadata.omittedInheritedUniquePairs
 import jetbrains.exodus.query.metadata.planIndexCreation
 import jetbrains.exodus.query.metadata.omittedSameClassScalarIndices
 import jetbrains.exodus.query.metadata.validateInstalledStartupIndexes
+import kotlinx.dnq.query.eq
 import kotlinx.dnq.simple.xdNullableProp
 import kotlinx.dnq.simple.xdProp
 import kotlinx.dnq.store.container.createTransientEntityStore
@@ -274,7 +277,7 @@ class InheritedIndexSchemaTest {
             for (auto in listOf(false, true)) {
                 PinChild.nonUniqueIndexedProperties = listOf(reference)
                 val expected = pinIds + pinName +
-                    (if (auto) listOf("PinRoot_$pinField", "PinGrandchild_$pinField") else emptyList())
+                    (if (auto) listOf("PinRoot_$pinField") else emptyList())
                 withStore("pin-$i-$auto", autoIndex = auto, allowLegacy = false) { provider, store ->
                     val work = observeWork(store)
                     initialize(store)
@@ -294,6 +297,7 @@ class InheritedIndexSchemaTest {
         val submissions = ArrayList<Pair<String, Boolean>>()
         val builds = ArrayList<String>()
         var buildCalls = 0
+        val routes = ArrayList<Pair<Boolean, List<String>>>()
         val backfills = ArrayList<Map<String, Set<String>>>()
         val active = ArrayList<String>()
         val lookups = ArrayList<Pair<String, Boolean>>()
@@ -304,7 +308,9 @@ class InheritedIndexSchemaTest {
 
         override fun build(indices: Map<String, Set<DeferredIndex>>, transactional: Boolean) {
             buildCalls++
-            builds.addAll(indices.values.flatten().map { it.indexName })
+            val names = indices.values.flatten().map { it.indexName }
+            routes.add(transactional to names)
+            builds.addAll(names)
         }
 
         override fun backfill(links: Map<String, Set<String>>) { backfills.add(links) }
@@ -389,8 +395,7 @@ class InheritedIndexSchemaTest {
             val field = if (reference == PinRoot::other) "other" else "LocalEntityId"
             val name = "PinChild_$field"
             val row = scalarValues(1, false, "Alpha")
-            val fieldOwners = listOf("PinRoot", "PinGrandchild")
-            val expected = scalarIndexes + pinIds + fieldOwners.map { "${it}_$pinField" } + name
+            val expected = scalarIndexes + pinIds + "PinRoot_$pinField" + name
             val before = withStore("reopen-$field", allowLegacy = false) { provider, store ->
                 initialize(store)
                 provider.withSession { insertScalar(it, row, 1) }
@@ -1777,7 +1782,7 @@ class InheritedIndexSchemaTest {
                     listOf("k", "k_unique", "other", "localEntityId").map { field -> "${it.entityType}_$field" }
                 }.toSet()
                 val omitted = setOf("IndexRoot_k", "IndexChild_other", "IndexOverride_other",
-                    "IndexChild_k", "IndexChild_k_unique")
+                    "IndexChild_k", "IndexChild_k_unique", "IndexGrandchild_other")
                 assertCatalog(provider, "deeper and redeclared", expected - omitted)
             }
         }
@@ -2775,6 +2780,358 @@ class InheritedIndexSchemaTest {
                         }
                         assertEquals(plan, planned)
                     }
+                }
+            }
+        }
+
+    open class SpanRoot(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<SpanRoot>()
+        open var number by xdIntProp()
+        var label by xdStringProp()
+    }
+
+    open class SpanMiddle(entity: Entity) : SpanRoot(entity) {
+        companion object : XdNaturalEntityType<SpanMiddle>()
+    }
+
+    open class SpanLeaf(entity: Entity) : SpanMiddle(entity) {
+        companion object : XdNaturalEntityType<SpanLeaf>(), XdInheritedScalarIndexes<SpanLeaf> {
+            override var nonUniqueIndexedProperties = emptyList<KProperty1<in SpanLeaf, *>>()
+        }
+    }
+
+    class SpanSibling(entity: Entity) : SpanMiddle(entity) {
+        companion object : XdNaturalEntityType<SpanSibling>()
+    }
+
+    class SpanDeep(entity: Entity) : SpanLeaf(entity) {
+        companion object : XdNaturalEntityType<SpanDeep>()
+    }
+
+    class SpanAlias(entity: Entity) : SpanMiddle(entity) {
+        companion object : XdNaturalEntityType<SpanAlias>()
+        var alternate by xdIntProp(dbName = "number")
+    }
+
+    class SpanOverride(entity: Entity) : SpanMiddle(entity) {
+        companion object : XdNaturalEntityType<SpanOverride>()
+        override var number: Int
+            get() = super.number
+            set(value) { super.number = value }
+    }
+
+    @Test
+    fun twoHopKeepsCopiesForAliasesAndAlternateGetters() = withModel(SpanAlias, SpanOverride, controls = spanTypes) {
+        withStore("two-hop-modeled-mismatch") { provider, store ->
+            initialize(store)
+            assertCatalog(provider, "modeled ambiguity", spanRetained + setOf(
+                "SpanAlias_localEntityId", "SpanAlias_number", "SpanOverride_localEntityId", "SpanOverride_number"
+            ))
+        }
+    }
+
+    private val spanFields = mapOf("label" to "STRING", "number" to "INTEGER")
+    private val spanTypes = listOf(SpanRoot, SpanMiddle, SpanLeaf, SpanSibling, SpanDeep)
+    private val spanOwners = spanTypes.map { it.entityType }
+    private val spanCopies = listOf("SpanLeaf", "SpanSibling").flatMap { owner ->
+        spanFields.keys.map { "${owner}_$it" }
+    }.toSet()
+    private val spanRetained = spanOwners.map { "${it}_localEntityId" }.toSet() +
+        listOf("SpanRoot", "SpanDeep").flatMap { owner -> spanFields.keys.map { "${owner}_$it" } }
+
+    private fun spanInventory(provider: YTDBDatabaseProvider, expected: Set<String>): Map<String, Int> {
+        assertCatalog(provider, "two-hop inventory", expected)
+        return provider.withSession { session ->
+            expected.associateWith { name ->
+                val (owner, field) = name.split('_')
+                val index = checkNotNull(session.sharedContext.indexManager.getIndex(session, name))
+                val cls = session.schema.getClass(owner)
+                assertEquals(owner, index.definition.className)
+                assertEquals(listOf(field), index.definition.properties)
+                assertEquals(spanFields[field] ?: "LONG", index.definition.types.single().name)
+                assertEquals(if (field == "label") "ci" else "default", index.definition.collate.name)
+                assertEquals("NOTUNIQUE", index.type)
+                assertFalse(index.definition.isNullValuesIgnored)
+                assertEquals(cls.polymorphicCollectionIds.map { session.getCollectionNameById(it) }.toSet(), index.collections)
+                if (owner == "SpanRoot") {
+                    assertEquals(spanOwners.toSet(), cls.polymorphicCollectionIds.map {
+                        checkNotNull(session.schema.getClassByCollectionId(it)).name
+                    }.toSet())
+                }
+                index.indexId
+            }
+        }
+    }
+
+    @Test
+    fun twoHopFreshAndPopulatedReopen() = withModel(controls = spanTypes) {
+        for (allowLegacy in listOf(false, true)) {
+            val directory = "two-hop-$allowLegacy"
+            val before = withStore(directory, allowLegacy = allowLegacy) { provider, store ->
+                val work = observeWork(store)
+                initialize(store)
+                assertEquals(spanCopies, work.submissions.map { it.first }.toSet().intersect(spanCopies))
+                assertEquals(spanRetained, work.builds.toSet())
+                provider.withSession { session ->
+                    for ((i, owner) in spanOwners.withIndex()) {
+                        insertScalar(session, mapOf("number" to 7, "label" to if (i % 2 == 0) "Alpha" else "aLPHA"),
+                            i + 1L, owner)
+                    }
+                    insertScalar(session, emptyMap(), 6, "SpanLeaf")
+                }
+                spanInventory(provider, spanRetained)
+            }
+            withStore(directory, allowLegacy = allowLegacy) { provider, store ->
+                val work = observeWork(store)
+                initialize(store)
+                // Strict mode passes installed requests to the builder, which skips them by exact name.
+                assertEquals(if (allowLegacy) emptySet() else spanRetained, work.builds.toSet())
+                assertTrue(work.submissions.map { it.first }.containsAll(spanCopies))
+                assertEquals(before, spanInventory(provider, spanRetained))
+                val scopes = mapOf(
+                    "SpanRoot" to listOf(1L, 2L, 3L, 4L, 5L),
+                    "SpanMiddle" to listOf(2L, 3L, 4L, 5L),
+                    "SpanLeaf" to listOf(3L, 5L), "SpanSibling" to listOf(4L)
+                )
+                store.transactional(readonly = true) {
+                    for ((owner, ids) in scopes) {
+                        for ((field, value) in listOf("number" to 7, "label" to "alpha")) {
+                            val rows = store.queryEngine.query(owner, eq(field, value))
+                            assertEquals(ids, rows.map { it.id.localId }.sorted(), "$owner.$field")
+                        }
+                        val rows = store.queryEngine.query(owner, eq("number", null))
+                        assertEquals(if (owner == "SpanSibling") emptyList() else listOf(6L),
+                            rows.map { it.id.localId }, "$owner.number missing")
+                    }
+                }
+                provider.withSession { session ->
+                    session.withTx {
+                        for ((owner, ids) in scopes) {
+                            assertSpanIds(it, owner, "number = 7 order by localEntityId", ids)
+                            assertSpanIds(it, owner, "label = 'alpha' order by localEntityId", ids)
+                            assertSpanIds(it, owner, "label like 'Al%' order by localEntityId", ids)
+                            assertSpanIds(it, owner, "number between 6 and 8 order by localEntityId desc limit 1", ids.takeLast(1))
+                            assertSpanIds(it, owner, "number is null order by localEntityId",
+                                if (owner == "SpanSibling") emptyList() else listOf(6L))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun assertSpanIds(session: DatabaseSessionEmbedded, owner: String, suffix: String, expected: List<Long>) {
+        session.activeTransaction.query("select from $owner where $suffix").use { rows ->
+            assertEquals(expected, rows.vertexStream().map { it.getProperty<Long>("localEntityId") }.toList(), "$owner: $suffix")
+        }
+    }
+
+    @Test
+    fun twoHopCollisionsAndVisibility() = withModel(controls = spanTypes) {
+        withStore("two-hop-visibility") { provider, store ->
+            initialize(store)
+            spanInventory(provider, spanRetained)
+            val prefix = "x".repeat(10_000)
+            val left = prefix + "a"
+            val right = prefix + "b"
+            val absent = prefix + "c"
+            provider.withSession { writer ->
+                val index = checkNotNull(writer.sharedContext.indexManager.getIndex(writer, "SpanRoot_label"))
+                val length = index.keyPrefixLength()
+                assertTrue(length in 1 until prefix.length)
+                assertEquals(setOf(prefix.take(length)), listOf(left, right, absent).map {
+                    (index.definition.collate.transform(it) as String).take(length)
+                }.toSet())
+                insertScalar(writer, mapOf("label" to left, "number" to 1), 10, "SpanLeaf")
+                insertScalar(writer, mapOf("label" to "Beta", "number" to 2), 11, "SpanSibling")
+                fun reads(session: DatabaseSessionEmbedded, changed: Boolean) {
+                    for ((owner, leftIds, rightIds) in listOf(
+                        Triple("SpanRoot", listOf(10L), if (changed) listOf(11L, 12L) else emptyList()),
+                        Triple("SpanMiddle", listOf(10L), if (changed) listOf(11L, 12L) else emptyList()),
+                        Triple("SpanLeaf", listOf(10L), if (changed) listOf(12L) else emptyList()),
+                        Triple("SpanSibling", emptyList(), if (changed) listOf(11L) else emptyList())
+                    )) {
+                        assertSpanIds(session, owner, "label = '$left' order by localEntityId", leftIds)
+                        assertSpanIds(session, owner, "label = '$right' order by localEntityId", rightIds)
+                        assertSpanIds(session, owner, "label = '$absent'", emptyList())
+                    }
+                }
+                fun independent(changed: Boolean) = provider.withSession { reader ->
+                    assertTrue(reader !== writer)
+                    reader.withTx { reads(it, changed) }
+                }
+                for (commit in listOf(false, true)) {
+                    writer.begin()
+                    try {
+                        writer.activeTransaction.command("update SpanSibling set label = '$right', number = 1 where localEntityId = 11")
+                        writer.activeTransaction.newVertex("SpanLeaf").apply {
+                            setProperty("label", right)
+                            setProperty("number", 1)
+                            setProperty("localEntityId", 12L)
+                        }
+                        reads(writer, true)
+                        independent(false)
+                        if (commit) writer.commit() else writer.rollback()
+                    } finally {
+                        if (writer.isTxActive) writer.rollback()
+                    }
+                    independent(commit)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun twoHopInstalledAndExplicitStay() = withModel(controls = spanTypes) {
+        val installed = "SpanLeaf_label"
+        val seed = withStore("two-hop-installed") { provider, store ->
+            interruptAfterDdl(store, provider)
+            seedIndex(provider, "SpanLeaf", installed, "NOTUNIQUE", listOf("label")).getValue(installed).first
+        }
+        withStore("two-hop-installed") { provider, store ->
+            initialize(store)
+            assertEquals(seed, spanInventory(provider, spanRetained + installed).getValue(installed))
+        }
+        SpanLeaf.nonUniqueIndexedProperties = listOf(SpanLeaf::number)
+        try {
+            withStore("two-hop-explicit") { provider, store ->
+                val work = observeWork(store)
+                initialize(store)
+                assertEquals(listOf(false, true), work.submissions.filter { it.first == "SpanLeaf_number" }.map { it.second })
+                assertEquals(listOf("SpanLeaf_number"), work.active)
+                spanInventory(provider, spanRetained + "SpanLeaf_number")
+                Unit
+            }
+        } finally {
+            SpanLeaf.nonUniqueIndexedProperties = emptyList()
+        }
+    }
+
+    @Test
+    fun twoHopRequiresOriginalSurvivingBackingAndExactLiveLinks() = withModel(controls = spanTypes) {
+        withStore("two-hop-evidence") { provider, store ->
+            interruptAfterDdl(store, provider)
+            val model = store.modelMetaData as YTDBModelMetaData
+            val entities = model.entitiesMetaData.toList()
+            provider.withSession { session ->
+                val original = session.withTx { it.applySchema(entities, indexForEverySimpleProperty = true) }
+                session.withTx { tx ->
+                    val plan = tx.planIndexCreation(original, allowNonTransactionalIndexFallback = false)
+                    val requests = buildMap {
+                        for (child in listOf("SpanLeaf", "SpanSibling")) for ((field, type) in spanFields) {
+                            put(DeferredIndex(child, setOf(field), false),
+                                TwoHopScalar("SpanMiddle", InheritedScalarDeclaration(field, "SpanRoot",
+                                    if (type == "INTEGER") "int" else "String")))
+                        }
+                    }
+                    val check = StartupIndexOmissionCheck(trackNonUnique = true)
+                    var loads = 0
+                    val batch = StartupIndexBatch(tx, check) { loads++; emptyList() }
+                    val backer = DeferredIndex("SpanRoot", setOf("number"), false)
+                    fun select(originalBatch: SchemaApplicationResult = original,
+                               prior: Set<DeferredIndex> = emptySet(), pair: Set<DeferredIndex> = emptySet()) =
+                        tx.omittedTwoHopNonUniqueIndices(originalBatch, plan, requests, batch, check, prior, pair)
+                            ?.map { it.indexName }?.toSet()
+                    val withoutNumber = spanCopies.filterNot { it.endsWith("_number") }.toSet()
+                    val keptRoot = original.indices.getValue("SpanRoot") - backer
+                    assertEquals(spanCopies, select())
+                    assertEquals(withoutNumber, select(prior = setOf(backer)))
+                    assertEquals(withoutNumber, select(pair = setOf(backer)))
+                    assertEquals(withoutNumber, select(original.copy(indices = original.indices +
+                        ("SpanRoot" to (keptRoot + backer.copy(unique = true))))))
+                    assertEquals(1, loads)
+                    assertEquals(spanOwners.toSet() - "SpanDeep", check.fieldsByOwner.keys)
+                    assertEquals(check.fieldsByOwner.keys, check.coverageByOwner.keys)
+
+                    val unknown = StartupIndexOmissionCheck(trackNonUnique = true)
+                    unknown.coverageByOwner["SpanSibling"] = setOf(null)
+                    val actual = with(model) {
+                        tx.planStartupIndices(entities, original, emptyList(),
+                            StartupIndexDeclarations(emptyMap(), emptyMap()), null, unknown, twoHop = requests)
+                    }
+                    assertEquals(plan, actual)
+                }
+                session.withTx { tx ->
+                    val plan = tx.planIndexCreation(original, allowNonTransactionalIndexFallback = false)
+                    tx.schema.getClass("SpanSibling").addSuperClass(tx.schema.createVertexClass("OtherParent"))
+                    val requests = listOf("SpanLeaf", "SpanSibling").associate { child ->
+                        DeferredIndex(child, setOf("number"), false) to
+                            TwoHopScalar("SpanMiddle", InheritedScalarDeclaration("number", "SpanRoot", "int"))
+                    }
+                    val check = StartupIndexOmissionCheck()
+                    assertEquals(emptySet(), tx.omittedTwoHopNonUniqueIndices(original, plan, requests,
+                        StartupIndexBatch(tx, check), check, emptySet(), emptySet()))
+                    tx.activeTransaction.rollback()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun twoHopPendingBackingInMixedRoutesAndRetainedFailure() = withModel(ScalarKeys, controls = spanTypes) {
+        val directory = "two-hop-retry"
+        val failed = "${scalarOwner}_intKey_unique"
+        val retained = spanRetained + scalarIndexes
+        withStore(directory) { provider, store ->
+            interruptAfterDdl(store, provider)
+            provider.withSession {
+                insertScalar(it, mapOf("number" to 7, "label" to "Alpha"), 10, "SpanLeaf")
+                insertScalar(it, scalarValues(1, false, "Beta"), 1)
+                insertScalar(it, scalarValues(2, true, "Gamma") + ("intKey" to 1), 2)
+            }
+        }
+        withStore(directory, allowLegacy = false) { provider, store ->
+            assertTrue(assertFailsWith<IndexException> { initialize(store) }.message.orEmpty().contains("YTDB-1064"))
+            assertCatalog(provider, "strict rollback", emptySet())
+        }
+        val partial = withStore(directory) { provider, store ->
+            val work = observeWork(store)
+            val duplicate = assertFailsWith<RecordDuplicatedException> { initialize(store) }
+            assertEquals(failed, duplicate.indexName)
+            assertEquals(1, duplicate.key)
+            assertTrue(duplicate.suppressed.isEmpty())
+            assertEquals(listOf(true, false), work.routes.map { it.first })
+            assertEquals(retained, work.builds.toSet())
+            val transactional = work.routes.first().second.toSet()
+            assertEquals(setOf("SpanDeep", "SpanSibling").flatMap { owner ->
+                spanRetained.filter { it.startsWith("${owner}_") }
+            }.toSet(), transactional)
+            provider.withSession { session ->
+                assertEquals(null, session.sharedContext.indexManager.getIndex(session, failed))
+                assertTrue(session.schema.indexes.containsAll(transactional))
+                assertTrue((session.schema.indexes - system).all { it in retained })
+                session.withTx { it.activeTransaction.command("update $scalarOwner set intKey = 2 where localEntityId = 2") }
+            }
+            indexSnapshot(provider)
+        }
+        withStore(directory) { provider, store ->
+            initialize(store)
+            assertCatalog(provider, "retry", retained)
+            assertEquals(partial, indexSnapshot(provider).filterKeys { it in partial })
+            provider.withSession { session -> session.withTx {
+                assertSpanIds(it, "SpanLeaf", "number = 7", listOf(10L))
+            } }
+        }
+    }
+
+    @Test
+    fun twoHopRelevantCasePeerFallsBackWithoutBlockingUnrelatedCatalogPeers() =
+        withModel(ScalarKeys, controls = spanTypes) {
+            val historical = "SpanLeaf_Number"
+            for (collides in listOf(false, true)) {
+                val directory = "two-hop-case-$collides"
+                val name = if (collides) historical else "historicalLabel"
+                val seed = withStore(directory) { provider, store ->
+                    interruptAfterDdl(store, provider)
+                    if (!collides) seedIndex(provider, "SpanLeaf", "HistoricalLabel", "NOTUNIQUE", listOf("number"))
+                    seedIndex(provider, "SpanLeaf", name, "NOTUNIQUE", listOf("number"))
+                }
+                withStore(directory) { provider, store ->
+                    initialize(store)
+                    val additional = if (collides) spanCopies + setOf("SpanMiddle_number", "SpanMiddle_label") +
+                        scalarTypes.keys.map { "${scalarOwner}_$it" } else setOf("HistoricalLabel")
+                    assertCatalog(provider, "two-hop folded peer", spanRetained + name + scalarIndexes + additional)
+                    assertEquals(seed, indexSnapshot(provider).filterKeys { it in seed })
                 }
             }
         }

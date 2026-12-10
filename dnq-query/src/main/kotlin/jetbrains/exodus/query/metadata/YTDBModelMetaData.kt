@@ -28,8 +28,11 @@ internal data class StartupIndexDeclarations(
     val inherited: Map<String, InheritedScalarDeclaration>,
     val scalars: Map<String, Set<String>>,
     val inheritedNonUnique: Map<String, Map<String, InheritedScalarDeclaration>> = emptyMap(),
-    val inheritedUniqueOrigins: Map<Index, InheritedScalarDeclaration> = emptyMap()
+    val inheritedUniqueOrigins: Map<Index, InheritedScalarDeclaration> = emptyMap(),
+    val twoHopParents: Map<String, String> = emptyMap()
 )
+
+internal data class TwoHopScalar(val parent: String, val declaration: InheritedScalarDeclaration)
 
 class YTDBModelMetaData(
     private val dbProvider: YTDBDatabaseProvider,
@@ -144,18 +147,34 @@ class YTDBModelMetaData(
             }
             session.backfillIndexedLinks(result.newIndexedLinks)
             beforeStartupIndices?.invoke()
+            // Capture protection before equal submissions coalesce, but keep the new origins out
+            // of the historical direct-parent selector and its folded-name waiver.
+            val twoHop = HashMap<DeferredIndex, TwoHopScalar>()
+            if (inheritedRequests != null && !declarations?.twoHopParents.isNullOrEmpty()) {
+                val parents = checkNotNull(declarations).twoHopParents
+                inheritedRequests.automatic.entries.removeIf { (request, declaration) ->
+                    val parent = parents[request.ownerVertexName] ?: return@removeIf false
+                    if (parent == declaration.owner) return@removeIf false
+                    if (!inheritedRequests.isProtected(request)) twoHop[request] = TwoHopScalar(parent, declaration)
+                    true
+                }
+            }
             val inheritedCandidates = inheritedRequests?.takeIf { it.hasCandidates() }
             val pairs = inheritedCandidates?.let { pairRequests?.candidates(it) }.orEmpty()
             val (plan, bound) = session.withTx {
                 val omissionCheck = declarations?.takeIf {
-                    it.inherited.isNotEmpty() || it.scalars.isNotEmpty() || inheritedCandidates != null
-                }?.let { StartupIndexOmissionCheck(trackNonUnique = inheritedCandidates != null, trackPairs = pairs.isNotEmpty()) }
+                    it.inherited.isNotEmpty() || it.scalars.isNotEmpty() || inheritedCandidates != null || twoHop.isNotEmpty()
+                }?.let {
+                    StartupIndexOmissionCheck(
+                        trackNonUnique = inheritedCandidates != null || twoHop.isNotEmpty(), trackPairs = pairs.isNotEmpty()
+                    )
+                }
                 val explicit = it.validateInstalledStartupIndexes(
                     result.indices, additionalValidationRequests, omissionCheck, result.explicitIndexes, result.declarationOnlyNames
                 )
                 val indexPlan = it.planStartupIndices(
                     entitiesMetaData, result, additionalValidationRequests, declarations, scalarRequests, omissionCheck,
-                    inheritedCandidates, pairs
+                    inheritedCandidates, pairs, twoHop
                 )
                 it.buildIndexes(indexPlan.transactional, transactional = true)
                 indexPlan to explicit
@@ -206,7 +225,8 @@ class YTDBModelMetaData(
         scalarRequests: SameClassScalarRequests?,
         check: StartupIndexOmissionCheck?,
         inheritedRequests: InheritedNonUniqueRequests? = null,
-        pairs: List<InheritedUniquePair> = emptyList()
+        pairs: List<InheritedUniquePair> = emptyList(),
+        twoHop: Map<DeferredIndex, TwoHopScalar> = emptyMap()
     ): IndexCreationPlan {
         val plan = planIndexCreation(original, dbProvider.allowNonTransactionalIndexFallback)
         if (declarations == null || check == null || check.uncertain) return plan
@@ -232,13 +252,16 @@ class YTDBModelMetaData(
         val priorOmissions = sameClassOmissions + inheritedOmissions + nonUniqueOmissions
         val pairOmissions = if (pairs.isEmpty()) emptySet() else
             omittedInheritedUniquePairs(original, plan, pairs, batch, check, priorOmissions) ?: return plan
-        if (priorOmissions.isEmpty() && pairOmissions.isEmpty()) return plan
+        val twoHopOmissions = if (twoHop.isEmpty()) emptySet() else
+            omittedTwoHopNonUniqueIndices(original, plan, twoHop, batch, check, priorOmissions, pairOmissions)
+                ?: return plan
+        if (priorOmissions.isEmpty() && pairOmissions.isEmpty() && twoHopOmissions.isEmpty()) return plan
 
         // Filter routed work in place of regrouping it, so retained builds keep their order.
         fun withoutOmissions(indices: Map<String, Set<DeferredIndex>>) = buildMap {
             for ((owner, pending) in indices) {
                 val retained = pending.filterNot {
-                    it in priorOmissions || it in pairOmissions
+                    it in priorOmissions || it in pairOmissions || it in twoHopOmissions
                 }.toSet()
                 if (retained.isNotEmpty()) put(owner, retained)
             }

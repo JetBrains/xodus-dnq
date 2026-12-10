@@ -40,6 +40,8 @@ internal class StartupIndexOmissionCheck(trackNonUnique: Boolean = false, trackP
     internal val coverageByOwner = HashMap<String, Set<String?>>()
     internal val fieldsByOwner = HashMap<String, StartupIndexFields>()
     private val collectionIdsByOwner = HashMap<String, IntArray>()
+    private val collectionNames = HashMap<Int, String?>()
+    private val scopesByOwner = HashMap<String, Set<Int>>()
     private var installedDeclarationNames: MutableSet<String>? = null
     private val installedNonUnique = if (trackNonUnique) HashMap<String, Index>() else null
 
@@ -74,8 +76,16 @@ internal class StartupIndexOmissionCheck(trackNonUnique: Boolean = false, trackP
     fun collectionIds(owner: SchemaClass): IntArray =
         collectionIdsByOwner.getOrPut(owner.name) { owner.polymorphicCollectionIds }
 
+    fun scope(owner: SchemaClass): Set<Int> =
+        scopesByOwner.getOrPut(owner.name) { collectionIds(owner).toHashSet() }
+
     fun coverage(session: DatabaseSessionEmbedded, owner: SchemaClass): Set<String?> =
-        coverageByOwner.getOrPut(owner.name) { collectionIds(owner).mapTo(HashSet()) { session.getCollectionNameById(it) } }
+        coverageByOwner.getOrPut(owner.name) {
+            collectionIds(owner).mapTo(HashSet()) {
+                if (it !in collectionNames) collectionNames[it] = session.getCollectionNameById(it)
+                collectionNames[it]
+            }
+        }
 
     fun fields(owner: SchemaClass): StartupIndexFields = fieldsByOwner.getOrPut(owner.name) { StartupIndexFields(owner) }
 }
@@ -275,6 +285,96 @@ internal fun DatabaseSessionEmbedded.omittedInheritedNonUniqueIndices(
     }
 }
 
+/** Two-hop backing is judged only after all earlier selectors have run. */
+internal fun DatabaseSessionEmbedded.omittedTwoHopNonUniqueIndices(
+    original: SchemaApplicationResult,
+    plan: IndexCreationPlan,
+    requests: Map<DeferredIndex, TwoHopScalar>,
+    batch: StartupIndexBatch,
+    check: StartupIndexOmissionCheck,
+    priorOmissions: Set<DeferredIndex>,
+    pairOmissions: Set<DeferredIndex>
+): Set<DeferredIndex>? = try {
+    if (storage.contextConfiguration.getValueAsBoolean(GlobalConfiguration.INDEX_IGNORE_NULL_VALUES_DEFAULT)) {
+        emptySet()
+    } else {
+        val evidence = InheritedNonUniqueEvidence(this, batch, check)
+        val topology = TwoHopTopology(this, batch, check)
+        val declarationNames by lazy { original.declarationOnlyNames.mapTo(HashSet()) { it.lowercase(Locale.ROOT) } }
+        val backing = HashMap<DeferredIndex, Boolean>()
+        val blocked = HashSet<DeferredIndex>()
+        val qualified = HashMap<DeferredIndex, DeferredIndex>()
+        for ((child, origin) in requests) {
+            if (check.installedNonUnique(child) != null) continue
+            val (parent, declaration) = origin
+            val grandparent = declaration.nonUniqueIndex(declaration.owner)
+            if (grandparent in priorOmissions || grandparent in pairOmissions || grandparent in requests ||
+                grandparent !in original.indices[grandparent.ownerVertexName].orEmpty()
+            ) {
+                blocked.add(grandparent)
+                continue
+            }
+            val valid = backing.getOrPut(grandparent) {
+                evidence.hasBacking(grandparent, declaration, plan, declarationNames)
+            }
+            if (!valid || !topology.binds(child.ownerVertexName, origin) ||
+                evidence.definition(declaration.nonUniqueIndex(parent), declaration) == null ||
+                evidence.definition(child, declaration) == null
+            ) {
+                blocked.add(grandparent)
+                continue
+            }
+            kotlin.check(evidence.installed(child, declarationNames) == null && plan.hasPending(child))
+            qualified[child] = grandparent
+        }
+        qualified.keys.filterTo(HashSet()) { qualified[it] !in blocked }
+    }
+} catch (_: RuntimeException) {
+    null
+}
+
+private class TwoHopTopology(
+    private val session: DatabaseSessionEmbedded,
+    private val batch: StartupIndexBatch,
+    private val check: StartupIndexOmissionCheck
+) {
+    private val parents = HashMap<String, List<String>>()
+    private val declared = HashMap<String, Set<String>>()
+    private val coveredEdges = HashMap<Pair<String, String>, Boolean>()
+
+    fun binds(child: String, origin: TwoHopScalar): Boolean {
+        val (parent, declaration) = origin
+        val owner = declaration.owner
+        if (!covers(owner, parent) || !covers(parent, child)) return false
+        // The only other direct superclass DNQ adds is the schema vertex root.
+        if ("V" in parents.getValue(parent) || "V" in parents.getValue(child)) {
+            val vertex = checkNotNull(batch.owner("V"))
+            if (vertex.name != "V" || supers(vertex).isNotEmpty() || declaration.key in declaredFields(vertex)) return false
+        }
+        return declaration.key in declaredFields(checkNotNull(batch.owner(owner))) &&
+            declaration.key !in declaredFields(checkNotNull(batch.owner(parent))) &&
+            declaration.key !in declaredFields(checkNotNull(batch.owner(child)))
+    }
+
+    private fun supers(owner: SchemaClass) = parents.getOrPut(owner.name) { owner.superClassesNames }
+    private fun declaredFields(owner: SchemaClass) =
+        declared.getOrPut(owner.name) { owner.declaredProperties.mapTo(HashSet()) { it.name } }
+
+    private fun covers(parent: String, child: String): Boolean = coveredEdges.getOrPut(parent to child) {
+        val parentClass = checkNotNull(batch.owner(parent))
+        val childClass = checkNotNull(batch.owner(child))
+        val supers = supers(childClass)
+        if (parentClass.name != parent || childClass.name != child ||
+            (supers != listOf(parent) && supers != listOf("V", parent))
+        ) return@getOrPut false
+        val scope = check.scope(parentClass)
+        val ids = check.collectionIds(childClass)
+        val names = check.coverage(session, childClass)
+        kotlin.check(null !in names && names.size == ids.size)
+        ids.isNotEmpty() && ids.all { it in scope }
+    }
+}
+
 /** An unresolved witness invalidates the entire filtered plan, not just this pair. */
 internal fun DatabaseSessionEmbedded.omittedInheritedUniquePairs(
     original: SchemaApplicationResult,
@@ -319,7 +419,6 @@ private class InheritedUniquePairEvidence(
     private val backing = HashMap<DeferredIndex, Boolean>()
     private val declared = HashMap<String, Map<String, SchemaProperty>>()
     private val directParents = HashMap<String, List<String>>()
-    private val scopes = HashMap<String, Set<Int>>()
     private val coveredChildren = HashMap<Pair<String, String>, Boolean>()
 
     fun installed(request: DeferredIndex): Index? {
@@ -372,7 +471,7 @@ private class InheritedUniquePairEvidence(
         if (!matches(field, declaration)) return false
         if (definition(child, nonUnique, declaration) == null || definition(child, unique, declaration) == null) return false
         return coveredChildren.getOrPut(parent.name to child.name) {
-            val scope = scopes.getOrPut(parent.name) { check.collectionIds(parent).toHashSet() }
+            val scope = check.scope(parent)
             val ids = check.collectionIds(child)
             val coverage = check.coverage(session, child)
             check(null !in coverage && coverage.size == ids.size)
@@ -421,14 +520,17 @@ private class InheritedNonUniqueEvidence(
     private val batch: StartupIndexBatch,
     private val check: StartupIndexOmissionCheck
 ) {
-    private val parentScopes = HashMap<String, Set<Int>>()
     private val childCoverage = HashMap<Pair<String, String>, Boolean>()
 
-    fun installed(request: DeferredIndex): Index? {
+    fun installed(request: DeferredIndex, strictDeclarationNames: Set<String>? = null): Index? {
+        val folded = request.indexName.lowercase(Locale.ROOT)
+        if (strictDeclarationNames != null) {
+            check(folded !in strictDeclarationNames && !batch.hasInstalledDeclarationPeer(folded))
+        }
         val installed = check.installedNonUnique(request)
         // The caller grouped all planned names, including explicit-only work. A verified explicit-only
         // entry excluded from catalogByName cannot be a folded peer of either request here.
-        val peers = batch.catalogByName[request.indexName.lowercase(Locale.ROOT)]
+        val peers = batch.catalogByName[folded]
         if (check.isInstalledDeclaration(request.indexName)) {
             check(peers == null)
             return checkNotNull(installed)
@@ -442,8 +544,11 @@ private class InheritedNonUniqueEvidence(
         return installed
     }
 
-    fun hasBacking(request: DeferredIndex, declaration: InheritedScalarDeclaration, plan: IndexCreationPlan): Boolean {
-        val installed = installed(request)
+    fun hasBacking(
+        request: DeferredIndex, declaration: InheritedScalarDeclaration, plan: IndexCreationPlan,
+        strictDeclarationNames: Set<String>? = null
+    ): Boolean {
+        val installed = installed(request, strictDeclarationNames)
         val expected = definition(request, declaration) ?: return false
         val owner = checkNotNull(batch.owner(request.ownerVertexName))
         val coverage = check.coverage(session, owner)
@@ -456,6 +561,7 @@ private class InheritedNonUniqueEvidence(
         return installed.name == request.indexName && installed.type == "NOTUNIQUE" &&
             installed.algorithm == Indexes.chooseDefaultIndexAlgorithm("NOTUNIQUE") &&
             !installed.isRebuilding && installed.indexId != -1 &&
+            (strictDeclarationNames == null || installed.metadata.isNullOrEmpty()) &&
             actual.className == request.ownerVertexName && actual.isAutomatic &&
             !actual.isNullValuesIgnored && expected == actual &&
             expected.collate?.javaClass == actual.collate?.javaClass &&
@@ -468,7 +574,7 @@ private class InheritedNonUniqueEvidence(
         if (parentClass.name != parent || childClass.name != child || parent !in childClass.superClassesNames) {
             false
         } else {
-            val scope = parentScopes.getOrPut(parent) { check.collectionIds(parentClass).toHashSet() }
+            val scope = check.scope(parentClass)
             val childIds = check.collectionIds(childClass)
             val coverage = check.coverage(session, childClass)
             check(null !in coverage && coverage.size == childIds.size)
