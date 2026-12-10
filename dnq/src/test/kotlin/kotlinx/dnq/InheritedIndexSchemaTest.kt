@@ -386,7 +386,7 @@ class InheritedIndexSchemaTest {
             val field = if (reference == PinRoot::other) "other" else "LocalEntityId"
             val name = "PinChild_$field"
             val row = scalarValues(1, false, "Alpha")
-            val fieldOwners = if (field == "other") listOf("PinRoot", "PinGrandchild") else pinOwners
+            val fieldOwners = listOf("PinRoot", "PinGrandchild")
             val expected = scalarIndexes + pinIds + fieldOwners.map { "${it}_$pinField" } + name
             val before = withStore("reopen-$field", allowLegacy = false) { provider, store ->
                 initialize(store)

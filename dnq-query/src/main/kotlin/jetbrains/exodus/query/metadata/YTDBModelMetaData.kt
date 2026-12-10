@@ -204,7 +204,7 @@ class YTDBModelMetaData(
         val plan = planIndexCreation(original, dbProvider.allowNonTransactionalIndexFallback)
         if (declarations == null || check == null || check.uncertain) return plan
         val requestsByName = groupStartupRequests(
-            original, alternateOrders, includeExplicitOnly = inheritedRequests != null
+            original, alternateOrders, inheritedRequests, check
         ) ?: return plan
         val batch = StartupIndexBatch(this, check)
         val sameClassOmissions = if (scalarRequests == null) emptySet()

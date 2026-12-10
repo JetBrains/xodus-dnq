@@ -153,20 +153,64 @@ internal class StartupIndexBatch(
 internal fun groupStartupRequests(
     original: SchemaApplicationResult,
     additionalValidationRequests: List<DeferredIndex>,
-    includeExplicitOnly: Boolean = false
+    inheritedRequests: InheritedNonUniqueRequests? = null,
+    check: StartupIndexOmissionCheck? = null
 ): Map<String, DeferredIndex>? {
+    val collisionGuards = inheritedRequests?.let { requests ->
+        lazy {
+            val probes = buildSet {
+                for ((child, declaration) in requests.automatic) {
+                    if (requests.isProtected(child)) continue
+                    add(child.indexName.lowercase(Locale.ROOT))
+                    add(declaration.nonUniqueIndex(declaration.owner).indexName.lowercase(Locale.ROOT))
+                }
+            }
+            val explicitNames = buildSet {
+                for ((owner, declarations) in original.explicitIndexes) for (declaration in declarations) {
+                    add(declaration.nonUniqueIndex(owner).indexName)
+                }
+            }
+            probes to explicitNames
+        }
+    }
     // Each original request and field occurrence is inspected at most a constant number of times.
     val requestsByName = HashMap<String, DeferredIndex>()
+    var bypassedDeclarations: MutableMap<String, DeferredIndex>? = null
     for (request in original.indices.values.asSequence().flatten() + additionalValidationRequests) {
         // Exact preflight already checked conflicts for declaration-only requests.
-        if (!includeExplicitOnly && request.indexName in original.declarationOnlyNames) continue
-        val previous = requestsByName.putIfAbsent(request.indexName.lowercase(Locale.ROOT), request)
-        if (previous != null && (previous != request ||
-                previous.properties.toList() != request.properties.toList())
-        ) return null
+        if (inheritedRequests == null && request.indexName in original.declarationOnlyNames) continue
+        val name = request.indexName.lowercase(Locale.ROOT)
+        val previous = requestsByName.putIfAbsent(name, request) ?: continue
+        if (previous.sameOrderedRequest(request)) continue
+
+        // Remember both entries so a third distinct peer still forces full fallback.
+        val bypassed = bypassedDeclarations?.get(name)
+        if (bypassed != null) {
+            if (!bypassed.sameOrderedRequest(request)) return null
+            continue
+        }
+        if (check == null || check.uncertain) return null
+        val (declaration, ordinary) = when {
+            check.isInstalledDeclaration(previous.indexName) -> previous to request
+            check.isInstalledDeclaration(request.indexName) -> request to previous
+            else -> return null
+        }
+        if (declaration.indexName == ordinary.indexName || ordinary.unique || ordinary.properties.size != 1) return null
+        val installed = check.installedNonUnique(ordinary) ?: return null
+        if (installed.isRebuilding || installed.indexId == -1) return null
+        val (probes, explicitNames) = collisionGuards?.value ?: return null
+        if (name in probes || ordinary.indexName in explicitNames) return null
+
+        // The declaration stays in the original batch and cannot affect an inherited NOTUNIQUE probe.
+        requestsByName[name] = ordinary
+        val bypassedByName = bypassedDeclarations ?: HashMap<String, DeferredIndex>().also { bypassedDeclarations = it }
+        bypassedByName[name] = declaration
     }
     return requestsByName
 }
+
+private fun DeferredIndex.sameOrderedRequest(other: DeferredIndex): Boolean =
+    this == other && properties.toList() == other.properties.toList()
 
 internal class SameClassScalarRequests(val declarations: Map<String, Set<String>>) {
     val automatic = HashMap<String, MutableMap<DeferredIndex, PropertyType>>()
