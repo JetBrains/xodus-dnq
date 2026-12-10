@@ -28,17 +28,28 @@ import com.jetbrains.youtrackdb.internal.core.index.Indexes
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaClassImpl
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaClassInternal
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
+import java.util.Locale
 
 internal fun InheritedScalarDeclaration.nonUniqueIndex(owner: String) = DeferredIndex(owner, setOf(key), unique = false)
 
-/** Optional evidence shared with the fixture candidate in the startup index transaction. */
-internal class StartupIndexOmissionCheck {
+/** Optional evidence shared by validation and omission in the startup index transaction. */
+internal class StartupIndexOmissionCheck(trackNonUnique: Boolean = false) {
     internal val coverageByOwner = HashMap<String, Set<String?>>()
     internal val fieldsByOwner = HashMap<String, StartupIndexFields>()
     private val collectionIdsByOwner = HashMap<String, IntArray>()
     private var installedDeclarationNames: MutableSet<String>? = null
+    private val installedNonUnique = if (trackNonUnique) HashMap<String, Index>() else null
+
+    fun recordInstalledNonUnique(request: DeferredIndex, installed: Index) {
+        if (installedNonUnique != null && !request.unique && request.properties.size == 1) {
+            installedNonUnique[request.indexName] = installed
+        }
+    }
+
+    fun installedNonUnique(request: DeferredIndex): Index? = installedNonUnique?.get(request.indexName)
 
     fun recordInstalledDeclaration(name: String) {
         val names = installedDeclarationNames ?: HashSet<String>().also { installedDeclarationNames = it }
@@ -140,6 +151,7 @@ internal fun DatabaseSessionEmbedded.validateInstalledStartupIndexes(
                     val installed = sharedContext.indexManager.getIndex(this, request.indexName)
                     if (installed != null) {
                         evidence.verifyInstalled(this, installed, checkNotNull(explicitCoverage), omissionCheck)
+                        omissionCheck?.recordInstalledNonUnique(request, installed)
                         if (request.indexName in declarationOnlyNames) {
                             omissionCheck?.recordInstalledDeclaration(request.indexName)
                         } else {
@@ -159,6 +171,7 @@ internal fun DatabaseSessionEmbedded.validateInstalledStartupIndexes(
             omissionCheck?.requireEvidence { !schema.indexExists(request.indexName) }
             continue
         }
+        omissionCheck?.recordInstalledNonUnique(request, installed)
         val kind = if (request.unique) "UNIQUE" else "NOTUNIQUE"
         fun conflict(detail: String): Nothing =
             error("Installed index '${request.indexName}' conflicts with startup request: $detail")
@@ -194,6 +207,142 @@ internal fun DatabaseSessionEmbedded.validateInstalledStartupIndexes(
     }
     check(bound?.size == explicitByName?.size) { "Missing explicit startup index request" }
     return bound?.values?.toList().orEmpty()
+}
+
+/** Null means the original plan must be kept. A proved mismatch blocks the declaring field family. */
+internal fun DatabaseSessionEmbedded.omittedInheritedNonUniqueIndices(
+    original: SchemaApplicationResult,
+    plan: IndexCreationPlan,
+    requests: InheritedNonUniqueRequests,
+    batch: StartupIndexBatch,
+    check: StartupIndexOmissionCheck,
+    sameClassOmissions: Set<DeferredIndex>
+): Set<DeferredIndex>? {
+    return try {
+        if (storage.contextConfiguration.getValueAsBoolean(GlobalConfiguration.INDEX_IGNORE_NULL_VALUES_DEFAULT)) {
+            return emptySet()
+        }
+        val evidence = InheritedNonUniqueEvidence(this, batch, check)
+        val backing = HashMap<DeferredIndex, Boolean>()
+        val blocked = HashSet<DeferredIndex>()
+        val qualified = HashMap<DeferredIndex, DeferredIndex>()
+        for ((child, declaration) in requests.automatic) {
+            if (requests.isProtected(child)) continue
+            if (evidence.installed(child) != null) continue
+            if (!plan.hasPending(child)) return null
+            val parent = declaration.nonUniqueIndex(declaration.owner)
+            if (parent in blocked) continue
+            if (parent !in original.indices[parent.ownerVertexName].orEmpty() ||
+                parent in sameClassOmissions || parent in requests.automatic
+            ) {
+                // UNIQUE omission cannot select this NOTUNIQUE request. The other two selectors can.
+                blocked.add(parent)
+                continue
+            }
+            val parentValid = backing.getOrPut(parent) {
+                evidence.hasBacking(parent, declaration, plan)
+            }
+            if (!parentValid || !evidence.covers(parent.ownerVertexName, child.ownerVertexName) ||
+                evidence.definition(child, declaration) == null
+            ) {
+                blocked.add(parent)
+                continue
+            }
+            qualified[child] = parent
+        }
+        buildSet {
+            for ((child, parent) in qualified) if (parent !in blocked) add(child)
+        }
+    } catch (_: RuntimeException) {
+        null
+    }
+}
+
+private fun IndexCreationPlan.hasPending(request: DeferredIndex): Boolean =
+    (request in transactional[request.ownerVertexName].orEmpty()) xor
+        (request in nonTransactional[request.ownerVertexName].orEmpty())
+
+private class InheritedNonUniqueEvidence(
+    private val session: DatabaseSessionEmbedded,
+    private val batch: StartupIndexBatch,
+    private val check: StartupIndexOmissionCheck
+) {
+    private val parentScopes = HashMap<String, Set<Int>>()
+    private val childCoverage = HashMap<Pair<String, String>, Boolean>()
+
+    fun installed(request: DeferredIndex): Index? {
+        val installed = check.installedNonUnique(request)
+        // The caller grouped all planned names, including explicit-only work. A verified explicit-only
+        // entry excluded from catalogByName cannot be a folded peer of either request here.
+        val peers = batch.catalogByName[request.indexName.lowercase(Locale.ROOT)]
+        if (check.isInstalledDeclaration(request.indexName)) {
+            check(peers == null)
+            return checkNotNull(installed)
+        }
+        if (peers == null) {
+            check(installed == null)
+        } else {
+            check(peers.size == 1 && peers.single().name == request.indexName &&
+                installed != null && installed.indexId == peers.single().indexId)
+        }
+        return installed
+    }
+
+    fun hasBacking(request: DeferredIndex, declaration: InheritedScalarDeclaration, plan: IndexCreationPlan): Boolean {
+        val installed = installed(request)
+        val expected = definition(request, declaration) ?: return false
+        val owner = checkNotNull(batch.owner(request.ownerVertexName))
+        val coverage = check.coverage(session, owner)
+        check(null !in coverage && coverage.size == check.collectionIds(owner).size)
+        if (coverage.isEmpty()) return false
+        // A pending definition must be valid and present in exactly one original routed bucket.
+        if (installed == null) return plan.hasPending(request)
+        val actual = checkNotNull(installed.definition)
+        check(session.schema.indexExists(request.indexName))
+        return installed.name == request.indexName && installed.type == "NOTUNIQUE" &&
+            installed.algorithm == Indexes.chooseDefaultIndexAlgorithm("NOTUNIQUE") &&
+            !installed.isRebuilding && installed.indexId != -1 &&
+            actual.className == request.ownerVertexName && actual.isAutomatic &&
+            !actual.isNullValuesIgnored && expected == actual &&
+            expected.collate?.javaClass == actual.collate?.javaClass &&
+            expected.differenceFrom(actual, null) == null && installed.collections == coverage
+    }
+
+    fun covers(parent: String, child: String): Boolean = childCoverage.getOrPut(parent to child) {
+        val parentClass = checkNotNull(batch.owner(parent))
+        val childClass = checkNotNull(batch.owner(child))
+        if (parentClass.name != parent || childClass.name != child || parent !in childClass.superClassesNames) {
+            false
+        } else {
+            val scope = parentScopes.getOrPut(parent) { check.collectionIds(parentClass).toHashSet() }
+            val childIds = check.collectionIds(childClass)
+            val coverage = check.coverage(session, childClass)
+            check(null !in coverage && coverage.size == childIds.size)
+            childIds.isNotEmpty() && childIds.all { it in scope }
+        }
+    }
+
+    fun definition(request: DeferredIndex, declaration: InheritedScalarDeclaration): IndexDefinition? {
+        val owner = checkNotNull(batch.owner(request.ownerVertexName))
+        val field = declaration.key
+        if (owner.name != request.ownerVertexName || field == "@rid" ||
+            IndexDefinitionFactory.extractFieldName(field) != field || SchemaClassImpl.decodeClassName(field) != field
+        ) return null
+        val fields = check.fields(owner)
+        val property = checkNotNull(fields.getProperty(field))
+        val type = PersistedScalarType.of(declaration.primitiveTypeName)
+        val collate = if (type == PropertyType.STRING) CaseInsensitiveCollate::class.java else DefaultCollate::class.java
+        if (property.name != field || property.ownerClass.name != declaration.owner ||
+            property.type != type || property.collate.javaClass != collate
+        ) return null
+        val definition = checkNotNull(fields.definition(request, "NOTUNIQUE"))
+        definition.isNullValuesIgnored = false
+        return definition.takeIf {
+            it.className == owner.name && it.isAutomatic && it.properties == listOf(field) &&
+                it.fieldsToIndex == listOf(field) && it.types.singleOrNull() == PropertyTypeInternal.convertFromPublicType(type) &&
+                it.collate?.javaClass == collate && it.collate == property.collate
+        }
+    }
 }
 
 internal fun DatabaseSessionEmbedded.verifyActiveExplicitIndexes(bound: List<BoundExplicitIndex>): Set<String> {

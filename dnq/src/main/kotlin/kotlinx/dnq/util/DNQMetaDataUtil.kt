@@ -57,17 +57,20 @@ fun initMetaData(hierarchy: Map<String, XdHierarchyNode>, entityStore: Transient
      * onAddAssociation - i.e. one schema transaction, one tx-local schema copy and one index pass
      * per link, which on a model with hundreds of types dominates startup.
      */
-    fun assemble(collect: Boolean = false): StartupIndexDeclarations {
+    fun assemble(collect: Boolean = false, collectInheritedNonUnique: Boolean = false): StartupIndexDeclarations {
         val inherited = HashMap<String, InheritedScalarDeclaration>()
         val scalars = HashMap<String, Set<String>>()
+        val inheritedNonUnique = if (collectInheritedNonUnique) HashMap<String, Map<String, InheritedScalarDeclaration>>() else null
         val bindings by lazy { InheritedScalarBindings(naturalNodes) }
         val evidenceOwners = if (collect) inheritedEvidenceOwners(naturalNodes) else emptySet()
         naturalNodes.forEach { (entityTypeName, node) ->
             entityStore.registerCustomTypes(node)
             val references = (node.entityType as? XdInheritedScalarIndexes<*>)?.nonUniqueIndexedProperties.orEmpty()
             val explicit = if (references.isEmpty()) emptyList() else bindings.resolve(node, references)
+            val parent = node.parentNode?.takeIf { inheritedNonUnique != null && naturalNodes[it.entityType.entityType] === it }
             modelMetaData.addEntityMetaData(
-                entityTypeName, node, inherited.takeIf { entityTypeName in evidenceOwners }, scalars.takeIf { collect }, explicit
+                entityTypeName, node, inherited.takeIf { entityTypeName in evidenceOwners }, scalars.takeIf { collect },
+                explicit, parent, inheritedNonUnique
             )
         }
 
@@ -91,7 +94,7 @@ fun initMetaData(hierarchy: Map<String, XdHierarchyNode>, entityStore: Transient
                 }
             }
         }
-        return StartupIndexDeclarations(inherited, scalars)
+        return StartupIndexDeclarations(inherited, scalars, inheritedNonUnique.orEmpty())
     }
     if (modelMetaData is YTDBModelMetaData) {
         modelMetaData.buildModelWithIndexDeclarations(::assemble)
@@ -162,7 +165,9 @@ private fun ModelMetaDataImpl.addEntityMetaData(
     node: XdHierarchyNode,
     declarations: MutableMap<String, InheritedScalarDeclaration>?,
     scalarDeclarations: MutableMap<String, Set<String>>?,
-    explicit: List<InheritedScalarDeclaration>
+    explicit: List<InheritedScalarDeclaration>,
+    modeledParent: XdHierarchyNode?,
+    inheritedNonUnique: MutableMap<String, Map<String, InheritedScalarDeclaration>>?
 ) {
     addEntityMetaData(EntityMetaDataImpl().apply {
         type = entityTypeName
@@ -178,8 +183,17 @@ private fun ModelMetaDataImpl.addEntityMetaData(
                 .filter { it.delegate.isAutoIndexed && it.delegate.propertyType == PropertyType.PRIMITIVE }
                 .associate { it.dbPropertyName to 0 }.toMutableMap()
         } else null
+        val aliasCounts = modeledParent?.simpleProperties?.values?.asSequence()
+            ?.filter {
+                it.delegate.isAutoIndexed && it.delegate.propertyType == PropertyType.PRIMITIVE &&
+                    it.dbPropertyName != LOCAL_ENTITY_ID_PROPERTY_NAME
+            }
+            ?.associateTo(HashMap()) { it.dbPropertyName to 0 }
+            ?.takeIf { it.isNotEmpty() }
+        val inheritedCandidates = aliasCounts?.let { HashMap<String, InheritedScalarDeclaration>() }
         val simpleProperties = node.getAllProperties().map {
             scalarCounts?.computeIfPresent(it.dbPropertyName) { _, count -> count + 1 }
+            aliasCounts?.computeIfPresent(it.dbPropertyName) { _, count -> count + 1 }
             val (simpleTypeName, typeParameters) = it.property.returnType.javaType.let { propertyJavaType ->
                 when (propertyJavaType) {
                     is Class<*> -> propertyJavaType.simpleName to null
@@ -195,6 +209,15 @@ private fun ModelMetaDataImpl.addEntityMetaData(
                 }
             }
 
+            // Match the actual modeled declaration before aliases are flattened into metadata.
+            if (inheritedCandidates != null && modeledParent != null &&
+                modeledParent.simpleProperties[it.property.name] === it && it.property.name !in node.simpleProperties &&
+                aliasCounts?.containsKey(it.dbPropertyName) == true && it.delegate.isAutoIndexed &&
+                typeParameters == null && it.delegate.propertyType == PropertyType.PRIMITIVE
+            ) {
+                inheritedCandidates[it.dbPropertyName] =
+                    InheritedScalarDeclaration(it.dbPropertyName, modeledParent.entityType.entityType, simpleTypeName)
+            }
             if (declarations != null && it.delegate.requirement == XdPropertyRequirement.UNIQUE) {
                 inheritedKey = if (!sawUnique && typeParameters == null &&
                     it.delegate.propertyType == PropertyType.PRIMITIVE
@@ -215,6 +238,8 @@ private fun ModelMetaDataImpl.addEntityMetaData(
         scalarCounts?.filterValues { it == 1 }?.keys?.takeIf { it.isNotEmpty() }?.let {
             scalarDeclarations?.put(entityTypeName, it)
         }
+        inheritedCandidates?.entries?.removeIf { aliasCounts?.get(it.key) != 1 }
+        if (!inheritedCandidates.isNullOrEmpty()) inheritedNonUnique?.put(entityTypeName, inheritedCandidates)
         propertiesMetaData = simpleProperties
 
         requiredProperties = node.getAllProperties().filter {
