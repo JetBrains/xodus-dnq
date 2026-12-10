@@ -57,6 +57,7 @@ import jetbrains.exodus.query.metadata.EntityMetaDataImpl
 import jetbrains.exodus.query.metadata.IndexFieldImpl
 import jetbrains.exodus.query.metadata.IndexImpl
 import jetbrains.exodus.query.metadata.InheritedScalarDeclaration
+import jetbrains.exodus.query.metadata.InheritedUniquePair
 import jetbrains.exodus.query.metadata.SameClassScalarRequests
 import jetbrains.exodus.query.metadata.StartupIndexBatch
 import jetbrains.exodus.query.metadata.StartupIndexDeclarations
@@ -67,6 +68,8 @@ import jetbrains.exodus.query.metadata.applyIndices
 import jetbrains.exodus.query.metadata.applySchema
 import jetbrains.exodus.query.metadata.groupStartupRequests
 import jetbrains.exodus.query.metadata.omittedInheritedScalarIndices
+import jetbrains.exodus.query.metadata.omittedInheritedUniquePairs
+import jetbrains.exodus.query.metadata.planIndexCreation
 import jetbrains.exodus.query.metadata.omittedSameClassScalarIndices
 import jetbrains.exodus.query.metadata.validateInstalledStartupIndexes
 import kotlinx.dnq.simple.xdNullableProp
@@ -1313,14 +1316,81 @@ class InheritedIndexSchemaTest {
     class IndexedByteRight(entity: Entity) : IndexedByteRoot(entity) { companion object : XdNaturalEntityType<IndexedByteRight>() }
 
     @Test
-    fun originalAutomaticRequestBlocksInheritedReduction() = withModel(
+    fun originalAutomaticByteRequestsBlockUniqueOnlyReductionButAllowPairOmission() = withModel(
         IndexedByteRoot, IndexedByteLeft, IndexedByteRight, controls = emptyList()
     ) {
+        val owner = IndexedByteRoot.entityType
+        val leaves = listOf(IndexedByteLeft.entityType, IndexedByteRight.entityType)
+        val family = listOf(owner) + leaves
+        val ordinary = family.associateWith { DeferredIndex(it, setOf("k"), unique = false) }
+        val unique = family.associateWith { DeferredIndex(it, setOf("k"), unique = true) }
+        val expectedRequests = (ordinary.values + unique.values).associateWith { listOf(false) }
+
+        withStore("indexed-byte-unique-only") { provider, store ->
+            interruptAfterDdl(store, provider)
+            val entities = checkNotNull(store.modelMetaData).entitiesMetaData.toList()
+            val original = provider.withSession { session ->
+                session.withTx { it.applySchema(entities, indexForEverySimpleProperty = true) }
+            }
+            val declarations = family.associateWith { InheritedScalarDeclaration("k", owner, "byte") }
+            provider.withSession { session ->
+                session.withTx { tx ->
+                    val check = StartupIndexOmissionCheck()
+                    val batch = StartupIndexBatch(tx, check)
+                    fun uniqueOnlyOmissions(result: SchemaApplicationResult): Set<DeferredIndex>? {
+                        val requests = checkNotNull(groupStartupRequests(result, emptyList()))
+                        return tx.omittedInheritedScalarIndices(entities, result, requests, batch, check, declarations)
+                    }
+
+                    assertEquals(expectedRequests.keys, original.indices.values.flatten().filter { "k" in it.properties }.toSet())
+                    assertEquals(emptySet(), uniqueOnlyOmissions(original))
+                    val withoutOrdinary = original.copy(indices = original.indices.mapValues { (name, requests) ->
+                        requests - ordinary.getValue(name)
+                    })
+                    assertEquals(leaves.mapTo(HashSet(), unique::getValue), uniqueOnlyOmissions(withoutOrdinary))
+                    // Either original child NOTUNIQUE alone blocks the whole UNIQUE-only family.
+                    for (leaf in leaves) {
+                        val withChildRequest = withoutOrdinary.copy(indices = withoutOrdinary.indices +
+                            (leaf to (withoutOrdinary.indices.getValue(leaf) + ordinary.getValue(leaf))))
+                        assertEquals(emptySet(), uniqueOnlyOmissions(withChildRequest))
+                    }
+                    assertFalse(check.uncertain)
+                }
+            }
+        }
+
         withStore("indexed-byte") { provider, store ->
+            val submitted = ArrayList<Pair<DeferredIndex, Boolean>>()
+            (store.modelMetaData as YTDBModelMetaData).schemaWorkObserver = object : YTDBModelMetaData.SchemaWorkObserver {
+                override fun startupIndexRequest(request: DeferredIndex, explicit: Boolean) {
+                    if ("k" in request.properties) submitted.add(request to explicit)
+                }
+            }
             initialize(store)
-            val leaves = listOf(IndexedByteLeft.entityType, IndexedByteRight.entityType)
-            assertCatalog(provider, "original automatic key request",
-                familyNames(listOf(IndexedByteRoot.entityType) + leaves) + leaves.map { "${it}_k" })
+            assertEquals(expectedRequests, submitted.groupBy({ it.first }, { it.second }))
+            val backing = unique.getValue(owner).indexName
+            assertCatalog(provider, "automatic byte pairs omitted", family.map { "${it}_localEntityId" }.toSet() + backing)
+            provider.withSession { session ->
+                val index = checkNotNull(session.sharedContext.indexManager.getIndex(session, backing))
+                val definition = index.definition
+                assertEquals("UNIQUE", index.type)
+                assertEquals(owner, definition.className)
+                assertEquals(listOf("k"), definition.properties)
+                assertEquals(PropertyTypeInternal.BYTE, definition.types.single())
+                assertEquals<Class<*>>(DefaultCollate::class.java, definition.collate.javaClass)
+                assertFalse(definition.isNullValuesIgnored)
+                val collections = family.flatMap { name ->
+                    val cls = session.schema.getClass(name)
+                    val field = cls.getProperty("k")
+                    assertEquals(owner, field.ownerClass.name)
+                    assertEquals(PropertyType.BYTE, field.type)
+                    assertTrue(field.isMandatory && field.isNotNull)
+                    cls.collectionIds.map { checkNotNull(session.getCollectionNameById(it)) }.also {
+                        assertTrue(it.isNotEmpty(), name)
+                    }
+                }.toSet()
+                assertEquals(collections, index.collections)
+            }
         }
     }
 
@@ -1706,7 +1776,8 @@ class InheritedIndexSchemaTest {
                 val expected = listOf(IndexRoot, IndexChild, IndexGrandchild, IndexOverride).flatMap {
                     listOf("k", "k_unique", "other", "localEntityId").map { field -> "${it.entityType}_$field" }
                 }.toSet()
-                val omitted = setOf("IndexRoot_k", "IndexChild_other", "IndexOverride_other")
+                val omitted = setOf("IndexRoot_k", "IndexChild_other", "IndexOverride_other",
+                    "IndexChild_k", "IndexChild_k_unique")
                 assertCatalog(provider, "deeper and redeclared", expected - omitted)
             }
         }
@@ -2491,6 +2562,222 @@ class InheritedIndexSchemaTest {
             XdModel.hierarchy.putAll(previousHierarchy)
         }
     }
+
+    open class PairNamespace(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<PairNamespace>()
+    }
+
+    abstract class PairOwner(entity: Entity) : PairNamespace(entity) {
+        companion object : XdNaturalEntityType<PairOwner>()
+        var number by xdRequiredIntProp(unique = true)
+    }
+
+    class PairLeft(entity: Entity) : PairOwner(entity) {
+        companion object : XdNaturalEntityType<PairLeft>(), XdInheritedScalarIndexes<PairLeft> {
+            override var nonUniqueIndexedProperties = emptyList<KProperty1<in PairLeft, *>>()
+        }
+    }
+
+    class PairRight(entity: Entity) : PairOwner(entity) {
+        companion object : XdNaturalEntityType<PairRight>() {
+            var independentlyUnique = false
+            override val compositeIndices
+                get() = if (independentlyUnique) listOf(listOf(PairRight::number)) else emptyList()
+        }
+    }
+
+    private val pairOwners = listOf("PairOwner", "PairLeft", "PairRight")
+    private val pairOwnerUnique = "PairOwner_number_unique"
+    private val pairLocals = (pairOwners + "PairNamespace").mapTo(HashSet()) { "${it}_localEntityId" }
+    private val pairChildren = listOf("PairLeft", "PairRight").flatMap { listOf("${it}_number", "${it}_number_unique") }.toSet()
+    private val pairRetained = pairLocals + pairOwnerUnique
+    private val pairBaseline = pairRetained + pairChildren
+    private val pairFull = pairBaseline + "PairOwner_number"
+
+    private fun pairInventory(provider: YTDBDatabaseProvider, expected: Set<String>, phase: String): Map<String, Int> {
+        assertCatalog(provider, phase, expected)
+        return provider.withSession { session ->
+            expected.associateWith { name ->
+                val owner = name.substringBefore('_')
+                val local = name.endsWith("_localEntityId")
+                val unique = name.endsWith("_unique")
+                val index = checkNotNull(session.sharedContext.indexManager.getIndex(session, name))
+                assertEquals(if (unique) "UNIQUE" else "NOTUNIQUE", index.type)
+                assertEquals(listOf(if (local) "localEntityId" else "number"), index.definition.properties)
+                assertEquals(if (local) "LONG" else "INTEGER", index.definition.types.single().name)
+                assertEquals(owner, index.definition.className)
+                assertEquals("default", index.definition.collate.name)
+                assertFalse(index.definition.isNullValuesIgnored)
+                assertEquals("BTREE", index.algorithm)
+                val coveredClasses = when (owner) {
+                    "PairNamespace" -> (pairOwners + owner).toSet()
+                    "PairOwner" -> pairOwners.toSet()
+                    else -> setOf(owner)
+                }
+                val coveredNames = coveredClasses.flatMap { cls ->
+                    session.schema.getClass(cls).collectionIds.map { checkNotNull(session.getCollectionNameById(it)) }
+                }.toSet()
+                assertEquals(coveredNames, index.collections, name)
+                index.indexId
+            }
+        }
+
+    }
+
+    @Test
+    fun inheritedUniquePairFreshAndPopulatedReopen() = withModel(PairLeft, PairRight, controls = emptyList()) {
+        withStore("pair-full") { provider, store ->
+            // The ordinary exact baseline has the two copies on each child. The full seam
+            // additionally builds the parent NOTUNIQUE, which the existing selector omits.
+            // The fixture initializer replaces the original model.
+            initialize(store, provider)
+            pairInventory(provider, pairFull, "full")
+        }
+        for (strict in listOf(false, true)) {
+            val name = "pair-reopen-$strict"
+            lateinit var idSnapshot: Map<String, Int>
+            withStore(name, allowLegacy = !strict) { provider, store ->
+                val work = observeWork(store)
+                initialize(store)
+                assertEquals(pairFull.associateWith { if (it in pairLocals) 2 else 1 }, work.submissions.groupingBy { it.first }.eachCount())
+                assertEquals(pairRetained, work.builds.toSet())
+                idSnapshot = pairInventory(provider, pairRetained, "fresh $name")
+                provider.withSession { session ->
+                    session.withTx {
+                        for ((position, owner) in pairOwners.drop(1).withIndex()) {
+                            it.activeTransaction.newVertex(owner).apply {
+                                setProperty("localEntityId", position.toLong())
+                                setProperty("number", position + 10)
+                            }
+                        }
+                    }
+                }
+            }
+            withStore(name, allowLegacy = !strict) { provider, store ->
+                initialize(store)
+                assertEquals(idSnapshot, pairInventory(provider, pairRetained, "populated $name"))
+                provider.withSession { session ->
+                    session.withTx {
+                        val rows = it.activeTransaction.query("select from PairOwner order by number").use { rs ->
+                            rs.vertexStream().map { vertex -> vertex.getProperty<Int>("number") }.toList()
+                        }
+                        assertEquals(listOf(10, 11), rows)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun inheritedUniquePairRetainsInstalledAndExplicitRequests() {
+        withModel(PairLeft, PairRight, controls = emptyList(), block = ::verifyPairRetention)
+    }
+
+    private fun verifyPairRetention() {
+        val seed = withStore("pair-partially-installed") { provider, store ->
+            interruptAfterDdl(store, provider)
+            seedIndex(provider, "PairLeft", "PairLeft_number", "NOTUNIQUE", listOf("number"))
+            seedIndex(provider, "PairRight", "PairRight_number_unique", "UNIQUE", listOf("number"))
+        }
+        withStore("pair-partially-installed") { provider, store ->
+            initialize(store)
+            val installed = pairInventory(provider, pairBaseline, "partially installed")
+            for (name in listOf("PairLeft_number", "PairRight_number_unique")) {
+                assertEquals(seed.getValue(name).first, installed.getValue(name))
+            }
+        }
+        PairLeft.nonUniqueIndexedProperties = listOf(PairLeft::number)
+        try {
+            withStore("pair-explicit") { provider, store ->
+                val work = observeWork(store)
+                initialize(store)
+                val protected = setOf("PairLeft_number", "PairLeft_number_unique")
+                assertEquals(listOf(false, true), work.submissions.filter { it.first == "PairLeft_number" }.map { it.second })
+                pairInventory(provider, pairRetained + protected, "explicit child request")
+                assertEquals(listOf("PairLeft_number"), work.active)
+            }
+        } finally {
+            PairLeft.nonUniqueIndexedProperties = emptyList()
+        }
+        PairRight.independentlyUnique = true
+        try {
+            withStore("pair-independent-unique") { provider, store ->
+                val work = observeWork(store)
+                initialize(store)
+                assertEquals(2, work.submissions.count { it.first == "PairRight_number_unique" })
+                pairInventory(provider, pairRetained + setOf("PairRight_number", "PairRight_number_unique"),
+                    "independent UNIQUE child request")
+            }
+        } finally {
+            PairRight.independentlyUnique = false
+        }
+    }
+
+    @Test
+    fun inheritedUniquePairEvidenceSkipsMismatchAndFallsBackOnUnknownCoverage() =
+        withModel(PairLeft, PairRight, controls = emptyList()) {
+            withStore("pair-evidence", allowLegacy = false) { provider, store ->
+                interruptAfterDdl(store, provider)
+                val model = store.modelMetaData as YTDBModelMetaData
+                val entities = model.entitiesMetaData.toList()
+                val original = provider.withSession { session ->
+                    session.withTx { it.applySchema(entities, indexForEverySimpleProperty = true) }
+                }
+                val declaration = InheritedScalarDeclaration("number", "PairOwner", "int")
+                val pairs = pairOwners.drop(1).map { child ->
+                    InheritedUniquePair(
+                        DeferredIndex(child, setOf("number"), unique = false),
+                        DeferredIndex(child, setOf("number"), unique = true),
+                        declaration
+                    )
+                }
+                provider.withSession { session ->
+                    session.withTx { tx ->
+                        val plan = tx.planIndexCreation(original, allowNonTransactionalIndexFallback = false)
+                        val check = StartupIndexOmissionCheck(trackNonUnique = true, trackPairs = true)
+                        tx.validateInstalledStartupIndexes(original.indices, emptyList(), check)
+                        var loads = 0
+                        val batch = StartupIndexBatch(tx, check) { loads++; emptyList() }
+                        fun omitted(prior: Set<DeferredIndex> = emptySet()) =
+                            tx.omittedInheritedUniquePairs(original, plan, pairs, batch, check, prior)
+                        assertEquals(pairChildren, omitted()?.map { it.indexName }?.toSet())
+                        assertEquals(1, loads)
+                        assertEquals(pairOwners.toSet(), check.coverageByOwner.keys)
+                        assertEquals(pairOwners.toSet(), check.fieldsByOwner.keys)
+                        assertEquals(emptySet(), omitted(setOf(pairs.first().backing)))
+                    }
+                    session.withTx { tx ->
+                        val plan = tx.planIndexCreation(original, allowNonTransactionalIndexFallback = false)
+                        tx.schema.getClass("PairLeft").addSuperClass(tx.schema.createVertexClass("OtherParent"))
+                        val mismatchCheck = StartupIndexOmissionCheck(trackNonUnique = true, trackPairs = true)
+                        val mismatchBatch = StartupIndexBatch(tx, mismatchCheck) { emptyList() }
+                        assertEquals(setOf("PairRight_number", "PairRight_number_unique"),
+                            tx.omittedInheritedUniquePairs(original, plan, pairs, mismatchBatch, mismatchCheck, emptySet())
+                                ?.map { it.indexName }?.toSet())
+                        assertEquals(setOf("PairOwner", "PairRight"), mismatchCheck.coverageByOwner.keys)
+                        tx.activeTransaction.rollback()
+                    }
+                    session.withTx { tx ->
+                        val plan = tx.planIndexCreation(original, allowNonTransactionalIndexFallback = false)
+                        var loads = 0
+                        val unknown = StartupIndexOmissionCheck(trackNonUnique = true, trackPairs = true)
+                        unknown.coverageByOwner["PairRight"] = setOf(null)
+                        val batch = StartupIndexBatch(tx, unknown) { loads++; emptyList() }
+                        // The first pair has a complete witness. The second child's coverage does not resolve.
+                        assertEquals(null, tx.omittedInheritedUniquePairs(original, plan, pairs, batch, unknown, emptySet()))
+                        assertEquals(1, loads)
+                        assertEquals(pairOwners.toSet(), unknown.coverageByOwner.keys)
+                        val modelCheck = StartupIndexOmissionCheck(trackNonUnique = true, trackPairs = true)
+                        modelCheck.coverageByOwner["PairRight"] = setOf(null)
+                        val planned = with(model) {
+                            tx.planStartupIndices(entities, original, emptyList(),
+                                StartupIndexDeclarations(emptyMap(), emptyMap()), null, modelCheck, pairs = pairs)
+                        }
+                        assertEquals(plan, planned)
+                    }
+                }
+            }
+        }
 
     private class InterruptedSetup : RuntimeException()
 

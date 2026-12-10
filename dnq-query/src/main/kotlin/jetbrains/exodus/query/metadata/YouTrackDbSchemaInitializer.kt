@@ -132,16 +132,19 @@ internal class StartupIndexBatch(
     val catalog by lazy(loadCatalog)
     // A verified declaration-only NOTUNIQUE cannot also be an ordinary target or UNIQUE backing
     // in the exact-validated batch. It can only interfere with these probes as a folded peer.
-    val catalogByName by lazy {
-        val byName = HashMap<String, MutableList<YTDBIndex>>()
+    private val catalogNames by lazy {
+        val ordinary = HashMap<String, MutableList<YTDBIndex>>()
+        val declarations = HashSet<String>()
         for (index in catalog) {
             val name = index.name
-            if (check?.isInstalledDeclaration(name) != true) {
-                byName.getOrPut(name.lowercase(Locale.ROOT)) { ArrayList() }.add(index)
-            }
+            val folded = name.lowercase(Locale.ROOT)
+            if (check?.isInstalledDeclaration(name) == true) declarations.add(folded)
+            else ordinary.getOrPut(folded) { ArrayList() }.add(index)
         }
-        byName
+        ordinary to declarations
     }
+    val catalogByName get() = catalogNames.first
+    fun hasInstalledDeclarationPeer(folded: String): Boolean = folded in catalogNames.second
     private val owners = HashMap<String, SchemaClass?>()
 
     fun owner(name: String): SchemaClass? {
@@ -154,7 +157,8 @@ internal fun groupStartupRequests(
     original: SchemaApplicationResult,
     additionalValidationRequests: List<DeferredIndex>,
     inheritedRequests: InheritedNonUniqueRequests? = null,
-    check: StartupIndexOmissionCheck? = null
+    check: StartupIndexOmissionCheck? = null,
+    pairProbes: Set<String> = emptySet()
 ): Map<String, DeferredIndex>? {
     val collisionGuards = inheritedRequests?.let { requests ->
         lazy {
@@ -178,10 +182,11 @@ internal fun groupStartupRequests(
     var bypassedDeclarations: MutableMap<String, DeferredIndex>? = null
     for (request in original.indices.values.asSequence().flatten() + additionalValidationRequests) {
         // Exact preflight already checked conflicts for declaration-only requests.
-        if (inheritedRequests == null && request.indexName in original.declarationOnlyNames) continue
         val name = request.indexName.lowercase(Locale.ROOT)
+        if (inheritedRequests == null && name !in pairProbes && request.indexName in original.declarationOnlyNames) continue
         val previous = requestsByName.putIfAbsent(name, request) ?: continue
         if (previous.sameOrderedRequest(request)) continue
+        if (name in pairProbes) return null
 
         // Remember both entries so a third distinct peer still forces full fallback.
         val bypassed = bypassedDeclarations?.get(name)
@@ -231,6 +236,38 @@ internal class InheritedNonUniqueRequests(val declarations: Map<String, Map<Stri
         val declaration = declarations[request.ownerVertexName]?.get(key) ?: return
         if (automaticScalar) automatic[request] = declaration else protectedRequests.add(request)
     }
+}
+
+internal class InheritedUniquePairRequests(
+    private val origins: Map<Index, InheritedScalarDeclaration>
+) {
+    private val targets = origins.keys.mapTo(HashSet()) { index ->
+        DeferredIndex(index.ownerEntityType, setOf(index.fields.single().name), unique = true)
+    }
+    private val automatic = HashMap<DeferredIndex, InheritedScalarDeclaration>()
+    private val independent = HashSet<DeferredIndex>()
+
+    fun record(request: DeferredIndex, source: Index?) {
+        if (request !in targets) return
+        val declaration = origins[source]
+        if (declaration == null) independent.add(request)
+        else automatic[request] = declaration
+    }
+
+    fun candidates(nonUnique: InheritedNonUniqueRequests): List<InheritedUniquePair> = buildList {
+        for ((unique, declaration) in automatic) {
+            val ordinary = declaration.nonUniqueIndex(unique.ownerVertexName)
+            if (unique !in independent && !nonUnique.isProtected(ordinary) &&
+                nonUnique.automatic[ordinary] == declaration
+            ) add(InheritedUniquePair(ordinary, unique, declaration))
+        }
+    }
+}
+
+internal data class InheritedUniquePair(
+    val nonUnique: DeferredIndex, val unique: DeferredIndex, val declaration: InheritedScalarDeclaration
+) {
+    val backing = DeferredIndex(declaration.owner, unique.properties, unique = true)
 }
 
 /** Null denotes uncertainty about the batch, rather than a proved local mismatch. */
@@ -417,7 +454,8 @@ internal fun DatabaseSessionEmbedded.applySchema(
     additionalValidationRequests: MutableList<DeferredIndex>? = null,
     scalarRequests: SameClassScalarRequests? = null,
     onIndexRequest: ((DeferredIndex, Boolean) -> Unit)? = null,
-    inheritedNonUniqueRequests: InheritedNonUniqueRequests? = null
+    inheritedNonUniqueRequests: InheritedNonUniqueRequests? = null,
+    inheritedUniquePairRequests: InheritedUniquePairRequests? = null
 ): SchemaApplicationResult {
     val initializer =
         YouTrackDbSchemaInitializer(
@@ -429,7 +467,8 @@ internal fun DatabaseSessionEmbedded.applySchema(
             additionalValidationRequests,
             scalarRequests,
             onIndexRequest,
-            inheritedNonUniqueRequests
+            inheritedNonUniqueRequests,
+            inheritedUniquePairRequests
         )
     return initializer.apply()
 }
@@ -529,7 +568,8 @@ internal class YouTrackDbSchemaInitializer(
     private val additionalValidationRequests: MutableList<DeferredIndex>? = null,
     private val scalarRequests: SameClassScalarRequests? = null,
     private val onIndexRequest: ((DeferredIndex, Boolean) -> Unit)? = null,
-    private val inheritedNonUniqueRequests: InheritedNonUniqueRequests? = null
+    private val inheritedNonUniqueRequests: InheritedNonUniqueRequests? = null,
+    private val inheritedUniquePairRequests: InheritedUniquePairRequests? = null
 ) {
     private val paddedLogger = PaddedLogger.logger(log)
 
@@ -554,9 +594,12 @@ internal class YouTrackDbSchemaInitializer(
      */
     private val recordlessClasses = HashMap<String, Boolean>()
 
-    private fun addIndex(index: DeferredIndex, explicit: Boolean = false, automaticScalar: Boolean = false): Boolean {
+    private fun addIndex(
+        index: DeferredIndex, explicit: Boolean = false, automaticScalar: Boolean = false, source: Index? = null
+    ): Boolean {
         // Record independent origins before equal requests coalesce, in either submission order.
         inheritedNonUniqueRequests?.record(index, automaticScalar)
+        inheritedUniquePairRequests?.record(index, source)
         onIndexRequest?.invoke(index, explicit)
         val added = indices.getOrPut(index.ownerVertexName) { HashSet() }.add(index)
         // Set equality ignores field order. Keep possible alternative orders for validation only.
@@ -765,7 +808,7 @@ internal class YouTrackDbSchemaInitializer(
             if (index.fields.size == 1 && properties.single() in scalarRequests?.declarations?.get(dnqEntity.type).orEmpty()) {
                 scalarRequests?.standaloneUnique?.add(request)
             }
-            addIndex(request)
+            addIndex(request, source = index)
         }
 
         /*

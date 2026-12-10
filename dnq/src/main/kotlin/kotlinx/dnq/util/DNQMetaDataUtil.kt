@@ -61,6 +61,7 @@ fun initMetaData(hierarchy: Map<String, XdHierarchyNode>, entityStore: Transient
         val inherited = HashMap<String, InheritedScalarDeclaration>()
         val scalars = HashMap<String, Set<String>>()
         val inheritedNonUnique = if (collectInheritedNonUnique) HashMap<String, Map<String, InheritedScalarDeclaration>>() else null
+        val inheritedUniqueOrigins = if (collectInheritedNonUnique) IdentityHashMap<Index, InheritedScalarDeclaration>() else null
         val bindings by lazy { InheritedScalarBindings(naturalNodes) }
         val evidenceOwners = if (collect) inheritedEvidenceOwners(naturalNodes) else emptySet()
         naturalNodes.forEach { (entityTypeName, node) ->
@@ -70,7 +71,7 @@ fun initMetaData(hierarchy: Map<String, XdHierarchyNode>, entityStore: Transient
             val parent = node.parentNode?.takeIf { inheritedNonUnique != null && naturalNodes[it.entityType.entityType] === it }
             modelMetaData.addEntityMetaData(
                 entityTypeName, node, inherited.takeIf { entityTypeName in evidenceOwners }, scalars.takeIf { collect },
-                explicit, parent, inheritedNonUnique
+                explicit, parent, inheritedNonUnique, inheritedUniqueOrigins
             )
         }
 
@@ -94,7 +95,7 @@ fun initMetaData(hierarchy: Map<String, XdHierarchyNode>, entityStore: Transient
                 }
             }
         }
-        return StartupIndexDeclarations(inherited, scalars, inheritedNonUnique.orEmpty())
+        return StartupIndexDeclarations(inherited, scalars, inheritedNonUnique.orEmpty(), inheritedUniqueOrigins.orEmpty())
     }
     if (modelMetaData is YTDBModelMetaData) {
         modelMetaData.buildModelWithIndexDeclarations(::assemble)
@@ -167,7 +168,8 @@ private fun ModelMetaDataImpl.addEntityMetaData(
     scalarDeclarations: MutableMap<String, Set<String>>?,
     explicit: List<InheritedScalarDeclaration>,
     modeledParent: XdHierarchyNode?,
-    inheritedNonUnique: MutableMap<String, Map<String, InheritedScalarDeclaration>>?
+    inheritedNonUnique: MutableMap<String, Map<String, InheritedScalarDeclaration>>?,
+    inheritedUniqueOrigins: MutableMap<Index, InheritedScalarDeclaration>?
 ) {
     addEntityMetaData(EntityMetaDataImpl().apply {
         type = entityTypeName
@@ -191,6 +193,7 @@ private fun ModelMetaDataImpl.addEntityMetaData(
             ?.associateTo(HashMap()) { it.dbPropertyName to 0 }
             ?.takeIf { it.isNotEmpty() }
         val inheritedCandidates = aliasCounts?.let { HashMap<String, InheritedScalarDeclaration>() }
+        val uniqueDelegates = inheritedUniqueOrigins?.let { HashSet<XdHierarchyNode.SimpleProperty>() }
         val simpleProperties = node.getAllProperties().map {
             scalarCounts?.computeIfPresent(it.dbPropertyName) { _, count -> count + 1 }
             aliasCounts?.computeIfPresent(it.dbPropertyName) { _, count -> count + 1 }
@@ -217,6 +220,9 @@ private fun ModelMetaDataImpl.addEntityMetaData(
             ) {
                 inheritedCandidates[it.dbPropertyName] =
                     InheritedScalarDeclaration(it.dbPropertyName, modeledParent.entityType.entityType, simpleTypeName)
+                if (it.delegate.requirement == XdPropertyRequirement.UNIQUE && !it.property.returnType.isMarkedNullable) {
+                    uniqueDelegates?.add(it)
+                }
             }
             if (declarations != null && it.delegate.requirement == XdPropertyRequirement.UNIQUE) {
                 inheritedKey = if (!sawUnique && typeParameters == null &&
@@ -263,6 +269,12 @@ private fun ModelMetaDataImpl.addEntityMetaData(
                     name = it.dbPropertyName
                     isProperty = true
                 })
+            }.also { index ->
+                if (uniqueDelegates?.contains(it) == true) {
+                    inheritedCandidates?.get(it.dbPropertyName)?.let { declaration ->
+                        inheritedUniqueOrigins.put(index, declaration)
+                    }
+                }
             }
         }
         // Candidate leaves have one modeled parent and no local declaration of the key.

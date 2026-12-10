@@ -27,7 +27,8 @@ internal data class InheritedScalarDeclaration(val key: String, val owner: Strin
 internal data class StartupIndexDeclarations(
     val inherited: Map<String, InheritedScalarDeclaration>,
     val scalars: Map<String, Set<String>>,
-    val inheritedNonUnique: Map<String, Map<String, InheritedScalarDeclaration>> = emptyMap()
+    val inheritedNonUnique: Map<String, Map<String, InheritedScalarDeclaration>> = emptyMap(),
+    val inheritedUniqueOrigins: Map<Index, InheritedScalarDeclaration> = emptyMap()
 )
 
 class YTDBModelMetaData(
@@ -76,7 +77,8 @@ class YTDBModelMetaData(
         try {
             // buildModel applies the schema on this thread after the assembly callback returns.
             buildModel {
-                assemble(!fixtureStartup, !fixtureStartup && dbProvider.autoIndexSimpleProperties).takeIf {
+                val collectInherited = !fixtureStartup && dbProvider.autoIndexSimpleProperties
+                assemble(!fixtureStartup, collectInherited).takeIf {
                     it.inherited.isNotEmpty() || it.scalars.isNotEmpty() || it.inheritedNonUnique.isNotEmpty()
                 }
                     ?.let(assemblyDeclarations::set)
@@ -119,6 +121,8 @@ class YTDBModelMetaData(
                 ?.let(::SameClassScalarRequests)
             val inheritedRequests = declarations?.inheritedNonUnique?.takeIf { it.isNotEmpty() }
                 ?.let(::InheritedNonUniqueRequests)
+            val pairRequests = declarations?.inheritedUniqueOrigins?.takeIf { it.isNotEmpty() }
+                ?.let(::InheritedUniquePairRequests)
             val additionalValidationRequests = ArrayList<DeferredIndex>()
             val result = session.withTx {
                 it.applySchema(
@@ -134,22 +138,24 @@ class YTDBModelMetaData(
                     additionalValidationRequests = additionalValidationRequests,
                     scalarRequests = scalarRequests,
                     onIndexRequest = schemaWorkObserver?.let { it::startupIndexRequest },
-                    inheritedNonUniqueRequests = inheritedRequests
+                    inheritedNonUniqueRequests = inheritedRequests,
+                    inheritedUniquePairRequests = pairRequests
                 )
             }
             session.backfillIndexedLinks(result.newIndexedLinks)
             beforeStartupIndices?.invoke()
             val inheritedCandidates = inheritedRequests?.takeIf { it.hasCandidates() }
+            val pairs = inheritedCandidates?.let { pairRequests?.candidates(it) }.orEmpty()
             val (plan, bound) = session.withTx {
                 val omissionCheck = declarations?.takeIf {
                     it.inherited.isNotEmpty() || it.scalars.isNotEmpty() || inheritedCandidates != null
-                }?.let { StartupIndexOmissionCheck(trackNonUnique = inheritedCandidates != null) }
+                }?.let { StartupIndexOmissionCheck(trackNonUnique = inheritedCandidates != null, trackPairs = pairs.isNotEmpty()) }
                 val explicit = it.validateInstalledStartupIndexes(
                     result.indices, additionalValidationRequests, omissionCheck, result.explicitIndexes, result.declarationOnlyNames
                 )
                 val indexPlan = it.planStartupIndices(
                     entitiesMetaData, result, additionalValidationRequests, declarations, scalarRequests, omissionCheck,
-                    inheritedCandidates
+                    inheritedCandidates, pairs
                 )
                 it.buildIndexes(indexPlan.transactional, transactional = true)
                 indexPlan to explicit
@@ -199,12 +205,20 @@ class YTDBModelMetaData(
         declarations: StartupIndexDeclarations?,
         scalarRequests: SameClassScalarRequests?,
         check: StartupIndexOmissionCheck?,
-        inheritedRequests: InheritedNonUniqueRequests? = null
+        inheritedRequests: InheritedNonUniqueRequests? = null,
+        pairs: List<InheritedUniquePair> = emptyList()
     ): IndexCreationPlan {
         val plan = planIndexCreation(original, dbProvider.allowNonTransactionalIndexFallback)
         if (declarations == null || check == null || check.uncertain) return plan
+        val pairProbes = buildSet {
+            for (pair in pairs) {
+                for (request in listOf(pair.nonUnique, pair.unique, pair.backing)) {
+                    add(request.indexName.lowercase(java.util.Locale.ROOT))
+                }
+            }
+        }
         val requestsByName = groupStartupRequests(
-            original, alternateOrders, inheritedRequests, check
+            original, alternateOrders, inheritedRequests, check, pairProbes
         ) ?: return plan
         val batch = StartupIndexBatch(this, check)
         val sameClassOmissions = if (scalarRequests == null) emptySet()
@@ -215,13 +229,16 @@ class YTDBModelMetaData(
         val nonUniqueOmissions = if (inheritedRequests == null) emptySet() else
             omittedInheritedNonUniqueIndices(original, plan, inheritedRequests, batch, check, sameClassOmissions)
                 ?: return plan
-        if (sameClassOmissions.isEmpty() && inheritedOmissions.isEmpty() && nonUniqueOmissions.isEmpty()) return plan
+        val priorOmissions = sameClassOmissions + inheritedOmissions + nonUniqueOmissions
+        val pairOmissions = if (pairs.isEmpty()) emptySet() else
+            omittedInheritedUniquePairs(original, plan, pairs, batch, check, priorOmissions) ?: return plan
+        if (priorOmissions.isEmpty() && pairOmissions.isEmpty()) return plan
 
         // Filter routed work in place of regrouping it, so retained builds keep their order.
         fun withoutOmissions(indices: Map<String, Set<DeferredIndex>>) = buildMap {
             for ((owner, pending) in indices) {
                 val retained = pending.filterNot {
-                    it in sameClassOmissions || it in inheritedOmissions || it in nonUniqueOmissions
+                    it in priorOmissions || it in pairOmissions
                 }.toSet()
                 if (retained.isNotEmpty()) put(owner, retained)
             }
