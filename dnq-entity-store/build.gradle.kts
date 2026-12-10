@@ -1,13 +1,8 @@
-val ytdbVersion = "0.5.0-dev-20261128.054611-349"
+val ytdbVersion = "0.5.0-dev-20261208.040807-358"
 
 val ktorVersion = "3.1.3"
-val graalVmVersion = "22.0.0.2"
 
 dependencies {
-    implementation("org.graalvm.sdk:graal-sdk:${graalVmVersion}")
-    implementation("org.graalvm.truffle:truffle-api:${graalVmVersion}")
-    implementation("org.graalvm.js:js-scriptengine:${graalVmVersion}")
-
     api(project(":dnq-xodus-open-api"))
     api("io.youtrackdb:youtrackdb-core:$ytdbVersion") {
         exclude("org.graalvm.sdk", "graal-sdk")

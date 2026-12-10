@@ -336,14 +336,52 @@ class YTDBStoreTransactionImpl(
     }
 
     /** A null helper result means use Gremlin. A null entity means the query found no match. */
-    internal class FirstLookup(val entity: Entity?)
+    internal class FirstLookup(val entity: YTDBVertexEntity?)
 
-    internal fun tryFirstByUniqueString(entityType: String, propertyName: String, key: String): FirstLookup? {
+    /** Unsorted class reads do not promise which visible row comes first. */
+    internal fun readFirstFromClass(entityType: String): FirstLookup? {
+        if (!isSimpleQueryIdentifier(entityType)) return null
+        val session = activeYtdbSession()
+        val internalGraph = graph as YTDBGraphInternal
+        if (internalGraph.tx().isQueryMetricsEnabled()) return null
+        val config = session.configuration ?: return null
+        val tx = session.activeTransaction
+        if (session.txSchemaState != null || tx.recordOperationsCount != 0 || tx.indexOperations.isNotEmpty() ||
+            tx.isCallBackProcessingInProgress ||
+            !config.getValueAsBoolean(GlobalConfiguration.QUERY_GREMLIN_POLYMORPHIC_BY_DEFAULT)
+        ) return null
+        val type = session.metadata.immutableSchemaSnapshot?.getClassInternal(entityType) ?: return null
+        if (type.name != entityType || !type.isVertexType) return null
+
+        return session.query("SELECT FROM `$entityType` LIMIT 1", emptyMap<String, Any>()).use { rows ->
+            if (!rows.hasNext()) return@use FirstLookup(null)
+            val row = rows.next()
+            // Exhaustion closes the cached execution stream and plan before returning.
+            check(!rows.hasNext()) { "LIMIT 1 returned more than one row" }
+            FirstLookup(YTDBVertexEntity(YTDBVertexImpl(internalGraph, row.asVertex()), store))
+        }
+    }
+
+    internal fun tryFirstByUniqueString(entityType: String, propertyName: String, key: String): FirstLookup? =
+        lookupUniqueString(entityType, propertyName, key, probe = false)
+
+    internal fun probeUniqueString(entityType: String, propertyName: String, key: String): FirstLookup? =
+        lookupUniqueString(entityType, propertyName, key, probe = true)
+
+    private fun lookupUniqueString(
+        entityType: String,
+        propertyName: String,
+        key: String,
+        probe: Boolean,
+    ): FirstLookup? {
         // The parser decodes Unicode escapes before tokenization. Quote only simple identifiers.
         if (!isSimpleQueryIdentifier(entityType) || !isSimpleQueryIdentifier(propertyName)) return null
         val session = activeYtdbSession()
         val config = session.configuration ?: return null
-        if (session.txSchemaState != null || session.activeTransaction.isCallBackProcessingInProgress ||
+        if (session.txSchemaState != null) return null
+        val transaction = session.activeTransaction
+        if (probe && (transaction.recordOperationsCount != 0 || transaction.indexOperations.isNotEmpty())) return null
+        if (transaction.isCallBackProcessingInProgress ||
             !config.getValueAsBoolean(GlobalConfiguration.QUERY_GREMLIN_POLYMORPHIC_BY_DEFAULT) ||
             !config.getValueAsBoolean(GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED)
         ) return null
@@ -360,7 +398,7 @@ class YTDBStoreTransactionImpl(
             }
         ) return null
 
-        val sql = "SELECT FROM `$entityType` WHERE `$propertyName` = :key LIMIT 1"
+        val sql = "SELECT FROM `$entityType` WHERE `$propertyName` = :key LIMIT ${if (probe) 2 else 1}"
         val statement = SQLEngine.parse(sql, session) as SQLSelectStatement
         val context = BasicCommandContext().apply {
             setDatabaseSession(session)
@@ -382,9 +420,14 @@ class YTDBStoreTransactionImpl(
         return results.use { rows ->
             rows.addLifecycleListener(session)
             session.queryStarted(rows.queryId, rows)
-            FirstLookup(if (rows.hasNext()) {
-                YTDBVertexEntity(YTDBVertexImpl(graph as YTDBGraphInternal, rows.next().asVertex()), store)
-            } else null)
+            if (!rows.hasNext()) return@use FirstLookup(null)
+            val first = rows.next().asVertex()
+            if (probe && rows.hasNext()) {
+                // Read the second row so that a read failure reaches the caller.
+                rows.next()
+                return@use null
+            }
+            FirstLookup(YTDBVertexEntity(YTDBVertexImpl(graph as YTDBGraphInternal, first), store))
         }
     }
 

@@ -180,10 +180,24 @@ class YTDBVertexEntityIterable(
      * unwrapping a link read, which callers do routinely, silently loses it. `SortBy` is understood
      * by the optimizer: intersect/difference keep the left operand's sort, union strips it.
      */
-    private fun asQueryIterable() = YTDBEntityIterable.query(
-        tx.getStore(),
-        GremlinQuery.ByIds(listOf(targetEntityID.asOId()), targetEntityID.resolveTypeName(tx))
-            .then(GremlinBlock.OutLink(linkName))
-            .then(GremlinBlock.LocalIdAsc)
-    )
+    private fun asQueryIterable() = YTDBEntityIterable.query(tx.getStore(), linkQuery(tx, targetEntityID, linkName))
+
+    companion object {
+        /**
+         * Cross-module bridge for live link reads, not supported consumer API.
+         * Pass the active [tx], a resolved [sourceId] with a vertex RID in that store, and the stored
+         * DNQ [linkName], not the edge class name. The caller validates source existence.
+         *
+         * The lazy result uses the same store's active transaction at execution time. It is not a
+         * snapshot. Rebuild it if the source RID changes, for example when a temporary RID is replaced.
+         * Results sort by local ID without a tie-breaker for equal IDs across concrete types.
+         */
+        fun outgoingQuery(tx: YTDBStoreTransaction, sourceId: YTDBEntityId, linkName: String): YTDBEntityIterable =
+            YTDBEntityIterableImpl.liveOutgoing(tx.getStore(), linkQuery(tx, sourceId, linkName))
+
+        private fun linkQuery(tx: YTDBStoreTransaction, sourceId: YTDBEntityId, linkName: String) =
+            GremlinQuery.ByIds(listOf(sourceId.asOId()), sourceId.resolveTypeName(tx))
+                .then(GremlinBlock.OutLink(linkName))
+                .then(GremlinBlock.LocalIdAsc)
+    }
 }
