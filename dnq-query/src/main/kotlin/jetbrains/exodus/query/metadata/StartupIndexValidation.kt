@@ -226,9 +226,13 @@ internal fun DatabaseSessionEmbedded.omittedInheritedNonUniqueIndices(
         val backing = HashMap<DeferredIndex, Boolean>()
         val blocked = HashSet<DeferredIndex>()
         val qualified = HashMap<DeferredIndex, DeferredIndex>()
+        val installedChildren = HashMap<DeferredIndex, InheritedScalarDeclaration>()
         for ((child, declaration) in requests.automatic) {
             if (requests.isProtected(child)) continue
-            if (evidence.installed(child) != null) continue
+            if (evidence.installed(child) != null) {
+                installedChildren[child] = declaration
+                continue
+            }
             if (!plan.hasPending(child)) return null
             val parent = declaration.nonUniqueIndex(declaration.owner)
             if (parent in blocked) continue
@@ -249,6 +253,17 @@ internal fun DatabaseSessionEmbedded.omittedInheritedNonUniqueIndices(
                 continue
             }
             qualified[child] = parent
+        }
+        if (installedChildren.isNotEmpty()) {
+            val candidateFamilies = qualified.values.filterTo(HashSet()) { it !in blocked }
+            if (candidateFamilies.isEmpty()) return emptySet()
+            // Keep relevance fixed so uncertainty still triggers fallback after a sibling mismatch.
+            for ((child, declaration) in installedChildren) {
+                val parent = declaration.nonUniqueIndex(declaration.owner)
+                if (parent in candidateFamilies && !evidence.matchesDeclaringOwner(child, declaration)) {
+                    blocked.add(parent)
+                }
+            }
         }
         buildSet {
             for ((child, parent) in qualified) if (parent !in blocked) add(child)
@@ -320,6 +335,14 @@ private class InheritedNonUniqueEvidence(
             check(null !in coverage && coverage.size == childIds.size)
             childIds.isNotEmpty() && childIds.all { it in scope }
         }
+    }
+
+    fun matchesDeclaringOwner(request: DeferredIndex, declaration: InheritedScalarDeclaration): Boolean {
+        val owner = checkNotNull(batch.owner(request.ownerVertexName))
+        check(owner.name == request.ownerVertexName)
+        val property = checkNotNull(check.fields(owner).getProperty(declaration.key))
+        check(property.name == declaration.key)
+        return checkNotNull(property.ownerClass.name) == declaration.owner
     }
 
     fun definition(request: DeferredIndex, declaration: InheritedScalarDeclaration): IndexDefinition? {
