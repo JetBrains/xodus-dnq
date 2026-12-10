@@ -54,12 +54,17 @@ private fun verifyTypedNonBlob(
         source.withTypedSourceRead { tx ->
             val sourceTx = tx as PersistentStoreTransaction
             val sequences = migrationSequenceState(source, sourceTx, typed = true)
-            withTarget { NativeNonBlobCheck(sourceTx, it, copy).verify(sequences) }
+            withTarget { verifyTypedNonBlob(sourceTx, it, copy, sequences) }
         }
     } catch (failure: Throwable) {
         throw safeTypedMigrationFailure(failure)
     }
 }
+
+internal fun verifyTypedNonBlob(
+    source: PersistentStoreTransaction, session: DatabaseSessionEmbedded, copy: TypedMigrationCopyResult,
+    sequences: Map<String, Long>
+) = NativeNonBlobCheck(source, session, copy).verify(sequences)
 
 private class NativeNonBlobCheck(
     private val source: PersistentStoreTransaction, private val session: DatabaseSessionEmbedded,
@@ -88,18 +93,10 @@ private class NativeNonBlobCheck(
             checkTypedCopy(entities.size() == session.countClass(type, false), "Entity count differs")
             for (entity in entities) {
                 requireTypedCopyUninterrupted()
-                val rid = correspondence.getValue(entity.id).asOId()
                 val site = "entity ${entity.id.typeId}:${entity.id.localId}"
-                checkTypedCopy((rid as RecordIdInternal).isValidPosition, "Invalid record ID at $site")
-                val loaded = session.activeTransaction.loadRecord(rid)
-                val vertex = (loaded as? EntityImpl)?.asVertexOrNull()
-                checkTypedCopy(vertex != null, "Vertex unavailable at $site")
-                val record = vertex as EntityImpl
-                checkTypedCopy(record.schemaClass?.name == type && record.identity == rid &&
-                    readIdentity(record, "Stored identity at $site") == entity.id.localId,
-                    "Stored identity differs at $site")
+                val record = loadTypedMigrationRow(session, copy, entity, type)
                 verifyProperties(entity, record, site)
-                verifyLinks(entity, vertex, record, site)
+                verifyLinks(entity, record as Vertex, record, site)
                 visited++
             }
         }
@@ -187,6 +184,22 @@ private class NativeNonBlobCheck(
             checkTypedCopy(expected.keys == actual, "Link endpoints differ at $site")
         }
     }
+}
+
+internal fun loadTypedMigrationRow(
+    session: DatabaseSessionEmbedded, copy: TypedMigrationCopyResult, entity: Entity, type: String
+): EntityImpl {
+    val id = entity.id
+    val rid = copy.stats.xEntityIdToOEntityId.getValue(id).asOId()
+    val site = "entity ${id.typeId}:${id.localId}"
+    checkTypedCopy((rid as RecordIdInternal).isValidPosition, "Invalid record ID at $site")
+    val loaded = session.activeTransaction.loadRecord(rid)
+    val vertex = (loaded as? EntityImpl)?.asVertexOrNull()
+    checkTypedCopy(vertex != null, "Vertex unavailable at $site")
+    val record = vertex as EntityImpl
+    checkTypedCopy(record.schemaClass?.name == type && record.identity == rid &&
+        readIdentity(record, "Stored identity at $site") == id.localId, "Stored identity differs at $site")
+    return record
 }
 
 private data class Endpoint(val type: String, val local: Long)

@@ -157,13 +157,13 @@ internal fun <R> PersistentEntityStore.withTypedSourceRead(read: (StoreTransacti
     }
 }
 
-internal fun YTDBDatabaseProvider.withTypedVerificationTarget(read: (DatabaseSessionEmbedded) -> Unit) {
+internal fun <R> YTDBDatabaseProvider.withTypedVerificationTarget(read: (DatabaseSessionEmbedded) -> R): R {
     val graph = graph as YTDBGraphEmbedded
     graph.requireIdleMigrationGraph()
     requireTypedCopyUninterrupted()
     // Lease directly from the supplied graph's pool. Native thread activation is per session.
     val session = graph.acquireSession()
-    withTypedRelease(session::close, TypedReleaseKind.POOLED_CLOSE) {
+    return withTypedRelease(session::close, TypedReleaseKind.POOLED_CLOSE) {
         checkTypedCopy(session.activeTransactionOrNull == null, "Verification lease is not idle")
         val owned = FrontendTransactionImpl(session, true)
         withTypedRelease({
