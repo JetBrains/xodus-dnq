@@ -235,7 +235,6 @@ internal fun DatabaseSessionEmbedded.omittedInheritedNonUniqueIndices(
             }
             if (!plan.hasPending(child)) return null
             val parent = declaration.nonUniqueIndex(declaration.owner)
-            if (parent in blocked) continue
             if (parent !in original.indices[parent.ownerVertexName].orEmpty() ||
                 parent in sameClassOmissions || parent in requests.automatic
             ) {
