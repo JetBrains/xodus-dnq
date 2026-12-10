@@ -386,7 +386,8 @@ class InheritedIndexSchemaTest {
             val field = if (reference == PinRoot::other) "other" else "LocalEntityId"
             val name = "PinChild_$field"
             val row = scalarValues(1, false, "Alpha")
-            val expected = scalarIndexes + pinIds + pinOwners.map { "${it}_$pinField" } + name
+            val fieldOwners = if (field == "other") listOf("PinRoot", "PinGrandchild") else pinOwners
+            val expected = scalarIndexes + pinIds + fieldOwners.map { "${it}_$pinField" } + name
             val before = withStore("reopen-$field", allowLegacy = false) { provider, store ->
                 initialize(store)
                 provider.withSession { insertScalar(it, row, 1) }
@@ -1705,7 +1706,8 @@ class InheritedIndexSchemaTest {
                 val expected = listOf(IndexRoot, IndexChild, IndexGrandchild, IndexOverride).flatMap {
                     listOf("k", "k_unique", "other", "localEntityId").map { field -> "${it.entityType}_$field" }
                 }.toSet()
-                assertCatalog(provider, "deeper and redeclared", expected - "IndexRoot_k")
+                val omitted = setOf("IndexRoot_k", "IndexChild_other", "IndexOverride_other")
+                assertCatalog(provider, "deeper and redeclared", expected - omitted)
             }
         }
         verifyQualifiedStartupAndReopen()

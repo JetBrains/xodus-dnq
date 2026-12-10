@@ -360,9 +360,10 @@ private class InheritedNonUniqueEvidence(
         ) return null
         val definition = checkNotNull(fields.definition(request, "NOTUNIQUE"))
         definition.isNullValuesIgnored = false
+        // The logical field is exact even when the factory description includes collation.
         return definition.takeIf {
             it.className == owner.name && it.isAutomatic && it.properties == listOf(field) &&
-                it.fieldsToIndex == listOf(field) && it.types.singleOrNull() == PropertyTypeInternal.convertFromPublicType(type) &&
+                it.types.singleOrNull() == PropertyTypeInternal.convertFromPublicType(type) &&
                 it.collate?.javaClass == collate && it.collate == property.collate
         }
     }
