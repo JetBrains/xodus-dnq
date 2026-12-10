@@ -304,9 +304,19 @@ internal fun DatabaseSessionEmbedded.omittedTwoHopNonUniqueIndices(
         val backing = HashMap<DeferredIndex, Boolean>()
         val blocked = HashSet<DeferredIndex>()
         val qualified = HashMap<DeferredIndex, DeferredIndex>()
-        for ((child, origin) in requests) {
-            if (check.installedNonUnique(child) != null) continue
+        val installedChildren = HashMap<DeferredIndex, TwoHopScalar>()
+        fun binds(child: DeferredIndex, origin: TwoHopScalar): Boolean {
             val (parent, declaration) = origin
+            return topology.binds(child.ownerVertexName, origin) &&
+                evidence.definition(declaration.nonUniqueIndex(parent), declaration) != null &&
+                evidence.definition(child, declaration) != null
+        }
+        for ((child, origin) in requests) {
+            if (check.installedNonUnique(child) != null) {
+                installedChildren[child] = origin
+                continue
+            }
+            val declaration = origin.declaration
             val grandparent = declaration.nonUniqueIndex(declaration.owner)
             if (grandparent in priorOmissions || grandparent in pairOmissions || grandparent in requests ||
                 grandparent !in original.indices[grandparent.ownerVertexName].orEmpty()
@@ -315,17 +325,25 @@ internal fun DatabaseSessionEmbedded.omittedTwoHopNonUniqueIndices(
                 continue
             }
             val valid = backing.getOrPut(grandparent) {
-                evidence.hasBacking(grandparent, declaration, plan, declarationNames)
+                evidence.hasBacking(grandparent, declaration, plan, declarationNames, topology.declares(declaration))
             }
-            if (!valid || !topology.binds(child.ownerVertexName, origin) ||
-                evidence.definition(declaration.nonUniqueIndex(parent), declaration) == null ||
-                evidence.definition(child, declaration) == null
-            ) {
+            if (!valid || !binds(child, origin)) {
                 blocked.add(grandparent)
                 continue
             }
             kotlin.check(evidence.installed(child, declarationNames) == null && plan.hasPending(child))
             qualified[child] = grandparent
+        }
+        // Keep relevance fixed so one installed mismatch cannot hide another installed name conflict.
+        if (installedChildren.isNotEmpty()) {
+            val families = qualified.values.filterTo(HashSet()) { it !in blocked }
+            for ((child, origin) in installedChildren) {
+                val declaration = origin.declaration
+                val grandparent = declaration.nonUniqueIndex(declaration.owner)
+                if (grandparent !in families) continue
+                kotlin.checkNotNull(evidence.installed(child, declarationNames))
+                if (!binds(child, origin)) blocked.add(grandparent)
+            }
         }
         qualified.keys.filterTo(HashSet()) { qualified[it] !in blocked }
     }
@@ -342,6 +360,11 @@ private class TwoHopTopology(
     private val declared = HashMap<String, Set<String>>()
     private val coveredEdges = HashMap<Pair<String, String>, Boolean>()
 
+    fun declares(declaration: InheritedScalarDeclaration): Boolean {
+        val owner = checkNotNull(batch.owner(declaration.owner))
+        return owner.name == declaration.owner && declaration.key in declaredFields(owner)
+    }
+
     fun binds(child: String, origin: TwoHopScalar): Boolean {
         val (parent, declaration) = origin
         val owner = declaration.owner
@@ -351,8 +374,7 @@ private class TwoHopTopology(
             val vertex = checkNotNull(batch.owner("V"))
             if (vertex.name != "V" || supers(vertex).isNotEmpty() || declaration.key in declaredFields(vertex)) return false
         }
-        return declaration.key in declaredFields(checkNotNull(batch.owner(owner))) &&
-            declaration.key !in declaredFields(checkNotNull(batch.owner(parent))) &&
+        return declaration.key !in declaredFields(checkNotNull(batch.owner(parent))) &&
             declaration.key !in declaredFields(checkNotNull(batch.owner(child)))
     }
 
@@ -546,9 +568,10 @@ private class InheritedNonUniqueEvidence(
 
     fun hasBacking(
         request: DeferredIndex, declaration: InheritedScalarDeclaration, plan: IndexCreationPlan,
-        strictDeclarationNames: Set<String>? = null
+        strictDeclarationNames: Set<String>? = null, hasLocalField: Boolean = true
     ): Boolean {
         val installed = installed(request, strictDeclarationNames)
+        if (!hasLocalField) return false
         val expected = definition(request, declaration) ?: return false
         val owner = checkNotNull(batch.owner(request.ownerVertexName))
         val coverage = check.coverage(session, owner)
