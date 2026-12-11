@@ -36,6 +36,7 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyTyp
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
 import com.sun.management.ThreadMXBean
+import jetbrains.exodus.database.TransientEntityStore
 import jetbrains.exodus.entitystore.Entity
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProvider
@@ -51,11 +52,13 @@ import jetbrains.exodus.entitystore.youtrackdb.setClassIdIfAbsent
 import jetbrains.exodus.entitystore.youtrackdb.withTx
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
 import jetbrains.exodus.query.metadata.AssociationType
+import jetbrains.exodus.query.metadata.DeepScalarRequests
 import jetbrains.exodus.query.metadata.DeferredIndex
 import jetbrains.exodus.query.metadata.SchemaApplicationResult
 import jetbrains.exodus.query.metadata.EntityMetaDataImpl
 import jetbrains.exodus.query.metadata.IndexFieldImpl
 import jetbrains.exodus.query.metadata.IndexImpl
+import jetbrains.exodus.query.metadata.IndexCreationPlan
 import jetbrains.exodus.query.metadata.InheritedScalarDeclaration
 import jetbrains.exodus.query.metadata.InheritedUniquePair
 import jetbrains.exodus.query.metadata.SameClassScalarRequests
@@ -78,6 +81,7 @@ import jetbrains.exodus.query.metadata.validateInstalledStartupIndexes
 import kotlinx.dnq.query.eq
 import kotlinx.dnq.simple.xdNullableProp
 import kotlinx.dnq.simple.xdProp
+import kotlinx.dnq.store.container.StoreContainer
 import kotlinx.dnq.store.container.createTransientEntityStore
 import kotlinx.dnq.util.InheritedScalarBindings
 import kotlinx.dnq.util.initMetaData
@@ -97,6 +101,8 @@ import kotlin.reflect.KProperty1
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class InheritedIndexSchemaTest {
@@ -298,6 +304,7 @@ class InheritedIndexSchemaTest {
         val submissions = ArrayList<Pair<String, Boolean>>()
         val builds = ArrayList<String>()
         var buildCalls = 0
+        var originalRoutes = emptyList<Pair<Boolean, List<String>>>()
         val routes = ArrayList<Pair<Boolean, List<String>>>()
         val backfills = ArrayList<Map<String, Set<String>>>()
         val active = ArrayList<String>()
@@ -305,6 +312,15 @@ class InheritedIndexSchemaTest {
 
         override fun startupIndexRequest(request: DeferredIndex, explicit: Boolean) {
             submissions.add(request.indexName to explicit)
+        }
+
+        override fun originalIndexPlan(plan: IndexCreationPlan) {
+            originalRoutes = buildList {
+                add(true to plan.transactional.values.flatten().map { it.indexName })
+                if (plan.nonTransactional.isNotEmpty()) {
+                    add(false to plan.nonTransactional.values.flatten().map { it.indexName })
+                }
+            }
         }
 
         override fun build(indices: Map<String, Set<DeferredIndex>>, transactional: Boolean) {
@@ -3277,6 +3293,314 @@ class InheritedIndexSchemaTest {
             }
         }
 
+    private object DeepStore : StoreContainer {
+        val current = ThreadLocal<TransientEntityStore>()
+        override val store: TransientEntityStore get() = checkNotNull(current.get())
+    }
+
+    open class DeepRoot(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<DeepRoot>(storeContainer = DeepStore)
+        var key by xdRequiredIntProp(unique = true)
+        open var bucket by xdIntProp()
+    }
+
+    open class DeepA(entity: Entity) : DeepRoot(entity) {
+        companion object : XdNaturalEntityType<DeepA>(storeContainer = DeepStore)
+    }
+
+    open class DeepB(entity: Entity) : DeepRoot(entity) {
+        companion object : XdNaturalEntityType<DeepB>(storeContainer = DeepStore)
+    }
+
+    open class DeepAA(entity: Entity) : DeepA(entity) {
+        companion object : XdNaturalEntityType<DeepAA>(storeContainer = DeepStore)
+    }
+
+    open class DeepBB(entity: Entity) : DeepB(entity) {
+        companion object : XdNaturalEntityType<DeepBB>(storeContainer = DeepStore)
+    }
+
+    class DeepLeft(entity: Entity) : DeepAA(entity) {
+        companion object : XdNaturalEntityType<DeepLeft>(storeContainer = DeepStore)
+    }
+
+    class DeepRight(entity: Entity) : DeepBB(entity) {
+        companion object : XdNaturalEntityType<DeepRight>(storeContainer = DeepStore)
+    }
+
+    private fun <T> withFreshDeepSetup(
+        name: String, allowLegacy: Boolean, path: File = temporaryFolder.root,
+        beforeIndices: (YTDBDatabaseProvider) -> Unit = {},
+        block: (YTDBDatabaseProvider, TransientEntityStoreImpl, SchemaWork) -> T
+    ): T = openStore(path, name, autoIndex = true, allowLegacy = allowLegacy, createOnly = true).use { (provider, store) ->
+        val work = observeWork(store)
+        val init = Class.forName("kotlinx.dnq.util.DNQMetaDataUtilKt").getDeclaredMethod(
+            "initMetaData", Map::class.java, TransientEntityStoreImpl::class.java, Function0::class.java
+        )
+        init.isAccessible = true
+        val before: () -> Unit = { beforeIndices(provider) }
+        init.invoke(null, XdModel.hierarchy, store, before)
+        block(provider, store, work)
+    }
+
+    private val deepOwners = listOf("DeepRoot", "DeepA", "DeepB", "DeepAA", "DeepBB", "DeepLeft", "DeepRight")
+    private val depthOmissions = setOf("DeepAA_key", "DeepAA_key_unique", "DeepBB_key", "DeepBB_key_unique",
+        "DeepLeft_key", "DeepLeft_key_unique", "DeepRight_key", "DeepRight_key_unique", "DeepLeft_bucket", "DeepRight_bucket")
+
+    internal fun withDeepVerification(
+        path: File, allowLegacy: Boolean, block: (TransientEntityStoreImpl) -> Unit
+    ) = withModel(DeepLeft, DeepRight, controls = emptyList()) {
+        withFreshDeepSetup("deep-verification", allowLegacy, path) { provider, store, _ ->
+            assertDeepBackings(provider)
+            val previous = DeepStore.current.get()
+            DeepStore.current.set(store)
+            try {
+                block(store)
+            } finally {
+                if (previous == null) DeepStore.current.remove() else DeepStore.current.set(previous)
+            }
+        }
+    }
+
+    private fun assertDeepBackings(provider: YTDBDatabaseProvider) = provider.withSession { session ->
+        val names = session.schema.indexes
+        assertTrue(names.intersect(depthOmissions).isEmpty())
+        val collections = deepOwners.flatMap { owner ->
+            session.schema.getClass(owner).collectionIds.map { id -> checkNotNull(session.getCollectionNameById(id)) }
+        }.toSet()
+        for ((field, unique) in listOf("key" to true, "bucket" to false)) {
+            val name = "DeepRoot_${field}${if (unique) "_unique" else ""}"
+            val index = checkNotNull(session.sharedContext.indexManager.getIndex(session, name))
+            assertEquals(if (unique) "UNIQUE" else "NOTUNIQUE", index.type)
+            assertEquals("DeepRoot", index.definition.className)
+            assertEquals(listOf(field), index.definition.properties)
+            assertEquals(listOf(PropertyTypeInternal.INTEGER), index.definition.types.toList())
+            assertEquals<Class<*>>(DefaultCollate::class.java, index.definition.collate.javaClass)
+            assertFalse(index.definition.isNullValuesIgnored)
+            assertEquals(collections, index.collections)
+            assertFalse(index.isRebuilding)
+            assertTrue(index.indexId >= 0)
+        }
+    }
+
+    @Test
+    fun depthIndependentFirstSetupPreservesRoutedOrderAndBackings() = withModel(DeepLeft, DeepRight, controls = emptyList()) {
+        for (allowLegacy in listOf(false, true)) {
+            val (baselineWork, baselineCatalog) = openStore(
+                temporaryFolder.root, "deep-off-$allowLegacy", autoIndex = true,
+                allowLegacy = allowLegacy, createOnly = true
+            ).use { (provider, store) ->
+                val model = store.modelMetaData
+                val work = observeWork(store)
+                initialize(store)
+                assertSame(model, store.modelMetaData)
+                work to indexSnapshot(provider).keys
+            }
+            withFreshDeepSetup("deep-on-$allowLegacy", allowLegacy) { provider, _, work ->
+                assertEquals(baselineWork.submissions.groupingBy { it }.eachCount(), work.submissions.groupingBy { it }.eachCount())
+                assertTrue(baselineWork.builds.containsAll(depthOmissions))
+                assertTrue(baselineCatalog.containsAll(depthOmissions))
+                assertEquals(listOf(true), work.routes.map { it.first })
+                val expected = work.originalRoutes.map { (tx, names) -> tx to names.filter {
+                    it in baselineWork.builds && it !in depthOmissions
+                } }
+                assertEquals(expected, work.routes)
+                assertEquals(baselineCatalog - depthOmissions, indexSnapshot(provider).keys)
+                assertDeepBackings(provider)
+            }
+        }
+    }
+
+    @Test
+    fun firstUseRejectsExistingStoreBeforeSetup() {
+        val name = "deep-verification"
+        withStore(name) { provider, _ ->
+            provider.withSession { session ->
+                session.withTx {
+                    it.schema.createVertexClass("Unrelated")
+                    it.activeTransaction.newVertex("Unrelated").setProperty("marker", 17)
+                }
+            }
+        }
+        val failure = assertFailsWith<IllegalStateException> {
+            withDeepVerification(temporaryFolder.root, allowLegacy = false) { error("Verification entered an existing store") }
+        }
+        assertEquals("First setup requires a new database: $name", failure.message)
+        withStore(name) { provider, _ ->
+            provider.withSession { session ->
+                session.withTx {
+                    assertNull(it.schema.getClass("DeepRoot"))
+                    val markers = it.activeTransaction.query("select from Unrelated").use { rows ->
+                        rows.vertexStream().map { row -> row.getProperty<Int>("marker") }.toList()
+                    }
+                    assertEquals(listOf(17), markers)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun unexpectedLiveDescendantRestoresOriginalBatch() = withModel(DeepLeft, DeepRight, controls = emptyList()) {
+        withFreshDeepSetup("deep-late-topology", allowLegacy = false, beforeIndices = { provider ->
+            provider.withSession { session ->
+                session.withTx {
+                    val leaf = it.schema.createVertexClass("UnexpectedLeaf")
+                    leaf.addSuperClass(it.schema.getClass("DeepRight"))
+                    it.setClassIdIfAbsent(leaf)
+                }
+            }
+        }) { provider, _, work ->
+            assertEquals(work.originalRoutes, work.routes)
+            assertEquals(listOf(true), work.routes.map { it.first })
+            assertEquals(work.submissions.map { it.first }.toSet(), work.builds.toSet())
+            assertTrue(indexSnapshot(provider).keys.containsAll(depthOmissions))
+        }
+    }
+
+    class DeepOverride(entity: Entity) : DeepAA(entity) {
+        companion object : XdNaturalEntityType<DeepOverride>(storeContainer = DeepStore)
+        override var bucket: Int
+            get() = super.bucket
+            set(value) { super.bucket = value }
+    }
+
+    class DeepAlias(entity: Entity) : DeepAA(entity) {
+        companion object : XdNaturalEntityType<DeepAlias>(storeContainer = DeepStore)
+        var alias by xdIntProp(dbName = "bucket")
+    }
+
+    class DeepExplicit(entity: Entity) : DeepBB(entity) {
+        companion object : XdNaturalEntityType<DeepExplicit>(storeContainer = DeepStore), XdInheritedScalarIndexes<DeepExplicit> {
+            override val nonUniqueIndexedProperties = listOf(DeepExplicit::bucket)
+        }
+    }
+
+    class DeepIndependent(entity: Entity) : DeepBB(entity) {
+        companion object : XdNaturalEntityType<DeepIndependent>(storeContainer = DeepStore) {
+            override val compositeIndices = listOf(listOf(DeepIndependent::key))
+        }
+    }
+
+    @Test
+    fun depthIndependentRetainsAmbiguousAndProtectedCopies() = withModel(
+        DeepLeft, DeepRight, DeepOverride, DeepAlias, DeepExplicit, DeepIndependent, controls = emptyList()
+    ) {
+        withFreshDeepSetup("deep-protected", allowLegacy = false) { provider, _, work ->
+            val protected = setOf("DeepOverride_bucket", "DeepAlias_bucket", "DeepExplicit_bucket",
+                "DeepIndependent_key", "DeepIndependent_key_unique")
+            assertTrue(work.builds.containsAll(protected))
+            assertTrue(indexSnapshot(provider).keys.containsAll(protected))
+            assertTrue(work.builds.none(depthOmissions::contains))
+            assertTrue("DeepExplicit_bucket" in work.active)
+        }
+    }
+
+    @Test
+    fun depthIndependentKeepsPartialPairAndInstalledIds() = withModel(DeepLeft, DeepRight, controls = emptyList()) {
+        val ordinary = "DeepRight_key"
+        val unique = "DeepRight_key_unique"
+        for ((installed, missing) in listOf(unique to ordinary, ordinary to unique)) {
+            val kind = if (installed == unique) "UNIQUE" else "NOTUNIQUE"
+            var id: Int? = null
+            withFreshDeepSetup("deep-partial-$kind", allowLegacy = false, beforeIndices = { provider ->
+                val seeded = seedIndex(provider, "DeepRight", installed, kind, listOf("key"))
+                id = seeded.getValue(installed).first
+                assertTrue(missing !in seeded, missing)
+            }) { provider, _, work ->
+                val catalog = indexSnapshot(provider)
+                assertEquals(checkNotNull(id), catalog.getValue(installed).first)
+                assertTrue(missing in catalog, missing)
+                assertTrue(missing in work.builds, missing)
+                val removed = depthOmissions - setOf(installed, missing)
+                assertTrue(catalog.keys.none(removed::contains))
+                assertTrue(work.builds.none(removed::contains))
+            }
+        }
+    }
+
+    @Test
+    fun installedDeepBackingRestoresOriginalBatch() = withModel(DeepLeft, DeepRight, controls = emptyList()) {
+        val backing = "DeepRoot_bucket"
+        var id: Int? = null
+        withFreshDeepSetup("deep-unproven-backing", allowLegacy = false, beforeIndices = { provider ->
+            id = seedIndex(provider, "DeepRoot", backing, "NOTUNIQUE", listOf("bucket")).getValue(backing).first
+        }) { provider, _, work ->
+            assertEquals(listOf(true), work.routes.map { it.first })
+            assertEquals(work.originalRoutes, work.routes)
+            assertTrue(backing in work.builds)
+            assertTrue(work.builds.containsAll(depthOmissions))
+            val catalog = indexSnapshot(provider)
+            assertEquals(checkNotNull(id), catalog.getValue(backing).first)
+            assertTrue(catalog.keys.containsAll(depthOmissions))
+        }
+    }
+
+    @Test
+    fun unresolvedDeepDefinitionRestoresOriginalBatch() = withModel(DeepLeft, DeepRight, controls = emptyList()) {
+        val parents = XdModel.hierarchy.mapValues { (_, node) -> node.parentNode?.entityType?.entityType }
+        val bucket = InheritedScalarDeclaration("bucket", "DeepRoot", "int")
+        val leafBucket = bucket.nonUniqueIndex("DeepLeft")
+        val key = InheritedScalarDeclaration("key", "DeepRoot", "int")
+        val pair = InheritedUniquePair(
+            key.nonUniqueIndex("DeepAA"), DeferredIndex("DeepAA", setOf("key"), unique = true), key
+        )
+        val deep = DeepScalarRequests(parents, mapOf(leafBucket to bucket), listOf(pair))
+        val indices = listOf(bucket.nonUniqueIndex("DeepRoot"), pair.backing, leafBucket, pair.nonUnique, pair.unique)
+            .groupBy { it.ownerVertexName }.mapValues { (_, requests) -> requests.toSet() }
+        val original = SchemaApplicationResult(indices, emptyMap(), createdClasses = parents.keys)
+        withFreshDeepSetup("deep-unresolved-definition", allowLegacy = false, beforeIndices = { provider ->
+            provider.withSession { session ->
+                session.withTx { tx ->
+                    val model = YTDBModelMetaData(provider)
+                    val declarations = StartupIndexDeclarations(emptyMap(), emptyMap())
+                    fun plan(check: StartupIndexOmissionCheck) = with(model) {
+                        tx.planStartupIndices(emptyList(), original, emptyList(), declarations, null, check, deep = deep)
+                    }
+                    val positive = plan(StartupIndexOmissionCheck(trackNonUnique = true, trackPairs = true))
+                    assertEquals(listOf(bucket.nonUniqueIndex("DeepRoot"), pair.backing), positive.transactional.values.flatten())
+                    assertTrue(positive.nonTransactional.isEmpty())
+                    val unknown = StartupIndexOmissionCheck(trackNonUnique = true, trackPairs = true)
+                    val owner = tx.schema.getClass("DeepRoot")
+                    var failedKeyLookup = false
+                    unknown.fields(object : SchemaClass by owner {
+                        override fun getProperty(propertyName: String): SchemaProperty? {
+                            if (propertyName == "key") {
+                                failedKeyLookup = true
+                                throw UnsupportedOperationException("Unresolved backing definition")
+                            }
+                            return owner.getProperty(propertyName)
+                        }
+                    })
+                    val restored = plan(unknown)
+                    assertTrue(failedKeyLookup)
+                    val routed = tx.planIndexCreation(original, allowNonTransactionalIndexFallback = false)
+                    assertEquals(routed.transactional.entries.toList(), restored.transactional.entries.toList())
+                    assertEquals(routed.transactional.values.flatten(), restored.transactional.values.flatten())
+                    assertEquals(routed.nonTransactional, restored.nonTransactional)
+                }
+            }
+        }) { provider, _, _ -> assertDeepBackings(provider) }
+    }
+
+    @Test
+    fun deepStandaloneRespectsTwoHopSiblingVeto() = withModel(DeepLeft, DeepRight, controls = emptyList()) {
+        withFreshDeepSetup("deep-two-hop-shadow", allowLegacy = false, beforeIndices = { provider ->
+            provider.withSession { session ->
+                session.withTx { it.schema.getClass("DeepBB").createProperty("bucket", PropertyType.INTEGER) }
+            }
+        }) { provider, _, work ->
+            val catalog = indexSnapshot(provider)
+            for (retained in listOf("DeepAA_bucket", "DeepBB_bucket", "DeepRight_bucket")) {
+                assertTrue(retained in work.builds, retained)
+                assertTrue(retained in catalog, retained)
+            }
+            for (omitted in setOf("DeepAA_key", "DeepAA_key_unique", "DeepLeft_bucket")) {
+                assertTrue(omitted !in work.builds, omitted)
+                assertTrue(omitted !in catalog, omitted)
+            }
+        }
+    }
+
     private class InterruptedSetup : RuntimeException()
 
     private fun interruptAfterDdl(store: TransientEntityStoreImpl, provider: YTDBDatabaseProvider) {
@@ -3321,7 +3645,9 @@ class InheritedIndexSchemaTest {
         }
     }
 
-    private fun openStore(path: File, name: String, autoIndex: Boolean, allowLegacy: Boolean): OpenStore {
+    private fun openStore(
+        path: File, name: String, autoIndex: Boolean, allowLegacy: Boolean, createOnly: Boolean = false
+    ): OpenStore {
         val params = YTDBDatabaseParams.builder()
             .withDatabaseType(DatabaseType.DISK)
             .withDatabasePath(path.absolutePath)
@@ -3332,6 +3658,10 @@ class InheritedIndexSchemaTest {
             .build()
         val database = YouTrackDBFactory.createEmbedded(params) as YouTrackDBImpl
         try {
+            if (createOnly) {
+                check(!database.exists(name)) { "First setup requires a new database: $name" }
+                database.create(name, params.databaseType, params.appUser.name, params.appUser.password, "admin")
+            }
             val provider = YTDBDatabaseProviderImpl(params, database)
             try {
                 return OpenStore(provider, createTransientEntityStore(provider, name), database)

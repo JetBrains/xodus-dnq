@@ -29,7 +29,20 @@ internal data class StartupIndexDeclarations(
     val scalars: Map<String, Set<String>>,
     val inheritedNonUnique: Map<String, Map<String, InheritedScalarDeclaration>> = emptyMap(),
     val inheritedUniqueOrigins: Map<Index, InheritedScalarDeclaration> = emptyMap(),
-    val twoHopParents: Map<String, String> = emptyMap()
+    val twoHopParents: Map<String, String> = emptyMap(),
+    val deep: DeepScalarDeclarations? = null,
+    val firstUseBeforeIndices: (() -> Unit)? = null
+)
+
+internal data class DeepScalarDeclarations(
+    val origins: Map<String, Map<String, InheritedScalarDeclaration>>,
+    val parents: Map<String, String?>
+)
+
+internal data class DeepScalarRequests(
+    val parents: Map<String, String?>,
+    val standalone: Map<DeferredIndex, InheritedScalarDeclaration>,
+    val pairs: List<InheritedUniquePair>
 )
 
 internal data class TwoHopScalar(val parent: String, val declaration: InheritedScalarDeclaration)
@@ -49,6 +62,7 @@ class YTDBModelMetaData(
 
     internal interface SchemaWorkObserver {
         fun startupIndexRequest(request: DeferredIndex, explicit: Boolean) {}
+        fun originalIndexPlan(plan: IndexCreationPlan) {}
         fun build(indices: Map<String, Set<DeferredIndex>>, transactional: Boolean) {}
         fun backfill(links: Map<String, Set<String>>) {}
         fun activeName(name: String) {}
@@ -72,19 +86,27 @@ class YTDBModelMetaData(
         this.beforeStartupIndices = beforeStartupIndices
     }
 
-    internal fun buildModelWithIndexDeclarations(assemble: (Boolean, Boolean) -> StartupIndexDeclarations) {
+    internal fun buildModelWithIndexDeclarations(
+        firstUseBeforeIndices: (() -> Unit)? = null,
+        assemble: (Boolean, Boolean, Boolean) -> StartupIndexDeclarations
+    ) {
         if (dbProvider.skipSchemaApplication) {
-            buildModel { assemble(false, false) }
+            buildModel { assemble(false, false, false) }
             return
         }
         try {
             // buildModel applies the schema on this thread after the assembly callback returns.
             buildModel {
                 val collectInherited = !fixtureStartup && dbProvider.autoIndexSimpleProperties
-                assemble(!fixtureStartup, collectInherited).takeIf {
-                    it.inherited.isNotEmpty() || it.scalars.isNotEmpty() || it.inheritedNonUnique.isNotEmpty()
+                val collectDeep = firstUseBeforeIndices != null && collectInherited
+                val declarations = assemble(!fixtureStartup, collectInherited, collectDeep)
+                if (collectDeep) {
+                    assemblyDeclarations.set(declarations.copy(firstUseBeforeIndices = firstUseBeforeIndices))
+                } else if (declarations.inherited.isNotEmpty() || declarations.scalars.isNotEmpty() ||
+                    declarations.inheritedNonUnique.isNotEmpty()
+                ) {
+                    assemblyDeclarations.set(declarations)
                 }
-                    ?.let(assemblyDeclarations::set)
             }
         } finally {
             assemblyDeclarations.remove()
@@ -147,26 +169,53 @@ class YTDBModelMetaData(
             }
             session.backfillIndexedLinks(result.newIndexedLinks)
             beforeStartupIndices?.invoke()
-            // Capture protection before equal submissions coalesce, but keep the new origins out
-            // of the historical direct-parent selector and its folded-name waiver.
+            declarations?.firstUseBeforeIndices?.invoke()
+            val deepDeclarations = declarations?.deep
+            // Capture original pair candidates before partitioning automatic requests by selector.
+            val deepPairs = if (deepDeclarations != null && inheritedRequests != null) {
+                pairRequests?.candidates(inheritedRequests).orEmpty().filter {
+                    it.declaration == deepDeclarations.origins[it.nonUnique.ownerVertexName]?.get(it.declaration.key)
+                }
+            } else emptyList()
             val twoHop = HashMap<DeferredIndex, TwoHopScalar>()
             if (inheritedRequests != null && !declarations?.twoHopParents.isNullOrEmpty()) {
                 val parents = checkNotNull(declarations).twoHopParents
+                val deepParents = declarations.deep?.parents
                 inheritedRequests.automatic.entries.removeIf { (request, declaration) ->
                     val parent = parents[request.ownerVertexName] ?: return@removeIf false
-                    if (parent == declaration.owner) return@removeIf false
+                    if (parent == declaration.owner ||
+                        (deepParents != null && deepParents[parent] != declaration.owner)
+                    ) return@removeIf false
                     if (!inheritedRequests.isProtected(request)) twoHop[request] = TwoHopScalar(parent, declaration)
                     true
                 }
             }
+            val deep = if (inheritedRequests != null && deepDeclarations != null) {
+                val standalone = HashMap<DeferredIndex, InheritedScalarDeclaration>()
+                inheritedRequests.automatic.entries.removeIf { (request, declaration) ->
+                    if (declaration != deepDeclarations.origins[request.ownerVertexName]?.get(declaration.key)) {
+                        return@removeIf false
+                    }
+                    val grandparent = deepDeclarations.parents[request.ownerVertexName]?.let(deepDeclarations.parents::get)
+                    val unique = DeferredIndex(request.ownerVertexName, request.properties, unique = true)
+                    if (declaration.owner != grandparent && !inheritedRequests.isProtected(request) &&
+                        unique !in result.indices[request.ownerVertexName].orEmpty()
+                    ) {
+                        standalone[request] = declaration
+                    }
+                    true
+                }
+                DeepScalarRequests(deepDeclarations.parents, standalone, deepPairs)
+            } else null
             val inheritedCandidates = inheritedRequests?.takeIf { it.hasCandidates() }
             val pairs = inheritedCandidates?.let { pairRequests?.candidates(it) }.orEmpty()
             val (plan, bound) = session.withTx {
                 val omissionCheck = declarations?.takeIf {
-                    it.inherited.isNotEmpty() || it.scalars.isNotEmpty() || inheritedCandidates != null || twoHop.isNotEmpty()
+                    it.inherited.isNotEmpty() || it.scalars.isNotEmpty() || inheritedCandidates != null || twoHop.isNotEmpty() || deep != null
                 }?.let {
                     StartupIndexOmissionCheck(
-                        trackNonUnique = inheritedCandidates != null || twoHop.isNotEmpty(), trackPairs = pairs.isNotEmpty()
+                        trackNonUnique = inheritedCandidates != null || twoHop.isNotEmpty() || deep != null,
+                        trackPairs = pairs.isNotEmpty() || !deep?.pairs.isNullOrEmpty()
                     )
                 }
                 val explicit = it.validateInstalledStartupIndexes(
@@ -174,7 +223,7 @@ class YTDBModelMetaData(
                 )
                 val indexPlan = it.planStartupIndices(
                     entitiesMetaData, result, additionalValidationRequests, declarations, scalarRequests, omissionCheck,
-                    inheritedCandidates, pairs, twoHop
+                    inheritedCandidates, pairs, twoHop, deep
                 )
                 it.buildIndexes(indexPlan.transactional, transactional = true)
                 indexPlan to explicit
@@ -226,15 +275,21 @@ class YTDBModelMetaData(
         check: StartupIndexOmissionCheck?,
         inheritedRequests: InheritedNonUniqueRequests? = null,
         pairs: List<InheritedUniquePair> = emptyList(),
-        twoHop: Map<DeferredIndex, TwoHopScalar> = emptyMap()
+        twoHop: Map<DeferredIndex, TwoHopScalar> = emptyMap(),
+        deep: DeepScalarRequests? = null
     ): IndexCreationPlan {
         val plan = planIndexCreation(original, dbProvider.allowNonTransactionalIndexFallback)
+        schemaWorkObserver?.originalIndexPlan(plan)
         if (declarations == null || check == null || check.uncertain) return plan
         val pairProbes = buildSet {
-            for (pair in pairs) {
+            for (pair in (if (deep == null) pairs else pairs + deep.pairs)) {
                 for (request in listOf(pair.nonUnique, pair.unique, pair.backing)) {
                     add(request.indexName.lowercase(java.util.Locale.ROOT))
                 }
+            }
+            deep?.standalone?.forEach { (request, declaration) ->
+                add(request.indexName.lowercase(java.util.Locale.ROOT))
+                add(declaration.nonUniqueIndex(declaration.owner).indexName.lowercase(java.util.Locale.ROOT))
             }
         }
         val requestsByName = groupStartupRequests(
@@ -255,13 +310,15 @@ class YTDBModelMetaData(
         val twoHopOmissions = if (twoHop.isEmpty()) emptySet() else
             omittedTwoHopNonUniqueIndices(original, plan, twoHop, batch, check, priorOmissions, pairOmissions)
                 ?: return plan
-        if (priorOmissions.isEmpty() && pairOmissions.isEmpty() && twoHopOmissions.isEmpty()) return plan
+        val deepOmissions = if (deep == null || (deep.standalone.isEmpty() && deep.pairs.isEmpty())) emptySet()
+            else omittedDeepScalarIndices(original, plan, deep, batch, check, priorOmissions + pairOmissions + twoHopOmissions) ?: return plan
+        if (priorOmissions.isEmpty() && pairOmissions.isEmpty() && twoHopOmissions.isEmpty() && deepOmissions.isEmpty()) return plan
 
         // Filter routed work in place of regrouping it, so retained builds keep their order.
         fun withoutOmissions(indices: Map<String, Set<DeferredIndex>>) = buildMap {
             for ((owner, pending) in indices) {
                 val retained = pending.filterNot {
-                    it in priorOmissions || it in pairOmissions || it in twoHopOmissions
+                    it in priorOmissions || it in pairOmissions || it in twoHopOmissions || it in deepOmissions
                 }.toSet()
                 if (retained.isNotEmpty()) put(owner, retained)
             }

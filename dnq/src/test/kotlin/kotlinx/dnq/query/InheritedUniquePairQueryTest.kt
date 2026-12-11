@@ -13,13 +13,24 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+@file:Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
+
 package kotlinx.dnq.query
+
+import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.QueryMetricsListener
+import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.QueryMonitoringMode
+import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraphInternal
 
 import jetbrains.exodus.database.exceptions.ConstraintsValidationException
 import jetbrains.exodus.database.exceptions.UniqueIndexViolationException
 import jetbrains.exodus.entitystore.Entity
 import jetbrains.exodus.entitystore.EntityId
+import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransactionImpl
 import kotlinx.dnq.DBTest
+import kotlinx.dnq.InheritedIndexSchemaTest
+import kotlinx.dnq.InheritedIndexSchemaTest.DeepLeft
+import kotlinx.dnq.InheritedIndexSchemaTest.DeepRight
+import kotlinx.dnq.InheritedIndexSchemaTest.DeepRoot
 import kotlinx.dnq.XdEntity
 import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
@@ -68,6 +79,113 @@ class InheritedUniquePairQueryTest : DBTest() {
         assertEquals(listOfNotNull(left), ids(EntryLeft.query(predicate)), "left equality for $value")
         assertEquals(listOfNotNull(right), ids(EntryRight.query(predicate)), "right equality for $value")
         assertEquals(listOfNotNull(left, right), ids(KeyOwner.query(predicate)), "parent equality for $value")
+    }
+
+    @Test
+    fun depthIndependentFirstSetupQueryVisibilityAndConstraints() {
+        for (legacy in listOf(false, true)) {
+            InheritedIndexSchemaTest().withDeepVerification(databaseHome.resolve("depth-$legacy"), legacy) { active ->
+                fun equality(key: Int, left: EntityId?, right: EntityId?) {
+                    val predicate = DeepRoot::key eq key
+                    assertEquals(listOfNotNull(left), DeepLeft.query(predicate).toList().map { it.entityId })
+                    assertEquals(listOfNotNull(right), DeepRight.query(predicate).toList().map { it.entityId })
+                    assertEquals(listOfNotNull(left, right).sorted(), DeepRoot.query(predicate).toList().map { it.entityId }.sorted())
+                }
+                val (left, right) = active.transactional {
+                    val leftRow = DeepLeft.new {
+                        key = 12
+                        bucket = 7
+                    }
+                    val rightRow = DeepRight.new {
+                        key = 15
+                        bucket = 7
+                    }
+                    leftRow to rightRow
+                }
+                active.transactional(readonly = true) {
+                    val transaction = active.persistentStore.currentTransaction as YTDBStoreTransactionImpl
+                    val graphTx = (transaction.g().graph as YTDBGraphInternal).tx()
+                    fun <T : XdEntity> observed(query: XdQuery<T>, expected: List<EntityId>, index: String) {
+                        val plans = mutableListOf<String>()
+                        graphTx.withQueryMonitoringMode(QueryMonitoringMode.LIGHTWEIGHT).withQueryListener(
+                            QueryMetricsListener { details, _, _ ->
+                                details.executionPlan?.let { plans.add(it.prettyPrint(0, 2)) }
+                            }
+                        )
+                        val actual = try {
+                            query.toList().map { it.entityId }.sortedBy { it.toString() }
+                        } finally {
+                            graphTx.withQueryListener(QueryMetricsListener.NO_OP)
+                        }
+                        assertEquals(expected, actual, "DNQ executed plans for $index: $plans")
+                        assertTrue(plans.any { index in it }, "Expected $index in executed plans: $plans")
+                    }
+                    val session = transaction.activeYtdbSession()
+                    val recordKeys = session.activeTransaction.query("select key from DeepLeft").use { rows ->
+                        rows.stream().map { it.getProperty<Int>("key") }.toList()
+                    }
+                    val backing = checkNotNull(session.sharedContext.indexManager.getIndex(session, "DeepRoot_key_unique"))
+                    val rids = backing.getRids(session, 12).use { it.toList() }
+                    assertEquals(listOf(12), recordKeys)
+                    assertEquals(1, rids.size)
+                    observed(DeepLeft.query(DeepRoot::key eq 12), listOf(left.entityId), "DeepRoot_key_unique")
+                    observed(DeepRight.query(DeepRoot::bucket eq 7), listOf(right.entityId), "DeepRoot_bucket")
+                    observed(DeepRoot.query(DeepRoot::bucket eq 7), listOf(left.entityId, right.entityId).sortedBy { it.toString() },
+                        "DeepRoot_bucket")
+                }
+
+                active.transactional { writer ->
+                    left.key = 21
+                    left.bucket = 8
+                    equality(12, null, null)
+                    equality(21, left.entityId, null)
+                    assertEquals(listOf(right.entityId), DeepRoot.query(DeepRoot::bucket eq 7).toList().map { it.entityId })
+                    active.transactional(readonly = true, isNew = true) { equality(12, left.entityId, null) }
+                    writer.abort()
+                }
+                active.transactional(readonly = true) {
+                    equality(12, left.entityId, null)
+                    equality(21, null, null)
+                }
+
+                val added = active.transactional {
+                    val row = DeepRight.new {
+                        key = 24
+                        bucket = 7
+                    }
+                    equality(24, null, row.entityId)
+                    active.transactional(readonly = true, isNew = true) { equality(24, null, null) }
+                    row
+                }
+                for (write in listOf<() -> Unit>(
+                    { DeepLeft.new { key = 12 } },
+                    { DeepRight.new { key = 12 } },
+                    { added.key = 15 },
+                    { right.key = 12 }
+                )) {
+                    val failure = assertFailsWith<ConstraintsValidationException> { active.transactional { write() } }
+                    assertTrue(failure.causes.single() is UniqueIndexViolationException)
+                    active.transactional(readonly = true) {
+                        equality(12, left.entityId, null)
+                        equality(15, null, right.entityId)
+                        equality(24, null, added.entityId)
+                    }
+                }
+                active.transactional {
+                    right.key = 27
+                    equality(15, null, null)
+                    equality(27, null, right.entityId)
+                    active.transactional(readonly = true, isNew = true) {
+                        equality(15, null, right.entityId)
+                        equality(27, null, null)
+                    }
+                }
+                active.transactional(readonly = true) {
+                    equality(15, null, null)
+                    equality(27, null, right.entityId)
+                }
+            }
+        }
     }
 
     private val common = "x".repeat(10_000)

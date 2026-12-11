@@ -533,6 +533,171 @@ private class InheritedUniquePairEvidence(
     }
 }
 
+/**
+ * The disposable first-use path relies only on absent backing built in the original transaction.
+ * Installed metadata cannot prove that an earlier fill finished.
+ */
+internal fun DatabaseSessionEmbedded.omittedDeepScalarIndices(
+    original: SchemaApplicationResult,
+    plan: IndexCreationPlan,
+    requests: DeepScalarRequests,
+    batch: StartupIndexBatch,
+    check: StartupIndexOmissionCheck,
+    priorOmissions: Set<DeferredIndex>
+): Set<DeferredIndex>? {
+    if (!original.createdClasses.containsAll(requests.parents.keys)) return null
+    return try {
+        if (storage.contextConfiguration.getValueAsBoolean(GlobalConfiguration.INDEX_IGNORE_NULL_VALUES_DEFAULT)) {
+            return emptySet()
+        }
+        val topology = FirstUseScalarTopology(batch, requests.parents)
+        val backings = HashMap<DeferredIndex, Boolean>()
+        val targets = buildSet {
+            addAll(requests.standalone.keys)
+            for (pair in requests.pairs) {
+                add(pair.nonUnique)
+                add(pair.unique)
+            }
+        }
+        fun absent(request: DeferredIndex): Boolean {
+            val folded = request.indexName.lowercase(Locale.ROOT)
+            kotlin.check(!batch.hasInstalledDeclarationPeer(folded))
+            val peers = batch.catalogByName[folded].orEmpty()
+            val installed = if (request.unique) check.installedUnique?.get(request) else check.installedNonUnique(request)
+            if (installed == null) {
+                kotlin.check(peers.isEmpty())
+            } else {
+                kotlin.check(peers.size == 1 && peers.single().name == request.indexName &&
+                    peers.single().indexId == installed.indexId)
+            }
+            return installed == null
+        }
+
+        fun pending(request: DeferredIndex) =
+            request in plan.transactional[request.ownerVertexName].orEmpty() &&
+                request !in plan.nonTransactional[request.ownerVertexName].orEmpty()
+
+        fun backed(backing: DeferredIndex, declaration: InheritedScalarDeclaration) = backings.getOrPut(backing) {
+            kotlin.check(absent(backing))
+            if (backing !in original.indices[declaration.owner].orEmpty() ||
+                backing in priorOmissions || backing in targets || !pending(backing)
+            ) return@getOrPut false
+            topology.validBacking(this, check, backing, declaration)
+        }
+
+        buildSet {
+            for ((child, declaration) in requests.standalone) {
+                if (!absent(child)) continue
+                kotlin.check(pending(child))
+                val backing = declaration.nonUniqueIndex(declaration.owner)
+                val valid = backed(backing, declaration)
+                if (valid && child !in priorOmissions && topology.inherits(child.ownerVertexName, declaration)) add(child)
+            }
+            for ((nonUnique, unique, declaration) in requests.pairs) {
+                val missingOrdinary = absent(nonUnique)
+                val missingUnique = absent(unique)
+                if (!missingOrdinary || !missingUnique) continue
+                kotlin.check(pending(nonUnique) && pending(unique))
+                val backing = DeferredIndex(declaration.owner, unique.properties, unique = true)
+                val valid = backed(backing, declaration)
+                if (valid && nonUnique !in priorOmissions && unique !in priorOmissions &&
+                    topology.inherits(unique.ownerVertexName, declaration)
+                ) {
+                    add(nonUnique)
+                    add(unique)
+                }
+            }
+        }
+    } catch (_: RuntimeException) {
+        null
+    }
+}
+
+/** Live direct edges and local collections, independent of the index or its polymorphic descriptor. */
+private class FirstUseScalarTopology(batch: StartupIndexBatch, private val parents: Map<String, String?>) {
+    private val owners = parents.keys.associateWith { name -> checkNotNull(batch.owner(name)).also { check(it.name == name) } }
+    private val vertex = checkNotNull(batch.owner("V"))
+    private val local = HashMap<String, Map<String, SchemaProperty>>()
+    private val bindings = HashMap<Pair<String, String>, SchemaProperty?>()
+    private val positions = HashMap<Int, Int>()
+    private val ranges = HashMap<String, IntRange>()
+    private val coverage = HashMap<String, Boolean>()
+
+    init {
+        check(vertex.name == "V" && vertex.superClassesNames.isEmpty())
+        val children = parents.keys.groupBy { parents.getValue(it) }
+        for ((name, owner) in owners) {
+            val parent = parents.getValue(name)
+            val actual = owner.superClassesNames
+            check(if (parent == null) actual == listOf("V") else actual == listOf(parent) || actual == listOf("V", parent))
+            check(owner.subclasses.mapTo(HashSet()) { it.name } == children[name].orEmpty().toSet())
+        }
+        fun visit(name: String) {
+            val start = positions.size
+            val owner = owners.getValue(name)
+            for (id in owner.collectionIds) {
+                if (id == -1 && owner.isAbstract) continue
+                check(id >= 0 && positions.putIfAbsent(id, positions.size) == null)
+            }
+            for (child in children[name].orEmpty()) visit(child)
+            ranges[name] = start until positions.size
+        }
+        children[null].orEmpty().forEach(::visit)
+        check(ranges.size == owners.size)
+    }
+
+    private fun localFields(owner: SchemaClass) =
+        local.getOrPut(owner.name) { owner.declaredProperties.associateBy { it.name } }
+
+    // Derive the same binding as the validated live edges without a recursive engine lookup per request.
+    private fun field(name: String, key: String): SchemaProperty? {
+        val input = name to key
+        if (!bindings.containsKey(input)) {
+            bindings[input] = localFields(owners.getValue(name))[key] ?: parents.getValue(name)?.let { field(it, key) }
+        }
+        return bindings[input]
+    }
+
+    fun inherits(child: String, declaration: InheritedScalarDeclaration): Boolean {
+        val interval = ranges.getValue(child)
+        val root = ranges.getValue(declaration.owner)
+        return child != declaration.owner && interval.first >= root.first && interval.last <= root.last &&
+            declaration.key !in localFields(vertex) &&
+            field(child, declaration.key)?.ownerClass?.name == declaration.owner
+    }
+
+    fun validBacking(
+        session: DatabaseSessionEmbedded, check: StartupIndexOmissionCheck,
+        request: DeferredIndex, declaration: InheritedScalarDeclaration
+    ): Boolean {
+        val owner = owners.getValue(declaration.owner)
+        val name = declaration.key
+        if (name == "@rid" || IndexDefinitionFactory.extractFieldName(name) != name ||
+            SchemaClassImpl.decodeClassName(name) != name || name in localFields(vertex)
+        ) return false
+        val field = localFields(owner)[name] ?: return false
+        val type = PersistedScalarType.of(declaration.primitiveTypeName)
+        val collate = if (type == PropertyType.STRING) CaseInsensitiveCollate::class.java else DefaultCollate::class.java
+        if (field.ownerClass.name != owner.name || field.type != type || field.collate.javaClass != collate ||
+            (request.unique && (!field.isMandatory || !field.isNotNull))
+        ) return false
+        val definition = checkNotNull(check.fields(owner).definition(request, if (request.unique) "UNIQUE" else "NOTUNIQUE"))
+        if (definition.className != owner.name || !definition.isAutomatic || definition.properties != listOf(name) ||
+            definition.types.singleOrNull() != PropertyTypeInternal.convertFromPublicType(type) ||
+            definition.collate?.javaClass != collate || definition.collate != field.collate
+        ) return false
+
+        return coverage.getOrPut(owner.name) {
+            val expected = ranges.getValue(owner.name)
+            val live = check.collectionIds(owner)
+            val names = check.coverage(session, owner)
+            kotlin.check(null !in names && names.size == live.size)
+            !expected.isEmpty() && live.size == expected.last - expected.first + 1 &&
+                live.all { positions[it]?.let(expected::contains) == true }
+        }
+    }
+}
+
 private fun IndexCreationPlan.hasPending(request: DeferredIndex): Boolean =
     (request in transactional[request.ownerVertexName].orEmpty()) xor
         (request in nonTransactional[request.ownerVertexName].orEmpty())
