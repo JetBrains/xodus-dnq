@@ -3385,27 +3385,31 @@ class InheritedIndexSchemaTest {
 
     @Test
     fun depthIndependentFirstSetupPreservesRoutedOrderAndBackings() = withModel(DeepLeft, DeepRight, controls = emptyList()) {
+        val localIds = deepOwners.map { "${it}_localEntityId" }.toSet()
+        val retained = localIds + setOf("DeepRoot_key_unique", "DeepRoot_bucket")
+        val earlierOmissions = setOf(
+            "DeepRoot_key", "DeepA_key", "DeepA_key_unique", "DeepB_key", "DeepB_key_unique",
+            "DeepA_bucket", "DeepB_bucket", "DeepAA_bucket", "DeepBB_bucket"
+        )
+        val omissions = earlierOmissions + depthOmissions
+        val originalNames = retained + omissions
+        val submissions = originalNames.associate { (it to false) to if (it in localIds) 2 else 1 }
         for (allowLegacy in listOf(false, true)) {
-            val (baselineWork, baselineCatalog) = openStore(
-                temporaryFolder.root, "deep-off-$allowLegacy", autoIndex = true,
+            val mode = if (allowLegacy) "fallback enabled" else "strict"
+            openStore(
+                temporaryFolder.root, "deep-public-$allowLegacy", autoIndex = true,
                 allowLegacy = allowLegacy, createOnly = true
             ).use { (provider, store) ->
                 val model = store.modelMetaData
                 val work = observeWork(store)
-                initialize(store)
-                assertSame(model, store.modelMetaData)
-                work to indexSnapshot(provider).keys
-            }
-            withFreshDeepSetup("deep-on-$allowLegacy", allowLegacy) { provider, _, work ->
-                assertEquals(baselineWork.submissions.groupingBy { it }.eachCount(), work.submissions.groupingBy { it }.eachCount())
-                assertTrue(baselineWork.builds.containsAll(depthOmissions))
-                assertTrue(baselineCatalog.containsAll(depthOmissions))
-                assertEquals(listOf(true), work.routes.map { it.first })
-                val expected = work.originalRoutes.map { (tx, names) -> tx to names.filter {
-                    it in baselineWork.builds && it !in depthOmissions
-                } }
-                assertEquals(expected, work.routes)
-                assertEquals(baselineCatalog - depthOmissions, indexSnapshot(provider).keys)
+                initMetaData(XdModel.hierarchy, store)
+                assertSame(model, store.modelMetaData, mode)
+                assertEquals(submissions, work.submissions.groupingBy { it }.eachCount(), mode)
+                assertEquals(listOf(true), work.originalRoutes.map { it.first }, mode)
+                val originalOrder = work.originalRoutes.single().second
+                assertEquals(originalNames.associateWith { 1 }, originalOrder.groupingBy { it }.eachCount(), mode)
+                assertEquals(listOf(true to originalOrder.filterNot { it in omissions }), work.routes, mode)
+                assertCatalog(provider, mode, retained)
                 assertDeepBackings(provider)
             }
         }
