@@ -98,7 +98,7 @@ class YTDBModelMetaData(
             // buildModel applies the schema on this thread after the assembly callback returns.
             buildModel {
                 val collectInherited = !fixtureStartup && dbProvider.autoIndexSimpleProperties
-                val collectDeep = firstUseBeforeIndices != null && collectInherited
+                val collectDeep = collectInherited
                 val declarations = assemble(!fixtureStartup, collectInherited, collectDeep)
                 if (collectDeep) {
                     assemblyDeclarations.set(declarations.copy(firstUseBeforeIndices = firstUseBeforeIndices))
