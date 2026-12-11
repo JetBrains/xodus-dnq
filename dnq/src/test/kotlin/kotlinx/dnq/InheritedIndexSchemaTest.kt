@@ -1799,7 +1799,8 @@ class InheritedIndexSchemaTest {
                     listOf("k", "k_unique", "other", "localEntityId").map { field -> "${it.entityType}_$field" }
                 }.toSet()
                 val omitted = setOf("IndexRoot_k", "IndexChild_other", "IndexOverride_other",
-                    "IndexChild_k", "IndexChild_k_unique", "IndexGrandchild_other")
+                    "IndexChild_k", "IndexChild_k_unique", "IndexGrandchild_other",
+                    "IndexGrandchild_k", "IndexGrandchild_k_unique")
                 assertCatalog(provider, "deeper and redeclared", expected - omitted)
             }
         }
@@ -2849,13 +2850,14 @@ class InheritedIndexSchemaTest {
     }
 
     private val spanFields = mapOf("label" to "STRING", "number" to "INTEGER")
-    private val spanTypes = listOf(SpanRoot, SpanMiddle, SpanLeaf, SpanSibling, SpanDeep)
+    // Keep the two-hop startup fixtures free of deeper candidates: on reopen those restore the full batch.
+    private val spanTypes = listOf(SpanRoot, SpanMiddle, SpanLeaf, SpanSibling)
     private val spanOwners = spanTypes.map { it.entityType }
     private val spanCopies = listOf("SpanLeaf", "SpanSibling").flatMap { owner ->
         spanFields.keys.map { "${owner}_$it" }
     }.toSet()
     private val spanRetained = spanOwners.map { "${it}_localEntityId" }.toSet() +
-        listOf("SpanRoot", "SpanDeep").flatMap { owner -> spanFields.keys.map { "${owner}_$it" } }
+        spanFields.keys.map { "SpanRoot_$it" }
 
     private fun spanInventory(provider: YTDBDatabaseProvider, expected: Set<String>): Map<String, Int> {
         assertCatalog(provider, "two-hop inventory", expected)
@@ -2895,6 +2897,7 @@ class InheritedIndexSchemaTest {
                         insertScalar(session, mapOf("number" to 7, "label" to if (i % 2 == 0) "Alpha" else "aLPHA"),
                             i + 1L, owner)
                     }
+                    insertScalar(session, mapOf("number" to 7, "label" to "Alpha"), 5, "SpanLeaf")
                     insertScalar(session, emptyMap(), 6, "SpanLeaf")
                 }
                 spanInventory(provider, spanRetained)
@@ -3063,7 +3066,7 @@ class InheritedIndexSchemaTest {
     }
 
     @Test
-    fun twoHopRequiresOriginalSurvivingBackingAndExactLiveLinks() = withModel(ScalarKeys, controls = spanTypes) {
+    fun twoHopRequiresOriginalSurvivingBackingAndExactLiveLinks() = withModel(ScalarKeys, SpanDeep, controls = spanTypes) {
         withStore("two-hop-evidence") { provider, store ->
             interruptAfterDdl(store, provider)
             val model = store.modelMetaData as YTDBModelMetaData
@@ -3106,7 +3109,7 @@ class InheritedIndexSchemaTest {
                     assertEquals(withoutNumber, select(original.copy(indices = original.indices +
                         ("SpanRoot" to (keptRoot + DeferredIndex("SpanRoot", setOf("number"), true))))))
                     assertEquals(1, loads)
-                    assertEquals(spanOwners.toSet() - "SpanDeep", check.fieldsByOwner.keys)
+                    assertEquals(spanOwners.toSet(), check.fieldsByOwner.keys)
                     assertEquals(check.fieldsByOwner.keys, check.coverageByOwner.keys)
 
                     val unknown = StartupIndexOmissionCheck(trackNonUnique = true)
@@ -3166,7 +3169,7 @@ class InheritedIndexSchemaTest {
     }
 
     @Test
-    fun twoHopChecksOnlyRelevantInstalledSiblings() = withModel(controls = spanTypes) {
+    fun twoHopChecksOnlyRelevantInstalledSiblings() = withModel(SpanDeep, controls = spanTypes) {
         SpanLeaf.nonUniqueIndexedProperties = listOf(SpanRoot::upper)
         try {
             withStore("two-hop-installed-peer", allowLegacy = false) { provider, store ->
@@ -3250,9 +3253,7 @@ class InheritedIndexSchemaTest {
             assertEquals(expectedRoutes, work.routes)
             assertEquals(retained, work.builds.toSet())
             val (transactional, legacy) = expectedRoutes.map { it.second }
-            assertEquals(setOf("SpanDeep", "SpanSibling").flatMap { owner ->
-                spanRetained.filter { it.startsWith("${owner}_") }
-            }.toSet(), transactional.toSet())
+            assertEquals(listOf("SpanSibling_localEntityId"), transactional)
             assertTrue(failed in legacy)
             assertCatalog(provider, "transactional bucket and legacy prefix",
                 (transactional + legacy.takeWhile { it != failed }).toSet())
@@ -3292,6 +3293,37 @@ class InheritedIndexSchemaTest {
                 }
             }
         }
+
+    @Test
+    fun depthIndependentReopenRestoresOriginalBatch() = withModel(SpanDeep, ScalarKeys, controls = spanTypes) {
+        val reduced = spanRetained + "SpanDeep_localEntityId" + scalarIndexes
+        val restored = reduced + spanCopies +
+            listOf("SpanMiddle", "SpanDeep").flatMap { owner -> spanFields.keys.map { "${owner}_$it" } } +
+            scalarTypes.keys.map { "${scalarOwner}_$it" }
+        for (allowLegacy in listOf(false, true)) {
+            val directory = "deep-reopen-$allowLegacy"
+            val before = withStore(directory, allowLegacy = allowLegacy) { provider, store ->
+                initialize(store)
+                assertCatalog(provider, "deep first setup (legacy=$allowLegacy)", reduced)
+                // Populated owners can build missing indexes only in legacy mode.
+                if (allowLegacy) provider.withSession {
+                    insertScalar(it, mapOf("number" to 7, "label" to "Alpha"), 1, "SpanDeep")
+                }
+                indexSnapshot(provider)
+            }
+            withStore(directory, allowLegacy = allowLegacy) { provider, store ->
+                val work = observeWork(store)
+                initialize(store)
+                assertEquals(if (allowLegacy) listOf(true, false) else listOf(true), work.routes.map { it.first })
+                assertEquals(work.originalRoutes, work.routes)
+                assertCatalog(provider, "deep reopen (legacy=$allowLegacy)", restored)
+                assertEquals(before, indexSnapshot(provider).filterKeys { it in before })
+                if (allowLegacy) provider.withSession { session ->
+                    session.withTx { assertSpanIds(it, "SpanLeaf", "number = 7", listOf(1L)) }
+                }
+            }
+        }
+    }
 
     private object DeepStore : StoreContainer {
         val current = ThreadLocal<TransientEntityStore>()
