@@ -52,7 +52,6 @@ import jetbrains.exodus.entitystore.youtrackdb.setClassIdIfAbsent
 import jetbrains.exodus.entitystore.youtrackdb.withTx
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
 import jetbrains.exodus.query.metadata.AssociationType
-import jetbrains.exodus.query.metadata.DeepScalarRequests
 import jetbrains.exodus.query.metadata.DeferredIndex
 import jetbrains.exodus.query.metadata.SchemaApplicationResult
 import jetbrains.exodus.query.metadata.EntityMetaDataImpl
@@ -60,23 +59,15 @@ import jetbrains.exodus.query.metadata.IndexFieldImpl
 import jetbrains.exodus.query.metadata.IndexImpl
 import jetbrains.exodus.query.metadata.IndexCreationPlan
 import jetbrains.exodus.query.metadata.InheritedScalarDeclaration
-import jetbrains.exodus.query.metadata.InheritedUniquePair
-import jetbrains.exodus.query.metadata.SameClassScalarRequests
 import jetbrains.exodus.query.metadata.StartupIndexBatch
-import jetbrains.exodus.query.metadata.StartupIndexDeclarations
 import jetbrains.exodus.query.metadata.StartupIndexFields
 import jetbrains.exodus.query.metadata.StartupIndexOmissionCheck
-import jetbrains.exodus.query.metadata.TwoHopScalar
 import jetbrains.exodus.query.metadata.YTDBModelMetaData
-import jetbrains.exodus.query.metadata.omittedTwoHopNonUniqueIndices
 import jetbrains.exodus.query.metadata.applyIndices
 import jetbrains.exodus.query.metadata.applySchema
 import jetbrains.exodus.query.metadata.groupStartupRequests
-import jetbrains.exodus.query.metadata.nonUniqueIndex
 import jetbrains.exodus.query.metadata.omittedInheritedScalarIndices
-import jetbrains.exodus.query.metadata.omittedInheritedUniquePairs
 import jetbrains.exodus.query.metadata.planIndexCreation
-import jetbrains.exodus.query.metadata.omittedSameClassScalarIndices
 import jetbrains.exodus.query.metadata.validateInstalledStartupIndexes
 import kotlinx.dnq.query.eq
 import kotlinx.dnq.simple.xdNullableProp
@@ -101,6 +92,7 @@ import kotlin.reflect.KProperty1
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -305,6 +297,7 @@ class InheritedIndexSchemaTest {
         val builds = ArrayList<String>()
         var buildCalls = 0
         var originalRoutes = emptyList<Pair<Boolean, List<String>>>()
+        var desired = emptyMap<String, Set<DeferredIndex>>()
         val routes = ArrayList<Pair<Boolean, List<String>>>()
         val backfills = ArrayList<Map<String, Set<String>>>()
         val active = ArrayList<String>()
@@ -321,6 +314,10 @@ class InheritedIndexSchemaTest {
                     add(false to plan.nonTransactional.values.flatten().map { it.indexName })
                 }
             }
+        }
+
+        override fun desiredIndexes(indices: Map<String, Set<DeferredIndex>>) {
+            desired = indices
         }
 
         override fun build(indices: Map<String, Set<DeferredIndex>>, transactional: Boolean) {
@@ -433,8 +430,8 @@ class InheritedIndexSchemaTest {
     }
 
     @Test
-    fun sharedBackingWithFalseMetadataRetainsOrdinaryBatch() = withPinModel(ScalarKeys) {
-        withStore("shared-false", allowLegacy = false) { provider, store ->
+    fun sharedBackingWithFalseMetadataKeepsIndependentTarget() = withPinModel(ScalarKeys) {
+        val installed = withStore("shared-false", allowLegacy = false) { provider, store ->
             interruptAfterDdl(store, provider)
             seedIndex(provider, "PinChild", pinName, "NOTUNIQUE", listOf(pinField), mapOf("ignoreNullValues" to false))
         }
@@ -443,10 +440,10 @@ class InheritedIndexSchemaTest {
             val work = observeWork(store)
             initialize(store)
             assertEquals(listOf(pinName), work.active)
-            val ordinary = scalarTypes.keys.map { "${scalarOwner}_$it" }.toSet()
-            assertEquals(scalarIndexes + ordinary, work.builds.filter { it.startsWith("${scalarOwner}_") }.toSet())
-            assertCatalog(provider, "shared backing keeps ordinary work",
-                scalarIndexes + ordinary + pinIds + pinOwners.map { "${it}_$pinField" })
+            assertEquals(scalarIndexes, work.builds.filter { it.startsWith("${scalarOwner}_") }.toSet())
+            assertCatalog(provider, "shared backing keeps the model target",
+                scalarIndexes + pinIds + setOf("PinRoot_$pinField", pinName))
+            assertEquals(installed.getValue(pinName), indexSnapshot(provider).getValue(pinName))
         }
     }
 
@@ -593,13 +590,10 @@ class InheritedIndexSchemaTest {
             interruptAfterDdl(store, provider)
             val model = store.modelMetaData as YTDBModelMetaData
             val entities = model.entitiesMetaData
-            val fields = mapOf(scalarOwner to setOf("intKey"))
-            val declarations = StartupIndexDeclarations(emptyMap(), fields)
-            val scalarRequests = SameClassScalarRequests(fields)
             val redundant = DeferredIndex(scalarOwner, setOf("intKey"), unique = false)
             provider.withSession { session ->
                 val original = session.withTx {
-                    it.applySchema(entities, indexForEverySimpleProperty = true, scalarRequests = scalarRequests)
+                    it.applySchema(entities, indexForEverySimpleProperty = true)
                 }
                 session.withTx {
                     fun bind(type: PropertyTypeInternal) = it.validateInstalledStartupIndexes(
@@ -629,11 +623,6 @@ class InheritedIndexSchemaTest {
                         ) { _, definition -> checkNotNull(definition).apply { collate = candidate } }
                         val uncertain = candidate !== shared
                         assertEquals(uncertain, check.uncertain)
-                        val plan = with(model) {
-                            it.planStartupIndices(entities, original, emptyList(), declarations, scalarRequests, check)
-                        }
-                        assertEquals(if (uncertain) original.indices else withoutRedundant, plan.transactional)
-                        assertTrue(plan.nonTransactional.isEmpty())
                     }
                 } finally {
                     actual.collate = saved
@@ -1571,9 +1560,7 @@ class InheritedIndexSchemaTest {
                         initialize(store)
                         val expected = family.retained + leafUnique +
                             if (kind == "UNIQUE") emptySet() else setOf("${right}_k_unique")
-                        val scalarExpected = scalarIndexes +
-                            if (kind == "uncertain") scalarTypes.keys.map { "${scalarOwner}_$it" }.toSet() else emptySet()
-                        assertCatalog(provider, "$kind inherited history", scalarExpected + expected)
+                        assertCatalog(provider, "$kind inherited history", scalarIndexes + expected)
                         assertEquals(seed, indexSnapshot(provider).filterKeys { it in seed })
                         provider.withSession { assertFamilyDefinitions(it, family, expected) }
                     }
@@ -1870,7 +1857,7 @@ class InheritedIndexSchemaTest {
     }
 
     @Test
-    fun sameClassInstalledRequests() = withModel(ScalarKeys, controls = emptyList()) {
+    fun sameClassInstalledExtrasRemainUntouched() = withModel(ScalarKeys, controls = emptyList()) {
         val automatic = "${scalarOwner}_intKey"
         val unique = "${automatic}_unique"
         val compatible = withStore("scalar-installed") { provider, store ->
@@ -1878,7 +1865,7 @@ class InheritedIndexSchemaTest {
             seedIndex(provider, scalarOwner, automatic, "NOTUNIQUE", listOf("intKey"))
             seedIndex(provider, scalarOwner, unique, "UNIQUE", listOf("intKey"))
         }
-        val conflict = withStore("scalar-conflict") { provider, store ->
+        val unrelated = withStore("scalar-unrelated-definition") { provider, store ->
             interruptAfterDdl(store, provider)
             seedIndex(provider, scalarOwner, automatic, "NOTUNIQUE", listOf("longKey"))
         }
@@ -1888,15 +1875,16 @@ class InheritedIndexSchemaTest {
                 scalarInventory(provider, scalarIndexes + automatic)
                 assertEquals(compatible, indexSnapshot(provider).filterKeys { it in compatible })
             }
-            withStore("scalar-conflict", allowLegacy = allowLegacy) { provider, store ->
-                assertStartupConflict(automatic, "fields requested [intKey], installed [longKey]") { initialize(store) }
-                assertEquals(conflict, indexSnapshot(provider))
+            withStore("scalar-unrelated-definition", allowLegacy = allowLegacy) { provider, store ->
+                initialize(store)
+                assertCatalog(provider, "unused definition remains unchanged", scalarIndexes + automatic)
+                assertEquals(unrelated, indexSnapshot(provider).filterKeys { it in unrelated })
             }
         }
     }
 
     @Test
-    fun sameClassRequestOnEarlierParentFieldStays() {
+    fun sameClassTargetUsesCompatibleBackingOnEarlierParentField() {
         withModel(EarlierParent, controls = emptyList()) {
             withStore("earlier-parent") { provider, store ->
                 initialize(store)
@@ -1907,7 +1895,7 @@ class InheritedIndexSchemaTest {
             withStore("earlier-parent") { provider, store ->
                 initialize(store)
                 assertCatalog(provider, "live inherited field", setOf(
-                    "ScalarParent_localEntityId", "ScalarChild_localEntityId", "ScalarChild_k", "ScalarChild_k_unique"
+                    "ScalarParent_localEntityId", "ScalarChild_localEntityId", "ScalarChild_k_unique"
                 ))
                 provider.withSession { session ->
                     val owner = session.schema.getClass("ScalarChild")
@@ -1924,48 +1912,14 @@ class InheritedIndexSchemaTest {
     }
 
     @Test
-    fun unconstructibleReplacementUniqueRequiresOriginalBatch() = withModel(ScalarKeys, BadFields, controls = emptyList()) {
-        withStore("unconstructible-unique") { provider, store ->
-            interruptAfterDdl(store, provider)
-            val badOwner = BadFields.entityType
-            val scalars = SameClassScalarRequests(mapOf(scalarOwner to setOf("intKey"), badOwner to setOf("a b")))
-            val entities = checkNotNull(store.modelMetaData).entitiesMetaData
-            provider.withSession { session ->
-                val original = session.withTx {
-                    it.applySchema(entities, indexForEverySimpleProperty = true, scalarRequests = scalars)
-                }
-                session.withTx {
-                    val check = StartupIndexOmissionCheck()
-                    it.validateInstalledStartupIndexes(original.indices, emptyList(), check)
-                    assertFalse(check.uncertain)
-                    val bad = scalars.automatic.getValue(badOwner).keys.single()
-                    assertEquals(setOf("a b"), bad.properties)
-                    assertTrue(original.indices.getValue(badOwner).any { request -> request.unique && request.properties == bad.properties })
-                    val property = it.schema.getClass(badOwner).getProperty("a b")
-                    assertEquals(badOwner, property.ownerClass.name)
-                    assertEquals(PropertyType.INTEGER, property.type)
-                    assertTrue(property.isMandatory && property.isNotNull)
-
-                    val batch = StartupIndexBatch(it)
-                    assertEquals(null, it.omittedSameClassScalarIndices(scalars, batch, check))
-                    scalars.automatic.remove(badOwner)
-                    assertEquals(setOf("${scalarOwner}_intKey"),
-                        it.omittedSameClassScalarIndices(scalars, batch, check)?.map { request -> request.indexName }?.toSet())
-                }
-            }
-        }
-    }
-
-    @Test
     fun unresolvedInheritedCollectionNameRequiresOriginalBatch() = withModel(ScalarKeys) {
         withStore("unresolved-inherited-collection") { provider, store ->
             interruptAfterDdl(store, provider)
             val entities = checkNotNull(store.modelMetaData).entitiesMetaData.toList()
-            val scalars = SameClassScalarRequests(mapOf(scalarOwner to setOf("intKey")))
             val declarations = owners.associateWith { InheritedScalarDeclaration("k", root, "int") }
             provider.withSession { session ->
                 val original = session.withTx {
-                    it.applySchema(entities, indexForEverySimpleProperty = true, scalarRequests = scalars)
+                    it.applySchema(entities, indexForEverySimpleProperty = true)
                 }
                 session.withTx {
                     val requests = checkNotNull(groupStartupRequests(original, emptyList()))
@@ -1973,8 +1927,6 @@ class InheritedIndexSchemaTest {
                     fun verifyValidScalar(check: StartupIndexOmissionCheck) {
                         it.validateInstalledStartupIndexes(original.indices, emptyList(), check)
                         assertFalse(check.uncertain)
-                        assertEquals(setOf("${scalarOwner}_intKey"),
-                            it.omittedSameClassScalarIndices(scalars, batch, check)?.map { request -> request.indexName }?.toSet())
                     }
                     fun omitted(check: StartupIndexOmissionCheck) =
                         it.omittedInheritedScalarIndices(entities, original, requests, batch, check, declarations)
@@ -2351,7 +2303,7 @@ class InheritedIndexSchemaTest {
             MixedIndexes.includeReverse = true
             val both = withStore("mixed-both") { provider, store ->
                 initialize(store, provider, candidate = true)
-                assertCatalog(provider, "fresh planned-only alternate order", full + mixedInventory(provider, first, retainSafeAuto = true).keys)
+                assertCatalog(provider, "fresh planned-only alternate order", full + mixedInventory(provider, first).keys)
                 indexSnapshot(provider)
             }
             withStore("mixed-both") { provider, store ->
@@ -2377,7 +2329,7 @@ class InheritedIndexSchemaTest {
                         assertEquals(uncertain, indexSnapshot(provider))
                     } else {
                         initialize(store, provider, candidate = true)
-                        assertCatalog(provider, "uncertain matching order", full + mixedInventory(provider, first, uncertain = true, retainSafeAuto = true).keys)
+                        assertCatalog(provider, "uncertain matching order", full + mixedInventory(provider, first, uncertain = true).keys)
                         assertEquals(uncertain, indexSnapshot(provider).filterKeys { it in uncertain })
                     }
                 }
@@ -2388,8 +2340,7 @@ class InheritedIndexSchemaTest {
     }
 
     private fun mixedInventory(
-        provider: YTDBDatabaseProvider, compositeFields: List<String>, uncertain: Boolean = false,
-        retainSafeAuto: Boolean = false
+        provider: YTDBDatabaseProvider, compositeFields: List<String>, uncertain: Boolean = false
     ): Map<String, Int> =
         provider.withSession { session ->
             val owner = MixedIndexes.entityType
@@ -2399,7 +2350,7 @@ class InheritedIndexSchemaTest {
                 "${owner}_localEntityId" to listOf("localEntityId"),
                 "${owner}_code_text_unique" to compositeFields,
                 "${owner}_safe_unique" to listOf("safe")
-            ) + if (retainSafeAuto) mapOf("${owner}_safe" to listOf("safe")) else emptyMap()
+            )
             assertEquals(requests.keys, session.schema.indexes.filter { it.startsWith("${owner}_") }.toSet())
             requests.mapValues { (name, fields) ->
                 val index = checkNotNull(session.sharedContext.indexManager.getIndex(session, name))
@@ -2704,8 +2655,9 @@ class InheritedIndexSchemaTest {
         }
         withStore("pair-partially-installed") { provider, store ->
             initialize(store)
-            val installed = pairInventory(provider, pairBaseline, "partially installed")
-            for (name in listOf("PairLeft_number", "PairRight_number_unique")) {
+            val existingCopies = setOf("PairLeft_number", "PairRight_number_unique")
+            val installed = pairInventory(provider, pairRetained + existingCopies, "partially installed")
+            for (name in existingCopies) {
                 assertEquals(seed.getValue(name).first, installed.getValue(name))
             }
         }
@@ -2735,72 +2687,6 @@ class InheritedIndexSchemaTest {
             PairRight.independentlyUnique = false
         }
     }
-
-    @Test
-    fun inheritedUniquePairEvidenceSkipsMismatchAndFallsBackOnUnknownCoverage() =
-        withModel(PairLeft, PairRight, controls = emptyList()) {
-            withStore("pair-evidence", allowLegacy = false) { provider, store ->
-                interruptAfterDdl(store, provider)
-                val model = store.modelMetaData as YTDBModelMetaData
-                val entities = model.entitiesMetaData.toList()
-                val original = provider.withSession { session ->
-                    session.withTx { it.applySchema(entities, indexForEverySimpleProperty = true) }
-                }
-                val declaration = InheritedScalarDeclaration("number", "PairOwner", "int")
-                val pairs = pairOwners.drop(1).map { child ->
-                    InheritedUniquePair(
-                        DeferredIndex(child, setOf("number"), unique = false),
-                        DeferredIndex(child, setOf("number"), unique = true),
-                        declaration
-                    )
-                }
-                provider.withSession { session ->
-                    session.withTx { tx ->
-                        val plan = tx.planIndexCreation(original, allowNonTransactionalIndexFallback = false)
-                        val check = StartupIndexOmissionCheck(trackNonUnique = true, trackPairs = true)
-                        tx.validateInstalledStartupIndexes(original.indices, emptyList(), check)
-                        var loads = 0
-                        val batch = StartupIndexBatch(tx, check) { loads++; emptyList() }
-                        fun omitted(prior: Set<DeferredIndex> = emptySet()) =
-                            tx.omittedInheritedUniquePairs(original, plan, pairs, batch, check, prior)
-                        assertEquals(pairChildren, omitted()?.map { it.indexName }?.toSet())
-                        assertEquals(1, loads)
-                        assertEquals(pairOwners.toSet(), check.coverageByOwner.keys)
-                        assertEquals(pairOwners.toSet(), check.fieldsByOwner.keys)
-                        assertEquals(emptySet(), omitted(setOf(pairs.first().backing)))
-                    }
-                    session.withTx { tx ->
-                        val plan = tx.planIndexCreation(original, allowNonTransactionalIndexFallback = false)
-                        tx.schema.getClass("PairLeft").addSuperClass(tx.schema.createVertexClass("OtherParent"))
-                        val mismatchCheck = StartupIndexOmissionCheck(trackNonUnique = true, trackPairs = true)
-                        val mismatchBatch = StartupIndexBatch(tx, mismatchCheck) { emptyList() }
-                        assertEquals(setOf("PairRight_number", "PairRight_number_unique"),
-                            tx.omittedInheritedUniquePairs(original, plan, pairs, mismatchBatch, mismatchCheck, emptySet())
-                                ?.map { it.indexName }?.toSet())
-                        assertEquals(setOf("PairOwner", "PairRight"), mismatchCheck.coverageByOwner.keys)
-                        tx.activeTransaction.rollback()
-                    }
-                    session.withTx { tx ->
-                        val plan = tx.planIndexCreation(original, allowNonTransactionalIndexFallback = false)
-                        var loads = 0
-                        val unknown = StartupIndexOmissionCheck(trackNonUnique = true, trackPairs = true)
-                        unknown.coverageByOwner["PairRight"] = setOf(null)
-                        val batch = StartupIndexBatch(tx, unknown) { loads++; emptyList() }
-                        // The first pair has a complete witness. The second child's coverage does not resolve.
-                        assertEquals(null, tx.omittedInheritedUniquePairs(original, plan, pairs, batch, unknown, emptySet()))
-                        assertEquals(1, loads)
-                        assertEquals(pairOwners.toSet(), unknown.coverageByOwner.keys)
-                        val modelCheck = StartupIndexOmissionCheck(trackNonUnique = true, trackPairs = true)
-                        modelCheck.coverageByOwner["PairRight"] = setOf(null)
-                        val planned = with(model) {
-                            tx.planStartupIndices(entities, original, emptyList(),
-                                StartupIndexDeclarations(emptyMap(), emptyMap()), null, modelCheck, pairs = pairs)
-                        }
-                        assertEquals(plan, planned)
-                    }
-                }
-            }
-        }
 
     open class SpanRoot(entity: Entity) : XdEntity(entity) {
         companion object : XdNaturalEntityType<SpanRoot>()
@@ -2937,46 +2823,10 @@ class InheritedIndexSchemaTest {
                         }
                     }
                 }
-                assertReopenedSpanBackingWork(provider, store.modelMetaData as YTDBModelMetaData, allowLegacy)
             }
         }
     }
 
-    // Count selector work on the reopened catalog, separate from ordinary startup and exact preflight.
-    private fun assertReopenedSpanBackingWork(
-        provider: YTDBDatabaseProvider, model: YTDBModelMetaData, allowLegacy: Boolean
-    ) = provider.withSession { session ->
-        val original = session.withTx { it.applySchema(model.entitiesMetaData, indexForEverySimpleProperty = true) }
-        session.withTx { tx ->
-            val plan = tx.planIndexCreation(original, allowNonTransactionalIndexFallback = allowLegacy)
-            val check = StartupIndexOmissionCheck(trackNonUnique = true)
-            tx.validateInstalledStartupIndexes(original.indices, emptyList(), check)
-            val reads = mutableMapOf<String, Int>()
-            val requests = buildMap {
-                for ((field, type) in spanFields) {
-                    val declaration = InheritedScalarDeclaration(field, "SpanRoot", if (type == "INTEGER") "int" else "String")
-                    val backing = declaration.nonUniqueIndex("SpanRoot")
-                    val installed = checkNotNull(check.installedNonUnique(backing))
-                    check.recordInstalledNonUnique(backing, object : Index by installed {
-                        override fun getCollections(): Set<String> {
-                            reads[backing.indexName] = reads.getOrDefault(backing.indexName, 0) + 1
-                            return installed.collections
-                        }
-                    })
-                    for (owner in listOf("SpanLeaf", "SpanSibling")) {
-                        val child = declaration.nonUniqueIndex(owner)
-                        assertTrue(child in original.indices.getValue(owner))
-                        assertFalse(tx.schema.indexExists(child.indexName))
-                        put(child, TwoHopScalar("SpanMiddle", declaration))
-                    }
-                }
-            }
-            val batch = StartupIndexBatch(tx, check)
-            assertEquals(requests.keys,
-                tx.omittedTwoHopNonUniqueIndices(original, plan, requests, batch, check, emptySet(), emptySet()))
-            assertEquals(mapOf("SpanRoot_number" to 1, "SpanRoot_label" to 1), reads)
-        }
-    }
 
     private fun assertSpanIds(session: DatabaseSessionEmbedded, owner: String, suffix: String, expected: List<Long>) {
         session.activeTransaction.query("select from $owner where $suffix").use { rows ->
@@ -3066,161 +2916,6 @@ class InheritedIndexSchemaTest {
     }
 
     @Test
-    fun twoHopRequiresOriginalSurvivingBackingAndExactLiveLinks() = withModel(ScalarKeys, SpanDeep, controls = spanTypes) {
-        withStore("two-hop-evidence") { provider, store ->
-            interruptAfterDdl(store, provider)
-            val model = store.modelMetaData as YTDBModelMetaData
-            val entities = model.entitiesMetaData.toList()
-            provider.withSession { session ->
-                val scalarFields = mapOf(scalarOwner to setOf("intKey"))
-                val scalars = SameClassScalarRequests(scalarFields)
-                val original = session.withTx { it.applySchema(entities, true, scalarRequests = scalars) }
-                session.withTx { tx ->
-                    val plan = tx.planIndexCreation(original, allowNonTransactionalIndexFallback = false)
-                    val requests = buildMap {
-                        for (child in listOf("SpanLeaf", "SpanSibling")) for ((field, type) in spanFields) {
-                            put(DeferredIndex(child, setOf(field), false),
-                                TwoHopScalar("SpanMiddle", InheritedScalarDeclaration(field, "SpanRoot",
-                                    if (type == "INTEGER") "int" else "String")))
-                        }
-                    }
-                    val check = StartupIndexOmissionCheck(trackNonUnique = true)
-                    var loads = 0
-                    val batch = StartupIndexBatch(tx, check) { loads++; emptyList() }
-                    val backer = DeferredIndex("SpanRoot", setOf("number"), false)
-                    fun select(originalBatch: SchemaApplicationResult = original,
-                               prior: Set<DeferredIndex> = emptySet(), pair: Set<DeferredIndex> = emptySet()) =
-                        tx.omittedTwoHopNonUniqueIndices(originalBatch, plan, requests, batch, check, prior, pair)
-                            ?.map { it.indexName }?.toSet()
-                    val withoutNumber = spanCopies.filterNot { it.endsWith("_number") }.toSet()
-                    val keptRoot = original.indices.getValue("SpanRoot") - backer
-                    for (siblingCount in 1..2) for (fieldCount in 1..2) {
-                        val subset = requests.filterKeys {
-                            (siblingCount == 2 || it.ownerVertexName == "SpanLeaf") &&
-                                (fieldCount == 2 || it.properties == setOf("number"))
-                        }
-                        assertEquals(siblingCount * fieldCount, subset.size)
-                        assertEquals(subset.keys, tx.omittedTwoHopNonUniqueIndices(
-                            original, plan, subset, batch, check, emptySet(), emptySet()))
-                    }
-                    assertEquals(spanCopies, select())
-                    assertEquals(withoutNumber, select(prior = setOf(backer)))
-                    assertEquals(withoutNumber, select(pair = setOf(backer)))
-                    assertEquals(withoutNumber, select(original.copy(indices = original.indices +
-                        ("SpanRoot" to (keptRoot + DeferredIndex("SpanRoot", setOf("number"), true))))))
-                    assertEquals(1, loads)
-                    assertEquals(spanOwners.toSet(), check.fieldsByOwner.keys)
-                    assertEquals(check.fieldsByOwner.keys, check.coverageByOwner.keys)
-
-                    val unknown = StartupIndexOmissionCheck(trackNonUnique = true)
-                    unknown.coverageByOwner["SpanSibling"] = setOf(null)
-                    var lateLoads = 0
-                    val lateBatch = StartupIndexBatch(tx, unknown) { lateLoads++; emptyList() }
-                    assertEquals(null, tx.omittedTwoHopNonUniqueIndices(original, plan, requests,
-                        lateBatch, unknown, emptySet(), emptySet()))
-                    assertEquals(1, lateLoads)
-                    assertTrue("SpanLeaf" in unknown.fieldsByOwner)
-                    val earlier = DeferredIndex(scalarOwner, setOf("intKey"), false)
-                    assertTrue(earlier in plan.transactional.getValue(scalarOwner))
-                    with(model) {
-                        val declarations = StartupIndexDeclarations(emptyMap(), scalarFields)
-                        fun route(check: StartupIndexOmissionCheck) = tx.planStartupIndices(
-                            entities, original, emptyList(), declarations, scalars, check, twoHop = requests
-                        )
-                        assertFalse(earlier in route(StartupIndexOmissionCheck()).transactional.getValue(scalarOwner))
-                        assertEquals(plan, route(unknown))
-                    }
-                }
-                session.withTx { tx ->
-                    val plan = tx.planIndexCreation(original, allowNonTransactionalIndexFallback = false)
-                    tx.schema.getClass("SpanSibling").addSuperClass(tx.schema.createVertexClass("OtherParent"))
-                    val requests = listOf("SpanLeaf", "SpanSibling").associate { child ->
-                        DeferredIndex(child, setOf("number"), false) to
-                            TwoHopScalar("SpanMiddle", InheritedScalarDeclaration("number", "SpanRoot", "int"))
-                    }
-                    val check = StartupIndexOmissionCheck()
-                    assertEquals(emptySet(), tx.omittedTwoHopNonUniqueIndices(original, plan, requests,
-                        StartupIndexBatch(tx, check), check, emptySet(), emptySet()))
-                    tx.activeTransaction.rollback()
-                }
-                for (depth in listOf(1, 4)) session.withTx { tx ->
-                    val root = tx.schema.getClass("SpanRoot")
-                    val ancestor = tx.schema.createVertexClass("Ancestor")
-                    ancestor.createProperty("ghost", PropertyType.INTEGER)
-                    var parent = ancestor
-                    repeat(depth - 1) { i ->
-                        parent = tx.schema.createVertexClass("Ancestor$i").also { it.addSuperClass(parent) }
-                    }
-                    root.addSuperClass(parent)
-                    val origin = TwoHopScalar("SpanMiddle", InheritedScalarDeclaration("ghost", root.name, "int"))
-                    val requests = listOf("SpanLeaf", "SpanSibling").associate { DeferredIndex(it, setOf("ghost"), false) to origin }
-                    val backer = DeferredIndex(root.name, setOf("ghost"), false)
-                    val batch = original.copy(indices = mapOf(root.name to setOf(backer)) +
-                        requests.keys.associate { it.ownerVertexName to setOf(it) })
-                    val check = StartupIndexOmissionCheck()
-                    assertEquals(emptySet(), tx.omittedTwoHopNonUniqueIndices(batch, tx.planIndexCreation(batch, false),
-                        requests, StartupIndexBatch(tx, check), check, emptySet(), emptySet()))
-                    assertTrue(check.fieldsByOwner.isEmpty())
-                    assertEquals(ancestor.name, root.getProperty("ghost").ownerClass.name)
-                    tx.activeTransaction.rollback()
-                }
-            }
-        }
-    }
-
-    @Test
-    fun twoHopChecksOnlyRelevantInstalledSiblings() = withModel(SpanDeep, controls = spanTypes) {
-        SpanLeaf.nonUniqueIndexedProperties = listOf(SpanRoot::upper)
-        try {
-            withStore("two-hop-installed-peer", allowLegacy = false) { provider, store ->
-                interruptAfterDdl(store, provider)
-                val exact = DeferredIndex("SpanLeaf", setOf("number"), false)
-                val peer = DeferredIndex("SpanLeaf", setOf("Number"), false)
-                val sibling = DeferredIndex("SpanSibling", setOf("number"), false)
-                val origin = TwoHopScalar("SpanMiddle", InheritedScalarDeclaration("number", "SpanRoot", "int"))
-                val requests = linkedMapOf(exact to origin, sibling to origin)
-                seedIndex(provider, "SpanLeaf", exact.indexName, "NOTUNIQUE", listOf("number"))
-                provider.withSession { session ->
-                    val original = session.withTx { it.applySchema(store.modelMetaData, true) }
-                    assertEquals(setOf(peer.indexName), original.declarationOnlyNames)
-                    val withoutPeer = original.copy(indices = original.indices +
-                        ("SpanLeaf" to (original.indices.getValue("SpanLeaf") - peer)),
-                        explicitIndexes = emptyMap(), declarationOnlyNames = emptySet())
-                    fun select(tx: DatabaseSessionEmbedded, input: SchemaApplicationResult,
-                               candidates: Map<DeferredIndex, TwoHopScalar> = requests): Set<DeferredIndex>? {
-                        val check = StartupIndexOmissionCheck(trackNonUnique = true)
-                        tx.validateInstalledStartupIndexes(input.indices, emptyList(), check,
-                            input.explicitIndexes, input.declarationOnlyNames)
-                        assertFalse(check.uncertain)
-                        assertTrue(check.installedNonUnique(exact) != null)
-                        assertEquals(null, check.installedNonUnique(sibling))
-                        assertEquals(peer.indexName in input.declarationOnlyNames, check.isInstalledDeclaration(peer.indexName))
-                        assertEquals(exact, groupStartupRequests(input, emptyList(), check = check)?.get("spanleaf_number"))
-                        return tx.omittedTwoHopNonUniqueIndices(input, tx.planIndexCreation(input, false),
-                            candidates, StartupIndexBatch(tx, check), check, emptySet(), emptySet())
-                    }
-                    session.withTx { assertEquals(setOf(sibling), select(it, withoutPeer)) }
-                    session.withTx {
-                        it.schema.getClass("SpanLeaf").addSuperClass(it.schema.createVertexClass("OtherParent"))
-                        assertEquals(emptySet(), select(it, withoutPeer))
-                        it.activeTransaction.rollback()
-                    }
-                    seedIndex(provider, "SpanLeaf", peer.indexName, "NOTUNIQUE", listOf("Number"))
-                    session.withTx {
-                        assertEquals(null, select(it, withoutPeer))
-                        assertEquals(null, select(it, original))
-                        val label = DeferredIndex("SpanSibling", setOf("label"), false)
-                        val labelOrigin = origin.copy(declaration = InheritedScalarDeclaration("label", "SpanRoot", "String"))
-                        assertEquals(setOf(label), select(it, original, mapOf(exact to origin, label to labelOrigin)))
-                    }
-                }
-            }
-        } finally {
-            SpanLeaf.nonUniqueIndexedProperties = emptyList()
-        }
-    }
-
-    @Test
     fun twoHopPendingBackingInMixedRoutesAndRetainedFailure() = withModel(ScalarKeys, controls = spanTypes) {
         val directory = "two-hop-retry"
         val failed = "${scalarOwner}_intKey_unique"
@@ -3273,7 +2968,7 @@ class InheritedIndexSchemaTest {
     }
 
     @Test
-    fun twoHopRelevantCasePeerFallsBackWithoutBlockingUnrelatedCatalogPeers() =
+    fun installedCasePeersDoNotChangeTwoHopTarget() =
         withModel(ScalarKeys, controls = spanTypes) {
             val historical = "SpanLeaf_Number"
             for (collides in listOf(false, true)) {
@@ -3286,8 +2981,7 @@ class InheritedIndexSchemaTest {
                 }
                 withStore(directory) { provider, store ->
                     initialize(store)
-                    val additional = if (collides) spanCopies + setOf("SpanMiddle_number", "SpanMiddle_label") +
-                        scalarTypes.keys.map { "${scalarOwner}_$it" } else setOf("HistoricalLabel")
+                    val additional = if (collides) emptySet() else setOf("HistoricalLabel")
                     assertCatalog(provider, "two-hop folded peer", spanRetained + name + scalarIndexes + additional)
                     assertEquals(seed, indexSnapshot(provider).filterKeys { it in seed })
                 }
@@ -3295,35 +2989,41 @@ class InheritedIndexSchemaTest {
         }
 
     @Test
-    fun depthIndependentReopenRestoresOriginalBatch() = withModel(SpanDeep, ScalarKeys, controls = spanTypes) {
-        val reduced = spanRetained + "SpanDeep_localEntityId" + scalarIndexes
-        val restored = reduced + spanCopies +
-            listOf("SpanMiddle", "SpanDeep").flatMap { owner -> spanFields.keys.map { "${owner}_$it" } } +
-            scalarTypes.keys.map { "${scalarOwner}_$it" }
-        for (allowLegacy in listOf(false, true)) {
-            val directory = "deep-reopen-$allowLegacy"
-            val before = withStore(directory, allowLegacy = allowLegacy) { provider, store ->
-                initialize(store)
-                assertCatalog(provider, "deep first setup (legacy=$allowLegacy)", reduced)
-                // Populated owners can build missing indexes only in legacy mode.
-                if (allowLegacy) provider.withSession {
-                    insertScalar(it, mapOf("number" to 7, "label" to "Alpha"), 1, "SpanDeep")
+    fun modelDerivedScalarIndexesStayStableOnPopulatedReopen() =
+        withModel(DeepLeft, DeepRight, ScalarKeys, controls = emptyList()) {
+            val retained = deepOwners.map { "${it}_localEntityId" }.toSet() +
+                setOf("DeepRoot_key_unique", "DeepRoot_bucket") + scalarIndexes
+            for (allowLegacy in listOf(false, true)) {
+                val directory = "deep-reopen-$allowLegacy"
+                val (desired, catalog) = withStore(directory, allowLegacy = allowLegacy) { provider, store ->
+                    val work = observeWork(store)
+                    initMetaData(XdModel.hierarchy, store)
+                    assertCatalog(provider, "deep first setup (legacy=$allowLegacy)", retained)
+                    assertDeepBackings(provider)
+                    provider.withSession {
+                        insertScalar(it, mapOf("key" to 11, "bucket" to 7), 1, "DeepLeft")
+                        insertScalar(it, mapOf("key" to 12, "bucket" to 7), 2, "DeepRight")
+                    }
+                    work.desired to indexSnapshot(provider)
                 }
-                indexSnapshot(provider)
-            }
-            withStore(directory, allowLegacy = allowLegacy) { provider, store ->
-                val work = observeWork(store)
-                initialize(store)
-                assertEquals(if (allowLegacy) listOf(true, false) else listOf(true), work.routes.map { it.first })
-                assertEquals(work.originalRoutes, work.routes)
-                assertCatalog(provider, "deep reopen (legacy=$allowLegacy)", restored)
-                assertEquals(before, indexSnapshot(provider).filterKeys { it in before })
-                if (allowLegacy) provider.withSession { session ->
-                    session.withTx { assertSpanIds(it, "SpanLeaf", "number = 7", listOf(1L)) }
+                withStore(directory, allowLegacy = allowLegacy) { provider, store ->
+                    val work = observeWork(store)
+                    initMetaData(XdModel.hierarchy, store)
+                    assertEquals(desired, work.desired)
+                    assertCatalog(provider, "deep reopen (legacy=$allowLegacy)", retained)
+                    assertEquals(catalog, indexSnapshot(provider))
+                    assertTrue(work.builds.all { it in catalog })
+                    assertDeepBackings(provider)
+                    provider.withSession { session ->
+                        session.withTx { assertSpanIds(it, "DeepRoot", "bucket = 7 order by localEntityId", listOf(1L, 2L)) }
+                        val duplicate = assertFailsWith<RecordDuplicatedException> {
+                            insertScalar(session, mapOf("key" to 11, "bucket" to 8), 3, "DeepRight")
+                        }
+                        assertEquals("DeepRoot_key_unique", duplicate.indexName)
+                    }
                 }
             }
         }
-    }
 
     private object DeepStore : StoreContainer {
         val current = ThreadLocal<TransientEntityStore>()
@@ -3394,10 +3094,10 @@ class InheritedIndexSchemaTest {
         }
     }
 
-    private fun assertDeepBackings(provider: YTDBDatabaseProvider) = provider.withSession { session ->
+    private fun assertDeepBackings(provider: YTDBDatabaseProvider, extraOwners: List<String> = emptyList()) = provider.withSession { session ->
         val names = session.schema.indexes
         assertTrue(names.intersect(depthOmissions).isEmpty())
-        val collections = deepOwners.flatMap { owner ->
+        val collections = (deepOwners + extraOwners).flatMap { owner ->
             session.schema.getClass(owner).collectionIds.map { id -> checkNotNull(session.getCollectionNameById(id)) }
         }.toSet()
         for ((field, unique) in listOf("key" to true, "bucket" to false)) {
@@ -3476,7 +3176,7 @@ class InheritedIndexSchemaTest {
     }
 
     @Test
-    fun unexpectedLiveDescendantRestoresOriginalBatch() = withModel(DeepLeft, DeepRight, controls = emptyList()) {
+    fun compatibleLiveDescendantDoesNotChangeDesiredIndexes() = withModel(DeepLeft, DeepRight, controls = emptyList()) {
         withFreshDeepSetup("deep-late-topology", allowLegacy = false, beforeIndices = { provider ->
             provider.withSession { session ->
                 session.withTx {
@@ -3486,10 +3186,9 @@ class InheritedIndexSchemaTest {
                 }
             }
         }) { provider, _, work ->
-            assertEquals(work.originalRoutes, work.routes)
             assertEquals(listOf(true), work.routes.map { it.first })
-            assertEquals(work.submissions.map { it.first }.toSet(), work.builds.toSet())
-            assertTrue(indexSnapshot(provider).keys.containsAll(depthOmissions))
+            assertTrue(work.builds.none(depthOmissions::contains))
+            assertDeepBackings(provider, extraOwners = listOf("UnexpectedLeaf"))
         }
     }
 
@@ -3532,7 +3231,7 @@ class InheritedIndexSchemaTest {
     }
 
     @Test
-    fun depthIndependentKeepsPartialPairAndInstalledIds() = withModel(DeepLeft, DeepRight, controls = emptyList()) {
+    fun modelTargetDoesNotCompleteAnInstalledRedundantPair() = withModel(DeepLeft, DeepRight, controls = emptyList()) {
         val ordinary = "DeepRight_key"
         val unique = "DeepRight_key_unique"
         for ((installed, missing) in listOf(unique to ordinary, ordinary to unique)) {
@@ -3545,9 +3244,9 @@ class InheritedIndexSchemaTest {
             }) { provider, _, work ->
                 val catalog = indexSnapshot(provider)
                 assertEquals(checkNotNull(id), catalog.getValue(installed).first)
-                assertTrue(missing in catalog, missing)
-                assertTrue(missing in work.builds, missing)
-                val removed = depthOmissions - setOf(installed, missing)
+                assertTrue(missing !in catalog, missing)
+                assertTrue(missing !in work.builds, missing)
+                val removed = depthOmissions - installed
                 assertTrue(catalog.keys.none(removed::contains))
                 assertTrue(work.builds.none(removed::contains))
             }
@@ -3555,85 +3254,51 @@ class InheritedIndexSchemaTest {
     }
 
     @Test
-    fun installedDeepBackingRestoresOriginalBatch() = withModel(DeepLeft, DeepRight, controls = emptyList()) {
+    fun installedDeepBackingPreservesDesiredIndexes() = withModel(DeepLeft, DeepRight, controls = emptyList()) {
         val backing = "DeepRoot_bucket"
         var id: Int? = null
-        withFreshDeepSetup("deep-unproven-backing", allowLegacy = false, beforeIndices = { provider ->
+        withFreshDeepSetup("deep-installed-backing", allowLegacy = false, beforeIndices = { provider ->
             id = seedIndex(provider, "DeepRoot", backing, "NOTUNIQUE", listOf("bucket")).getValue(backing).first
         }) { provider, _, work ->
             assertEquals(listOf(true), work.routes.map { it.first })
-            assertEquals(work.originalRoutes, work.routes)
             assertTrue(backing in work.builds)
-            assertTrue(work.builds.containsAll(depthOmissions))
+            assertTrue(work.builds.none(depthOmissions::contains))
             val catalog = indexSnapshot(provider)
             assertEquals(checkNotNull(id), catalog.getValue(backing).first)
-            assertTrue(catalog.keys.containsAll(depthOmissions))
+            assertDeepBackings(provider)
         }
     }
 
     @Test
-    fun unresolvedDeepDefinitionRestoresOriginalBatch() = withModel(DeepLeft, DeepRight, controls = emptyList()) {
-        val parents = XdModel.hierarchy.mapValues { (_, node) -> node.parentNode?.entityType?.entityType }
-        val bucket = InheritedScalarDeclaration("bucket", "DeepRoot", "int")
-        val leafBucket = bucket.nonUniqueIndex("DeepLeft")
-        val key = InheritedScalarDeclaration("key", "DeepRoot", "int")
-        val pair = InheritedUniquePair(
-            key.nonUniqueIndex("DeepAA"), DeferredIndex("DeepAA", setOf("key"), unique = true), key
-        )
-        val deep = DeepScalarRequests(parents, mapOf(leafBucket to bucket), listOf(pair))
-        val indices = listOf(bucket.nonUniqueIndex("DeepRoot"), pair.backing, leafBucket, pair.nonUnique, pair.unique)
-            .groupBy { it.ownerVertexName }.mapValues { (_, requests) -> requests.toSet() }
-        val original = SchemaApplicationResult(indices, emptyMap(), createdClasses = parents.keys)
-        withFreshDeepSetup("deep-unresolved-definition", allowLegacy = false, beforeIndices = { provider ->
-            provider.withSession { session ->
-                session.withTx { tx ->
-                    val model = YTDBModelMetaData(provider)
-                    val declarations = StartupIndexDeclarations(emptyMap(), emptyMap())
-                    fun plan(check: StartupIndexOmissionCheck) = with(model) {
-                        tx.planStartupIndices(emptyList(), original, emptyList(), declarations, null, check, deep = deep)
-                    }
-                    val positive = plan(StartupIndexOmissionCheck(trackNonUnique = true, trackPairs = true))
-                    assertEquals(listOf(bucket.nonUniqueIndex("DeepRoot"), pair.backing), positive.transactional.values.flatten())
-                    assertTrue(positive.nonTransactional.isEmpty())
-                    val unknown = StartupIndexOmissionCheck(trackNonUnique = true, trackPairs = true)
-                    val owner = tx.schema.getClass("DeepRoot")
-                    var failedKeyLookup = false
-                    unknown.fields(object : SchemaClass by owner {
-                        override fun getProperty(propertyName: String): SchemaProperty? {
-                            if (propertyName == "key") {
-                                failedKeyLookup = true
-                                throw UnsupportedOperationException("Unresolved backing definition")
-                            }
-                            return owner.getProperty(propertyName)
-                        }
-                    })
-                    val restored = plan(unknown)
-                    assertTrue(failedKeyLookup)
-                    val routed = tx.planIndexCreation(original, allowNonTransactionalIndexFallback = false)
-                    assertEquals(routed.transactional.entries.toList(), restored.transactional.entries.toList())
-                    assertEquals(routed.transactional.values.flatten(), restored.transactional.values.flatten())
-                    assertEquals(routed.nonTransactional, restored.nonTransactional)
-                }
+    fun incompatibleDeepBackingIsReportedWithoutBuildingCopies() =
+        withModel(DeepLeft, DeepRight, controls = emptyList()) {
+            val backing = "DeepRoot_bucket"
+            var seeded: Map<String, Pair<Int, List<String>>>? = null
+            val failure = assertFailsWith<java.lang.reflect.InvocationTargetException> {
+                withFreshDeepSetup("deep-incompatible-backing", allowLegacy = false, beforeIndices = { provider ->
+                    seeded = seedIndex(provider, "DeepRoot", backing, "NOTUNIQUE", listOf("key"))
+                }) { _, _, _ -> error("Startup accepted an incompatible ancestor index") }
+            }.targetException
+            assertIs<IllegalStateException>(failure)
+            assertTrue(failure.message.orEmpty().contains("Cannot reconcile required index '$backing'"))
+            withStore("deep-incompatible-backing") { provider, _ ->
+                assertEquals(seeded, indexSnapshot(provider))
             }
-        }) { provider, _, _ -> assertDeepBackings(provider) }
-    }
+        }
 
     @Test
-    fun deepStandaloneRespectsTwoHopSiblingVeto() = withModel(DeepLeft, DeepRight, controls = emptyList()) {
-        withFreshDeepSetup("deep-two-hop-shadow", allowLegacy = false, beforeIndices = { provider ->
-            provider.withSession { session ->
-                session.withTx { it.schema.getClass("DeepBB").createProperty("bucket", PropertyType.INTEGER) }
-            }
-        }) { provider, _, work ->
-            val catalog = indexSnapshot(provider)
-            for (retained in listOf("DeepAA_bucket", "DeepBB_bucket", "DeepRight_bucket")) {
-                assertTrue(retained in work.builds, retained)
-                assertTrue(retained in catalog, retained)
-            }
-            for (omitted in setOf("DeepAA_key", "DeepAA_key_unique", "DeepLeft_bucket")) {
-                assertTrue(omitted !in work.builds, omitted)
-                assertTrue(omitted !in catalog, omitted)
-            }
+    fun reportsLiveShadowInsteadOfBuildingCopies() = withModel(DeepLeft, DeepRight, controls = emptyList()) {
+        val failure = assertFailsWith<java.lang.reflect.InvocationTargetException> {
+            withFreshDeepSetup("deep-two-hop-shadow", allowLegacy = false, beforeIndices = { provider ->
+                provider.withSession { session ->
+                    session.withTx { it.schema.getClass("DeepBB").createProperty("bucket", PropertyType.INTEGER) }
+                }
+            }) { _, _, _ -> error("Startup accepted a different field binding") }
+        }.targetException
+        assertIs<IllegalStateException>(failure)
+        assertTrue(failure.message.orEmpty().contains("Cannot reconcile required index 'DeepRoot_bucket'"))
+        withStore("deep-two-hop-shadow") { provider, _ ->
+            assertCatalog(provider, "no copy repair for unmodeled shadow", emptySet())
         }
     }
 

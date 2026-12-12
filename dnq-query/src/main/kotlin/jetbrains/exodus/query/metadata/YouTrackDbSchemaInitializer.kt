@@ -130,21 +130,17 @@ internal class StartupIndexBatch(
     loadCatalog: () -> Iterable<YTDBIndex> = { session.sharedContext.indexManager.getIndexes(session) }
 ) {
     val catalog by lazy(loadCatalog)
-    // A verified declaration-only NOTUNIQUE cannot also be an ordinary target or UNIQUE backing
-    // in the exact-validated batch. It can only interfere with these probes as a folded peer.
-    private val catalogNames by lazy {
-        val ordinary = HashMap<String, MutableList<YTDBIndex>>()
-        val declarations = HashSet<String>()
+    // Declaration-only indexes do not participate in the legacy UNIQUE-only name probes.
+    val catalogByName by lazy {
+        val byName = HashMap<String, MutableList<YTDBIndex>>()
         for (index in catalog) {
             val name = index.name
-            val folded = name.lowercase(Locale.ROOT)
-            if (check?.isInstalledDeclaration(name) == true) declarations.add(folded)
-            else ordinary.getOrPut(folded) { ArrayList() }.add(index)
+            if (check?.isInstalledDeclaration(name) != true) {
+                byName.getOrPut(name.lowercase(Locale.ROOT)) { ArrayList() }.add(index)
+            }
         }
-        ordinary to declarations
+        byName
     }
-    val catalogByName get() = catalogNames.first
-    fun hasInstalledDeclarationPeer(folded: String): Boolean = folded in catalogNames.second
     private val owners = HashMap<String, SchemaClass?>()
 
     fun owner(name: String): SchemaClass? {
@@ -155,61 +151,16 @@ internal class StartupIndexBatch(
 
 internal fun groupStartupRequests(
     original: SchemaApplicationResult,
-    additionalValidationRequests: List<DeferredIndex>,
-    inheritedRequests: InheritedNonUniqueRequests? = null,
-    check: StartupIndexOmissionCheck? = null,
-    pairProbes: Set<String> = emptySet()
+    additionalValidationRequests: List<DeferredIndex>
 ): Map<String, DeferredIndex>? {
-    val collisionGuards = inheritedRequests?.let { requests ->
-        lazy {
-            val probes = buildSet {
-                for ((child, declaration) in requests.automatic) {
-                    if (requests.isProtected(child)) continue
-                    add(child.indexName.lowercase(Locale.ROOT))
-                    add(declaration.nonUniqueIndex(declaration.owner).indexName.lowercase(Locale.ROOT))
-                }
-            }
-            val explicitNames = buildSet {
-                for ((owner, declarations) in original.explicitIndexes) for (declaration in declarations) {
-                    add(declaration.nonUniqueIndex(owner).indexName)
-                }
-            }
-            probes to explicitNames
-        }
-    }
     // Each original request and field occurrence is inspected at most a constant number of times.
     val requestsByName = HashMap<String, DeferredIndex>()
-    var bypassedDeclarations: MutableMap<String, DeferredIndex>? = null
     for (request in original.indices.values.asSequence().flatten() + additionalValidationRequests) {
         // Exact preflight already checked conflicts for declaration-only requests.
         val name = request.indexName.lowercase(Locale.ROOT)
-        if (inheritedRequests == null && name !in pairProbes && request.indexName in original.declarationOnlyNames) continue
+        if (request.indexName in original.declarationOnlyNames) continue
         val previous = requestsByName.putIfAbsent(name, request) ?: continue
-        if (previous.sameOrderedRequest(request)) continue
-        if (name in pairProbes) return null
-
-        // Remember both entries so a third distinct peer still forces full fallback.
-        val bypassed = bypassedDeclarations?.get(name)
-        if (bypassed != null) {
-            if (!bypassed.sameOrderedRequest(request)) return null
-            continue
-        }
-        if (check == null || check.uncertain) return null
-        val (declaration, ordinary) = when {
-            check.isInstalledDeclaration(previous.indexName) -> previous to request
-            check.isInstalledDeclaration(request.indexName) -> request to previous
-            else -> return null
-        }
-        if (declaration.indexName == ordinary.indexName || ordinary.unique || ordinary.properties.size != 1) return null
-        val installed = check.installedNonUnique(ordinary) ?: return null
-        if (installed.isRebuilding || installed.indexId == -1) return null
-        val (probes, explicitNames) = collisionGuards?.value ?: return null
-        if (name in probes || ordinary.indexName in explicitNames) return null
-
-        // The declaration stays in the original batch and cannot affect an inherited NOTUNIQUE probe.
-        requestsByName[name] = ordinary
-        val bypassedByName = bypassedDeclarations ?: HashMap<String, DeferredIndex>().also { bypassedDeclarations = it }
-        bypassedByName[name] = declaration
+        if (!previous.sameOrderedRequest(request)) return null
     }
     return requestsByName
 }
@@ -218,15 +169,13 @@ private fun DeferredIndex.sameOrderedRequest(other: DeferredIndex): Boolean =
     this == other && properties.toList() == other.properties.toList()
 
 internal class SameClassScalarRequests(val declarations: Map<String, Set<String>>) {
-    val automatic = HashMap<String, MutableMap<DeferredIndex, PropertyType>>()
+    val automatic = HashMap<String, MutableMap<DeferredIndex, String>>()
     val standaloneUnique = HashSet<DeferredIndex>()
 }
 
 internal class InheritedNonUniqueRequests(val declarations: Map<String, Map<String, InheritedScalarDeclaration>>) {
     val automatic = HashMap<DeferredIndex, InheritedScalarDeclaration>()
     private val protectedRequests = HashSet<DeferredIndex>()
-
-    fun hasCandidates(): Boolean = automatic.keys.any { !isProtected(it) }
 
     fun isProtected(request: DeferredIndex): Boolean = request in protectedRequests
 
@@ -268,57 +217,6 @@ internal data class InheritedUniquePair(
     val nonUnique: DeferredIndex, val unique: DeferredIndex, val declaration: InheritedScalarDeclaration
 ) {
     val backing = DeferredIndex(declaration.owner, unique.properties, unique = true)
-}
-
-/** Null denotes uncertainty about the batch, rather than a proved local mismatch. */
-internal fun DatabaseSessionEmbedded.omittedSameClassScalarIndices(
-    requests: SameClassScalarRequests,
-    batch: StartupIndexBatch,
-    check: StartupIndexOmissionCheck
-): Set<DeferredIndex>? {
-    try {
-        if (storage.contextConfiguration.getValueAsBoolean(GlobalConfiguration.INDEX_IGNORE_NULL_VALUES_DEFAULT)) {
-            return emptySet()
-        }
-        val omitted = HashSet<DeferredIndex>()
-        for ((name, automatic) in requests.automatic) {
-            val owner = batch.owner(name) ?: return null
-            if (owner.name != name) continue
-            val fields = check.fields(owner)
-            for ((request, type) in automatic) {
-                val field = request.properties.single()
-                val unique = DeferredIndex(name, request.properties, unique = true)
-                if (unique !in requests.standaloneUnique || field == "@rid" ||
-                    IndexDefinitionFactory.extractFieldName(field) != field ||
-                    SchemaClassImpl.decodeClassName(field) != field
-                ) continue
-                if (request.indexName.lowercase(Locale.ROOT) in batch.catalogByName) continue
-                val installed = batch.catalogByName[unique.indexName.lowercase(Locale.ROOT)]
-                // Exact installed definitions and coverage were checked on the original batch.
-                if (installed != null && (installed.size != 1 || installed.single().name != unique.indexName)) continue
-
-                val property = fields.getProperty(field) ?: return null
-                val collation = if (type == PropertyType.STRING) CaseInsensitiveCollate::class.java
-                    else DefaultCollate::class.java
-                if (property.ownerClass.name != name || property.name != field || property.type != type ||
-                    property.collate.javaClass != collation || !property.isMandatory || !property.isNotNull
-                ) continue
-
-                // Coverage and exact property resolutions are shared with installed validation
-                // and the inherited check. Distinct live field lookups may traverse ancestors.
-                val coverage = check.coverage(this, owner)
-                if (null in coverage || coverage.size != check.collectionIds(owner).size) return null
-                if (coverage.isEmpty()) continue
-                // Exact live lookup does not prove that the creator accepts the raw field specifier.
-                if (installed == null && fields.definition(unique, "UNIQUE") == null) return null
-                omitted.add(request)
-            }
-        }
-        return omitted
-    } catch (e: RuntimeException) {
-        log.debug(e) { "Could not verify same-class scalar index coverage" }
-        return null
-    }
 }
 
 /** Checks inherited scalar families on the original batch. */
@@ -1147,7 +1045,7 @@ internal class YouTrackDbSchemaInitializer(
                         if (propertyName != LOCAL_ENTITY_ID_PROPERTY_NAME &&
                             propertyName in scalarRequests?.declarations?.get(name).orEmpty()
                         ) {
-                            scalarRequests?.automatic?.getOrPut(name) { HashMap() }?.put(request, expectedType)
+                            scalarRequests?.automatic?.getOrPut(name) { HashMap() }?.put(request, primitiveTypeName)
                         }
                         addIndex(request, automaticScalar = propertyName != LOCAL_ENTITY_ID_PROPERTY_NAME)
                     }

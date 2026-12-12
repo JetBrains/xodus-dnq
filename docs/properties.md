@@ -55,6 +55,14 @@ Methods to create delegates for required simple properties have parameter `uniqu
 If its value is `true`, Xodus-DNQ will check on flush uniqueness of property value among instances of the persistent
 class.
 
+For automatically indexed scalars, YouTrackDB startup derives the required
+indexes from the DNQ model. It does not request a redundant automatic index
+when another required index covers the same field and records. With the same
+model and settings, reopening a populated database does not restore omitted
+indexes. Startup creates missing required indexes and leaves unused installed
+indexes in place. If a required backing index or field binding is incompatible,
+startup reports the mismatch instead of creating a redundant copy.
+
 #### Non-unique indexes on inherited scalars
 
 Declare a single-field index on a subclass companion:

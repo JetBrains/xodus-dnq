@@ -63,14 +63,12 @@ private fun initMetaData(
      * per link, which on a model with hundreds of types dominates startup.
      */
     fun assemble(
-        collect: Boolean = false, collectInheritedNonUnique: Boolean = false, collectDeep: Boolean = false
+        collect: Boolean = false, collectInheritedNonUnique: Boolean = false
     ): StartupIndexDeclarations {
         val inherited = HashMap<String, InheritedScalarDeclaration>()
         val scalars = HashMap<String, Set<String>>()
         val inheritedNonUnique = if (collectInheritedNonUnique) HashMap<String, Map<String, InheritedScalarDeclaration>>() else null
         val inheritedUniqueOrigins = if (collectInheritedNonUnique) IdentityHashMap<Index, InheritedScalarDeclaration>() else null
-        val twoHopParents = if (collectInheritedNonUnique) HashMap<String, String>() else null
-        val deepOrigins = if (collectDeep) HashMap<String, MutableMap<String, InheritedScalarDeclaration>>() else null
         val bindings by lazy { InheritedScalarBindings(naturalNodes) }
         val evidenceOwners = if (collect) inheritedEvidenceOwners(naturalNodes) else emptySet()
         naturalNodes.forEach { (entityTypeName, node) ->
@@ -82,8 +80,7 @@ private fun initMetaData(
             modelMetaData.addEntityMetaData(
                 entityTypeName, node, inherited.takeIf { entityTypeName in evidenceOwners }, scalars.takeIf { collect },
                 explicit, parent, inheritedNonUnique, inheritedUniqueOrigins, grandparent,
-                if (grandparent == null && !collectDeep) null else bindings,
-                twoHopParents, deepOrigins
+                if (grandparent == null) null else bindings
             )
         }
 
@@ -108,10 +105,7 @@ private fun initMetaData(
             }
         }
         return StartupIndexDeclarations(
-            inherited, scalars, inheritedNonUnique.orEmpty(), inheritedUniqueOrigins.orEmpty(), twoHopParents.orEmpty(),
-            deepOrigins?.takeIf { it.isNotEmpty() }?.let {
-                DeepScalarDeclarations(it, naturalNodes.mapValues { (_, node) -> node.parentNode?.entityType?.entityType })
-            }
+            inherited, scalars, inheritedNonUnique.orEmpty(), inheritedUniqueOrigins.orEmpty()
         )
     }
     if (modelMetaData is YTDBModelMetaData) {
@@ -188,9 +182,7 @@ private fun ModelMetaDataImpl.addEntityMetaData(
     inheritedNonUnique: MutableMap<String, Map<String, InheritedScalarDeclaration>>?,
     inheritedUniqueOrigins: MutableMap<Index, InheritedScalarDeclaration>?,
     modeledGrandparent: XdHierarchyNode?,
-    bindings: InheritedScalarBindings?,
-    twoHopParents: MutableMap<String, String>?,
-    deepOrigins: MutableMap<String, MutableMap<String, InheritedScalarDeclaration>>?
+    bindings: InheritedScalarBindings?
 ) {
     addEntityMetaData(EntityMetaDataImpl().apply {
         type = entityTypeName
@@ -217,8 +209,8 @@ private fun ModelMetaDataImpl.addEntityMetaData(
         }
         val inheritedCandidates = aliasCounts?.let { HashMap<String, InheritedScalarDeclaration>() }
         val uniqueDelegates = inheritedUniqueOrigins?.let { HashSet<XdHierarchyNode.SimpleProperty>() }
-        val deepCounts = deepOrigins?.let { HashMap<String, Int>() }
-        val deepCandidates = deepOrigins?.let { HashMap<String, InheritedScalarDeclaration>() }
+        val deepCounts = if (modeledGrandparent != null) HashMap<String, Int>() else null
+        val deepCandidates = if (modeledGrandparent != null) HashMap<String, InheritedScalarDeclaration>() else null
         val simpleProperties = node.getAllProperties().map {
             scalarCounts?.computeIfPresent(it.dbPropertyName) { _, count -> count + 1 }
             aliasCounts?.computeIfPresent(it.dbPropertyName) { _, count -> count + 1 }
@@ -258,7 +250,6 @@ private fun ModelMetaDataImpl.addEntityMetaData(
             ) {
                 inheritedCandidates[it.dbPropertyName] =
                     InheritedScalarDeclaration(it.dbPropertyName, modeledGrandparent.entityType.entityType, simpleTypeName)
-                twoHopParents?.put(entityTypeName, modeledParent.entityType.entityType)
             }
             if (deepCandidates != null && modeledGrandparent != null && modeledParent != null &&
                 it.dbPropertyName != LOCAL_ENTITY_ID_PROPERTY_NAME && it.delegate.isAutoIndexed &&
@@ -295,7 +286,6 @@ private fun ModelMetaDataImpl.addEntityMetaData(
         }
         inheritedCandidates?.entries?.removeIf { aliasCounts?.get(it.key) != 1 }
         deepCandidates?.entries?.removeIf { deepCounts?.get(it.key) != 1 }
-        if (!deepCandidates.isNullOrEmpty()) deepOrigins?.put(entityTypeName, deepCandidates)
         if (!inheritedCandidates.isNullOrEmpty() || !deepCandidates.isNullOrEmpty()) {
             val candidates = if (deepCandidates.isNullOrEmpty()) inheritedCandidates.orEmpty()
                 else inheritedCandidates.orEmpty() + deepCandidates

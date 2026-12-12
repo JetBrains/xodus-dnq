@@ -15,6 +15,7 @@
  */
 package jetbrains.exodus.query.metadata
 
+import com.jetbrains.youtrackdb.api.config.GlobalConfiguration
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProvider
@@ -29,23 +30,8 @@ internal data class StartupIndexDeclarations(
     val scalars: Map<String, Set<String>>,
     val inheritedNonUnique: Map<String, Map<String, InheritedScalarDeclaration>> = emptyMap(),
     val inheritedUniqueOrigins: Map<Index, InheritedScalarDeclaration> = emptyMap(),
-    val twoHopParents: Map<String, String> = emptyMap(),
-    val deep: DeepScalarDeclarations? = null,
     val firstUseBeforeIndices: (() -> Unit)? = null
 )
-
-internal data class DeepScalarDeclarations(
-    val origins: Map<String, Map<String, InheritedScalarDeclaration>>,
-    val parents: Map<String, String?>
-)
-
-internal data class DeepScalarRequests(
-    val parents: Map<String, String?>,
-    val standalone: Map<DeferredIndex, InheritedScalarDeclaration>,
-    val pairs: List<InheritedUniquePair>
-)
-
-internal data class TwoHopScalar(val parent: String, val declaration: InheritedScalarDeclaration)
 
 class YTDBModelMetaData(
     private val dbProvider: YTDBDatabaseProvider,
@@ -63,6 +49,7 @@ class YTDBModelMetaData(
     internal interface SchemaWorkObserver {
         fun startupIndexRequest(request: DeferredIndex, explicit: Boolean) {}
         fun originalIndexPlan(plan: IndexCreationPlan) {}
+        fun desiredIndexes(indices: Map<String, Set<DeferredIndex>>) {}
         fun build(indices: Map<String, Set<DeferredIndex>>, transactional: Boolean) {}
         fun backfill(links: Map<String, Set<String>>) {}
         fun activeName(name: String) {}
@@ -88,19 +75,18 @@ class YTDBModelMetaData(
 
     internal fun buildModelWithIndexDeclarations(
         firstUseBeforeIndices: (() -> Unit)? = null,
-        assemble: (Boolean, Boolean, Boolean) -> StartupIndexDeclarations
+        assemble: (Boolean, Boolean) -> StartupIndexDeclarations
     ) {
         if (dbProvider.skipSchemaApplication) {
-            buildModel { assemble(false, false, false) }
+            buildModel { assemble(false, false) }
             return
         }
         try {
             // buildModel applies the schema on this thread after the assembly callback returns.
             buildModel {
                 val collectInherited = !fixtureStartup && dbProvider.autoIndexSimpleProperties
-                val collectDeep = collectInherited
-                val declarations = assemble(!fixtureStartup, collectInherited, collectDeep)
-                if (collectDeep) {
+                val declarations = assemble(!fixtureStartup, collectInherited)
+                if (collectInherited) {
                     assemblyDeclarations.set(declarations.copy(firstUseBeforeIndices = firstUseBeforeIndices))
                 } else if (declarations.inherited.isNotEmpty() || declarations.scalars.isNotEmpty() ||
                     declarations.inheritedNonUnique.isNotEmpty()
@@ -170,61 +156,40 @@ class YTDBModelMetaData(
             session.backfillIndexedLinks(result.newIndexedLinks)
             beforeStartupIndices?.invoke()
             declarations?.firstUseBeforeIndices?.invoke()
-            val deepDeclarations = declarations?.deep
-            // Capture original pair candidates before partitioning automatic requests by selector.
-            val deepPairs = if (deepDeclarations != null && inheritedRequests != null) {
-                pairRequests?.candidates(inheritedRequests).orEmpty().filter {
-                    it.declaration == deepDeclarations.origins[it.nonUnique.ownerVertexName]?.get(it.declaration.key)
-                }
-            } else emptyList()
-            val twoHop = HashMap<DeferredIndex, TwoHopScalar>()
-            if (inheritedRequests != null && !declarations?.twoHopParents.isNullOrEmpty()) {
-                val parents = checkNotNull(declarations).twoHopParents
-                val deepParents = declarations.deep?.parents
-                inheritedRequests.automatic.entries.removeIf { (request, declaration) ->
-                    val parent = parents[request.ownerVertexName] ?: return@removeIf false
-                    if (parent == declaration.owner ||
-                        (deepParents != null && deepParents[parent] != declaration.owner)
-                    ) return@removeIf false
-                    if (!inheritedRequests.isProtected(request)) twoHop[request] = TwoHopScalar(parent, declaration)
-                    true
-                }
-            }
-            val deep = if (inheritedRequests != null && deepDeclarations != null) {
-                val standalone = HashMap<DeferredIndex, InheritedScalarDeclaration>()
-                inheritedRequests.automatic.entries.removeIf { (request, declaration) ->
-                    if (declaration != deepDeclarations.origins[request.ownerVertexName]?.get(declaration.key)) {
-                        return@removeIf false
+            val modelPairs = inheritedRequests?.let { pairRequests?.candidates(it) }.orEmpty()
+            val substitutions = if (dbProvider.autoIndexSimpleProperties && !fixtureStartup &&
+                !session.storage.contextConfiguration.getValueAsBoolean(GlobalConfiguration.INDEX_IGNORE_NULL_VALUES_DEFAULT)
+            ) {
+                desiredScalarIndexBackings(
+                    entitiesMetaData, result, additionalValidationRequests, scalarRequests, inheritedRequests, modelPairs
+                )
+            } else emptyMap()
+            val desired = if (substitutions.isEmpty()) result else result.copy(
+                indices = buildMap {
+                    for ((owner, original) in result.indices) {
+                        val retained = original.filterNotTo(LinkedHashSet()) { it in substitutions }
+                        if (retained.isNotEmpty()) put(owner, retained)
                     }
-                    val grandparent = deepDeclarations.parents[request.ownerVertexName]?.let(deepDeclarations.parents::get)
-                    val unique = DeferredIndex(request.ownerVertexName, request.properties, unique = true)
-                    if (declaration.owner != grandparent && !inheritedRequests.isProtected(request) &&
-                        unique !in result.indices[request.ownerVertexName].orEmpty()
-                    ) {
-                        standalone[request] = declaration
-                    }
-                    true
                 }
-                DeepScalarRequests(deepDeclarations.parents, standalone, deepPairs)
-            } else null
-            val inheritedCandidates = inheritedRequests?.takeIf { it.hasCandidates() }
-            val pairs = inheritedCandidates?.let { pairRequests?.candidates(it) }.orEmpty()
+            )
+            schemaWorkObserver?.desiredIndexes(desired.indices)
             val (plan, bound) = session.withTx {
-                val omissionCheck = declarations?.takeIf {
-                    it.inherited.isNotEmpty() || it.scalars.isNotEmpty() || inheritedCandidates != null || twoHop.isNotEmpty() || deep != null
-                }?.let {
-                    StartupIndexOmissionCheck(
-                        trackNonUnique = inheritedCandidates != null || twoHop.isNotEmpty() || deep != null,
-                        trackPairs = pairs.isNotEmpty() || !deep?.pairs.isNullOrEmpty()
-                    )
-                }
+                val legacyDeclarations = declarations?.inherited.orEmpty()
+                val check = if (legacyDeclarations.isNotEmpty() || substitutions.isNotEmpty()) StartupIndexOmissionCheck() else null
+                if (substitutions.isNotEmpty()) it.validateScalarIndexBackings(substitutions, checkNotNull(check))
                 val explicit = it.validateInstalledStartupIndexes(
-                    result.indices, additionalValidationRequests, omissionCheck, result.explicitIndexes, result.declarationOnlyNames
+                    desired.indices, additionalValidationRequests, check, desired.explicitIndexes, desired.declarationOnlyNames
                 )
-                val indexPlan = it.planStartupIndices(
-                    entitiesMetaData, result, additionalValidationRequests, declarations, scalarRequests, omissionCheck,
-                    inheritedCandidates, pairs, twoHop, deep
-                )
+                val allowFallback = dbProvider.allowNonTransactionalIndexFallback
+                val indexPlan = if (legacyDeclarations.isEmpty()) {
+                    schemaWorkObserver?.originalIndexPlan(it.planIndexCreation(result, allowFallback))
+                    it.planIndexCreation(desired, allowFallback)
+                } else {
+                    // Inspect the original request shape for the separate UNIQUE-only reduction.
+                    it.planUniqueOnlyStartupIndices(
+                        entitiesMetaData, result, additionalValidationRequests, legacyDeclarations, checkNotNull(check)
+                    ).withoutIndexes(substitutions.keys)
+                }
                 it.buildIndexes(indexPlan.transactional, transactional = true)
                 indexPlan to explicit
             }
@@ -266,64 +231,32 @@ class YTDBModelMetaData(
         }
     }
 
-    internal fun DatabaseSessionEmbedded.planStartupIndices(
+    private fun DatabaseSessionEmbedded.planUniqueOnlyStartupIndices(
         entities: Collection<EntityMetaData>,
         original: SchemaApplicationResult,
         alternateOrders: List<DeferredIndex>,
-        declarations: StartupIndexDeclarations?,
-        scalarRequests: SameClassScalarRequests?,
-        check: StartupIndexOmissionCheck?,
-        inheritedRequests: InheritedNonUniqueRequests? = null,
-        pairs: List<InheritedUniquePair> = emptyList(),
-        twoHop: Map<DeferredIndex, TwoHopScalar> = emptyMap(),
-        deep: DeepScalarRequests? = null
+        declarations: Map<String, InheritedScalarDeclaration>,
+        check: StartupIndexOmissionCheck
     ): IndexCreationPlan {
         val plan = planIndexCreation(original, dbProvider.allowNonTransactionalIndexFallback)
         schemaWorkObserver?.originalIndexPlan(plan)
-        if (declarations == null || check == null || check.uncertain) return plan
-        val pairProbes = buildSet {
-            for (pair in (if (deep == null) pairs else pairs + deep.pairs)) {
-                for (request in listOf(pair.nonUnique, pair.unique, pair.backing)) {
-                    add(request.indexName.lowercase(java.util.Locale.ROOT))
-                }
-            }
-            deep?.standalone?.forEach { (request, declaration) ->
-                add(request.indexName.lowercase(java.util.Locale.ROOT))
-                add(declaration.nonUniqueIndex(declaration.owner).indexName.lowercase(java.util.Locale.ROOT))
-            }
-        }
-        val requestsByName = groupStartupRequests(
-            original, alternateOrders, inheritedRequests, check, pairProbes
-        ) ?: return plan
+        if (check.uncertain) return plan
+        val requestsByName = groupStartupRequests(original, alternateOrders) ?: return plan
         val batch = StartupIndexBatch(this, check)
-        val sameClassOmissions = if (scalarRequests == null) emptySet()
-            else omittedSameClassScalarIndices(scalarRequests, batch, check) ?: return plan
-        val inheritedOmissions = if (declarations.inherited.isEmpty()) emptySet() else
-            omittedInheritedScalarIndices(entities, original, requestsByName, batch, check, declarations.inherited)
-                ?: return plan
-        val nonUniqueOmissions = if (inheritedRequests == null) emptySet() else
-            omittedInheritedNonUniqueIndices(original, plan, inheritedRequests, batch, check, sameClassOmissions)
-                ?: return plan
-        val priorOmissions = sameClassOmissions + inheritedOmissions + nonUniqueOmissions
-        val pairOmissions = if (pairs.isEmpty()) emptySet() else
-            omittedInheritedUniquePairs(original, plan, pairs, batch, check, priorOmissions) ?: return plan
-        val twoHopOmissions = if (twoHop.isEmpty()) emptySet() else
-            omittedTwoHopNonUniqueIndices(original, plan, twoHop, batch, check, priorOmissions, pairOmissions)
-                ?: return plan
-        val deepOmissions = if (deep == null || (deep.standalone.isEmpty() && deep.pairs.isEmpty())) emptySet()
-            else omittedDeepScalarIndices(original, plan, deep, batch, check, priorOmissions + pairOmissions + twoHopOmissions) ?: return plan
-        if (priorOmissions.isEmpty() && pairOmissions.isEmpty() && twoHopOmissions.isEmpty() && deepOmissions.isEmpty()) return plan
+        val omitted = omittedInheritedScalarIndices(entities, original, requestsByName, batch, check, declarations)
+            ?: return plan
+        return plan.withoutIndexes(omitted)
+    }
 
-        // Filter routed work in place of regrouping it, so retained builds keep their order.
-        fun withoutOmissions(indices: Map<String, Set<DeferredIndex>>) = buildMap {
-            for ((owner, pending) in indices) {
-                val retained = pending.filterNot {
-                    it in priorOmissions || it in pairOmissions || it in twoHopOmissions || it in deepOmissions
-                }.toSet()
+    private fun IndexCreationPlan.withoutIndexes(omitted: Set<DeferredIndex>): IndexCreationPlan {
+        if (omitted.isEmpty()) return this
+        fun filter(indices: Map<String, Set<DeferredIndex>>) = buildMap {
+            for ((owner, requests) in indices) {
+                val retained = requests.filterNotTo(LinkedHashSet()) { it in omitted }
                 if (retained.isNotEmpty()) put(owner, retained)
             }
         }
-        return IndexCreationPlan(withoutOmissions(plan.transactional), withoutOmissions(plan.nonTransactional))
+        return IndexCreationPlan(filter(transactional), filter(nonTransactional))
     }
 
     override fun onAddAssociation(entityMetaData: EntityMetaData, association: AssociationEndMetaData) {
