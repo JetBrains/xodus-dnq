@@ -275,38 +275,60 @@ class YTDBEndpointWorkTest {
                 val capacity = owner.getDeclaredField("capacity").apply { isAccessible = true }.getInt(cache)
                 assertTrue(capacity in 1 until labels.size, "${owner.simpleName} capacity=$capacity must be positive and below ${labels.size}")
             }
-            var parseCalls = 0; var parseMisses = 0; var parseNanos = 0L
-            var planCalls = 0; var planNanos = 0L
-            mockkObject(statements)
-            mockkConstructor(com.jetbrains.youtrackdb.internal.core.sql.executor.SelectExecutionPlanner::class)
+            var parseMisses = 0; var parseNanos = 0L
+            var planLookupNanos = 0L
+            val statementKeys = mutableListOf<String>()
+            val planLookups = mutableListOf<Pair<String, Boolean>>()
+            val planPutKeys = mutableListOf<String>()
             try {
+                mockkObject(statements, plans)
                 every { statements.getCached(any(), any()) } answers {
-                    parseCalls++
-                    if (!statements.contains(firstArg())) parseMisses++
+                    val sql = firstArg<String>()
+                    statementKeys += sql
+                    if (!statements.contains(sql)) parseMisses++
                     val start = System.nanoTime()
                     val result = callOriginal()
                     parseNanos += System.nanoTime() - start
                     result
                 }
-                every { anyConstructed<com.jetbrains.youtrackdb.internal.core.sql.executor.SelectExecutionPlanner>().createExecutionPlan(any(), any(), any()) } answers {
-                    planCalls++
+                every { plans.getInternal(any(), any(), any()) } answers {
                     val start = System.nanoTime()
                     val result = callOriginal()
-                    planNanos += System.nanoTime() - start
+                    planLookupNanos += System.nanoTime() - start
+                    planLookups += firstArg<String>() to (result == null)
                     result
                 }
+                // A put is an attempt. Check residency outside the hook and reuse via getInternal.
+                every { plans.putInternal(any(), any(), any(), any(), any()) } answers {
+                    planPutKeys += firstArg<String>()
+                    callOriginal()
+                }
                 for ((phase, names) in listOf("cold101" to labels, "warm32" to List(32) { labels.last() }, "evicted101" to labels)) {
-                    parseCalls = 0; parseMisses = 0; parseNanos = 0; planCalls = 0; planNanos = 0
+                    parseMisses = 0; parseNanos = 0; planLookupNanos = 0
+                    statementKeys.clear()
+                    planLookups.clear()
+                    planPutKeys.clear()
                     var planMisses = 0
+                    val generation = plans.generation
                     val start = System.nanoTime()
-                    names.forEach { label ->
+                    names.forEachIndexed { i, label ->
                         val sql = "SELECT FROM `$label` WHERE outV() = :outId AND inV() = :inId LIMIT 1"
-                        if (!plans.contains(sql)) planMisses++
+                        val wasResident = plans.contains(sql)
                         assertNull(tx.findEdge(label, ids.first, ids.second))
+                        assertEquals(i + 1, statementKeys.size, "$phase $label must perform one statement lookup")
+                        assertEquals(sql, statementKeys[i], "$phase $label statement key")
+                        assertEquals(i + 1, planLookups.size, "$phase $label must perform one plan-cache lookup")
+                        val (key, missed) = planLookups[i]
+                        assertEquals(sql, key, "$phase $label plan key")
+                        if (missed) planMisses++
+                        assertEquals(planMisses, planPutKeys.size, "$phase $label must attempt publication only on a miss")
+                        if (missed) {
+                            assertEquals(sql, planPutKeys.last(), "$phase $label plan publication key")
+                            assertFalse(wasResident, "$phase $label must miss an absent plan")
+                            assertTrue(plans.contains(sql), "$phase $label must leave a resident plan after publication")
+                        }
                     }
-                    println("DIAGNOSTIC phase=$phase lookups=${names.size} parseCalls=$parseCalls parseMisses=$parseMisses parseNanos=$parseNanos planCalls=$planCalls planMisses=$planMisses planNanos=$planNanos totalNanos=${System.nanoTime() - start}")
-                    assertEquals(names.size, parseCalls, "$phase must observe statement lookup for every endpoint lookup")
-                    assertEquals(names.size, planCalls, "$phase must observe planning for every endpoint lookup")
+                    println("DIAGNOSTIC phase=$phase lookups=${names.size} parseCalls=${statementKeys.size} parseMisses=$parseMisses parseNanos=$parseNanos planLookups=${planLookups.size} planHits=${planLookups.size - planMisses} planMisses=$planMisses planPutAttempts=${planPutKeys.size} planLookupNanos=$planLookupNanos totalNanos=${System.nanoTime() - start}")
                     when (phase) {
                         "cold101" -> {
                             assertEquals(labels.size, parseMisses, "Cold statements must miss for every class")
@@ -317,6 +339,7 @@ class YTDBEndpointWorkTest {
                             assertEquals(0, planMisses, "Warm plans must be reused")
                         }
                         "evicted101" -> {
+                            assertEquals(generation, plans.generation, "Replay must not invalidate the plan cache")
                             assertTrue(parseMisses in 1 until names.size, "Evicted statements must include both misses and hits: $parseMisses")
                             assertTrue(planMisses in 1 until names.size, "Evicted plans must include both misses and hits: $planMisses")
                         }
@@ -329,8 +352,7 @@ class YTDBEndpointWorkTest {
                 }
                 println("METADATA checks=3200 nanos=${System.nanoTime() - start}")
             } finally {
-                unmockkConstructor(com.jetbrains.youtrackdb.internal.core.sql.executor.SelectExecutionPlanner::class)
-                unmockkObject(statements)
+                unmockkObject(statements, plans)
             }
         }
     }
