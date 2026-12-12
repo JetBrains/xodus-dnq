@@ -55,6 +55,53 @@ Methods to create delegates for required simple properties have parameter `uniqu
 If its value is `true`, Xodus-DNQ will check on flush uniqueness of property value among instances of the persistent
 class.
 
+For automatically indexed scalars, YouTrackDB startup derives the required
+indexes from the DNQ model. It does not request a redundant automatic index
+when another required index covers the same field and records. With the same
+model and settings, reopening a populated database does not restore omitted
+indexes. Startup creates missing required indexes and leaves unused installed
+indexes in place. If a required backing index or field binding is incompatible,
+startup reports the mismatch instead of creating a redundant copy.
+
+#### Non-unique indexes on inherited scalars
+
+Declare a single-field index on a subclass companion:
+
+```kotlin
+class PriorityTask(entity: Entity) : Task(entity) {
+    companion object : XdNaturalEntityType<PriorityTask>(), XdInheritedScalarIndexes<PriorityTask> {
+        override val nonUniqueIndexedProperties = listOf(PriorityTask::priority)
+    }
+}
+```
+
+Only entity types that implement `XdInheritedScalarIndexes` declare these
+indexes. The reference must resolve to an unambiguous scalar inherited from
+`Task`. An alias set by `dbName` must identify the exact live field on the modeled
+ancestor. The index covers `PriorityTask` and its descendants, not its parent or
+siblings. It does not make the property required or unique.
+
+The declaration still applies with automatic indexing off, independently of
+`indexed = true`. Startup reuses a compatible exact-name index. Under the
+ordinary policy that indexes nulls, empty index metadata and the sole Boolean
+setting `ignoreNullValues = false` are equivalent. Other metadata and
+definitions that skip nulls are not compatible. Adding a missing index over
+stored rows can fail with YTDB-1064 in strict startup. The non-transactional
+fallback can build and fill it.
+
+During fallback, the database saves the index definition before it finishes
+adding entries for existing rows. Recover the database before reuse if there
+is evidence that a process stop may have left the fallback index incomplete.
+Missing build history alone does not require recovery. A stop known to occur
+before the database commits the index definition or after it commits all entries
+does not require recovery under this rule.
+
+After successful schema application, a modeled association cannot add an
+incompatible index with the same exact name. A conflict rejects the current
+association end or the whole explicit association batch in the database.
+An earlier end committed outside a batch can remain. Correct the model and
+apply it again with ordinary setup.
+
 #### Byte
 
 ##### xdByteProp --- optional byte property

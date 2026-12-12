@@ -34,3 +34,8 @@ abstract class XdNaturalEntityType<T : XdEntity>(
         // Do nothing by default
     }
 }
+
+/** Opts an entity type into explicit non-unique indexing of inherited scalar properties. */
+interface XdInheritedScalarIndexes<T : XdEntity> {
+    val nonUniqueIndexedProperties: List<KProperty1<in T, *>>
+}

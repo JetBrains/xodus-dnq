@@ -17,6 +17,9 @@ package jetbrains.exodus.query.metadata
 
 import YTDBDatabaseProviderFactory
 import com.jetbrains.youtrackdb.api.DatabaseType
+import com.jetbrains.youtrackdb.api.exception.RecordDuplicatedException
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import jetbrains.exodus.entitystore.PersistentEntityId
 
 import jetbrains.exodus.entitystore.youtrackdb.*
@@ -528,6 +531,111 @@ class OModelMetaDataTest : OTestMixin {
             }.prepare()
         }
         assertTrue(error.message!!.contains("YTDB-1064"))
+    }
+
+    @Test
+    fun `strict startup checks installed composite order`() = checkInstalledCompositeOrder(
+        object : YTDBDatabaseProvider by youTrackDb.provider {
+            override val allowNonTransactionalIndexFallback = false
+        }
+    )
+
+    @Test
+    fun `fallback startup checks installed composite order`() = checkInstalledCompositeOrder(youTrackDb.provider)
+
+    private fun checkInstalledCompositeOrder(provider: YTDBDatabaseProvider) {
+        val name = "type1_left_right_unique"
+        val matching = arrayOf("left", "right")
+        val reversed = arrayOf("right", "left")
+        fun model(vararg orders: Array<String>, addMissing: Boolean = false, owner: String = "type1") = oModel(provider) {
+            entity(owner) {
+                property("left", "int")
+                property("right", "int")
+                orders.forEach { index(*it) }
+            }
+            entity("empty") { if (addMissing) property("extra", "int") }
+        }
+        model(matching).prepare()
+        youTrackDb.withStoreTx { tx ->
+            val vertex = createVertexAndSetLocalEntityId(tx, "type1")
+            vertex.property("left", 42)
+            vertex.property("right", 43)
+        }
+        fun snapshot() = youTrackDb.withTxSession { session ->
+            val index = requireNotNull(session.sharedContext.indexManager.getIndex(session, name))
+            assertEquals(listOf("left", "right"), index.definition.properties)
+            val rows = session.activeTransaction.query("select from type1").use { result ->
+                result.vertexStream().map { Triple(it.identity, it.getProperty<Int>("left"), it.getProperty<Int>("right")) }.toList()
+            }
+            Triple(index.indexId, index.definition.toString(), rows)
+        }
+
+        val installed = snapshot()
+        assertEquals(42 to 43, installed.third.single().let { it.second to it.third })
+        for (orders in listOf(arrayOf(reversed), arrayOf(matching, reversed), arrayOf(reversed, matching))) {
+            val error = assertFailsWith<IllegalStateException> { model(*orders, addMissing = true).prepare() }
+            assertEquals("Installed index '$name' conflicts with startup request: " +
+                "fields requested [right, left], installed [left, right]", error.message)
+            assertEquals(installed, snapshot())
+            youTrackDb.withSession { assertFalse(it.schema.indexExists("empty_extra")) }
+        }
+
+        model(matching, addMissing = true).prepare()
+        assertEquals(installed, snapshot())
+        youTrackDb.withSession { assertTrue(it.schema.indexExists("empty_extra")) }
+
+        for ((i, orders) in listOf(matching to reversed, reversed to matching).withIndex()) {
+            val owner = "fresh$i"
+            val indexName = "${owner}_left_right_unique"
+            youTrackDb.withSession { assertFalse(it.schema.indexExists(indexName)) }
+            model(orders.first, orders.second, owner = owner).prepare()
+            youTrackDb.withTxSession { session ->
+                val index = requireNotNull(session.sharedContext.indexManager.getIndex(session, indexName))
+                assertEquals(orders.first.toList(), index.definition.properties)
+            }
+        }
+    }
+
+    @Test
+    fun `startup definition uses pinned parent order and local redeclaration`() {
+        youTrackDb.withTxSession { session ->
+            val first = session.schema.createClass("first")
+            first.createProperty("value", PropertyType.STRING).setCollate("ci")
+            val second = session.schema.createClass("second")
+            second.createProperty("value", PropertyType.STRING)
+            val inherited = session.schema.createClass("inherited", first, second)
+            val reversed = session.schema.createClass("reversed", second, first)
+            val shadowed = session.schema.createClass("shadowed", first, second)
+            shadowed.createProperty("value", PropertyType.STRING)
+            for ((owner, collation) in listOf(inherited to "ci", reversed to "default", shadowed to "default")) {
+                val name = "${owner.name}_value"
+                owner.createIndex(name, SchemaClass.INDEX_TYPE.NOTUNIQUE, "`value`")
+                val actual = requireNotNull(session.sharedContext.indexManager.getIndex(session, name))
+                assertEquals(listOf("value"), actual.definition.properties)
+                assertEquals(collation, actual.definition.collate.name)
+                val matching = DeferredIndex(owner.name, name, setOf("`value`"), unique = false)
+                val unknown = matching.copy(properties = setOf("unknown"))
+                session.validateInstalledStartupIndexes(mapOf(owner.name to setOf(matching, unknown)), listOf(unknown))
+            }
+        }
+    }
+
+    @Test
+    fun `an absent unique index still fails on duplicate rows during fallback startup`() {
+        fun model(unique: Boolean) = oModel(youTrackDb.provider) {
+            entity("type1") {
+                property("value", "int")
+                if (unique) index("value")
+            }
+        }
+        model(false).prepare()
+        youTrackDb.withStoreTx { tx ->
+            repeat(2) { createVertexAndSetLocalEntityId(tx, "type1").property("value", 42) }
+        }
+        repeat(2) {
+            assertFailsWith<RecordDuplicatedException> { model(true).prepare() }
+            youTrackDb.withSession { assertFalse(it.schema.indexExists("type1_value_unique")) }
+        }
     }
 
     @Test
