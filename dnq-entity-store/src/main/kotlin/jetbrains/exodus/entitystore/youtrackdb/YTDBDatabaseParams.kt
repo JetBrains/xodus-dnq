@@ -48,14 +48,13 @@ class YTDBDatabaseParams private constructor(
      * Whether schema initialization acquires class ids in one reserved batch instead of acquiring
      * them one at a time from the class-id sequence.
      *
-     * `false` (the default) preserves the historical per-class sequence acquisition behavior.
-     * `true` reserves one class-id block for the schema pass and is intended for tests and
-     * benchmarks only; it is not a production setting.
+     * `true` (the default) creates the missing sequences together and reserves one class-id block
+     * for the schema pass. `false` uses the historical per-class sequence acquisition behavior.
      *
      * The batch mechanism consumes class ids eagerly and leaves gaps if schema initialization is
      * rolled back. See [Builder.withBatchedSequenceAcquisition].
      */
-    val useBatchedSequenceAcquisition: Boolean = false,
+    val useBatchedSequenceAcquisition: Boolean = true,
     /**
      * Whether `prepare()` creates YouTrackDB's automatic index for every auto-indexed SIMPLE
      * property of the model (JT-95771 / XD-1283, EXPERIMENTAL).
@@ -153,7 +152,7 @@ class YTDBDatabaseParams private constructor(
         private var serverParams: YTDBServerParams? = null
         private var configBuilder: YouTrackDBConfigBuilder.() -> Unit = {}
         private var allowNonTransactionalIndexFallback: Boolean = true
-        private var useBatchedSequenceAcquisition: Boolean = false
+        private var useBatchedSequenceAcquisition: Boolean = true
         private var autoIndexSimpleProperties: Boolean =
             java.lang.Boolean.parseBoolean(System.getProperty("dnq.autoIndexSimpleProperties", "true"))
         private var skipSchemaApplication: Boolean =
@@ -231,10 +230,8 @@ class YTDBDatabaseParams private constructor(
         }
 
         /**
-         * Enables batched class-id sequence acquisition for schema initialization.
-         *
-         * This is a test/benchmark-only optimization. When not called, schema initialization uses
-         * the historical per-class sequence acquisition path.
+         * Controls batched class-id sequence acquisition for schema initialization.
+         * Pass `false` to opt out and use per-class sequence acquisition.
          */
         fun withBatchedSequenceAcquisition(useBatchedSequenceAcquisition: Boolean) = apply {
             this.useBatchedSequenceAcquisition = useBatchedSequenceAcquisition

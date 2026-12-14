@@ -527,11 +527,9 @@ internal class YouTrackDbSchemaInitializer(
 
             val classIdReservation = if (useBatchedSequenceAcquisition) {
                 /*
-                 * Test/benchmark-only optimization (XD-1283): create all sequences in one
-                 * immediately-committed side transaction, then reserve one class-id block for the
-                 * whole pass. The reservation reads the classId sequence through a pooled side
-                 * transaction that only sees committed records, so this must happen before the
-                 * pass's first DDL write.
+                 * Create the missing sequences in one immediately committed side transaction
+                 * before the first DDL write. Reserve a class-id block lazily as classes are
+                 * initialized; the reservation only sees committed sequence records.
                  */
                 oSession.createSequencesIfAbsent(
                     buildList {
@@ -547,9 +545,8 @@ internal class YouTrackDbSchemaInitializer(
                 )
             } else {
                 /*
-                 * Preserve the historical sequence behavior unless the test-only batch mechanism
-                 * is explicitly enabled: create the class-id sequence once, acquire one class id
-                 * per class, and create each localEntityId sequence as its class is initialized.
+                 * Without batching, create the class-id sequence once, acquire one class id per
+                 * class, and create each localEntityId sequence as its class is initialized.
                  */
                 oSession.createClassIdSequenceIfAbsent()
                 null

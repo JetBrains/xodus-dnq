@@ -41,10 +41,9 @@ interface YTDBDatabaseProvider {
 
     /**
      * Whether schema initialization uses batched class-id sequence acquisition, as configured by
-     * [YTDBDatabaseParams.useBatchedSequenceAcquisition]. This is intended for tests and
-     * benchmarks only; the default preserves the historical per-class acquisition behavior.
+     * [YTDBDatabaseParams.useBatchedSequenceAcquisition]. Enabled by default.
      */
-    val useBatchedSequenceAcquisition: Boolean get() = false
+    val useBatchedSequenceAcquisition: Boolean get() = true
 
     /**
      * Whether `prepare()` creates the automatic index of every auto-indexed simple property

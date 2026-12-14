@@ -42,15 +42,15 @@ class YTDBDatabaseConfigTest {
     }
 
     @Test
-    fun `batched sequence acquisition is disabled by default`() {
-        Assert.assertFalse(params().useBatchedSequenceAcquisition)
+    fun `batched sequence acquisition is enabled by default`() {
+        Assert.assertTrue(params().useBatchedSequenceAcquisition)
     }
 
     @Test
-    fun `batched sequence acquisition can be explicitly enabled`() {
-        val params = params { withBatchedSequenceAcquisition(true) }
+    fun `batched sequence acquisition can be disabled`() {
+        val params = params { withBatchedSequenceAcquisition(false) }
 
-        Assert.assertTrue(params.useBatchedSequenceAcquisition)
+        Assert.assertFalse(params.useBatchedSequenceAcquisition)
     }
 
     @Test
