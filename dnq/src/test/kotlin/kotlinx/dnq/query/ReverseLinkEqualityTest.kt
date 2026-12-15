@@ -70,7 +70,7 @@ class ReverseLinkEqualityTest : DBTest() {
         source.traversal().use { traversal ->
             val steps = traversal.asAdmin().bytecode.stepInstructions
             assertEquals(listOf((target.entityId as YTDBEntityId).asOId()), steps.first().arguments.toList())
-            assertEquals(listOf("V", "hasLabel", "in", "hasLabel", "dedup"), steps.map { it.operator })
+            assertEquals(listOf("V", "hasLabel", "in", "hasLabel"), steps.map { it.operator })
         }
         query.toList()
         assertEquals(expected, source.query)

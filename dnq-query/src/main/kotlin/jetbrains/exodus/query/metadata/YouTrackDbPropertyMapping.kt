@@ -57,22 +57,24 @@ private inline fun mapProperty(
             val primitive = primitiveName() ?: throw IllegalArgumentException("primitiveTypeName is null")
             if (primitive.lowercase() == "set") {
                 val element = setElement()
-                return YouTrackDbPropertyMapping(name(), resultKind(), EngineType.EMBEDDEDSET, engineScalarType(element))
+                return YouTrackDbPropertyMapping(name(), resultKind(), EngineType.EMBEDDEDSET, PersistedScalarType.of(element))
             }
-            engineScalarType(primitive)
+            PersistedScalarType.of(primitive)
         }
     }
     return YouTrackDbPropertyMapping(name(), resultKind(), type)
 }
 
-private fun engineScalarType(name: String): EngineType = when (name.lowercase()) {
-    "boolean" -> EngineType.BOOLEAN
-    "string" -> EngineType.STRING
-    "byte" -> EngineType.BYTE
-    "short" -> EngineType.SHORT
-    "int", "integer" -> EngineType.INTEGER
-    "long", "datetime" -> EngineType.LONG
-    "float" -> EngineType.FLOAT
-    "double" -> EngineType.DOUBLE
-    else -> throw IllegalArgumentException("$name is not supported. Feel free to support it.")
+internal object PersistedScalarType {
+    fun of(jvmTypeName: String): EngineType = when (jvmTypeName.lowercase()) {
+        "boolean" -> EngineType.BOOLEAN
+        "string" -> EngineType.STRING
+        "byte" -> EngineType.BYTE
+        "short" -> EngineType.SHORT
+        "int", "integer" -> EngineType.INTEGER
+        "long", "datetime" -> EngineType.LONG
+        "float" -> EngineType.FLOAT
+        "double" -> EngineType.DOUBLE
+        else -> throw IllegalArgumentException("$jvmTypeName is not supported. Feel free to support it.")
+    }
 }

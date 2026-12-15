@@ -17,6 +17,7 @@ package jetbrains.exodus.entitystore.youtrackdb
 
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.QueryMonitoringMode
 import com.jetbrains.youtrackdb.internal.core.exception.ModificationOperationProhibitedException
+import com.jetbrains.youtrackdb.api.config.GlobalConfiguration
 import com.jetbrains.youtrackdb.api.exception.RecordNotFoundException
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraph
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraphInternal
@@ -24,16 +25,33 @@ import com.jetbrains.youtrackdb.api.gremlin.YTDBGraphTraversalSource
 import com.jetbrains.youtrackdb.api.gremlin.__
 import com.jetbrains.youtrackdb.api.gremlin.embedded.YTDBEdge
 import com.jetbrains.youtrackdb.api.gremlin.embedded.YTDBVertex
+import com.jetbrains.youtrackdb.internal.core.command.BasicCommandContext
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Blob
+import com.jetbrains.youtrackdb.internal.core.db.record.record.Entity as YTDBRecordEntity
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
+import com.jetbrains.youtrackdb.internal.core.id.RecordIdInternal
+import com.jetbrains.youtrackdb.internal.core.exception.InvalidIndexEngineIdException
+import com.jetbrains.youtrackdb.internal.core.index.Index
+import com.jetbrains.youtrackdb.internal.core.index.IndexAbstract.EngineSnapshot
+import com.jetbrains.youtrackdb.internal.core.index.IndexUnique
+import com.jetbrains.youtrackdb.internal.core.index.PropertyIndexDefinition
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.ImmutableSchema
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
+import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransactionImpl
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Edge
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBEdgeImpl
+import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBVertexImpl
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaClassInternal
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraphEmbedded
 import com.jetbrains.youtrackdb.internal.core.metadata.sequence.DBSequence
+import com.jetbrains.youtrackdb.internal.core.sql.SQLEngine
+import com.jetbrains.youtrackdb.internal.core.sql.parser.LocalResultSet
+import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLSelectStatement
+import com.jetbrains.youtrackdb.internal.core.storage.Storage
 import jetbrains.exodus.core.dataStructures.decorators.HashMapDecorator
 import jetbrains.exodus.entitystore.*
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME
@@ -60,6 +78,7 @@ class YTDBStoreTransactionImpl(
     private var queryCancellingPolicy: YTDBQueryCancellingPolicy? = null
 
     private val userObjects: MutableMap<Any, Any> = HashMapDecorator()
+    private var uniqueStringEligibility: UniqueStringEligibility? = null
 
     // XD-1281: reused across begins; YTDB clears monitoring state on commit/rollback, so the
     // listener must be re-registered after every open().
@@ -143,6 +162,7 @@ class YTDBStoreTransactionImpl(
         // check((session as DatabaseSessionInternal).isActiveOnCurrentThread) { "The session is not active on the current thread" }
         val tx = graph.tx()
         check(!tx.isOpen) { "The session must not have a transaction" }
+        uniqueStringEligibility = null
         try {
             graph.tx().open()
             registerQueryMonitoring()
@@ -155,6 +175,7 @@ class YTDBStoreTransactionImpl(
     }
 
     override fun commit(): Boolean {
+        uniqueStringEligibility = null
         try {
             requireActiveTransaction()
             graph.tx().commit()
@@ -166,6 +187,7 @@ class YTDBStoreTransactionImpl(
     }
 
     override fun flush(): Boolean {
+        uniqueStringEligibility = null
         try {
             requireActiveTransaction()
             graph.tx().commit()
@@ -181,6 +203,7 @@ class YTDBStoreTransactionImpl(
     }
 
     override fun abort() {
+        uniqueStringEligibility = null
         try {
             requireActiveTransaction()
             graph.tx().rollback()
@@ -190,6 +213,7 @@ class YTDBStoreTransactionImpl(
     }
 
     override fun revert() {
+        uniqueStringEligibility = null
         try {
             requireActiveTransaction()
             graph.tx().rollback()
@@ -201,6 +225,8 @@ class YTDBStoreTransactionImpl(
     }
 
     private fun cleanUpTxIfNeeded() {
+        // A graph callback can perform a lookup while a transition is still in progress.
+        uniqueStringEligibility = null
         if (isFinished) {
             clearUserObjects()
             onFinished(this)
@@ -267,11 +293,17 @@ class YTDBStoreTransactionImpl(
         return activeYtdbSession().exists(ridEntityId.asOId())
     }
 
-    override fun loadVertexOrNull(id: RID): YTDBVertex? =
-        g().V(id)
-            .use { it.tryNext() }
-            .map { (it as YTDBVertex) }
-            .getOrNull()
+    override fun loadVertexOrNull(id: RID): YTDBVertex? {
+        val tx = activeYtdbSession().activeTransaction
+        if (!(id as RecordIdInternal).isValidPosition) return null
+        val record = try {
+            tx.loadRecord(id)
+        } catch (_: RecordNotFoundException) {
+            return null
+        }
+        val vertex = (record as? YTDBRecordEntity)?.asVertexOrNull() ?: return null
+        return YTDBVertexImpl(graph as YTDBGraphInternal, vertex)
+    }
 
     override fun getVertex(id: RID): YTDBVertex {
         val session = activeYtdbSession()
@@ -316,6 +348,211 @@ class YTDBStoreTransactionImpl(
             .use { it.tryNext() }
             .map { e -> (e as YTDBEdge) }
             .getOrNull()
+    }
+
+    /** A null helper result means use Gremlin. A null entity means the query found no match. */
+    internal class FirstLookup(val entity: YTDBVertexEntity?)
+
+    /** Unsorted class reads do not promise which visible row comes first. */
+    internal fun readFirstFromClass(entityType: String): FirstLookup? {
+        if (!isSimpleQueryIdentifier(entityType)) return null
+        val session = activeYtdbSession()
+        val internalGraph = graph as YTDBGraphInternal
+        if (internalGraph.tx().isQueryMetricsEnabled()) return null
+        val config = session.configuration ?: return null
+        val tx = session.activeTransaction
+        if (session.txSchemaState != null || tx.recordOperationsCount != 0 || tx.indexOperations.isNotEmpty() ||
+            tx.isCallBackProcessingInProgress ||
+            !config.getValueAsBoolean(GlobalConfiguration.QUERY_GREMLIN_POLYMORPHIC_BY_DEFAULT)
+        ) return null
+        val type = session.metadata.immutableSchemaSnapshot?.getClassInternal(entityType) ?: return null
+        if (type.name != entityType || !type.isVertexType) return null
+
+        return session.query("SELECT FROM `$entityType` LIMIT 1", emptyMap<String, Any>()).use { rows ->
+            if (!rows.hasNext()) return@use FirstLookup(null)
+            val row = rows.next()
+            // Exhaustion closes the cached execution stream and plan before returning.
+            check(!rows.hasNext()) { "LIMIT 1 returned more than one row" }
+            FirstLookup(YTDBVertexEntity(YTDBVertexImpl(internalGraph, row.asVertex()), store))
+        }
+    }
+
+    internal fun tryFirstByUniqueString(entityType: String, propertyName: String, key: String): FirstLookup? =
+        lookupUniqueString(entityType, propertyName, key, probe = false)
+
+    internal fun probeUniqueString(entityType: String, propertyName: String, key: String): FirstLookup? =
+        lookupUniqueString(entityType, propertyName, key, probe = true)
+
+    private fun lookupUniqueString(
+        entityType: String,
+        propertyName: String,
+        key: String,
+        probe: Boolean,
+    ): FirstLookup? {
+        // The parser decodes Unicode escapes before tokenization. Quote only simple identifiers.
+        if (!isSimpleQueryIdentifier(entityType) || !isSimpleQueryIdentifier(propertyName)) return null
+        val session = activeYtdbSession()
+        val config = session.configuration ?: return null
+        if (session.txSchemaState != null) {
+            uniqueStringEligibility = null
+            return null
+        }
+        val transaction = session.activeTransaction
+        if (probe && (transaction.recordOperationsCount != 0 || transaction.indexOperations.isNotEmpty())) return null
+        if (transaction.isCallBackProcessingInProgress ||
+            !config.getValueAsBoolean(GlobalConfiguration.QUERY_GREMLIN_POLYMORPHIC_BY_DEFAULT) ||
+            !config.getValueAsBoolean(GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED)
+        ) return null
+        if (!hasUniqueStringEligibility(session, transaction, entityType, propertyName)) return null
+
+        val sql = "SELECT FROM `$entityType` WHERE `$propertyName` = :key LIMIT ${if (probe) 2 else 1}"
+        val statement = SQLEngine.parse(sql, session) as SQLSelectStatement
+        val context = BasicCommandContext().apply {
+            setDatabaseSession(session)
+            setInputParameters(mapOf("key" to key))
+        }
+        val plan = statement.createExecutionPlan(context, false)
+        if (!plan.hasTopLevelIndexFetch()) {
+            plan.close()
+            return null
+        }
+
+        // The index step processes pending writes. Own the cursor so startup failures do not
+        // roll back the transaction and iteration failures do not leave a stream in the result cache.
+        val results = try {
+            LocalResultSet(session, plan)
+        } catch (failure: Throwable) {
+            AutoCloseable(plan::close).use { throw failure }
+        }
+        return results.use { rows ->
+            rows.addLifecycleListener(session)
+            session.queryStarted(rows.queryId, rows)
+            if (!rows.hasNext()) return@use FirstLookup(null)
+            val first = rows.next().asVertex()
+            if (probe && rows.hasNext()) {
+                // Read the second row so that a read failure reaches the caller.
+                rows.next()
+                return@use null
+            }
+            FirstLookup(YTDBVertexEntity(YTDBVertexImpl(graph as YTDBGraphInternal, first), store))
+        }
+    }
+
+    private class UniqueStringEligibility(
+        val transaction: FrontendTransactionImpl,
+        val schema: ImmutableSchema,
+        val entityType: String,
+        val propertyName: String,
+        val owner: String,
+        val index: IndexUnique,
+        val engine: EngineSnapshot,
+    )
+
+    private fun hasUniqueStringEligibility(
+        session: DatabaseSessionEmbedded,
+        transaction: FrontendTransactionImpl,
+        entityType: String,
+        propertyName: String,
+    ): Boolean {
+        val saved = uniqueStringEligibility
+        uniqueStringEligibility = null
+        val schema = session.metadata.immutableSchemaSnapshot ?: return false
+        if (saved != null && saved.transaction === transaction && saved.schema === schema &&
+            saved.entityType == entityType && saved.propertyName == propertyName
+        ) {
+            // Wait on the same index read lock the scan can encounter. No lock survives this call.
+            if (saved.index.isAutomatic && canReuseEligibility(session, saved)) {
+                uniqueStringEligibility = saved
+                return true
+            }
+        }
+
+        // A writer can publish a new view while the reader waits on the saved index.
+        if (session.txSchemaState != null) return false
+        val currentSchema = if (saved == null) schema else session.metadata.immutableSchemaSnapshot ?: return false
+        return scanUniqueStringEligibility(session, transaction, currentSchema, entityType, propertyName)
+    }
+
+    internal fun scanUniqueStringEligibility(
+        session: DatabaseSessionEmbedded,
+        transaction: FrontendTransactionImpl,
+        currentSchema: ImmutableSchema,
+        entityType: String,
+        propertyName: String,
+    ): Boolean {
+        val entityClass = currentSchema.getClassInternal(entityType) ?: return false
+        val property = uniqueStringProperty(entityClass, entityType, propertyName) ?: return false
+        for (index in entityClass.getInvolvedIndexesInternal(session, propertyName)) {
+            val definition = eligibleDefinition(index, propertyName, property) ?: continue
+            // The scan found this instance in the involved buckets. Missing seed proof does
+            // not change the successful scan's decision.
+            if (index.javaClass == IndexUnique::class.java && definition.javaClass == PropertyIndexDefinition::class.java) {
+                val unique = index as IndexUnique
+                val owner = definition.className
+                val engine = unique.engineSnapshot()
+                if (owner != null && entityClass.isSubClassOf(owner) &&
+                    hasLiveEngine(session, unique, engine) && session.txSchemaState == null &&
+                    session.metadata.immutableSchemaSnapshot === currentSchema
+                ) {
+                    uniqueStringEligibility =
+                        UniqueStringEligibility(transaction, currentSchema, entityType, propertyName, owner, unique, engine)
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    private fun canReuseEligibility(session: DatabaseSessionEmbedded, saved: UniqueStringEligibility): Boolean {
+        val entityClass = saved.schema.getClassInternal(saved.entityType) ?: return false
+        val property = uniqueStringProperty(entityClass, saved.entityType, saved.propertyName) ?: return false
+        val definition = eligibleDefinition(saved.index, saved.propertyName, property) ?: return false
+        val manager = session.sharedContext.indexManager
+        return definition.javaClass == PropertyIndexDefinition::class.java && definition.className == saved.owner &&
+            entityClass.isSubClassOf(saved.owner) &&
+            manager.isRegisteredForProperty(session, saved.owner, saved.propertyName, saved.index) &&
+            hasLiveEngine(session, saved.index, saved.engine) && session.txSchemaState == null &&
+            session.metadata.immutableSchemaSnapshot === saved.schema
+    }
+
+    private fun uniqueStringProperty(
+        entityClass: SchemaClassInternal,
+        entityType: String,
+        propertyName: String,
+    ): SchemaProperty? {
+        if (!entityClass.isVertexType || entityClass.name != entityType) return null
+        return entityClass.getProperty(propertyName)?.takeIf { it.type == PropertyType.STRING }
+    }
+
+    private fun eligibleDefinition(index: Index, propertyName: String, property: SchemaProperty): PropertyIndexDefinition? {
+        val definition = index.definition
+        return if (index.isUnique && !index.isRebuilding && index.indexId >= 0 && index.canBeUsedInEqualityOperators() &&
+            definition is PropertyIndexDefinition && definition.properties.singleOrNull() == propertyName &&
+            definition.collate == property.collate
+        ) definition else null
+    }
+
+    private fun hasLiveEngine(session: DatabaseSessionEmbedded, index: IndexUnique, engine: EngineSnapshot): Boolean {
+        val id = engine.engineIdentifier()
+        val reference = engine.engineReference() ?: return false
+        if (id < 0 || session.sharedContext.indexManager.getIndex(session, index.name) !== index) return false
+        // An unavailable engine cannot prove reuse, but does not decide scan eligibility.
+        val storage = session.storage
+        if (storage.status != Storage.STATUS.OPEN) return false
+        val liveEngine = try {
+            storage.getIndexEngine(id)
+        } catch (_: InvalidIndexEngineIdException) {
+            return false
+        }
+        // Only slot resolution can report absence. Do not catch failures reading a live reference.
+        val live = liveEngine.engineReference
+        val current = index.engineSnapshot()
+        return storage.status == Storage.STATUS.OPEN && live === reference &&
+            current.engineIdentifier() == id && current.engineReference() === reference
+    }
+
+    private fun isSimpleQueryIdentifier(name: String): Boolean = name.isNotEmpty() && name.all {
+        it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '_'
     }
 
     override fun getEntityTypes(): List<String> {

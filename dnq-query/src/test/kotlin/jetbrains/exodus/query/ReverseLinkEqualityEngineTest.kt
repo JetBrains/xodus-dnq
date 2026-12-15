@@ -17,9 +17,12 @@ package jetbrains.exodus.query
 
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration
 import com.jetbrains.youtrackdb.api.gremlin.embedded.YTDBVertex
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.GremlinPlanCache
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.YTDBMatchPlanStep
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.GremlinToMatchStrategy
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
+import com.jetbrains.youtrackdb.internal.core.sql.executor.match.RuntimeRidStartStep
 import jetbrains.exodus.entitystore.Entity
 import jetbrains.exodus.entitystore.EntityIterable
 import jetbrains.exodus.entitystore.youtrackdb.*
@@ -31,6 +34,7 @@ import jetbrains.exodus.entitystore.youtrackdb.iterate.YTDBEntityIterableImpl
 import jetbrains.exodus.entitystore.youtrackdb.query.*
 import jetbrains.exodus.entitystore.youtrackdb.testutil.InMemoryYouTrackDB
 import jetbrains.exodus.query.metadata.*
+import java.util.function.BiConsumer
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversal
 import org.junit.Rule
 import org.junit.Test
@@ -96,8 +100,8 @@ class ReverseLinkEqualityEngineTest(private val match: Boolean) {
     }
     private fun target(tx: YTDBStoreTransactionImpl, name: String = "target") =
         tx.find("ChildTarget", "name", name).first!!
-    private fun lookup(target: Entity, polymorphic: Boolean = true): YTDBEntityIterable =
-        NodeFactory.hasLinkTo("target", target).instantiate("Source", engine, null, polymorphic) as YTDBEntityIterable
+    private fun lookup(target: Entity, polymorphic: Boolean = true, linkName: String = "target"): YTDBEntityIterable =
+        NodeFactory.hasLinkTo(linkName, target).instantiate("Source", engine, null, polymorphic) as YTDBEntityIterable
     private fun names(query: EntityIterable) = query.map { it.getProperty("name") as String }
     private fun measure(tx: YTDBStoreTransactionImpl, traversal: GraphTraversal<*, *>) =
         measureLinkAccess(tx, traversal) { it.toList().map { v -> (v as YTDBVertex).value<String>("name") } }
@@ -192,6 +196,165 @@ class ReverseLinkEqualityEngineTest(private val match: Boolean) {
             assertEquals(logical.copy(inner = GremlinQuery.Where(HasLinkTo("target", (target(tx, "empty").id as YTDBEntityId).asOId()))), empty.query)
         }
     }
+    private fun measureIndexedWalk(
+        tx: YTDBStoreTransactionImpl, query: YTDBEntityIterable, target: Entity
+    ): ReverseLinkAccess<List<String>> {
+        val rid = (target.id as YTDBEntityId).asOId()
+        var runtimeStart = false
+        val access = measureLinkAccess(tx, query.traversal()) { traversal ->
+            traversal.hasNext() // Bind runtime inputs before inspecting the plan, even on an empty walk.
+            val boundary = traversal.asAdmin().steps.filterIsInstance<YTDBMatchPlanStep<*, *>>().singleOrNull()
+            val plan = boundary?.plan
+            if (plan?.steps?.firstOrNull() is RuntimeRidStartStep) {
+                runtimeStart = true
+                assertEquals(listOf(rid), plan.context.inputParameters.values.toList())
+            }
+            traversal.toList().map { (it as YTDBVertex).value<String>("name") }
+        }
+        if (access.matched) {
+            val start = if (runtimeStart) Regex("FETCH FROM RID PARAMETER")
+                else Regex("FETCH FROM RIDs\\s*\\[${Regex.escape(rid.toString())}\\]")
+            assertTrue(access.plans.any {
+                start.containsMatchIn(it) && "DISTINCT" !in it && "in(\"target_link\")" in it
+            }, access.plans.toString())
+        } else {
+            assertRoot(access, target)
+        }
+        return access
+    }
+
+    private fun assertDedup(query: YTDBEntityIterable, expected: Boolean) {
+        query.traversal().use { traversal ->
+            val steps = traversal.asAdmin().bytecode.stepInstructions.map { it.operator }
+            val walk = listOf("V", "hasLabel", "in", "hasLabel")
+            assertEquals(if (expected) walk + "dedup" else walk, steps)
+        }
+    }
+
+    @Test fun `indexed walk reuses a MATCH plan for a different target RID`() {
+        fixture(indexed = true)
+        inTx(cacheEnabled = false) { tx ->
+            val first = target(tx)
+            val second = target(tx, "empty")
+            assertNotEquals(first.id, second.id)
+            val firstQuery = lookup(first)
+            val secondQuery = lookup(second)
+            assertDedup(firstQuery, expected = false)
+            assertDedup(secondQuery, expected = false)
+            val cache = GremlinPlanCache.instance(tx.activeYtdbSession())
+            cache.invalidate()
+            val beforePlanning = GremlinPlanCache::class.java.getDeclaredField("beforeUncachedPlanning")
+                .apply { isAccessible = true }
+            val previous = beforePlanning.get(cache)
+            var plansBuilt = 0
+            beforePlanning.set(cache, BiConsumer<Any, Any> { _, _ -> plansBuilt++ })
+            try {
+                val misses = cache.translationMisses
+                val firstAccess = measureIndexedWalk(tx, firstQuery, first)
+                assertEquals(match, firstAccess.matched)
+                assertEquals(listOf("a", "b", "c", "child"), firstAccess.result.sorted())
+                assertEquals(if (match) 1 else 0, plansBuilt)
+                assertEquals(misses + if (match) 1 else 0, cache.translationMisses)
+
+                val hits = cache.translationHits
+                val missesAfterFirst = cache.translationMisses
+                val secondAccess = measureIndexedWalk(tx, secondQuery, second)
+                assertEquals(match, secondAccess.matched)
+                assertEquals(emptyList(), secondAccess.result)
+                assertEquals(if (match) 1 else 0, plansBuilt)
+                assertEquals(hits + if (match) 1 else 0, cache.translationHits)
+                assertEquals(missesAfterFirst, cache.translationMisses)
+            } finally {
+                beforePlanning.set(cache, previous)
+            }
+        }
+    }
+
+    @Test fun `a dropped or uncommitted unique pair index does not remove dedup`() {
+        fixture(indexed = true)
+        db.withStoreTx(failOnRollback = false) { tx ->
+            val session = tx.activeYtdbSession()
+            val query = lookup(target(tx))
+            assertDedup(query, expected = false)
+            session.sharedContext.indexManager.dropIndex(session, "target_link_in_out_unique")
+            assertDedup(query, expected = true)
+            session.schema.getClass("target_link").createIndex("replacement_pair", SchemaClass.INDEX_TYPE.UNIQUE, "out", "in")
+            assertTrue(session.txSchemaState?.indexOverlay?.isTxCreated("replacement_pair") == true)
+            assertDedup(query, expected = true)
+            // The fixture has committed edges. The replacement index is only needed in the overlay.
+            tx.abort()
+        }
+        inTx { tx -> assertDedup(lookup(target(tx)), expected = false) }
+    }
+
+    private fun assertWeakerIndexKeepsDedup(type: SchemaClass.INDEX_TYPE, withMarker: Boolean) {
+        val label = "target_link"
+        db.withTxSession { session ->
+            session.createVertexClassWithClassId("Source")
+            session.createVertexClassWithClassId("Target")
+            val edgeClass = session.schema.createEdgeClass(label)
+            if (withMarker) {
+                edgeClass.createProperty("marker", PropertyType.STRING)
+                edgeClass.createIndex("weaker_index", type.name, null,
+                    mapOf<String, Any>("ignoreNullValues" to false), *arrayOf("in", "out", "marker"))
+            } else {
+                edgeClass.createIndex("weaker_index", type, "in", "out")
+            }
+        }
+        val targetId = inTx { tx ->
+            val source = tx.newEntity("Source").apply { setProperty("name", "source") }
+            val target = tx.newEntity("Target")
+            repeat(2) { marker ->
+                val edge = tx.getVertex(source.id as YTDBEntityId).addEdge(label, tx.getVertex(target.id as YTDBEntityId))
+                if (withMarker) edge.property("marker", marker.toString())
+            }
+            target.id as YTDBEntityId
+        }
+        inTx { tx ->
+            tx.g().V(targetId.asOId()).`in`(label).use { assertEquals(2, it.toList().size) }
+            val query = lookup(tx.getEntity(targetId))
+            assertDedup(query, expected = true)
+            assertEquals(listOf("source"), names(query))
+        }
+    }
+
+    @Test fun `a committed nonunique endpoint index keeps dedup`() {
+        assertWeakerIndexKeepsDedup(SchemaClass.INDEX_TYPE.NOTUNIQUE, withMarker = false)
+    }
+
+    @Test fun `a committed unique endpoint and marker index keeps dedup`() {
+        assertWeakerIndexKeepsDedup(SchemaClass.INDEX_TYPE.UNIQUE, withMarker = true)
+    }
+
+    private fun hierarchyFixture() {
+        fixture(indexed = true)
+        db.withTxSession { session ->
+            session.schema.createClass("childTarget_link", session.schema.getClass("target_link"))
+        }
+        inTx { tx ->
+            val childSource = tx.newEntity("Source").apply { setProperty("name", "childLinkSource") }
+            childSource.addLink("childTarget", target(tx))
+        }
+    }
+
+    @Test fun `an indexed edge class with a child class keeps dedup`() {
+        hierarchyFixture()
+        inTx { tx ->
+            val query = lookup(target(tx))
+            assertDedup(query, expected = true)
+            assertEquals(listOf("a", "b", "c", "child", "childLinkSource"), names(query).sorted())
+        }
+    }
+
+    @Test fun `an inherited unique endpoint index keeps dedup`() {
+        hierarchyFixture()
+        inTx { tx ->
+            val query = lookup(target(tx), linkName = "childTarget")
+            assertDedup(query, expected = true)
+            assertEquals(listOf("childLinkSource"), names(query))
+        }
+    }
+
     @Test fun `final shape permits reduced equal operands and rejects unsupported roots`() {
         fixture(indexed = true)
         inTx(cacheEnabled = false) { tx ->
@@ -203,7 +366,7 @@ class ReverseLinkEqualityEngineTest(private val match: Boolean) {
                 query.union(lookup(target)), query.intersect(lookup(target)), engine.query(tx.sort("Source", "rank", true), "Source", node.clone))) {
                 val result = eligible as YTDBEntityIterable
                 assertEquals(query.query, result.query.withoutResultOrder())
-                assertRoot(measure(tx, result.traversal()), target)
+                measureIndexedWalk(tx, result, target)
                 assertEquals(listOf("a", "b", "c", "child"), names(result).sorted())
             }
             assertEquals(listOf("a", "b", "c"), names(lookup(target, false)).sorted())

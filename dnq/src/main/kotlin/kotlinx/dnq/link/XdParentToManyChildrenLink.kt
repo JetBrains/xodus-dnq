@@ -19,8 +19,8 @@ import jetbrains.exodus.entitystore.Entity
 import jetbrains.exodus.entitystore.youtrackdb.YTDBEntityId
 import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransaction
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinBlock
-import jetbrains.exodus.entitystore.youtrackdb.iterate.YTDBEntityIterable
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinQuery
+import jetbrains.exodus.entitystore.youtrackdb.iterate.YTDBEntityIterable
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
 import jetbrains.exodus.query.metadata.AssociationEndType
 import kotlinx.dnq.XdEntity
@@ -56,25 +56,29 @@ open class XdParentToManyChildrenLink<R : XdEntity, T : XdEntity>(
                 get() =
                     try {
                         val oppositeType = oppositeEntityType.entityType
-                        if (thisRef.isReadOnly || oppositeEntityType.entityStore.queryEngine.modelMetaData?.getEntityMetaData(oppositeType)?.hasSubTypes() == true) {
+                        val hasSubtypes = if (thisRef.isReadOnly) null else
+                            oppositeEntityType.entityStore.queryEngine.modelMetaData?.getEntityMetaData(oppositeType)?.hasSubTypes()
+                        if (thisRef.isReadOnly || hasSubtypes == true) {
                             thisRef.reattach().getLinks(property.dbName)
                         } else {
                             val session = thisRef.threadSessionOrThrow
                             thisRef.reattach(session)
-                            session.createPersistentEntityIterableWrapper(
+                            val store = (session.transactionInternal as YTDBStoreTransaction).getStore()
+                            val parent = (thisRef.entityId as YTDBEntityId).asOId()
+                            val parentType = thisRef.xdEntityTypeName
+                            val inverseLink = oppositeField.oppositeDbName
+                            val link = if (hasSubtypes == false) {
+                                YTDBEntityIterable.liveChildren(store, parent, parentType, inverseLink, oppositeType)
+                            } else {
                                 YTDBEntityIterable.query(
-                                    (session.transactionInternal as YTDBStoreTransaction).getStore(),
-                                    GremlinQuery.ByIds(
-                                        listOf((thisRef.entityId as YTDBEntityId).asOId()),
-                                        thisRef.xdEntityTypeName
-                                    )
-                                        .then(GremlinBlock.InLink(oppositeField.oppositeDbName))
+                                    store,
+                                    GremlinQuery.ByIds(listOf(parent), parentType)
+                                        .then(GremlinBlock.InLink(inverseLink))
                                         .then(GremlinBlock.HasLabel(oppositeType))
-                                        // Xodus link order (see GremlinBlock.LocalIdAsc): keeps this
-                                        // path consistent with the getLinks fallback above.
                                         .then(GremlinBlock.LocalIdAsc)
                                 )
-                            )
+                            }
+                            session.createPersistentEntityIterableWrapper(link)
                         }
                     } catch (_: UnsupportedOperationException) {
                         // to support weird FakeTransientEntity

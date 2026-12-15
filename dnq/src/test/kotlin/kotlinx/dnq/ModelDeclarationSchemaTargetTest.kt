@@ -558,13 +558,19 @@ class ModelDeclarationSchemaTargetTest {
 
         // Invoke only the legacy registration helpers, not store initialization or writer hooks.
         val legacyClass = Class.forName("kotlinx.dnq.util.DNQMetaDataUtilKt")
-        val entity = legacyClass.getDeclaredMethod("addEntityMetaData", ModelMetaDataImpl::class.java,
-            String::class.java, XdHierarchyNode::class.java).apply { isAccessible = true }
+        val entity = legacyClass.getDeclaredMethod(
+            "addEntityMetaData", ModelMetaDataImpl::class.java, String::class.java, XdHierarchyNode::class.java,
+            Map::class.java, Map::class.java, List::class.java, XdHierarchyNode::class.java,
+            Map::class.java, Map::class.java, XdHierarchyNode::class.java,
+            InheritedScalarBindings::class.java
+        ).apply { isAccessible = true }
         val link = legacyClass.getDeclaredMethod("addLinkMetaData", ModelMetaDataImpl::class.java, Map::class.java,
             String::class.java, XdHierarchyNode.LinkProperty::class.java, XdHierarchyNode::class.java).apply { isAccessible = true }
         val legacy = ModelMetaDataImpl()
         legacy.buildModel {
-            for ((name, node) in XdModel.hierarchy) entity.invoke(null, legacy, name, node)
+            for ((name, node) in XdModel.hierarchy) {
+                entity.invoke(null, legacy, name, node, null, null, emptyList<Nothing>(), null, null, null, null, null)
+            }
             val pairing = LinkValidator()
             for ((name, node) in XdModel.hierarchy) for (slot in node.linkProperties.values) {
                 pairing.oneMore(name, slot)

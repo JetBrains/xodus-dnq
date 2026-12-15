@@ -15,6 +15,7 @@
  */
 package kotlinx.dnq.link
 
+import com.jetbrains.teamsys.dnq.database.TransientEntityImpl
 import jetbrains.exodus.entitystore.Entity
 import jetbrains.exodus.entitystore.youtrackdb.YTDBEntityId
 import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransaction
@@ -60,8 +61,12 @@ open class XdManyToManyLink<R : XdEntity, T : XdEntity>(
                     try {
                         val queryEngine = oppositeEntityType.entityStore.queryEngine
                         val oppositeType = oppositeEntityType.entityType
-                        if (thisRef.isReadOnly || queryEngine.modelMetaData?.getEntityMetaData(oppositeType)?.hasSubTypes() == true) {
+                        if (thisRef.isReadOnly) {
                             thisRef.reattach().getLinks(property.dbName)
+                        } else if (queryEngine.modelMetaData?.getEntityMetaData(oppositeType)?.hasSubTypes() == true) {
+                            val source = thisRef.reattach()
+                            (source as? TransientEntityImpl)?.getLinksAsQuery(property.dbName)
+                                ?: source.getLinks(property.dbName)
                         } else {
                             val session = thisRef.threadSessionOrThrow
                             thisRef.reattach(session)

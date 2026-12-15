@@ -330,6 +330,26 @@ open class TransientEntityImpl : TransientEntity {
     }
 
     /**
+     * Cross-module bridge for the live polymorphic many-to-many delegate, not supported consumer API.
+     * The delegate must reattach this writable source to the active transient session first and pass
+     * the stored DNQ link name. Use the result in that session while the source RID remains valid.
+     * The query reads live data from the store's active transaction, not a snapshot.
+     * Specialized wrappers and tracker-removed sources use virtual [getLinks].
+     */
+    fun getLinksAsQuery(linkName: String): EntityIterable {
+        if (javaClass != TransientEntityImpl::class.java) return getLinks(linkName)
+        val source = entity
+        if (source.javaClass != YTDBVertexEntity::class.java || isRemoved) return getLinks(linkName)
+        source as YTDBVertexEntity
+
+        val tx = source.requireActiveTx()
+        val sourceId = source.id
+        // A physical deletion can leave the source in the transient session's attachment cache.
+        if (!tx.entityExists(sourceId)) throw EntityRemovedInDatabaseException(source.type, sourceId)
+        return PersistentEntityIterableWrapper(store, YTDBVertexEntityIterable.outgoingQuery(tx, sourceId, linkName))
+    }
+
+    /**
      * Deletion-only read of the already materialized outgoing adjacency. A mixed concrete type
      * set must use the original wrapper: its query sorts by local id, while the raw read
      * sorts by (type id, local id). Reuse this same raw read for the query-backed fallback.
