@@ -16,9 +16,11 @@
 package jetbrains.exodus.migrate
 
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+import com.jetbrains.youtrackdb.internal.core.db.record.record.DBRecord
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Direction
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex
+import com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag
 import com.jetbrains.youtrackdb.internal.core.id.RecordIdInternal
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal.*
@@ -96,7 +98,7 @@ private class NativeNonBlobCheck(
                 val site = "entity ${entity.id.typeId}:${entity.id.localId}"
                 val record = loadTypedMigrationRow(session, copy, entity, type)
                 verifyProperties(entity, record, site)
-                verifyLinks(entity, record as Vertex, record, site)
+                verifyLinks(entity, record, site)
                 visited++
             }
         }
@@ -139,7 +141,7 @@ private class NativeNonBlobCheck(
         }
     }
 
-    private fun verifyLinks(entity: Entity, vertex: Vertex, record: EntityImpl, site: String) {
+    private fun verifyLinks(entity: Entity, record: EntityImpl, site: String) {
         for (original in entity.linkNames) {
             requireTypedCopyUninterrupted()
             val name = mappings.destination(entity.type, MigrationFieldKind.LINK, original)
@@ -161,27 +163,42 @@ private class NativeNonBlobCheck(
                 }
                 expected[correspondence.getValue(id).asOId()] = Endpoint(targetType, id.localId)
             }
-            var present = false
-            for (key in keys!!) {
-                if (visiblePresence(record, key, "Link at $site")) {
-                    checkTypedCopy(record.getPropertyTypeInternal(key) == LINKBAG,
-                        "Link adjacency has incompatible stored kind at $site")
-                    present = true
-                }
-            }
-            checkTypedCopy(present == expected.isNotEmpty(), "Link adjacency presence differs at $site")
-            if (!present) continue
-            val actual = HashSet<RID>()
-            for (endpoint in vertex.getVertices(Direction.OUT, edge.name)) {
+            verifyOutgoingEndpoints(record, keys!!, expected, site)
+        }
+    }
+
+    private fun verifyOutgoingEndpoints(
+        record: EntityImpl, keys: List<String>, expected: Map<RID, Endpoint>, site: String
+    ) {
+        val actual = HashSet<RID>()
+        var present = false
+        for (key in keys) {
+            requireTypedCopyUninterrupted()
+            if (!visiblePresence(record, key, "Link at $site")) continue
+            present = true
+            checkTypedCopy(record.getPropertyTypeInternal(key) == LINKBAG,
+                "Link adjacency has incompatible stored kind at $site")
+            // Read only the visible bag and its stored pairs. Do not resolve records during this pass.
+            val bag = record.getPropertyInternal<Any>(key, false)
+            checkTypedCopy(bag is LinkBag, "Link adjacency has incompatible stored kind at $site")
+            for (pair in bag as LinkBag) {
                 requireTypedCopyUninterrupted()
-                val row = endpoint as EntityImpl
-                val rid = row.identity
-                val match = expected[rid]
-                checkTypedCopy(match != null && row.schemaClass?.name == match.type &&
-                    readIdentity(row, "Link endpoint identity at $site") == match.local, "Link endpoints differ at $site")
+                pair.validateEdgePair()
+                val rid = pair.secondaryRid()
+                checkTypedCopy(rid in expected, "Link endpoints differ at $site: unexpected identity")
                 actual.add(rid)
             }
-            checkTypedCopy(expected.keys == actual, "Link endpoints differ at $site")
+        }
+        checkTypedCopy(present == expected.isNotEmpty(), "Link adjacency presence differs at $site")
+        checkTypedCopy(expected.keys == actual, "Link endpoints differ at $site: missing identity")
+        for (rid in actual) {
+            requireTypedCopyUninterrupted()
+            val match = expected.getValue(rid)
+            val row = session.load<DBRecord>(rid) as? EntityImpl
+            checkTypedCopy(row is Vertex && row.identity == rid && row.schemaClass?.name == match.type,
+                "Link endpoint vertex or class differs at $site")
+            checkTypedCopy(readIdentity(checkNotNull(row), "Link endpoint identity at $site") == match.local,
+                "Link endpoint identity differs at $site")
         }
     }
 }

@@ -97,7 +97,8 @@ private fun verifyTypedBlobs(
                         val record = row
                         check(record.checkPropertyAccess(name))
                         if (!record.hasProperty(name)) {
-                            confirmedAbsent = record.checkPropertyAccess(name)
+                            confirmedAbsent = record.checkPropertyAccess(name) &&
+                                provesTypedPropertyRead(session, record, name)
                             null
                         } else {
                             // Copied blobs are links to native blob records. Do not resolve other stored kinds.
