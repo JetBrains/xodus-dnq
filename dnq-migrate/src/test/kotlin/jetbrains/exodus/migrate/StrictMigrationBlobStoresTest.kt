@@ -353,16 +353,14 @@ class StrictMigrationBlobStoresTest {
             val item = it.getAll("Item").single() as YTDBVertexEntity
             assertNull(item.getBlob("hiddenPayload"))
             assertEquals(BlobProblem.OPEN, assertFailsWith<StrictBlobFailure> {
-                acquireTargetBlob(item, "hiddenPayload", BlobPhase.VERIFY, true)
+                acquireTargetBlob(item, "hiddenPayload")
             }.problem)
             assertEquals(BlobProblem.OPEN, assertFailsWith<StrictBlobFailure> {
-                acquireTargetBlob(item, "scalar", BlobPhase.VERIFY, true)
+                acquireTargetBlob(item, "scalar")
             }.problem)
-            val absence = assertFailsWith<StrictBlobFailure> { acquireTargetBlob(item, "missing", BlobPhase.VERIFY) }
+            val absence = assertFailsWith<StrictBlobFailure> { acquireTargetBlob(item, "missing") }
             assertEquals(BlobProblem.ABSENT, absence.problem)
-            assertEquals(BlobAcquisition.Skipped(absence.site), acquireTargetBlob(item, "missing", BlobPhase.VERIFY, true))
-            val empty = assertIs<BlobAcquisition.Present>(acquireTargetBlob(item, "empty", BlobPhase.VERIFY, true))
-            assertEquals(-1, empty.stream.use { stream -> stream.read() })
+            assertEquals(-1, acquireTargetBlob(item, "empty").use { it.read() })
 
             for (allow in listOf(false, true)) {
                 for ((name, problem) in listOf("hiddenPayload" to BlobProblem.OPEN, "scalar" to BlobProblem.OPEN,
@@ -383,18 +381,14 @@ class StrictMigrationBlobStoresTest {
                             override fun close() { closes++ }
                         }
                     })
-                    when {
-                        problem == null -> assertEquals(BlobVerification.Matched, verifyStrictBlob(source, observed, name, allow))
-                        problem == BlobProblem.ABSENT && allow -> assertEquals(
-                            BlobVerification.Skipped(BlobSite(BlobPhase.VERIFY, BlobSide.TARGET, BlobIdentity(item.id.toString(), name))),
-                            verifyStrictBlob(source, observed, name, allow)
-                        )
-                        else -> {
-                            val failure = assertFailsWith<StrictBlobFailure> { verifyStrictBlob(source, observed, name, allow) }
-                            assertEquals(problem, failure.problem)
-                            assertEquals(BlobSide.TARGET, failure.site.side)
-                            assertNull(failure.cause)
-                        }
+                    if (problem == null) {
+                        assertEquals(BlobVerification.Matched, verifyStrictBlob(source, observed, name, allow))
+                    } else {
+                        val failure = assertFailsWith<StrictBlobFailure> { verifyStrictBlob(source, observed, name, allow) }
+                        assertEquals(problem, failure.problem)
+                        assertEquals(BlobSite(BlobPhase.VERIFY, BlobSide.TARGET, BlobIdentity(item.id.toString(), name)),
+                            failure.site)
+                        assertNull(failure.cause)
                     }
                     assertEquals(1, opens)
                     assertEquals(if (problem == null) 1 else 0, reads)

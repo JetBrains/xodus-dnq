@@ -85,7 +85,7 @@ internal class StrictSourceBlob(
             if (inspectFailure(error).canSkipOpen && allowOpenFailure) return BlobAcquisition.Skipped(site)
             throw site.failure(BlobProblem.OPEN)
         }
-        if (stream != null) return site.own(stream)
+        if (stream != null) return BlobAcquisition.Present(site.own(stream))
         site.requireUninterrupted(BlobProblem.OPEN)
         if (allowOpenFailure) return BlobAcquisition.Skipped(site)
         throw site.failure(BlobProblem.OPEN)
@@ -148,68 +148,55 @@ internal fun recordedSourceBlobs(entity: PersistentEntity, typedCopy: Boolean = 
     }
 }
 
-internal fun acquireTargetBlob(
-    entity: YTDBVertexEntity, name: String, phase: BlobPhase, allowAbsent: Boolean = false
-): BlobAcquisition {
-    val identity = if (phase == BlobPhase.VERIFY) {
-        val lookup = BlobSite(phase, BlobSide.TARGET, BlobIdentity("<unknown>", name))
-        lookup.requireUninterrupted(BlobProblem.OPEN)
-        lookup.guard(BlobProblem.OPEN) { BlobIdentity(entity.id.toString(), name) }
-    } else BlobIdentity(entity.id.toString(), name)
-    val site = BlobSite(phase, BlobSide.TARGET, identity)
-    return acquireTargetBlob(site, allowAbsent, open = { entity.getBlob(name) }) {
-        // Use the same vertex and bound session as getBlob. Visibility alone cannot prove absence.
-        val record = entity.vertex.raw() as EntityImpl
-        record.checkPropertyAccess(name) && !record.hasProperty(name)
+internal fun acquireTargetBlob(entity: YTDBVertexEntity, name: String): BlobInput {
+    val lookup = BlobSite(BlobPhase.VERIFY, BlobSide.TARGET, BlobIdentity("<unknown>", name))
+    lookup.requireUninterrupted(BlobProblem.OPEN)
+    val site = lookup.guard(BlobProblem.OPEN) { lookup.copy(identity = BlobIdentity(entity.id.toString(), name)) }
+    return requireTargetBlob(site) {
+        entity.getBlob(name) ?: run {
+            site.requireUninterrupted(BlobProblem.OPEN)
+            val record = entity.vertex.raw() as EntityImpl
+            check(record.checkPropertyAccess(name) && !record.hasProperty(name))
+            null
+        }
     }
 }
 
-private fun acquireTargetBlob(
-    site: BlobSite, allowAbsent: Boolean, open: () -> InputStream?, isAbsent: () -> Boolean
-): BlobAcquisition {
-    site.requireVerifyUninterrupted(BlobProblem.OPEN)
+private inline fun requireTargetBlob(site: BlobSite, open: () -> InputStream?): BlobInput {
+    site.requireUninterrupted(BlobProblem.OPEN)
     val stream = site.guard(BlobProblem.OPEN, open)
     if (stream != null) return site.own(stream)
-    site.requireVerifyUninterrupted(BlobProblem.OPEN)
-    val absent = site.guard(BlobProblem.OPEN, isAbsent)
-    site.requireVerifyUninterrupted(BlobProblem.OPEN)
-    if (!absent) throw site.failure(BlobProblem.OPEN)
-    if (!allowAbsent) throw site.failure(BlobProblem.ABSENT)
-    return BlobAcquisition.Skipped(site)
+    site.requireUninterrupted(BlobProblem.OPEN)
+    throw site.failure(BlobProblem.ABSENT)
 }
 
-private fun BlobSite.own(stream: InputStream): BlobAcquisition.Present {
+private fun BlobSite.own(stream: InputStream): BlobInput {
     val owned = BlobInput(stream, this)
-    if ((phase == BlobPhase.VERIFY || side == BlobSide.SOURCE) && Thread.currentThread().isInterrupted) {
+    if (Thread.currentThread().isInterrupted) {
         owned.use { throw failure(BlobProblem.OPEN) }
     }
-    return BlobAcquisition.Present(owned)
+    return owned
 }
 
 internal fun verifyStrictBlob(
     source: StrictSourceBlob, target: YTDBVertexEntity, name: String, allowOpenFailure: Boolean = false
 ): BlobVerification = verifyStrictBlob(source, allowOpenFailure) {
-    acquireTargetBlob(target, name, BlobPhase.VERIFY, allowOpenFailure)
+    acquireTargetBlob(target, name)
 }
 
+/** The opener returns null only for absence in the supplied reader's view. */
 internal fun verifyStrictBlob(
-    source: StrictSourceBlob, target: BlobIdentity, allowOpenFailure: Boolean = false,
-    isAbsent: () -> Boolean, open: () -> InputStream?
+    source: StrictSourceBlob, target: BlobIdentity, allowOpenFailure: Boolean = false, open: () -> InputStream?
 ): BlobVerification = verifyStrictBlob(source, allowOpenFailure) {
-    acquireTargetBlob(BlobSite(BlobPhase.VERIFY, BlobSide.TARGET, target), allowOpenFailure, open, isAbsent)
+    requireTargetBlob(BlobSite(BlobPhase.VERIFY, BlobSide.TARGET, target), open)
 }
 
 private inline fun verifyStrictBlob(
-    source: StrictSourceBlob, allowOpenFailure: Boolean, acquireTarget: () -> BlobAcquisition
+    source: StrictSourceBlob, allowOpenFailure: Boolean, acquireTarget: () -> BlobInput
 ): BlobVerification = when (val acquired = source.acquire(BlobPhase.VERIFY, allowOpenFailure)) {
     is BlobAcquisition.Skipped -> BlobVerification.Skipped(acquired.site)
     is BlobAcquisition.Present -> acquired.stream.useForVerification { left ->
-        when (val peer = acquireTarget()) {
-            is BlobAcquisition.Skipped -> BlobVerification.Skipped(peer.site)
-            is BlobAcquisition.Present -> peer.stream.useForVerification { right ->
-                compareBlobs(source.recordedLength, left, right)
-            }
-        }
+        acquireTarget().useForVerification { right -> compareBlobs(source.recordedLength, left, right) }
     }
 }
 
@@ -360,10 +347,6 @@ internal class BlobInput(private val input: InputStream, internal val site: Blob
         if (count == -1) reachedEof = true
         return count
     }
-}
-
-private fun BlobSite.requireVerifyUninterrupted(problem: BlobProblem) {
-    if (phase == BlobPhase.VERIFY) requireUninterrupted(problem)
 }
 
 private fun BlobSite.requireUninterrupted(problem: BlobProblem) {

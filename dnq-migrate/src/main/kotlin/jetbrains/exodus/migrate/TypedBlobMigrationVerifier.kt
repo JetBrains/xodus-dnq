@@ -30,9 +30,7 @@ private val log = KotlinLogging.logger { }
 
 internal data class TypedVerificationSelection(val nonBlob: Boolean, val blobs: Boolean)
 
-internal data class TypedBlobVerificationResult(
-    val matched: Long, val skippedSource: Long, val skippedTarget: Long
-)
+internal data class TypedBlobVerificationResult(val matched: Long, val skippedSource: Long)
 
 // A null blob outcome means disabled. An enabled check with no entries returns zero counts.
 internal data class TypedMigrationResult(
@@ -81,7 +79,6 @@ private fun verifyTypedBlobs(
     val settings = copy.settings
     var matched = 0L
     var skippedSource = 0L
-    var skippedTarget = 0L
     for (type in source.entityTypes) {
         requireTypedCopyUninterrupted()
         for (entity in source.getAll(type)) {
@@ -90,17 +87,12 @@ private fun verifyTypedBlobs(
             val row by lazy(LazyThreadSafetyMode.NONE) { loadTypedMigrationRow(session, copy, entity, type) }
             for (blob in recordedSourceBlobs(entity as PersistentEntity, typedCopy = true)) {
                 val name = settings.mappings.destination(type, MigrationFieldKind.BLOB, blob.identity.name)
-                var confirmedAbsent = false
                 val outcome = withTypedBlobDiagnostic {
-                    verifyStrictBlob(blob, BlobIdentity(blob.identity.entity, name), settings.allowSourceBlobOpenFailure,
-                        isAbsent = { confirmedAbsent }) {
+                    verifyStrictBlob(blob, BlobIdentity(blob.identity.entity, name), settings.allowSourceBlobOpenFailure) {
                         val record = row
                         check(record.checkPropertyAccess(name))
-                        if (!record.hasProperty(name)) {
-                            confirmedAbsent = record.checkPropertyAccess(name) &&
-                                provesTypedPropertyRead(session, record, name)
-                            null
-                        } else {
+                        if (!record.hasProperty(name)) null
+                        else {
                             // Copied blobs are links to native blob records. Do not resolve other stored kinds.
                             check(record.getPropertyTypeInternal(name) == LINK)
                             ByteArrayInputStream(checkNotNull(record.getBlob(name)).toStream())
@@ -110,21 +102,12 @@ private fun verifyTypedBlobs(
                 when (outcome) {
                     BlobVerification.Matched -> matched++
                     is BlobVerification.Skipped -> {
-                        val problem = when (outcome.site.side) {
-                            BlobSide.SOURCE -> {
-                                skippedSource++
-                                BlobProblem.OPEN
-                            }
-                            BlobSide.TARGET -> {
-                                skippedTarget++
-                                BlobProblem.ABSENT
-                            }
-                        }
-                        log.warn { "Skipped blob verification: ${outcome.site.failure(problem).message}" }
+                        skippedSource++
+                        log.warn { "Skipped blob verification: ${outcome.site.failure(BlobProblem.OPEN).message}" }
                     }
                 }
             }
         }
     }
-    return TypedBlobVerificationResult(matched, skippedSource, skippedTarget)
+    return TypedBlobVerificationResult(matched, skippedSource)
 }

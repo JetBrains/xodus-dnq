@@ -326,7 +326,7 @@ class StrictMigrationBlobsTest {
             val b = VerifyProbe(right, 1139)
             val opens = mutableListOf<BlobSide>()
             val blob = StrictSourceBlob(source, length, { opens += BlobSide.SOURCE; a })
-            val compare = { verifyStrictBlob(blob, target, true, { fail("present target") }) { opens += BlobSide.TARGET; b } }
+            val compare = { verifyStrictBlob(blob, target, true) { opens += BlobSide.TARGET; b } }
             when (problem) {
                 null -> assertEquals(BlobVerification.Matched, compare())
                 BlobProblem.LENGTH -> verifyFailure(BlobSide.SOURCE, problem) { compare() }
@@ -355,7 +355,7 @@ class StrictMigrationBlobsTest {
             var sourceOpens = 0
             var targetOpens = 0
             val blob = StrictSourceBlob(source, null, { sourceOpens++; open() })
-            fun compare(allow: Boolean) = verifyStrictBlob(blob, target, allow, { true }) { targetOpens++; null }
+            fun compare(allow: Boolean) = verifyStrictBlob(blob, target, allow) { targetOpens++; null }
             verifyFailure(BlobSide.SOURCE, BlobProblem.OPEN) { compare(false) }
             assertEquals(1, sourceOpens)
             assertEquals(BlobVerification.Skipped(site), compare(true))
@@ -365,26 +365,25 @@ class StrictMigrationBlobsTest {
     }
 
     @Test
-    fun `verify does not read an incomplete pair and close failure defeats absent target skip`() {
+    fun `verify leaves the source unread and preserves target failure with safe suppressed close`() {
         for (allow in listOf(false, true)) for (brokenClose in listOf(false, true)) {
-            val a = VerifyProbe(byteArrayOf(4), onClose = { if (brokenClose) throw unsafeFailure() })
-            val blob = StrictSourceBlob(source, 1, { a })
-            var opens = 0
-            var absenceChecks = 0
-            fun compare() = verifyStrictBlob(blob, target, allow, { absenceChecks++; true }) { opens++; null }
-            if (!allow) {
-                val failure = verifyFailure(BlobSide.TARGET, BlobProblem.ABSENT) { compare() }
+            for (problem in listOf(BlobProblem.ABSENT, BlobProblem.OPEN)) {
+                val a = VerifyProbe(byteArrayOf(4), onClose = { if (brokenClose) throw unsafeFailure() })
+                val blob = StrictSourceBlob(source, 1, { a })
+                var opens = 0
+                val failure = verifyFailure(BlobSide.TARGET, problem) {
+                    verifyStrictBlob(blob, target, allow) {
+                        opens++
+                        if (problem == BlobProblem.OPEN) throw secret()
+                        null
+                    }
+                }
                 if (brokenClose) assertVerifyFailure(failure.suppressed.single(), BlobSide.SOURCE, BlobProblem.CLOSE)
                 else assertTrue(failure.suppressed.isEmpty())
-            } else if (brokenClose) {
-                verifyFailure(BlobSide.SOURCE, BlobProblem.CLOSE) { compare() }
-            } else {
-                assertEquals(BlobVerification.Skipped(BlobSite(BlobPhase.VERIFY, BlobSide.TARGET, target)), compare())
+                assertEquals(1, opens)
+                assertEquals(0, a.reads)
+                assertEquals(1, a.closes)
             }
-            assertEquals(1, opens)
-            assertEquals(1, absenceChecks)
-            assertEquals(0, a.reads)
-            assertEquals(1, a.closes)
         }
     }
 
@@ -397,7 +396,7 @@ class StrictMigrationBlobsTest {
                 if (stalled) 0 else null
             })
             val blob = StrictSourceBlob(source, 2, { a })
-            verifyFailure(BlobSide.TARGET, BlobProblem.READ) { verifyStrictBlob(blob, target, true, { false }) { b } }
+            verifyFailure(BlobSide.TARGET, BlobProblem.READ) { verifyStrictBlob(blob, target, true) { b } }
             assertEquals(if (stalled) 1 else 2, a.consumed)
             assertEquals(if (stalled) 0 else 1, b.consumed)
             assertEquals(if (stalled) 1 else 2, b.reads)
@@ -414,7 +413,7 @@ class StrictMigrationBlobsTest {
         val b = VerifyProbe(byteArrayOf(), onClose = { throw secret() })
         val blob = StrictSourceBlob(source, 0, { a })
         val failure = verifyFailure(BlobSide.TARGET, BlobProblem.CLOSE) {
-            verifyStrictBlob(blob, target, isAbsent = { false }) { b }
+            verifyStrictBlob(blob, target) { b }
         }
         assertVerifyFailure(failure.suppressed.single(), BlobSide.SOURCE, BlobProblem.CLOSE)
         a.assertDrained()
@@ -444,7 +443,7 @@ class StrictMigrationBlobsTest {
                 var targetOpens = 0
                 val blob = StrictSourceBlob(source, 0, { signal(BlobSide.SOURCE, BlobProblem.OPEN); a })
                 val failure = verifyFailure(side, stage) {
-                    verifyStrictBlob(blob, target, true, { false }) {
+                    verifyStrictBlob(blob, target, true) {
                         targetOpens++
                         signal(BlobSide.TARGET, BlobProblem.OPEN)
                         b
@@ -473,12 +472,11 @@ class StrictMigrationBlobsTest {
         checkCloseEntryInterrupt(BlobSide.SOURCE, targetPresent = true)
 
     @Test
-    fun `verify cannot skip after interruption at source close entry`() =
-        checkCloseEntryInterrupt(BlobSide.SOURCE, targetPresent = false)
-
-    @Test
-    fun `verify keeps an existing failure after interruption at source close entry`() =
-        checkCloseEntryInterrupt(BlobSide.SOURCE, targetPresent = false, allowOpenFailure = false)
+    fun `verify keeps target absence after interruption at source close entry under either setting`() {
+        for (allow in listOf(false, true)) {
+            checkCloseEntryInterrupt(BlobSide.SOURCE, targetPresent = false, allowOpenFailure = allow)
+        }
+    }
 
     private fun checkCloseEntryInterrupt(side: BlobSide, targetPresent: Boolean, allowOpenFailure: Boolean = true) {
         val closed = mutableListOf<BlobSide>()
@@ -509,7 +507,7 @@ class StrictMigrationBlobsTest {
             }
 
             override fun run() {
-                result = runCatching { verifyStrictBlob(blob, target, allowOpenFailure, { true }) { b } }
+                result = runCatching { verifyStrictBlob(blob, target, allowOpenFailure) { b } }
                 restored = super.isInterrupted()
             }
         }
@@ -532,29 +530,23 @@ class StrictMigrationBlobsTest {
         }
         val outcome = assertNotNull(result)
         val error = assertNotNull(outcome.exceptionOrNull(), "verification returned ${outcome.getOrNull()} after interruption")
-        val failure = if (allowOpenFailure) assertVerifyFailure(error, side, BlobProblem.CLOSE)
+        val failure = if (targetPresent) assertVerifyFailure(error, side, BlobProblem.CLOSE)
         else assertVerifyFailure(error, BlobSide.TARGET, BlobProblem.ABSENT)
         assertTrue(failure.suppressed.isEmpty())
     }
 
     @Test
-    fun `verify cannot skip target lookup interrupted on normal return`() {
-        for (interruptDuringOpen in listOf(false, true)) try {
-            var absenceChecks = 0
+    fun `verify treats interrupted target lookup as open failure even on normal return`() {
+        for (allow in listOf(false, true)) try {
             val a = VerifyProbe(byteArrayOf(), onClose = { Thread.interrupted() })
             val blob = StrictSourceBlob(source, 0, { a })
             verifyFailure(BlobSide.TARGET, BlobProblem.OPEN) {
-                verifyStrictBlob(blob, target, true, isAbsent = {
-                    absenceChecks++
+                verifyStrictBlob(blob, target, allow) {
                     Thread.currentThread().interrupt()
-                    true
-                }) {
-                    if (interruptDuringOpen) Thread.currentThread().interrupt()
                     null
                 }
             }
             assertTrue(Thread.currentThread().isInterrupted)
-            assertEquals(if (interruptDuringOpen) 0 else 1, absenceChecks)
             assertEquals(0, a.reads)
             assertEquals(1, a.closes)
         } finally {

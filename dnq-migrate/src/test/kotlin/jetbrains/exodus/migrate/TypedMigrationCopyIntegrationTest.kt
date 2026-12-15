@@ -1164,14 +1164,14 @@ class TypedMigrationCopyIntegrationTest {
         assertEquals(0, f.vaultOpens)
 
         f.propertyFault = AssertionError("Blob-only check read a scalar")
-        assertEquals(TypedMigrationResult(copy, false, TypedBlobVerificationResult(3, 0, 0)),
+        assertEquals(TypedMigrationResult(copy, false, TypedBlobVerificationResult(3, 0)),
             f.traceTypedSelection(copy, false, true))
         assertEquals(listOf("empty", "external", "inline"), f.opens.sorted())
         assertEquals(f.opens.sorted(), f.closed.sorted())
         assertEquals(f.opens.sorted(), f.eof.sorted())
         assertEquals(mapOf("empty" to 0, "external" to 6, "inline" to 1), f.bytes)
         f.propertyFault = null
-        assertEquals(TypedMigrationResult(copy, true, TypedBlobVerificationResult(3, 0, 0)),
+        assertEquals(TypedMigrationResult(copy, true, TypedBlobVerificationResult(3, 0)),
             f.traceTypedSelection(copy, true, true))
     }
 
@@ -1180,7 +1180,7 @@ class TypedMigrationCopyIntegrationTest {
         f.source.executeInTransaction { it.newEntity("Item") }
         val copy = f.copy()
         f.reopen()
-        assertEquals(TypedBlobVerificationResult(0, 0, 0), f.traceTypedSelection(copy, false, true).blobs)
+        assertEquals(TypedBlobVerificationResult(0, 0), f.traceTypedSelection(copy, false, true).blobs)
         assertTrue(f.opens.isEmpty())
     }
 
@@ -1194,14 +1194,14 @@ class TypedMigrationCopyIntegrationTest {
         f.writeTarget { s -> s.delete(f.items(s).last()) }
         f.resetBlobAccess()
         val result = f.traceTypedSelection(copy, false, true)
-        assertEquals(TypedMigrationResult(copy, false, TypedBlobVerificationResult(2, 1, 0)), result)
+        assertEquals(TypedMigrationResult(copy, false, TypedBlobVerificationResult(2, 1)), result)
         assertSame(copy, result.copy)
         assertEquals(TypedMigrationResult(copy, false, null), f.traceTypedSelection(copy, false, false))
         assertEquals(1, f.opens.count { it == "external" })
         assertFalse("external" in f.closed)
         assertFalse("external" in f.bytes)
 
-        // With an open stream the unavailable row must fail, not turn into a target skip.
+        // A successful source open makes the unavailable row a required lookup.
         f.blobOpenFault = {}
         f.resetBlobAccess()
         assertBlobFailure(BlobSide.TARGET, BlobProblem.OPEN) { f.traceTypedSelection(copy, false, true) }
@@ -1233,9 +1233,10 @@ class TypedMigrationCopyIntegrationTest {
                 observePropertyContent(row, "external", external)
             }
             f.resetBlobAccess()
-            if (optIn) assertEquals(TypedBlobVerificationResult(2, 0, 1),
-                f.traceTypedSelection(copy, false, true).blobs)
-            else assertBlobFailure(BlobSide.TARGET, BlobProblem.ABSENT) { f.traceTypedSelection(copy, false, true) }
+            val missing = assertBlobFailure(BlobSide.TARGET, BlobProblem.ABSENT) {
+                f.traceTypedSelection(copy, false, true)
+            }
+            assertEquals("payload", missing.site.identity.name)
             f.assertExternalOpenedAndClosedUnread()
 
             if (!optIn) {
@@ -1281,7 +1282,13 @@ class TypedMigrationCopyIntegrationTest {
         assertEquals(BlobProblem.CLOSE, assertIs<StrictBlobFailure>(read.suppressed.single()).problem)
         f.blobReadFault = {}
         f.writeTarget { s -> f.items(s).first().removeProperty<Any>("payload") }
-        assertBlobFailure(BlobSide.SOURCE, BlobProblem.CLOSE) { f.traceTypedSelection(copy, false, true) }
+        f.resetBlobAccess()
+        val missing = assertBlobFailure(BlobSide.TARGET, BlobProblem.ABSENT) { f.traceTypedSelection(copy, false, true) }
+        val close = assertIs<StrictBlobFailure>(missing.suppressed.single())
+        assertEquals(BlobSite(BlobPhase.VERIFY, BlobSide.SOURCE, BlobIdentity(id.toString(), "external")), close.site)
+        assertEquals(BlobProblem.CLOSE, close.problem)
+        assertNull(close.cause)
+        f.assertExternalOpenedAndClosedUnread()
         f.blobCloseFault = {}
         f.source.executeInTransaction {
             val tx = it as PersistentStoreTransaction
@@ -1295,8 +1302,8 @@ class TypedMigrationCopyIntegrationTest {
     }
 
     @Test
-    fun `graph reader requires an unconditional grant for missing mapped blob`() = Fixture().use { f ->
-        f.seed()
+    fun `graph reader reports absent mapped blob under either source setting`() = Fixture().use { f ->
+        val id = f.seed().first()
         val strict = f.copy()
         val optIn = strict.copy(settings = strict.settings.copy(allowSourceBlobOpenFailure = true))
         f.createBlobReader()
@@ -1304,88 +1311,131 @@ class TypedMigrationCopyIntegrationTest {
         fun verify(copy: TypedMigrationCopyResult): TypedBlobVerificationResult? =
             f.traceTypedSelection(copy, false, true, f.blobGraphReader { delegatedReads++ }).blobs
 
-        assertEquals(TypedBlobVerificationResult(3, 0, 0), verify(strict))
-        f.writeTarget { s -> f.items(s).first().removeProperty<Any>("payload") }
-        f.reopen()
-        fun assertReadableRowWithoutPayload() {
-            (f.blobGraphReader { delegatedReads++ }.graph as YTDBGraphEmbedded).acquireSession().use { s ->
-                s.beginReadOnly()
-                try {
-                    val row = f.items(s).first()
-                    assertEquals(0L, row.getProperty<Long>("localEntityId"))
-                    assertFalse(row.hasProperty("payload"))
-                } finally {
-                    s.rollback()
-                }
-            }
-        }
-        fun assertTargetFailure(copy: TypedMigrationCopyResult, problem: BlobProblem) {
-            f.resetBlobAccess()
-            val failure = assertBlobFailure(BlobSide.TARGET, problem) { verify(copy) }
-            assertEquals("payload", failure.site.identity.name)
-            f.assertExternalOpenedAndClosedUnread()
-            assertEquals(0, delegatedReads)
-        }
-
-        assertReadableRowWithoutPayload()
-        assertTargetFailure(strict, BlobProblem.ABSENT)
-        f.resetBlobAccess()
-        assertEquals(TypedBlobVerificationResult(2, 0, 1), verify(optIn))
-        f.assertExternalOpenedAndClosedUnread()
-        assertEquals(0, delegatedReads)
-
-        // The exact policy wins over the standard reader's wildcard in the same role.
-        f.setBlobReadPolicy("denyAbsentPayload", "false")
-        f.reopen()
-        assertReadableRowWithoutPayload()
-        assertTargetFailure(strict, BlobProblem.OPEN)
-        assertTargetFailure(optIn, BlobProblem.OPEN)
-
-        // Even a condition that is true on this row is not an unconditional grant.
-        f.setBlobReadPolicy("conditionalPayload", "localEntityId = 0")
-        f.reopen()
-        assertReadableRowWithoutPayload()
-        assertTargetFailure(optIn, BlobProblem.OPEN)
-
-        // Keep standard class READ but remove both positive field grant and exact policy.
+        assertEquals(TypedBlobVerificationResult(3, 0), verify(strict))
         f.writeTarget { s ->
+            val row = f.items(s).first()
+            assertEquals(row.identity, strict.stats.xEntityIdToOEntityId.getValue(id).asOId())
+            row.removeProperty<Any>("payload")
             val security = s.sharedContext.security
-            val role = security.getRole(s, "reader")
-            security.removeSecurityPolicy(s, role, "database.class.Item.payload")
-            security.removeSecurityPolicy(s, role, "database.class.*.*")
+            security.removeSecurityPolicy(s, security.getRole(s, "reader"), "database.class.*.*")
         }
         f.reopen()
-        assertReadableRowWithoutPayload()
-        assertTargetFailure(optIn, BlobProblem.OPEN)
-    }
-
-    @Test
-    fun `native hidden property is not target absence under opt-in`() = Fixture().use { f ->
-        f.seed()
-        val copy = f.copy(skip = true)
-        f.createBlobReader()
-        f.setBlobReadPolicy("hidePresentPayload", "localEntityId <> 0")
-        f.reopen()
-        f.read { observePropertyContent(f.items(it).first(), "payload", external) }
-        var delegatedReads = 0
-        val restricted = f.blobGraphReader { delegatedReads++ }
-        (restricted.graph as YTDBGraphEmbedded).acquireSession().use { s ->
+        (f.blobGraphReader { delegatedReads++ }.graph as YTDBGraphEmbedded).acquireSession().use { s ->
             s.beginReadOnly()
             try {
                 val row = f.items(s).first() as EntityImpl
-                assertFalse(row.checkPropertyAccess("payload"))
+                assertEquals(0L, row.getProperty<Long>("localEntityId"))
+                assertTrue(row.checkPropertyAccess("payload"))
                 assertFalse(row.hasProperty("payload"))
             } finally {
                 s.rollback()
             }
         }
-        f.resetBlobAccess()
-        val failure = assertBlobFailure(BlobSide.TARGET, BlobProblem.OPEN) {
-            f.traceTypedSelection(copy, false, true, restricted)
+        for (copy in listOf(strict, optIn)) {
+            f.resetBlobAccess()
+            val failure = assertBlobFailure(BlobSide.TARGET, BlobProblem.ABSENT) { verify(copy) }
+            assertEquals(BlobIdentity(id.toString(), "payload"), failure.site.identity)
+            f.assertExternalOpenedAndClosedUnread()
         }
-        assertEquals("payload", failure.site.identity.name)
-        f.assertExternalOpenedAndClosedUnread()
         assertEquals(0, delegatedReads)
+    }
+
+    @Test
+    fun `native hidden property is not target absence under either source setting`() = Fixture().use { f ->
+        val id = f.seed().first()
+        val strict = f.copy()
+        f.createBlobReader()
+        f.setBlobReadPolicy("hidePresentPayload", "localEntityId <> 0")
+        f.reopen()
+        val rid = f.read { s ->
+            val row = f.items(s).first()
+            assertEquals(0L, row.getProperty<Long>("localEntityId"))
+            observePropertyContent(row, "payload", external)
+            row.identity
+        }
+        assertEquals(rid, strict.stats.xEntityIdToOEntityId.getValue(id).asOId())
+        var delegatedReads = 0
+        val restricted = f.blobGraphReader { delegatedReads++ }
+        (restricted.graph as YTDBGraphEmbedded).acquireSession().use { s ->
+            s.beginReadOnly()
+            try {
+                val vertex = s.loadVertex(rid)
+                observePropertyContent(vertex, "inline", byteArrayOf(7))
+                val row = vertex as EntityImpl
+                assertFalse(row.checkPropertyAccess("payload"))
+                assertFalse(row.hasProperty("payload"))
+                assertNull(row.getBlob("payload"))
+            } finally {
+                s.rollback()
+            }
+        }
+        for (allow in listOf(false, true)) {
+            val copy = strict.copy(settings = strict.settings.copy(allowSourceBlobOpenFailure = allow))
+            f.resetBlobAccess()
+            val failure = assertBlobFailure(BlobSide.TARGET, BlobProblem.OPEN) {
+                f.traceTypedSelection(copy, false, true, restricted)
+            }
+            assertEquals(BlobIdentity(id.toString(), "payload"), failure.site.identity)
+            f.assertExternalOpenedAndClosedUnread()
+        }
+        assertEquals(0, delegatedReads)
+    }
+
+    @Test
+    fun `source skip leaves a readable sibling on the same row comparable`() = Fixture().use { f ->
+        val id = f.seed().first()
+        val copy = f.copy(skip = true)
+        assertEquals(0L, copy.skippedBlobs)
+        f.reopen()
+        f.read { s ->
+            val row = f.items(s).first()
+            assertEquals(row.identity, copy.stats.xEntityIdToOEntityId.getValue(id).asOId())
+            assertFalse(row.hasProperty("external"))
+            observePropertyContent(row, "payload", external)
+            observePropertyContent(row, "inline", byteArrayOf(7))
+        }
+
+        f.blobOpenFault = { name -> if (name == "external") throw IOException("private-open") }
+        f.resetBlobAccess()
+        assertEquals(TypedBlobVerificationResult(2, 1), f.traceTypedSelection(copy, false, true).blobs)
+        assertEquals(listOf("empty", "external", "inline"), f.opens.sorted())
+        assertEquals(listOf("empty", "inline"), f.closed.sorted())
+        assertEquals(f.closed.sorted(), f.eof.sorted())
+        assertEquals(mapOf("empty" to 0, "inline" to 1), f.bytes)
+
+        f.blobOpenFault = {}
+        f.resetBlobAccess()
+        assertEquals(TypedBlobVerificationResult(3, 0), f.traceTypedSelection(copy, false, true).blobs)
+        assertEquals(listOf("empty", "external", "inline"), f.opens.sorted())
+        assertEquals(f.opens.sorted(), f.closed.sorted())
+        assertEquals(f.opens.sorted(), f.eof.sorted())
+        assertEquals(mapOf("empty" to 0, "external" to external.size, "inline" to 1), f.bytes)
+    }
+
+    @Test
+    fun `recovered source still requires the mapped blob on its intact copied row`() = Fixture().use { f ->
+        val id = f.seed().first()
+        f.blobOpenFault = { name -> if (name == "external") throw IOException("private-copy-open") }
+        val copy = f.copy(skip = true)
+        assertEquals(1L, copy.skippedBlobs)
+        assertEquals(1, f.opens.count { it == "external" })
+        assertFalse("external" in f.closed)
+        f.reopen()
+        f.read { s ->
+            val row = f.items(s).first()
+            assertEquals(0L, row.getProperty<Long>("localEntityId"))
+            assertEquals(row.identity, copy.stats.xEntityIdToOEntityId.getValue(id).asOId())
+            assertFalse(row.hasProperty("payload"))
+            observePropertyContent(row, "inline", byteArrayOf(7))
+        }
+
+        f.blobOpenFault = {}
+        f.resetBlobAccess()
+        val failure = assertBlobFailure(BlobSide.TARGET, BlobProblem.ABSENT) {
+            f.traceTypedSelection(copy, false, true)
+        }
+        assertEquals(BlobIdentity(id.toString(), "payload"), failure.site.identity)
+        f.assertExternalOpenedAndClosedUnread()
     }
 
     @Test
@@ -1403,7 +1453,7 @@ class TypedMigrationCopyIntegrationTest {
                 verifyTypedMigration(f.source, caller, copy, both)
             }
             first.setProperty("payload", session.newBlob(external))
-            assertEquals(TypedMigrationResult(copy, true, TypedBlobVerificationResult(3, 0, 0)),
+            assertEquals(TypedMigrationResult(copy, true, TypedBlobVerificationResult(3, 0)),
                 verifyTypedMigration(f.source, caller, copy, both))
             assertSame(caller, store.currentTransaction)
             assertTrue(caller.commit())
