@@ -21,6 +21,7 @@ import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransactionImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProvider
 import jetbrains.shaded.exodus.entitystore.PersistentEntityStore
 import jetbrains.shaded.exodus.entitystore.StoreTransaction
+import jetbrains.shaded.exodus.env.Environment
 import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
 import java.nio.channels.ClosedByInterruptException
@@ -46,7 +47,8 @@ internal enum class TypedReleaseKind(val label: String) {
     TARGET_CLOSE("target store close"), SEQUENCE_CURSOR_CLOSE("sequence cursor close"),
     BLOB_CURSOR_CLOSE("blob metadata cursor close"), SEQUENCE_ROLLBACK("sequence rollback"),
     SEQUENCE_RECOVERY("sequence cache recovery"), SEQUENCE_CLOSE("sequence side session close"),
-    VERIFICATION_ABORT("verification abort"), VERIFICATION_ROWS_CLOSE("verification result close")
+    VERIFICATION_ABORT("verification abort"), VERIFICATION_ROWS_CLOSE("verification result close"),
+    SOURCE_STORE_CLOSE("source store close"), SOURCE_ENVIRONMENT_CLOSE("source environment close")
 }
 
 private class OwnedTypedRelease(val kind: TypedReleaseKind, val failure: Throwable) :
@@ -64,6 +66,33 @@ private class TypedFreshnessDiagnostic(val failure: XodusMigrationFreshnessRefus
 private class ForeignTypedFailure(val failure: Throwable) : RuntimeException(null, null, false, false)
 
 private class TypedSessionWorkFailure(val primary: Throwable) : RuntimeException(null, null, true, false)
+
+private class TypedLaunchFailure(val diagnostic: Throwable) : RuntimeException(null, null, false, false)
+
+// Only the public copy and check delegates supply already-projected failures.
+internal fun <R> typedLaunchStep(phase: String, projected: Boolean = false, work: () -> R): R = try {
+    requireTypedCopyUninterrupted()
+    work().also { requireTypedCopyUninterrupted() }
+} catch (failure: Throwable) {
+    val safe = if (projected && failure !is InterruptedException) failure else safeTypedMigrationFailure(failure)
+    throw TypedLaunchFailure(IllegalStateException("Typed migration $phase failed", safe))
+}
+
+internal fun <R> withTypedLaunchSource(
+    openEnvironment: () -> Environment,
+    openStore: (Environment) -> PersistentEntityStore,
+    work: (PersistentEntityStore) -> R
+): R {
+    var environment: Environment? = null
+    var store: PersistentEntityStore? = null
+    return withTypedRelease({ environment?.close() }, TypedReleaseKind.SOURCE_ENVIRONMENT_CLOSE) {
+        val env = typedLaunchStep("source environment open") { openEnvironment().also { environment = it } }
+        withTypedRelease({ store?.close() }, TypedReleaseKind.SOURCE_STORE_CLOSE) {
+            val source = typedLaunchStep("source store open") { openStore(env).also { store = it } }
+            work(source)
+        }
+    }
+}
 
 internal fun <R> YTDBDatabaseProvider.withTypedTargetSession(work: (DatabaseSessionEmbedded) -> R): R {
     val thread = Thread.currentThread()
@@ -204,6 +233,9 @@ internal fun safeTypedMigrationFailure(error: Throwable): Throwable {
                 }
                 else -> break
             }
+        }
+        if (!foreign && primary is TypedLaunchFailure) {
+            return primary.diagnostic.apply { releases.forEach { addSuppressed(project(it)) } }
         }
         if (!foreign && primary is OwnedTypedRelease) {
             return project(primary.failure, foreign = true, releaseKind = primary.kind).apply {
