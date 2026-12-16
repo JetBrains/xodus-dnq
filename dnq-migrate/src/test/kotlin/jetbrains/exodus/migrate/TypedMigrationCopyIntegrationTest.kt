@@ -73,6 +73,303 @@ class TypedMigrationCopyIntegrationTest {
     )
 
     @Test
+    fun `public copy snapshots exact rules and checks all choices on committed data`(): Unit = Fixture().use { f ->
+        f.seed()
+        val title = MigrationFieldKey("Item", MigrationFieldKind.PROPERTY, "title")
+        val exact = MigrationStringKey("Item", "title", "exact")
+        val names = mutableMapOf(title to "caption",
+            MigrationFieldKey("Item", MigrationFieldKind.LINK, "old") to "next",
+            MigrationFieldKey("Item", MigrationFieldKind.BLOB, "external") to "payload")
+        val strings = mutableMapOf(exact to "changed", MigrationStringKey("Item", "caption", "changed") to "wrong")
+        val plan = TypedMigrationMappings(names, strings)
+        names[title] = "kept"
+        strings[exact] = "wrong"
+        var leases = 0
+        var delegated = 0
+        val observed = f.observeLease { leases++ }
+        val provider = object : YTDBDatabaseProvider by observed {
+            override fun <R> withSession(block: (DatabaseSessionEmbedded) -> R): R {
+                delegated++
+                return observed.withSession(block)
+            }
+        }
+        val copy: TypedCopyResult = copyTypedMigration(f.source, provider, plan, entitiesPerTransaction = 1)
+        assertEquals(listOf(2L, 3L, 1L, 3L, 0L), listOf(
+            copy.copiedEntities, copy.copiedProperties, copy.copiedLinks, copy.copiedBlobs, copy.skippedSourceBlobs))
+        val originalBlobs = listOf("empty", "external", "inline")
+        assertEquals(originalBlobs, f.opens.sorted())
+        assertEquals(mapOf("empty" to 0, "external" to 6, "inline" to 1), f.bytes)
+        assertEquals(originalBlobs, f.closed.sorted())
+        assertEquals(1, f.vaultOpens)
+        assertEquals("exact", f.source.withReadonlyTx { it.getAll("Item").first().getProperty("title") })
+
+        fun observeCommitted() = f.read { s ->
+            val (first, last) = f.items(s)
+            assertEquals("changed", first.getProperty<String>("caption"))
+            assertEquals("exact ", last.getProperty<String>("caption"))
+            assertEquals("exact", first.getProperty<String>("kept"))
+            assertTrue(listOf("title", "external", "out_old_link").none(first::hasProperty))
+            val edge = first.getEdges(Direction.OUT, "next_link").single()
+            assertEquals(listOf(first.identity, last.identity), listOf(edge.from?.identity, edge.to?.identity))
+            assertEquals(62L, s.query("select value from OSequence where name = 'counter'").use {
+                it.toList().single().getProperty<Long>("value")
+            })
+            assertEquals(6L, first.getProperty<Long>("_payload_blob_size"))
+            observePropertyContent(first, "payload", byteArrayOf(1, 2, 3, 4, 5, 6))
+            observePropertyContent(first, "empty", byteArrayOf())
+            observePropertyContent(first, "inline", byteArrayOf(7))
+        }
+
+        observeCommitted()
+        fun select(nonBlob: Boolean, blobs: Boolean, run: () -> TypedCheckResult) {
+            leases = 0
+            delegated = 0
+            f.resetBlobAccess()
+            f.beginFault = if (nonBlob || blobs) null else AssertionError("Unexpected source transaction")
+            f.propertyFault = if (nonBlob) null else AssertionError("Unexpected scalar read")
+            val result = try { run() } finally {
+                f.beginFault = null
+                f.propertyFault = null
+            }
+            assertEquals(TypedCheckResult(nonBlob, if (blobs) TypedBlobCheckResult(3, 0) else null), result)
+            assertEquals(if (nonBlob || blobs) 1 else 0, leases)
+            assertEquals(0, delegated)
+            assertEquals(if (blobs) originalBlobs else emptyList(), f.opens.sorted())
+            assertEquals(f.opens.sorted(), f.closed.sorted())
+            assertEquals(if (blobs) 1 else 0, f.vaultOpens)
+        }
+
+        select(true, true) { checkTypedMigration(copy) }
+        select(true, true) { checkTypedMigration(copy, checkNonBlob = true) }
+        select(false, false) { checkTypedMigration(copy, checkNonBlob = false) }
+        for (nonBlob in listOf(false, true)) for (blobs in listOf(false, true)) {
+            select(nonBlob, blobs) { checkTypedMigration(copy, nonBlob, blobs) }
+        }
+        f.blobOpenFault = { if (it == "external") throw IOException("private-strict-check") }
+        assertBlobFailure(BlobSide.SOURCE, BlobProblem.OPEN) { checkTypedMigration(copy) }
+        f.blobOpenFault = {}
+
+        // A committed scalar-only fault is outside the caller contract. Keep the blob oracle independent.
+        f.writeTarget { s -> f.items(s).first().setProperty("caption", "private-scalar") }
+        f.read { s ->
+            val row = f.items(s).first()
+            assertEquals("private-scalar", row.getProperty<String>("caption"))
+            observePropertyContent(row, "payload", byteArrayOf(1, 2, 3, 4, 5, 6))
+            observePropertyContent(row, "empty", byteArrayOf())
+            observePropertyContent(row, "inline", byteArrayOf(7))
+        }
+        select(false, true) { checkTypedMigration(copy, checkNonBlob = false, checkBlobs = true) }
+        val failure = assertFailsWith<IllegalStateException> { checkTypedMigration(copy, true, true) }
+        assertContains(failure.message.orEmpty(), "Scalar")
+        assertFalse(failure.stackTraceToString().contains("private-scalar"))
+        f.writeTarget { s -> f.items(s).first().setProperty("caption", "changed") }
+        f.reopen()
+        assertTrue(f.provider.isOpen)
+        observeCommitted()
+        val closed = assertFailsWith<IllegalStateException> { checkTypedMigration(copy) }
+        assertEquals("Original migration target is closed", closed.message)
+    }
+
+    @Test
+    fun `public identity copy keeps the original open pair and distinguishes enabled zero`(): Unit = Fixture().use { f ->
+        f.source.executeInTransaction {
+            it.newEntity("Item").setProperty("title", "exact")
+        }
+        val copy = copyTypedMigration(f.source, f.provider)
+        f.read { s ->
+            val row = f.items(s).single()
+            assertEquals("exact", row.getProperty<String>("title"))
+            assertFalse(row.hasProperty("caption"))
+        }
+        assertEquals(TypedCheckResult(true, TypedBlobCheckResult(0, 0)), checkTypedMigration(copy))
+        assertEquals(TypedCheckResult(false, null), checkTypedMigration(copy, false))
+        f.source.close()
+        assertTrue(f.provider.isOpen)
+        assertFailsWith<IllegalStateException> { checkTypedMigration(copy) }
+    }
+
+    @Test
+    fun `public result and plan hide engine state from Java source`() {
+        val result = TypedCopyResult::class.java
+        assertTrue(result.constructors.all { it.isSynthetic })
+        assertEquals(setOf("getCopiedEntities", "getCopiedProperties", "getCopiedLinks", "getCopiedBlobs",
+            "getSkippedSourceBlobs"), result.methods.filter { it.declaringClass == result && !it.isSynthetic }.map { it.name }.toSet())
+        assertTrue(result.fields.all { it.name == "Companion" })
+        assertTrue(TypedCopyResult.Companion::class.java.methods
+            .filter { it.declaringClass == TypedCopyResult.Companion::class.java }.all { it.isSynthetic })
+        assertTrue(TypedMigrationMappings::class.java.fields.isEmpty())
+        assertTrue(TypedMigrationMappings::class.java.declaredMethods.all { it.isSynthetic })
+        val api = Class.forName("jetbrains.exodus.migrate.TypedMigrationKt").declaredMethods.filterNot { it.isSynthetic }
+        assertEquals(setOf(listOf(TypedCopyResult::class.java), listOf(TypedCopyResult::class.java, Boolean::class.java),
+            listOf(TypedCopyResult::class.java, Boolean::class.java, Boolean::class.java)),
+            api.filter { it.name == "checkTypedMigration" }.map { it.parameterTypes.toList() }.toSet())
+    }
+
+    @Test
+    fun `public invalid rule refuses before writes or blob opens`() = Fixture().use { f ->
+        f.seed()
+        val before = f.snapshot()
+        val collision = TypedMigrationMappings(mapOf(MigrationFieldKey("Item", MigrationFieldKind.PROPERTY, "title") to "kept"))
+        assertFailsWith<MigrationDestinationRefusal> { copyTypedMigration(f.source, f.provider, collision) }
+        assertEquals(before, f.snapshot())
+        assertTrue(f.opens.isEmpty())
+        assertEquals(0, f.vaultOpens)
+        assertEquals(2L, copyTypedMigration(f.source, f.provider).copiedEntities)
+    }
+
+    @Test
+    fun `public copy detects interruption before reading the source transaction`() = Fixture().use { f ->
+        f.seed()
+        var accesses = 0
+        val source = object : PersistentEntityStore by f.source {
+            override fun getCurrentTransaction(): StoreTransaction? {
+                accesses++
+                Thread.interrupted()
+                return f.source.currentTransaction
+            }
+        }
+        assertPublicInterruption { copyTypedMigration(source, f.provider) }
+        assertEquals(0, accesses)
+    }
+
+    @Test
+    fun `public check detects interruption before asking if the target is open`() = Fixture().use { f ->
+        f.seed()
+        var accesses = 0
+        val target = object : YTDBDatabaseProvider by f.provider {
+            override val isOpen: Boolean
+                get() {
+                    accesses++
+                    Thread.interrupted()
+                    return f.provider.isOpen
+                }
+        }
+        val copy = copyTypedMigration(f.source, target)
+        accesses = 0
+        assertPublicInterruption { checkTypedMigration(copy) }
+        assertEquals(TypedCheckResult(false, null), checkTypedMigration(copy, false))
+        assertEquals(0, accesses)
+    }
+
+    private fun assertPublicInterruption(run: () -> Unit) {
+        Thread.currentThread().interrupt()
+        try {
+            val failure = assertFailsWith<IllegalStateException>(block = run)
+            assertEquals("Typed migration interrupted", failure.message)
+            assertTrue(Thread.currentThread().isInterrupted)
+        } finally {
+            Thread.interrupted()
+        }
+    }
+
+    @Test
+    fun `public default leaves no rows when the tenth entity fails`() = assertDefaultBatchAfterOpenFailure(9, 0)
+
+    @Test
+    fun `public default stops on source open and leaves exactly one batch of ten`() =
+        assertDefaultBatchAfterOpenFailure(10, 10)
+
+    private fun assertDefaultBatchAfterOpenFailure(completed: Int, committed: Int) = Fixture().use { f ->
+        f.source.executeInTransaction { tx ->
+            repeat(completed + 1) { index ->
+                val row = tx.newEntity("Item")
+                row.setProperty("ordinal", index)
+                if (index == completed) row.setBlob("broken", external.inputStream())
+            }
+        }
+        f.blobOpenFault = { throw IOException("private-open") }
+        val failure = assertFailsWith<StrictBlobFailure> { copyTypedMigration(f.source, f.provider) }
+        assertEquals(BlobPhase.COPY, failure.site.phase)
+        assertEquals(BlobSide.SOURCE, failure.site.side)
+        assertEquals(BlobProblem.OPEN, failure.problem)
+        assertFalse(failure.stackTraceToString().contains("private-open"))
+        assertEquals(listOf("broken"), f.opens)
+        f.reopen()
+        f.read { s -> assertEquals((0 until committed).toList(), f.items(s).map { it.getProperty<Int>("ordinal") }) }
+        assertEquals(completed + 1L, f.source.withReadonlyTx { it.getAll("Item").size() })
+    }
+
+    @Test
+    fun `public opt in keeps skips separate and still requires the mapped target`() = Fixture().use { f ->
+        f.seed()
+        f.blobOpenFault = { if (it == "external") throw IOException("private-copy") }
+        val copy = copyTypedMigration(f.source, f.provider, mappings, allowSourceBlobOpenFailure = true)
+        assertEquals(3L, copy.copiedProperties)
+        assertEquals(2L, copy.copiedBlobs)
+        assertEquals(1L, copy.skippedSourceBlobs)
+        f.read { s ->
+            val row = f.items(s).first()
+            assertFalse(row.hasProperty("payload"))
+            observePropertyContent(row, "inline", byteArrayOf(7))
+        }
+        f.blobOpenFault = { if (it != "empty") throw IOException("private-check") }
+        f.resetBlobAccess()
+        assertEquals(TypedCheckResult(true, TypedBlobCheckResult(1, 2)), checkTypedMigration(copy))
+        assertEquals(1L, copy.skippedSourceBlobs)
+        assertEquals(listOf("empty"), f.closed)
+        f.blobOpenFault = {}
+        f.resetBlobAccess()
+        val failure = assertBlobFailure(BlobSide.TARGET, BlobProblem.ABSENT) { checkTypedMigration(copy, false, true) }
+        assertEquals("payload", failure.site.identity.name)
+        f.assertExternalOpenedAndClosedUnread()
+    }
+
+    @Test
+    fun `public check preserves primary and release diagnostics without payloads`(): Unit = Fixture().use { f ->
+        f.seed()
+        var checking = false
+        lateinit var lease: DatabaseSessionEmbedded
+        val provider = f.observeLease { s ->
+            if (checking) {
+                lease = s
+                s.registerListener(object : SessionListener {
+                    override fun onAfterTxRollback(transaction: NativeTransaction) {
+                        throw AssertionError("private-rollback", IOException("private-cause"))
+                    }
+
+                    override fun onClose(session: DatabaseSessionEmbedded) {
+                        session.unregisterListener(this)
+                        throw AssertionError("private-close").apply { addSuppressed(IOException("private-nested")) }
+                    }
+                })
+            }
+        }
+        val copy = copyTypedMigration(f.source, provider, mappings, allowSourceBlobOpenFailure = true)
+        checking = true
+        for (readFault in listOf(false, true)) {
+            f.blobReadFault = { if (readFault && it == "external") throw IOException("private-read") }
+            f.failSourceAbort = true
+            val failure = try {
+                assertFailsWith<IllegalStateException> { checkTypedMigration(copy) }
+            } finally {
+                f.failSourceAbort = false
+                if (!lease.isClosed) {
+                    lease.activateOnCurrentThread()
+                    lease.close()
+                }
+            }
+            if (readFault) assertEquals(BlobProblem.READ, assertIs<StrictBlobFailure>(failure).problem)
+            else assertContains(failure.message.orEmpty(), "verification abort failed")
+            val errors = generateFailureTree(failure).toList()
+            assertFalse(failure.stackTraceToString().contains("private-"))
+            assertTrue(errors.all { it is StrictBlobFailure || it.javaClass == IllegalStateException::class.java })
+            for (detail in listOf("verification abort failed", "pooled session close failed", "source abort failed")) {
+                assertTrue(errors.any { it.message.orEmpty().contains(detail) }, detail)
+            }
+            assertTrue(errors.any { it.message == "Typed migration failure: java.io.IOException" })
+        }
+        assertEquals(2, f.aborts)
+    }
+
+    @Test
+    fun `legacy copy and check still select the property callback`() = Fixture().use { f ->
+        f.source.executeInTransaction { it.newEntity("Item").setProperty("title", "exact") }
+        val legacy = migrateDataFromXodusToOrientDb(f.source, f.provider) { "legacyTitle" }
+        f.verificationStore().use { checkDataIsSame(f.source, it, legacy.xEntityIdToOEntityId) { "legacyTitle" } }
+        f.read { s -> assertEquals("exact", f.items(s).single().getProperty<String>("legacyTitle")) }
+    }
+
+    @Test
     fun `late refusals preserve target and valid twin persists literal output`() = Fixture().use { f ->
         val ids = f.seed()
         f.provider.withSession { s -> s.withTx { s.newVertex("V").setProperty("kept", "baseline") } }

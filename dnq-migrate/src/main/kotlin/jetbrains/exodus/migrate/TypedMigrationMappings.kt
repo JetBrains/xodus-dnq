@@ -15,18 +15,26 @@
  */
 package jetbrains.exodus.migrate
 
-internal enum class MigrationFieldKind { PROPERTY, LINK, BLOB }
+/** The source field kind. Properties, links, and blobs have distinct rule keys. */
+enum class MigrationFieldKind { PROPERTY, LINK, BLOB }
 
-internal data class MigrationFieldKey(val type: String, val kind: MigrationFieldKind, val name: String)
-internal data class MigrationStringKey(val type: String, val property: String, val value: String)
+/** The original entity [type], field [kind], and field [name] for a rename. */
+data class MigrationFieldKey(val type: String, val kind: MigrationFieldKind, val name: String)
+
+/** The original entity [type], [property] name, and exact string [value] for a replacement. */
+data class MigrationStringKey(val type: String, val property: String, val value: String)
 
 /**
  * Immutable snapshot of the name and string replacement rules.
  * Name rules match the exact original entity type, field kind, and field name.
  * Value rules apply only to string properties and match the exact original type, name, and value.
- * Results are not looked up again, so rules never chain.
+ * Results are not looked up again, so rules never chain. Rules do not replace unmatched names or values.
+ * In the target, a blob takes precedence over a scalar when both keep the same name.
+ *
+ * @param names Original field keys to exact destination names.
+ * @param strings Original scalar string keys to literal replacement values.
  */
-internal class TypedMigrationMappings(
+class TypedMigrationMappings(
     names: Map<MigrationFieldKey, String> = emptyMap(),
     strings: Map<MigrationStringKey, String> = emptyMap()
 ) {
@@ -34,13 +42,14 @@ internal class TypedMigrationMappings(
     private val strings = strings.toMap()
     private val stringFields = this.strings.keys.mapTo(HashSet()) { it.type to it.property }
 
-    /** Returns the original name when no name rule matches. */
-    fun destination(type: String, kind: MigrationFieldKind, original: String): String =
+    @JvmSynthetic
+    internal fun destination(type: String, kind: MigrationFieldKind, original: String): String =
         names[MigrationFieldKey(type, kind, original)] ?: original
 
-    fun hasStringMappings(type: String, original: String): Boolean = type to original in stringFields
+    @JvmSynthetic
+    internal fun hasStringMappings(type: String, original: String): Boolean = type to original in stringFields
 
-    /** A null result means keep the original value. An explicit replacement can equal the input. */
-    fun explicitReplacement(type: String, original: String, value: Any?): String? =
+    @JvmSynthetic
+    internal fun explicitReplacement(type: String, original: String, value: Any?): String? =
         if (value is String) strings[MigrationStringKey(type, original, value)] else null
 }
