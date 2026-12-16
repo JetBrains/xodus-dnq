@@ -21,6 +21,7 @@ import com.jetbrains.youtrackdb.api.DatabaseType
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Direction
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
+import com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProvider
 import jetbrains.shaded.exodus.entitystore.*
@@ -42,6 +43,16 @@ class TypedMigrationLauncherIntegrationTest {
     @get:Rule val temporary = TemporaryFolder()
     private val storeName = "data"
     private val bytes = byteArrayOf(2, 0, 7)
+    private val externalBytes = ByteArray(32) { (it * 7).toByte() }
+    private val mappings = TypedMigrationMappings(
+        names = mapOf(
+            MigrationFieldKey("Item", MigrationFieldKind.PROPERTY, "title") to "caption",
+            MigrationFieldKey("Item", MigrationFieldKind.LINK, "old") to "next",
+            MigrationFieldKey("Item", MigrationFieldKind.BLOB, "inline") to "payload",
+            MigrationFieldKey("Item", MigrationFieldKind.BLOB, "external") to "archive"
+        ),
+        strings = mapOf(MigrationStringKey("Item", "title", "original") to "replacement")
+    )
 
     @Test
     fun `confirmed absence never accesses the target`() = withoutTarget { target ->
@@ -105,40 +116,73 @@ class TypedMigrationLauncherIntegrationTest {
 
     @Test
     fun `default checks report detached counts and literal data survives independent reopen`() {
-        val source = source()
-        val mappings = TypedMigrationMappings(
-            mapOf(
-                MigrationFieldKey("Item", MigrationFieldKind.PROPERTY, "title") to "caption",
-                MigrationFieldKey("Item", MigrationFieldKind.LINK, "old") to "next",
-                MigrationFieldKey("Item", MigrationFieldKind.BLOB, "inline") to "payload"
-            ),
-            mapOf(MigrationStringKey("Item", "title", "original") to "replacement")
-        )
+        val source = source(fullFixture = true)
         val target = target()
         withTarget(target) {
-            assertEquals(TypedMigrationLaunchResult.Migrated(2, 3, 1, 2, 0, TypedCheckResult(true, TypedBlobCheckResult(2, 0))),
-                launchTypedMigration(source, storeName, it, mappings, memoryUsagePercentage = 12))
+            assertEquals(
+                TypedMigrationLaunchResult.Migrated(3, 4, 1, 4, 0, TypedCheckResult(true, TypedBlobCheckResult(4, 0))),
+                launchTypedMigration(source, storeName, it, mappings, memoryUsagePercentage = 12)
+            )
             assertTrue(it.isOpen)
         }
         readTarget(target) { session ->
-            session.query("select @rid as rid from Item order by localEntityId").use { rows ->
-                val (first, last) = rows.toList().map { session.loadVertex(it.getProperty<RID>("rid")) }
-                assertEquals("replacement", first.getProperty<String>("caption"))
-                assertEquals("original ", last.getProperty<String>("caption"))
-                assertEquals("marked", first.getProperty<String>("tag"))
-                assertContentEquals(bytes, assertNotNull(first.getBlob("payload")).toStream())
-                assertContentEquals(byteArrayOf(9), assertNotNull(first.getBlob("auxiliary")).toStream())
-                assertEquals(last.identity, first.getEdges(Direction.OUT, "next_link").single().to?.identity)
+            val classes = session.schema.classes
+            assertEquals(
+                mapOf("Item" to "0", "Note" to "1"),
+                classes.filter { it.isVertexType && it.name != "V" }.associate { it.name to it.getCustom("classId") }
+            )
+            assertEquals(setOf("E", "next_link"), classes.filter { it.isEdgeType }.map { it.name }.toSet())
+            val items = session.query("select @rid as rid from Item order by localEntityId").use { rows ->
+                rows.toList().map { session.loadVertex(it.getProperty<RID>("rid")) }
             }
-            session.query("select value from OSequence where name = 'counter'").use {
-                assertEquals(62L, it.toList().single().getProperty<Long>("value"))
+            assertEquals(listOf(0L, 1L), items.map { it.getProperty<Long>("localEntityId") })
+            val (first, last) = items
+            assertEquals("replacement", first.getProperty<String>("caption"))
+            assertEquals("original ", last.getProperty<String>("caption"))
+            assertEquals("marked", first.getProperty<String>("tag"))
+            assertTrue(items.none { it.hasProperty("title") })
+            assertMappedBlobs(first)
+            val edge = first.getEdges(Direction.OUT, "next_link").single()
+            assertEquals(first.identity, edge.from?.identity)
+            assertEquals(last.identity, edge.to?.identity)
+            assertEquals(1L, session.countClass("next_link"))
+            session.query("select localEntityId, text from Note").use { rows ->
+                val note = rows.toList().single()
+                assertEquals(0L, note.getProperty<Long>("localEntityId"))
+                assertEquals("separate type", note.getProperty<String>("text"))
+            }
+            session.query("select name, value from OSequence").use { rows ->
+                assertEquals(
+                    mapOf("counter" to 62L, "sequence_classId" to 1L,
+                        "Item_sequence_localEntityId" to 1L, "Note_sequence_localEntityId" to 0L),
+                    rows.toList().associate {
+                        assertNotNull(it.getProperty<String>("name")) to assertNotNull(it.getProperty<Long>("value"))
+                    }
+                )
             }
         }
+        assertFalse(Files.exists(source.resolve("xodus_backup")))
         withSource(source) { store -> store.withReadonlyTx { tx ->
             val first = tx.getAll("Item").first()
             assertEquals("original", first.getProperty("title"))
             assertContentEquals(bytes, assertNotNull(first.getBlob("inline")).use { it.readAllBytes() })
         } }
+    }
+
+    @Test
+    fun `explicit choices keep copy counts and select checks independently`() {
+        val source = source(fullFixture = true)
+        for (nonBlob in listOf(false, true)) for (blobs in listOf(false, true)) {
+            withTarget(target()) { target ->
+                assertEquals(
+                    TypedMigrationLaunchResult.Migrated(
+                        3, 4, 1, 4, 0, TypedCheckResult(nonBlob, if (blobs) TypedBlobCheckResult(4, 0) else null)
+                    ),
+                    launchTypedMigration(source, storeName, target, mappings, checkNonBlob = nonBlob, checkBlobs = blobs),
+                    "checkNonBlob=$nonBlob, checkBlobs=$blobs"
+                )
+            }
+        }
     }
 
     @Test
@@ -150,6 +194,65 @@ class TypedMigrationLauncherIntegrationTest {
                 else launchTypedMigration(source, storeName, it, checkNonBlob = false)
             )
             assertEquals(TypedCheckResult(check, if (check) TypedBlobCheckResult(0, 0) else null), result.checks)
+        }
+    }
+
+    @Test
+    fun `equal external bytes at the old name do not satisfy the mapped blob check`() {
+        val source = source(fullFixture = true)
+        for (skip in listOf(false, true)) withSource(source) { store ->
+            withTarget(target()) { target ->
+                val copy = copyTypedMigration(store, target, mappings, allowSourceBlobOpenFailure = skip)
+                assertEquals(TypedCheckResult(true, TypedBlobCheckResult(4, 0)), checkTypedMigration(copy))
+
+                // Deliberate fault on a disposable target. The public contract requires unchanged stores.
+                target.withSession { session ->
+                    session.transaction {
+                        firstItem(session).apply {
+                            removeProperty<Any>("archive")
+                            setProperty("external", session.newBlob(externalBytes))
+                        }
+                    }
+                }
+                readCommitted(target) { session ->
+                    val first = firstItem(session)
+                    assertFalse(first.hasProperty("archive"))
+                    assertContentEquals(externalBytes, assertNotNull(first.getBlob("external")).toStream())
+                }
+                val failure = assertFailsWith<StrictBlobFailure> {
+                    checkTypedMigration(copy, checkNonBlob = false, checkBlobs = true)
+                }
+                assertEquals(BlobSite(BlobPhase.VERIFY, BlobSide.TARGET, BlobIdentity("0-0", "archive")), failure.site)
+                assertEquals(BlobProblem.ABSENT, failure.problem)
+            }
+        }
+    }
+
+    @Test
+    fun `both checks reject a committed scalar change with matching blobs`() {
+        withSource(source(fullFixture = true)) { store ->
+            withTarget(target()) { target ->
+                val copy = copyTypedMigration(store, target, mappings)
+                val clean = TypedCheckResult(true, TypedBlobCheckResult(4, 0))
+                assertEquals(clean, checkTypedMigration(copy))
+                assertEquals(clean, checkTypedMigration(copy, checkNonBlob = true, checkBlobs = true))
+
+                // Deliberate fault on a disposable target. Neither store nor the graph is replaced.
+                target.withSession { session ->
+                    session.transaction { firstItem(session).setProperty("caption", "different") }
+                }
+                readCommitted(target) { session ->
+                    val first = firstItem(session)
+                    assertEquals("different", first.getProperty<String>("caption"))
+                    assertMappedBlobs(first)
+                }
+                assertEquals(TypedCheckResult(false, TypedBlobCheckResult(4, 0)),
+                    checkTypedMigration(copy, checkNonBlob = false, checkBlobs = true))
+                val failure = assertFailsWith<IllegalStateException> {
+                    checkTypedMigration(copy, checkNonBlob = true, checkBlobs = true)
+                }
+                assertEquals("Scalar at entity 0:0 differs", failure.message)
+            }
         }
     }
 
@@ -171,9 +274,19 @@ class TypedMigrationLauncherIntegrationTest {
                 assertEquals(listOf(0L, 1L), it.toList().map { row -> row.getProperty<Long>("localEntityId") })
             }
         }
-        withTarget(target()) {
-            assertEquals(TypedMigrationLaunchResult.Migrated(3, 4, 1, 2, 1, TypedCheckResult(true, TypedBlobCheckResult(2, 1))),
-                launchTypedMigration(source, storeName, it, allowSourceBlobOpenFailure = true))
+        val optedIn = target()
+        withTarget(optedIn) {
+            assertEquals(
+                TypedMigrationLaunchResult.Migrated(3, 4, 1, 3, 1, TypedCheckResult(true, TypedBlobCheckResult(3, 1))),
+                launchTypedMigration(source, storeName, it, allowSourceBlobOpenFailure = true)
+            )
+        }
+        readTarget(optedIn) { session ->
+            session.query("select @rid as rid from Item where localEntityId = 2").use { rows ->
+                val row = session.loadVertex(rows.toList().single().getProperty<RID>("rid"))
+                assertFalse(row.hasProperty("external"))
+                assertContentEquals(byteArrayOf(6, 4), assertNotNull(row.getBlob("sibling")).toStream())
+            }
         }
     }
 
@@ -271,7 +384,12 @@ class TypedMigrationLauncherIntegrationTest {
 
     private fun directory() = temporary.newFolder().toPath()
 
-    private fun source(count: Int = 2, blob: Boolean = true, missingBlob: Boolean = false): Path =
+    private fun source(
+        count: Int = 2,
+        blob: Boolean = true,
+        missingBlob: Boolean = false,
+        fullFixture: Boolean = false
+    ): Path =
         directory().also { path -> withSource(path) { store ->
             store.executeInTransaction { tx ->
                 val rows = List(count) { i ->
@@ -284,13 +402,24 @@ class TypedMigrationLauncherIntegrationTest {
                     rows.first().setBlob("inline", bytes.inputStream())
                     rows.first().setBlob("auxiliary", byteArrayOf(9).inputStream())
                 }
-                if (missingBlob) rows.last().setBlob("external", ByteArray(32).inputStream())
+                if (fullFixture) {
+                    rows.first().setBlob("empty", byteArrayOf().inputStream())
+                    rows.first().setBlob("external", externalBytes.inputStream())
+                    tx.newEntity("Note").setProperty("text", "separate type")
+                }
+                if (missingBlob) {
+                    rows.last().setBlob("external", externalBytes.inputStream())
+                    rows.last().setBlob("sibling", byteArrayOf(6, 4).inputStream())
+                }
                 tx.getSequence("counter").set(62)
             }
-            if (missingBlob) store.withReadonlyTx { tx ->
-                val handle = store.getBlobs(tx as PersistentStoreTransaction, tx.getAll("Item").last() as PersistentEntity)
-                    .single { it.first == "external" }.second
-                assertTrue(store.blobVault.getBlobLocation(handle).delete())
+            if (fullFixture || missingBlob) store.withReadonlyTx { tx ->
+                val items = tx.getAll("Item")
+                val row = (if (missingBlob) items.last() else items.first()) as PersistentEntity
+                val handle = store.getBlobs(tx as PersistentStoreTransaction, row).single { it.first == "external" }.second
+                val file = store.blobVault.getBlobLocation(handle)
+                assertContentEquals(externalBytes, file.readBytes(), "The source blob must use a real vault file")
+                if (missingBlob) assertTrue(file.delete())
             }
         } }
 
@@ -314,11 +443,28 @@ class TypedMigrationLauncherIntegrationTest {
             try { run(provider) } finally { provider.close() }
         }
 
+    private fun firstItem(session: DatabaseSessionEmbedded) =
+        session.query("select @rid as rid from Item where localEntityId = 0").use { rows ->
+            session.loadVertex(rows.toList().single().getProperty<RID>("rid"))
+        }
+
+    private fun assertMappedBlobs(row: Vertex) {
+        assertFalse(row.hasProperty("inline"))
+        assertFalse(row.hasProperty("external"))
+        assertContentEquals(byteArrayOf(2, 0, 7), assertNotNull(row.getBlob("payload")).toStream())
+        assertContentEquals(byteArrayOf(9), assertNotNull(row.getBlob("auxiliary")).toStream())
+        assertContentEquals(byteArrayOf(), assertNotNull(row.getBlob("empty")).toStream())
+        assertContentEquals(ByteArray(32) { (it * 7).toByte() }, assertNotNull(row.getBlob("archive")).toStream())
+    }
+
     private fun readTarget(params: YTDBDatabaseParams, read: (DatabaseSessionEmbedded) -> Unit) =
-        withTarget(params) { provider -> provider.withSession { session ->
+        withTarget(params) { provider -> readCommitted(provider, read) }
+
+    private fun readCommitted(provider: YTDBDatabaseProvider, read: (DatabaseSessionEmbedded) -> Unit) =
+        provider.withSession { session ->
             session.beginReadOnly()
             try { read(session) } finally { session.rollback() }
-        } }
+        }
 
     private inline fun <reified T> resource(crossinline release: () -> Unit): T = proxy {
         assertEquals("close", it)
