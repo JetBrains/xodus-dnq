@@ -1,6 +1,7 @@
 package jetbrains.exodus.query.metadata
 
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType as EngineType
+import jetbrains.exodus.query.metadata.IndexingIntent.*
 import kotlin.test.*
 
 object ScalarDeclarationConversionScenarios {
@@ -12,8 +13,10 @@ object ScalarDeclarationConversionScenarios {
         for (kind in listOf(PropertyType.PRIMITIVE, PropertyType.TEXT, PropertyType.BLOB)) {
             for (primitive in listOf("Set", "UnknownCase", null)) {
                 for (parameters in listOf(null, emptyList(), listOf("String", "Long"))) {
-                    for (auto in listOf(false, true)) {
-                        val d = declaration(kind, primitive, parameters, auto)
+                    for ((intent, auto) in listOf(DEFAULT to true, FORCE_ON to true, FORCE_OFF to false)) {
+                        val d = ScalarDeclaration(DeclarationPropertyId("P", "kotlinValue"), "db_value", kind,
+                            primitive, parameters, intent, DeclarationRequirement.REQUIRED).copy()
+                        assertEquals(intent, d.indexingIntent)
                         val first = convert(d)
                         val second = convert(d)
                         assertNotSame(first, second)
@@ -22,6 +25,7 @@ object ScalarDeclarationConversionScenarios {
                             assertEquals(kind, m.type)
                             assertEquals(primitive, m.primitiveTypeName)
                             assertEquals(parameters, m.typeParameterNames)
+                            assertEquals(intent, m.indexingIntent)
                             assertEquals(auto, m.isAutoIndexed)
                         }
                         if (parameters != null) {
@@ -42,6 +46,7 @@ object ScalarDeclarationConversionScenarios {
                         assertEquals("db_value", second.name)
                         assertEquals(kind, second.type)
                         assertEquals(primitive, second.primitiveTypeName)
+                        assertEquals(intent, second.indexingIntent)
                         assertEquals(auto, second.isAutoIndexed)
                         second.name = "second"; second.type = PropertyType.BLOB
                         second.primitiveTypeName = "second"; second.isAutoIndexed = auto
@@ -53,6 +58,7 @@ object ScalarDeclarationConversionScenarios {
                         assertEquals(kind, d.kind)
                         assertEquals(primitive, d.primitiveTypeName)
                         assertEquals(parameters, d.parameters)
+                        assertEquals(intent, d.indexingIntent)
                         assertEquals(auto, d.autoIndexed)
                     }
                 }

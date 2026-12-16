@@ -27,6 +27,23 @@ public class ModelMetaDataTests extends TestCase {
     final private static String SOURCE_SUPER_CLASS_NAME = "TstSuperSource";
     final private static String SOURCE_SUB_CLASS_NAME = "TstSubSource";
 
+    public void testRawScalarMetadataStartsAtDefaultIntent() {
+        var builderProperty = (SimplePropertyMetaDataImpl) model(clazz("Raw").prop("value", "String"))
+                .getEntityMetaData("Raw").getPropertyMetaData("value");
+        for (var raw : java.util.List.of(new SimplePropertyMetaDataImpl(),
+                new SimplePropertyMetaDataImpl("value", "String"),
+                new SimplePropertyMetaDataImpl("value", "String", null), builderProperty)) {
+            assertEquals(IndexingIntent.DEFAULT, raw.getIndexingIntent());
+            assertTrue(raw.isAutoIndexed());
+            raw.setAutoIndexed(false);
+            assertEquals(IndexingIntent.FORCE_OFF, raw.getIndexingIntent());
+            assertFalse(raw.isAutoIndexed());
+            raw.setAutoIndexed(true);
+            assertEquals(IndexingIntent.FORCE_ON, raw.getIndexingIntent());
+            assertTrue(raw.isAutoIndexed());
+        }
+    }
+
     public void testEmptyInterfacesAreImmutableAndNonemptySetterFails() {
         EntityMetaDataImpl entity = entity("Example", null);
         entity.setInterfaces(java.util.Collections.emptyList());

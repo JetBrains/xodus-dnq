@@ -80,7 +80,7 @@ private fun <T> Collection<T>.detachedSet(): Set<T> = Collections.unmodifiableSe
  * Describes a scalar separately from mutable [SimplePropertyMetaDataImpl].
  * [property] retains Kotlin identity. [databaseName], [kind] and [primitiveTypeName] describe storage metadata.
  * [parameters] holds ordered type parameter names, such as `String` for `Set`. Null and empty remain distinct.
- * [autoIndexed] records the automatic indexing choice, not a guarantee that an index exists.
+ * [indexingIntent] records the indexing request, not a guarantee that an index exists.
  *
  * [requirement], [constraints] and [customType] describe declarations without enforcing or binding them.
  * Construction and [copy] defensively copy collection inputs and expose unmodifiable lists.
@@ -92,7 +92,7 @@ class ScalarDeclaration(
     val kind: PropertyType,
     val primitiveTypeName: String?,
     parameters: List<String>?,
-    val autoIndexed: Boolean,
+    val indexingIntent: IndexingIntent,
     val requirement: DeclarationRequirement,
     constraints: List<ConstraintDeclaration> = emptyList(),
     val customType: CustomTypeDeclaration? = null
@@ -100,23 +100,41 @@ class ScalarDeclaration(
     val parameters: List<String>? = parameters?.detachedList()
     val constraints: List<ConstraintDeclaration> = constraints.detachedList()
 
+    constructor(
+        property: DeclarationPropertyId, databaseName: String, kind: PropertyType, primitiveTypeName: String?,
+        parameters: List<String>?, autoIndexed: Boolean, requirement: DeclarationRequirement,
+        constraints: List<ConstraintDeclaration> = emptyList(), customType: CustomTypeDeclaration? = null
+    ) : this(property, databaseName, kind, primitiveTypeName, parameters, IndexingIntent.fromIndexed(autoIndexed),
+        requirement, constraints, customType)
+
+    val autoIndexed: Boolean get() = indexingIntent.isAutoIndexed
+
     fun copy(
         property: DeclarationPropertyId = this.property, databaseName: String = this.databaseName,
         kind: PropertyType = this.kind, primitiveTypeName: String? = this.primitiveTypeName,
-        parameters: List<String>? = this.parameters, autoIndexed: Boolean = this.autoIndexed,
+        parameters: List<String>? = this.parameters, indexingIntent: IndexingIntent = this.indexingIntent,
         requirement: DeclarationRequirement = this.requirement,
         constraints: List<ConstraintDeclaration> = this.constraints, customType: CustomTypeDeclaration? = this.customType
-    ) = ScalarDeclaration(property, databaseName, kind, primitiveTypeName, parameters, autoIndexed,
+    ) = ScalarDeclaration(property, databaseName, kind, primitiveTypeName, parameters, indexingIntent,
+        requirement, constraints, customType)
+
+    fun copy(
+        property: DeclarationPropertyId = this.property, databaseName: String = this.databaseName,
+        kind: PropertyType = this.kind, primitiveTypeName: String? = this.primitiveTypeName,
+        parameters: List<String>? = this.parameters, autoIndexed: Boolean,
+        requirement: DeclarationRequirement = this.requirement,
+        constraints: List<ConstraintDeclaration> = this.constraints, customType: CustomTypeDeclaration? = this.customType
+    ) = copy(property, databaseName, kind, primitiveTypeName, parameters, IndexingIntent.fromIndexed(autoIndexed),
         requirement, constraints, customType)
 
     override fun equals(other: Any?): Boolean = other is ScalarDeclaration &&
         property == other.property && databaseName == other.databaseName && kind == other.kind &&
         primitiveTypeName == other.primitiveTypeName && parameters == other.parameters &&
-        autoIndexed == other.autoIndexed && requirement == other.requirement &&
+        indexingIntent == other.indexingIntent && requirement == other.requirement &&
         constraints == other.constraints && customType == other.customType
 
     override fun hashCode(): Int = listOf(property, databaseName, kind, primitiveTypeName, parameters,
-        autoIndexed, requirement, constraints, customType).hashCode()
+        indexingIntent.ordinal, requirement, constraints, customType).hashCode()
 }
 
 /**

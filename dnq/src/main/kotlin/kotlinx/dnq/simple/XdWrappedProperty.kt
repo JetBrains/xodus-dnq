@@ -15,6 +15,7 @@
  */
 package kotlinx.dnq.simple
 
+import jetbrains.exodus.query.metadata.IndexingIntent
 import jetbrains.exodus.query.metadata.PropertyType
 import kotlinx.dnq.XdEntity
 import kotlin.reflect.KProperty
@@ -37,6 +38,9 @@ class XdWrappedProperty<in R : XdEntity, B, T>(
 
     override val isAutoIndexed: Boolean
         get() = wrapped.isAutoIndexed
+
+    override val indexingIntent: IndexingIntent
+        get() = wrapped.indexingIntent
 
     override fun getValue(thisRef: R, property: KProperty<*>): T {
         return wrap(wrapped.getValue(thisRef, property))

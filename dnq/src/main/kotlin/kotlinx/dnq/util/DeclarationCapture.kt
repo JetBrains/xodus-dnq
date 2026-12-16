@@ -30,6 +30,7 @@ import jetbrains.exodus.query.metadata.ExtensionDeclaration
 import jetbrains.exodus.query.metadata.IdentityDeclaration
 import jetbrains.exodus.query.metadata.IndexDeclaration
 import jetbrains.exodus.query.metadata.IndexFieldDeclaration
+import jetbrains.exodus.query.metadata.IndexingIntent
 import jetbrains.exodus.query.metadata.ModelDeclarations
 import jetbrains.exodus.query.metadata.PropertyType
 import jetbrains.exodus.query.metadata.RegistrationCategory
@@ -79,7 +80,7 @@ internal class DeclarationFactKind<T : Any> private constructor(val label: Strin
         val LOGICAL_TYPE = DeclarationFactKind<LogicalScalarType>("logical scalar type")
         val DATABASE_NAME = DeclarationFactKind<String>("database name")
         val KIND = DeclarationFactKind<PropertyType>("scalar kind")
-        val AUTO_INDEXED = DeclarationFactKind<Boolean>("auto-indexing")
+        val INDEXING_INTENT = DeclarationFactKind<IndexingIntent>("auto-indexing")
         val REQUIREMENT = DeclarationFactKind<DeclarationRequirement>("requiredness")
         val CONSTRAINTS = DeclarationFactKind<ConstraintDescriptors>("constraints")
         val CONDITIONAL_REQUIRED = DeclarationFactKind<Boolean>("conditional requiredness")
@@ -557,10 +558,7 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
         val base = XdConstrainedProperty::class.java
         val kind = fact(DeclarationFactKind.KIND, node, scalar, key,
             if (direct.usesGetter("getPropertyType", PropertyType::class.java, base)) direct.propertyType else null)
-        val indexed = fact(DeclarationFactKind.AUTO_INDEXED, node, scalar, key,
-            if (storage.usesGetter("isAutoIndexed", java.lang.Boolean.TYPE, base, XdProperty::class.java, XdNullableProperty::class.java)) {
-                storage.isAutoIndexed
-            } else null)
+        val indexed = fact(DeclarationFactKind.INDEXING_INTENT, node, scalar, key, direct.safeIndexingIntent())
         val requirement = fact(DeclarationFactKind.REQUIREMENT, node, scalar, key,
             if (storage.usesGetter("getRequirement", XdPropertyRequirement::class.java, base)) {
                 DeclarationRequirement.valueOf(storage.requirement.name)
@@ -654,6 +652,17 @@ private fun Any.usesGetter(name: String, returnType: Class<*>, vararg audited: C
 
 private tailrec fun XdConstrainedProperty<*, *>.storageDelegate(): XdConstrainedProperty<*, *> =
     if (this is XdWrappedProperty<*, *, *>) wrapped.storageDelegate() else this
+
+internal fun XdConstrainedProperty<*, *>.safeIndexingIntent(): IndexingIntent? {
+    val storage = storageDelegate()
+    // These final classes expose audited accessors.
+    if (storage is XdProperty<*, *> || storage is XdNullableProperty<*, *>) return storage.indexingIntent
+    // An inherited intent does not stand in for an unaudited legacy Boolean override.
+    val base = XdConstrainedProperty::class.java
+    if (!storage.usesGetter("getIndexingIntent", IndexingIntent::class.java, base) ||
+        !storage.usesGetter("isAutoIndexed", java.lang.Boolean.TYPE, base)) return null
+    return storage.indexingIntent
+}
 
 // On the supported JDK and Kotlin library, these exact representations use stored fields or
 // array slots for size and indexed get. Class identity does not admit subclasses or list wrappers.

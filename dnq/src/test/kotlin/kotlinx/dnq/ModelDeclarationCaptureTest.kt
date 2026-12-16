@@ -33,6 +33,9 @@ import jetbrains.exodus.query.metadata.DeclarationRequirement.UNIQUE
 import jetbrains.exodus.query.metadata.IdentityDeclaration
 import jetbrains.exodus.query.metadata.IndexDeclaration
 import jetbrains.exodus.query.metadata.IndexFieldDeclaration
+import jetbrains.exodus.query.metadata.IndexingIntent
+import jetbrains.exodus.query.metadata.IndexingIntent.DEFAULT
+import jetbrains.exodus.query.metadata.IndexingIntent.FORCE_OFF
 import jetbrains.exodus.query.metadata.PropertyType
 import jetbrains.exodus.query.metadata.PropertyType.PRIMITIVE
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
@@ -56,7 +59,7 @@ import kotlinx.dnq.simple.xdProp
 import kotlinx.dnq.store.container.StaticStoreContainer
 import kotlinx.dnq.util.ConstraintDescriptors
 import kotlinx.dnq.util.DeclarationFact
-import kotlinx.dnq.util.DeclarationFactKind.Companion.AUTO_INDEXED
+import kotlinx.dnq.util.DeclarationFactKind.Companion.INDEXING_INTENT
 import kotlinx.dnq.util.DeclarationFactKind.Companion.BINDING
 import kotlinx.dnq.util.DeclarationFactKind.Companion.CONDITIONAL_REQUIRED
 import kotlinx.dnq.util.DeclarationFactKind.Companion.CONSTRAINTS
@@ -364,7 +367,7 @@ class ModelDeclarationCaptureTest {
         val slot = child.simpleProperties.getValue("custom")
         return arrayOf(rootName(), TYPE_NAME.at(child, currentName), INDEXES.at(child, indexes),
             DATABASE_NAME.at(child, "custom_token", slot), KIND.at(child, PRIMITIVE, slot),
-            AUTO_INDEXED.at(child, false, slot), REQUIREMENT.at(child, OPTIONAL, slot),
+            INDEXING_INTENT.at(child, FORCE_OFF, slot), REQUIREMENT.at(child, OPTIONAL, slot),
             CONSTRAINTS.at(child, ConstraintDescriptors(), slot), CONDITIONAL_REQUIRED.at(child, false, slot),
             BINDING.at(child, DirectBindingFact(binding), slot))
     }
@@ -1004,7 +1007,7 @@ class ModelDeclarationCaptureTest {
         scalars = listOf(
             scalar("DeclarationCaptureP", "code", "parent_code", requirement = UNIQUE),
             scalar("DeclarationCaptureP", "required", "parent_required", requirement = REQUIRED),
-            scalar("DeclarationCaptureP", "candidate", "parent_conditional", indexed = false, constraints = listOf(
+            scalar("DeclarationCaptureP", "candidate", "parent_conditional", indexingIntent = FORCE_OFF, constraints = listOf(
                 ConstraintDeclaration(ConstraintKind.CUSTOM, "kotlinx.dnq.simple.RequireIfConstraint", CUSTOM)
             )),
             scalar("DeclarationCaptureP", "label", "parent_label")
@@ -1041,9 +1044,9 @@ class ModelDeclarationCaptureTest {
             scalar("DeclarationCaptureS", "boundRequired", type = "Token", requirement = REQUIRED,
                 customType = CustomTypeDeclaration(Token::class.java.name, TrappingBinding::class.java.name)),
             scalar("DeclarationCaptureS", "unbound", type = "Token"),
-            scalar("DeclarationCaptureS", "pair", type = "Pair", parameters = listOf("string", "integer"), indexed = false,
+            scalar("DeclarationCaptureS", "pair", type = "Pair", parameters = listOf("string", "integer"), indexingIntent = FORCE_OFF,
                 requirement = REQUIRED),
-            scalar("DeclarationCaptureS", "custom", "custom_token", type = "Token", indexed = false,
+            scalar("DeclarationCaptureS", "custom", "custom_token", type = "Token", indexingIntent = FORCE_OFF,
                 customType = CustomTypeDeclaration("kotlinx.dnq.ModelDeclarationCaptureTest\$Token",
                     "kotlinx.dnq.ModelDeclarationCaptureTest\$TrappingBinding"))
         ),
@@ -1058,11 +1061,11 @@ class ModelDeclarationCaptureTest {
         kind: PropertyType = PRIMITIVE,
         type: String = "String",
         parameters: List<String>? = null,
-        indexed: Boolean = true,
+        indexingIntent: IndexingIntent = DEFAULT,
         requirement: DeclarationRequirement = OPTIONAL,
         constraints: List<ConstraintDeclaration> = emptyList(),
         customType: CustomTypeDeclaration? = null
-    ) = ScalarDeclaration(DeclarationPropertyId(owner, name), dbName, kind, type, parameters, indexed,
+    ) = ScalarDeclaration(DeclarationPropertyId(owner, name), dbName, kind, type, parameters, indexingIntent,
         requirement, constraints, customType)
 
     private val identity = IdentityDeclaration("localEntityId", "LONG")

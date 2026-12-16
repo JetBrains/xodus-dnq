@@ -16,10 +16,15 @@
 package kotlinx.dnq.util
 
 import jetbrains.exodus.core.dataStructures.ConcurrentIntObjectCache
+import jetbrains.exodus.query.metadata.IndexingIntent
 import kotlinx.dnq.XdEntity
 import kotlin.reflect.KProperty
 
-class XdPropertyCachedProvider<out D>(private val create: () -> D) {
+class XdPropertyCachedProvider<out D> @PublishedApi internal constructor(
+    private val indexingRequest: IndexingIntent?,
+    private val create: () -> D
+) {
+    constructor(create: () -> D) : this(null, create)
 
     companion object {
 
@@ -27,19 +32,19 @@ class XdPropertyCachedProvider<out D>(private val create: () -> D) {
 
         internal val cache = ConcurrentIntObjectCache<KPropertyHolder<*>>(cacheSize, 2)
 
-        internal class KPropertyHolder<D>(val prop: KProperty<*>, val delegate: D)
+        internal class KPropertyHolder<D>(val prop: KProperty<*>, val indexingRequest: IndexingIntent?, val delegate: D)
     }
 
     @Suppress("UNCHECKED_CAST")
     operator fun provideDelegate(thisRef: XdEntity?, prop: KProperty<*>): D {
         val key = System.identityHashCode(prop)
         cache.tryKey(key)?.let { ph ->
-            if (ph.prop === prop) {
+            if (ph.prop === prop && ph.indexingRequest == indexingRequest) {
                 return ph.delegate as D
             }
         }
         return create().also { delegate ->
-            cache.cacheObject(key, KPropertyHolder(prop, delegate))
+            cache.cacheObject(key, KPropertyHolder(prop, indexingRequest, delegate))
         }
     }
 }

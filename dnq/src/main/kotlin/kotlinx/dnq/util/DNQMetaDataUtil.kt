@@ -172,7 +172,8 @@ private fun inheritedEvidenceOwners(nodes: Map<String, XdHierarchyNode>): Set<St
     }
 }
 
-private fun ModelMetaDataImpl.addEntityMetaData(
+/** Assembles live metadata using only indexing facts supplied for this call. */
+internal fun ModelMetaDataImpl.addEntityMetaData(
     entityTypeName: String,
     node: XdHierarchyNode,
     declarations: MutableMap<String, InheritedScalarDeclaration>?,
@@ -182,7 +183,8 @@ private fun ModelMetaDataImpl.addEntityMetaData(
     inheritedNonUnique: MutableMap<String, Map<String, InheritedScalarDeclaration>>?,
     inheritedUniqueOrigins: MutableMap<Index, InheritedScalarDeclaration>?,
     modeledGrandparent: XdHierarchyNode?,
-    bindings: InheritedScalarBindings?
+    bindings: InheritedScalarBindings?,
+    vararg indexingFacts: DeclarationFact<IndexingIntent>
 ) {
     addEntityMetaData(EntityMetaDataImpl().apply {
         type = entityTypeName
@@ -211,7 +213,7 @@ private fun ModelMetaDataImpl.addEntityMetaData(
         val uniqueDelegates = inheritedUniqueOrigins?.let { HashSet<XdHierarchyNode.SimpleProperty>() }
         val deepCounts = if (modeledGrandparent != null) HashMap<String, Int>() else null
         val deepCandidates = if (modeledGrandparent != null) HashMap<String, InheritedScalarDeclaration>() else null
-        val simpleProperties = node.getAllProperties().map {
+        fun propertyMetaData(it: XdHierarchyNode.SimpleProperty, suppliedIntent: IndexingIntent?): SimplePropertyMetaDataImpl {
             scalarCounts?.computeIfPresent(it.dbPropertyName) { _, count -> count + 1 }
             aliasCounts?.computeIfPresent(it.dbPropertyName) { _, count -> count + 1 }
             deepCounts?.merge(it.dbPropertyName, 1, { count, increment -> count + increment })
@@ -272,15 +274,42 @@ private fun ModelMetaDataImpl.addEntityMetaData(
                 sawUnique = true
             }
 
-            SimplePropertyMetaDataImpl(
-                it.dbPropertyName,
-                simpleTypeName,
-                typeParameters
-            ).apply {
-                type = it.delegate.propertyType
-                isAutoIndexed = it.delegate.isAutoIndexed
+            val auditedIntent = it.delegate.safeIndexingIntent()
+            require(auditedIntent == null || suppliedIntent == null) {
+                "Cannot override declaration fact auto-indexing for ${it.property.name}"
             }
-        }.toList()
+            return SimplePropertyMetaDataImpl(it.dbPropertyName, simpleTypeName, typeParameters).apply {
+                type = it.delegate.propertyType
+                if (auditedIntent != null) {
+                    setIndexingIntent(auditedIntent)
+                } else {
+                    // The legacy getter decides startup eligibility, not the exact request.
+                    setIndexingState(suppliedIntent, it.delegate.isAutoIndexed)
+                }
+            }
+        }
+        val simpleProperties = if (indexingFacts.isEmpty()) {
+            node.getAllProperties().map { propertyMetaData(it, null) }.toList()
+        } else {
+            // Keep the declaring node while resolving evidence for inherited slots.
+            val lineage = generateSequence(node) { it.parentNode }.toList().asReversed()
+            val evidence = IdentityHashMap<XdHierarchyNode, IdentityHashMap<XdHierarchyNode.SimpleProperty, IndexingIntent>>()
+            for (fact in indexingFacts) {
+                val slot = fact.slot as? XdHierarchyNode.SimpleProperty
+                require(fact.kind === DeclarationFactKind.INDEXING_INTENT && slot != null &&
+                    lineage.any { it === fact.owner } && fact.owner.simpleProperties.values.any { it === slot }) {
+                    "Unused declaration fact auto-indexing for ${fact.owner.entityType.javaClass.name}"
+                }
+                val properties = evidence.getOrPut(fact.owner) { IdentityHashMap() }
+                require(properties.put(slot, fact.value) == null) {
+                    "Duplicate declaration fact auto-indexing for ${fact.owner.entityType.javaClass.name}"
+                }
+            }
+            lineage.flatMap { owner ->
+                val properties = evidence[owner]
+                owner.simpleProperties.values.map { propertyMetaData(it, properties?.get(it)) }
+            }
+        }
         scalarCounts?.filterValues { it == 1 }?.keys?.takeIf { it.isNotEmpty() }?.let {
             scalarDeclarations?.put(entityTypeName, it)
         }

@@ -16,6 +16,7 @@
 package kotlinx.dnq.simple
 
 import com.jetbrains.teamsys.dnq.database.PropertyConstraint
+import jetbrains.exodus.query.metadata.IndexingIntent
 import jetbrains.exodus.query.metadata.PropertyType
 import kotlinx.dnq.XdEntity
 import kotlinx.dnq.simple.custom.type.XdCustomTypeBinding
@@ -31,7 +32,7 @@ class XdProperty<in R : XdEntity, T : Comparable<T>>(
         requirement: XdPropertyRequirement,
         val default: (R, KProperty<*>) -> T,
         override val binding: XdCustomTypeBinding<T>? = null,
-        override val isAutoIndexed: Boolean = true) :
+        override val indexingIntent: IndexingIntent = IndexingIntent.DEFAULT) :
         XdCustomTypeProperty<T>,
         XdMutableConstrainedProperty<R, T>(
                 dbPropertyName,
@@ -39,6 +40,14 @@ class XdProperty<in R : XdEntity, T : Comparable<T>>(
                 requirement,
                 PropertyType.PRIMITIVE
         ) {
+
+    constructor(
+            clazz: Class<T>, dbPropertyName: String?, constraints: List<PropertyConstraint<T?>>,
+            requirement: XdPropertyRequirement, default: (R, KProperty<*>) -> T,
+            binding: XdCustomTypeBinding<T>? = null, isAutoIndexed: Boolean
+    ) : this(clazz, dbPropertyName, constraints, requirement, default, binding, IndexingIntent.fromIndexed(isAutoIndexed))
+
+    override val isAutoIndexed: Boolean get() = indexingIntent.isAutoIndexed
 
     override fun getValue(thisRef: R, property: KProperty<*>): T {
         val result: T? = thisRef.reattachAndGetPrimitiveValue(property.dbName)

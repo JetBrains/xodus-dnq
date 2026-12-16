@@ -94,5 +94,5 @@ internal fun CompleteDeclarationCapture.prepareRuntimeModel(): ModelMetaDataImpl
 internal fun ScalarDeclaration.toSimplePropertyMetaData(): SimplePropertyMetaDataImpl =
     SimplePropertyMetaDataImpl(databaseName, primitiveTypeName, parameters?.let { ArrayList(it) }).also {
         it.type = kind
-        it.isAutoIndexed = autoIndexed
+        it.indexingIntent = indexingIntent
     }

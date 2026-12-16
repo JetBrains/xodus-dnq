@@ -22,6 +22,7 @@ import jetbrains.exodus.query.metadata.*
 import jetbrains.exodus.query.metadata.AssociationEndCardinality.*
 import jetbrains.exodus.query.metadata.AssociationEndType.*
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.*
+import jetbrains.exodus.query.metadata.IndexingIntent.*
 import jetbrains.exodus.query.metadata.RegistrationCategory.*
 import kotlinx.dnq.link.OnDeletePolicy
 import kotlinx.dnq.link.XdLink
@@ -83,8 +84,8 @@ class ModelDeclarationSchemaTargetTest {
             override fun initEntityType(): Unit = error("Bootstrap")
             fun predicate(): Boolean = error("Predicate")
         }
-        val id by xdRequiredStringProp(unique = true)
-        val original by xdRequiredStringProp(dbName = "shadow")
+        val id by xdRequiredStringProp(unique = true, indexed = true)
+        val original by xdRequiredStringProp(dbName = "shadow", indexed = null)
         val dates by xdSetProp<P, DateTime>()
         val conditional by xdStringProp(indexed = false, constraints = { requireIf { predicate() } })
         val link by xdLink0_1(P)
@@ -222,6 +223,10 @@ class ModelDeclarationSchemaTargetTest {
         assertDeclarationTargets(XdModel.declarationSchemaTarget(batch, *facts), expected)
         assertEquals(mapOf("P" to NATURAL, "S" to NATURAL), capture.declarations.types.mapValues { it.value.registrationCategory })
         assertEquals(IdentityDeclaration("localEntityId", "LONG"), p.type.identity)
+        val intents = mapOf("id" to FORCE_ON, "shadow" to DEFAULT, "dates" to DEFAULT, "conditional" to FORCE_OFF)
+        for ((key, intent) in intents) {
+            assertEquals(intent, p.effectiveScalars.getValue(key).declaration.indexingIntent, key)
+        }
         val first = capture.prepareRuntimeModel()
         assertRuntimeTargets(first, expected)
         refuse()
@@ -246,6 +251,9 @@ class ModelDeclarationSchemaTargetTest {
                 val ends = entity.associationEndsMetaData.toList()
                 assertEquals(if (present) listOf("link") else emptyList(), ends.map { it.name })
                 if (present) assertEnd(ends.single(), "P", DirectedAssociationEnd, _0_1, false, true, false, false)
+            }
+            for ((key, intent) in intents) {
+                assertEquals(intent, (parent.getPropertyMetaData(key) as SimplePropertyMetaDataImpl).indexingIntent, key)
             }
             assertFalse((parent.getPropertyMetaData("conditional") as SimplePropertyMetaDataImpl).isAutoIndexed)
             assertEquals("String", (parent.getPropertyMetaData("shadow") as SimplePropertyMetaDataImpl).primitiveTypeName)
@@ -286,6 +294,7 @@ class ModelDeclarationSchemaTargetTest {
         assertNotSame(datesA, datesB)
         assertNotSame(datesA.typeParameterNames, datesB.typeParameterNames)
         datesA.typeParameterNames!!.add("changed")
+        datesA.indexingIntent = FORCE_OFF
         val indexA = a.ownIndexes.single { it.fields.size == 2 }
         val indexB = b.ownIndexes.single { it.fields.size == 2 }
         assertNotSame(indexA, indexB)
@@ -558,18 +567,12 @@ class ModelDeclarationSchemaTargetTest {
 
         // Invoke only the legacy registration helpers, not store initialization or writer hooks.
         val legacyClass = Class.forName("kotlinx.dnq.util.DNQMetaDataUtilKt")
-        val entity = legacyClass.getDeclaredMethod(
-            "addEntityMetaData", ModelMetaDataImpl::class.java, String::class.java, XdHierarchyNode::class.java,
-            Map::class.java, Map::class.java, List::class.java, XdHierarchyNode::class.java,
-            Map::class.java, Map::class.java, XdHierarchyNode::class.java,
-            InheritedScalarBindings::class.java
-        ).apply { isAccessible = true }
         val link = legacyClass.getDeclaredMethod("addLinkMetaData", ModelMetaDataImpl::class.java, Map::class.java,
             String::class.java, XdHierarchyNode.LinkProperty::class.java, XdHierarchyNode::class.java).apply { isAccessible = true }
         val legacy = ModelMetaDataImpl()
         legacy.buildModel {
             for ((name, node) in XdModel.hierarchy) {
-                entity.invoke(null, legacy, name, node, null, null, emptyList<Nothing>(), null, null, null, null, null)
+                legacy.addEntityMetaData(name, node, null, null, emptyList(), null, null, null, null, null)
             }
             val pairing = LinkValidator()
             for ((name, node) in XdModel.hierarchy) for (slot in node.linkProperties.values) {

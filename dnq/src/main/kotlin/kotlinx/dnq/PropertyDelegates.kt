@@ -15,11 +15,14 @@
  */
 package kotlinx.dnq
 
+import jetbrains.exodus.query.metadata.IndexingIntent
 import kotlinx.dnq.sequence.XdSequenceProperty
 import kotlinx.dnq.simple.*
 import kotlinx.dnq.util.XdPropertyCachedProvider
 import org.joda.time.DateTime
 import kotlin.reflect.KProperty
+
+// The empty Void vararg makes indexed named-only. Positional null still means constraints.
 
 /**
  * Gets from cache or creates a new property delegate for primitive persistent property of type `Byte`.
@@ -40,7 +43,10 @@ import kotlin.reflect.KProperty
  * @see max()
  */
 fun <R : XdEntity> xdByteProp(dbName: String? = null, constraints: Constraints<R, Byte?>? = null) =
-        xdCachedProp(dbName, constraints) { _, _ -> 0 }
+        xdByteProp(dbName, indexed = null, constraints = constraints)
+
+fun <R : XdEntity> xdByteProp(dbName: String? = null, vararg namedOnly: Void, indexed: Boolean?, constraints: Constraints<R, Byte?>? = null) =
+        xdCachedProp(dbName, constraints, indexed = indexed) { _, _ -> 0 }
 
 /**
  * Gets from cache or creates a new property delegate for primitive persistent property of type `Byte`.
@@ -65,7 +71,10 @@ fun <R : XdEntity> xdByteProp(dbName: String? = null, constraints: Constraints<R
  * @see max()
  */
 fun <R : XdEntity> xdRequiredByteProp(dbName: String? = null, unique: Boolean = false, constraints: Constraints<R, Byte?>? = null) =
-        xdCachedProp(dbName, constraints, require = true, unique = unique) { _, _ -> 0 }
+        xdRequiredByteProp(dbName, unique, indexed = null, constraints = constraints)
+
+fun <R : XdEntity> xdRequiredByteProp(dbName: String? = null, unique: Boolean = false, vararg namedOnly: Void, indexed: Boolean?, constraints: Constraints<R, Byte?>? = null) =
+        xdCachedProp(dbName, constraints, indexed = indexed, require = true, unique = unique) { _, _ -> 0 }
 
 /**
  * Gets from cache or creates a new property delegate for primitive persistent property of type `Byte?`.
@@ -86,7 +95,10 @@ fun <R : XdEntity> xdRequiredByteProp(dbName: String? = null, unique: Boolean = 
  * @see max()
  */
 fun <R : XdEntity> xdNullableByteProp(dbName: String? = null, constraints: Constraints<R, Byte?>? = null) =
-        xdNullableCachedProp(dbName, constraints = constraints)
+        xdNullableByteProp(dbName, indexed = null, constraints = constraints)
+
+fun <R : XdEntity> xdNullableByteProp(dbName: String? = null, vararg namedOnly: Void, indexed: Boolean?, constraints: Constraints<R, Byte?>? = null) =
+        xdNullableCachedProp(dbName, indexed = indexed, constraints = constraints)
 
 /**
  * Gets from cache or creates a new property delegate for primitive persistent property of type `Short`.
@@ -107,7 +119,10 @@ fun <R : XdEntity> xdNullableByteProp(dbName: String? = null, constraints: Const
  * @see max()
  */
 fun <R : XdEntity> xdShortProp(dbName: String? = null, constraints: Constraints<R, Short?>? = null) =
-        xdCachedProp(dbName, constraints) { _, _ -> 0 }
+        xdShortProp(dbName, indexed = null, constraints = constraints)
+
+fun <R : XdEntity> xdShortProp(dbName: String? = null, vararg namedOnly: Void, indexed: Boolean?, constraints: Constraints<R, Short?>? = null) =
+        xdCachedProp(dbName, constraints, indexed = indexed) { _, _ -> 0 }
 
 /**
  * Gets from cache or creates a new property delegate for primitive persistent property of type `Short`.
@@ -132,7 +147,10 @@ fun <R : XdEntity> xdShortProp(dbName: String? = null, constraints: Constraints<
  * @see max()
  */
 fun <R : XdEntity> xdRequiredShortProp(dbName: String? = null, unique: Boolean = false, constraints: Constraints<R, Short?>? = null) =
-        xdCachedProp(dbName, constraints, require = true, unique = unique) { _, _ -> 0 }
+        xdRequiredShortProp(dbName, unique, indexed = null, constraints = constraints)
+
+fun <R : XdEntity> xdRequiredShortProp(dbName: String? = null, unique: Boolean = false, vararg namedOnly: Void, indexed: Boolean?, constraints: Constraints<R, Short?>? = null) =
+        xdCachedProp(dbName, constraints, indexed = indexed, require = true, unique = unique) { _, _ -> 0 }
 
 /**
  * Gets from cache or creates a new property delegate for primitive persistent property of type `Short?`.
@@ -153,7 +171,10 @@ fun <R : XdEntity> xdRequiredShortProp(dbName: String? = null, unique: Boolean =
  * @see max()
  */
 fun <R : XdEntity> xdNullableShortProp(dbName: String? = null, constraints: Constraints<R, Short?>? = null) =
-        xdNullableCachedProp(dbName, constraints = constraints)
+        xdNullableShortProp(dbName, indexed = null, constraints = constraints)
+
+fun <R : XdEntity> xdNullableShortProp(dbName: String? = null, vararg namedOnly: Void, indexed: Boolean?, constraints: Constraints<R, Short?>? = null) =
+        xdNullableCachedProp(dbName, indexed = indexed, constraints = constraints)
 
 /**
  * Gets from cache or creates a new property delegate for primitive persistent property of type `Int`.
@@ -178,7 +199,10 @@ fun <R : XdEntity> xdNullableShortProp(dbName: String? = null, constraints: Cons
  * @see max()
  */
 fun <R : XdEntity> xdIntProp(dbName: String? = null, constraints: Constraints<R, Int?>? = null) =
-        xdCachedProp(dbName, constraints) { _, _ -> 0 }
+        xdIntProp(dbName, indexed = null, constraints = constraints)
+
+fun <R : XdEntity> xdIntProp(dbName: String? = null, vararg namedOnly: Void, indexed: Boolean?, constraints: Constraints<R, Int?>? = null) =
+        xdCachedProp(dbName, constraints, indexed = indexed) { _, _ -> 0 }
 
 /**
  * Gets from cache or creates a new property delegate for primitive persistent property of type `Int`.
@@ -211,7 +235,10 @@ fun <R : XdEntity> xdIntProp(dbName: String? = null, constraints: Constraints<R,
  * @see max()
  */
 fun <R : XdEntity> xdRequiredIntProp(dbName: String? = null, unique: Boolean = false, constraints: Constraints<R, Int?>? = null) =
-        xdCachedProp(dbName, constraints, require = true, unique = unique) { _, _ -> 0 }
+        xdRequiredIntProp(dbName, unique, indexed = null, constraints = constraints)
+
+fun <R : XdEntity> xdRequiredIntProp(dbName: String? = null, unique: Boolean = false, vararg namedOnly: Void, indexed: Boolean?, constraints: Constraints<R, Int?>? = null) =
+        xdCachedProp(dbName, constraints, indexed = indexed, require = true, unique = unique) { _, _ -> 0 }
 
 /**
  * Gets from cache or creates a new property delegate for primitive persistent property of type `Int?`.
@@ -232,7 +259,10 @@ fun <R : XdEntity> xdRequiredIntProp(dbName: String? = null, unique: Boolean = f
  * @see max()
  */
 fun <R : XdEntity> xdNullableIntProp(dbName: String? = null, constraints: Constraints<R, Int?>? = null) =
-        xdNullableCachedProp(dbName, constraints = constraints)
+        xdNullableIntProp(dbName, indexed = null, constraints = constraints)
+
+fun <R : XdEntity> xdNullableIntProp(dbName: String? = null, vararg namedOnly: Void, indexed: Boolean?, constraints: Constraints<R, Int?>? = null) =
+        xdNullableCachedProp(dbName, indexed = indexed, constraints = constraints)
 
 /**
  * Gets from cache or creates a new property delegate for primitive persistent property of type `Long`.
@@ -253,7 +283,10 @@ fun <R : XdEntity> xdNullableIntProp(dbName: String? = null, constraints: Constr
  * @see max()
  */
 fun <R : XdEntity> xdLongProp(dbName: String? = null, constraints: Constraints<R, Long?>? = null) =
-        xdCachedProp(dbName, constraints) { _, _ -> 0L }
+        xdLongProp(dbName, indexed = null, constraints = constraints)
+
+fun <R : XdEntity> xdLongProp(dbName: String? = null, vararg namedOnly: Void, indexed: Boolean?, constraints: Constraints<R, Long?>? = null) =
+        xdCachedProp(dbName, constraints, indexed = indexed) { _, _ -> 0L }
 
 /**
  * Gets from cache or creates a new property delegate for primitive persistent property of type `Long`.
@@ -283,7 +316,10 @@ fun <R : XdEntity> xdLongProp(dbName: String? = null, constraints: Constraints<R
  * @see max()
  */
 fun <R : XdEntity> xdRequiredLongProp(dbName: String? = null, unique: Boolean = false, constraints: Constraints<R, Long?>? = null) =
-        xdCachedProp(dbName, constraints, require = true, unique = unique) { _, _ -> 0L }
+        xdRequiredLongProp(dbName, unique, indexed = null, constraints = constraints)
+
+fun <R : XdEntity> xdRequiredLongProp(dbName: String? = null, unique: Boolean = false, vararg namedOnly: Void, indexed: Boolean?, constraints: Constraints<R, Long?>? = null) =
+        xdCachedProp(dbName, constraints, indexed = indexed, require = true, unique = unique) { _, _ -> 0L }
 
 /**
  * Gets from cache or creates a new property delegate for primitive persistent property of type `Long?`.
@@ -304,7 +340,10 @@ fun <R : XdEntity> xdRequiredLongProp(dbName: String? = null, unique: Boolean = 
  * @see max()
  */
 fun <R : XdEntity> xdNullableLongProp(dbName: String? = null, constraints: Constraints<R, Long?>? = null) =
-        xdNullableCachedProp(dbName, constraints = constraints)
+        xdNullableLongProp(dbName, indexed = null, constraints = constraints)
+
+fun <R : XdEntity> xdNullableLongProp(dbName: String? = null, vararg namedOnly: Void, indexed: Boolean?, constraints: Constraints<R, Long?>? = null) =
+        xdNullableCachedProp(dbName, indexed = indexed, constraints = constraints)
 
 /**
  * Gets from cache or creates a new property delegate for primitive persistent property of type `Float`.
@@ -325,7 +364,10 @@ fun <R : XdEntity> xdNullableLongProp(dbName: String? = null, constraints: Const
  * @see max()
  */
 fun <R : XdEntity> xdFloatProp(dbName: String? = null, constraints: Constraints<R, Float?>? = null) =
-        xdCachedProp(dbName, constraints) { _, _ -> 0F }
+        xdFloatProp(dbName, indexed = null, constraints = constraints)
+
+fun <R : XdEntity> xdFloatProp(dbName: String? = null, vararg namedOnly: Void, indexed: Boolean?, constraints: Constraints<R, Float?>? = null) =
+        xdCachedProp(dbName, constraints, indexed = indexed) { _, _ -> 0F }
 
 /**
  * Gets from cache or creates a new property delegate for primitive persistent property of type `Float`.
@@ -350,7 +392,10 @@ fun <R : XdEntity> xdFloatProp(dbName: String? = null, constraints: Constraints<
  * @see max()
  */
 fun <R : XdEntity> xdRequiredFloatProp(dbName: String? = null, unique: Boolean = false, constraints: Constraints<R, Float?>? = null) =
-        xdCachedProp(dbName, constraints, require = true, unique = unique) { _, _ -> 0F }
+        xdRequiredFloatProp(dbName, unique, indexed = null, constraints = constraints)
+
+fun <R : XdEntity> xdRequiredFloatProp(dbName: String? = null, unique: Boolean = false, vararg namedOnly: Void, indexed: Boolean?, constraints: Constraints<R, Float?>? = null) =
+        xdCachedProp(dbName, constraints, indexed = indexed, require = true, unique = unique) { _, _ -> 0F }
 
 /**
  * Gets from cache or creates a new property delegate for primitive persistent property of type `Float?`.
@@ -371,7 +416,10 @@ fun <R : XdEntity> xdRequiredFloatProp(dbName: String? = null, unique: Boolean =
  * @see max()
  */
 fun <R : XdEntity> xdNullableFloatProp(dbName: String? = null, constraints: Constraints<R, Float?>? = null) =
-        xdNullableCachedProp(dbName, constraints = constraints)
+        xdNullableFloatProp(dbName, indexed = null, constraints = constraints)
+
+fun <R : XdEntity> xdNullableFloatProp(dbName: String? = null, vararg namedOnly: Void, indexed: Boolean?, constraints: Constraints<R, Float?>? = null) =
+        xdNullableCachedProp(dbName, indexed = indexed, constraints = constraints)
 
 /**
  * Gets from cache or creates a new property delegate for primitive persistent property of type `Double`.
@@ -392,7 +440,10 @@ fun <R : XdEntity> xdNullableFloatProp(dbName: String? = null, constraints: Cons
  * @see max()
  */
 fun <R : XdEntity> xdDoubleProp(dbName: String? = null, constraints: Constraints<R, Double?>? = null) =
-        xdCachedProp(dbName, constraints) { _, _ -> 0.0 }
+        xdDoubleProp(dbName, indexed = null, constraints = constraints)
+
+fun <R : XdEntity> xdDoubleProp(dbName: String? = null, vararg namedOnly: Void, indexed: Boolean?, constraints: Constraints<R, Double?>? = null) =
+        xdCachedProp(dbName, constraints, indexed = indexed) { _, _ -> 0.0 }
 
 /**
  * Gets from cache or creates a new property delegate for primitive persistent property of type `Double`.
@@ -417,7 +468,10 @@ fun <R : XdEntity> xdDoubleProp(dbName: String? = null, constraints: Constraints
  * @see max()
  */
 fun <R : XdEntity> xdRequiredDoubleProp(dbName: String? = null, unique: Boolean = false, constraints: Constraints<R, Double?>? = null) =
-        xdCachedProp(dbName, constraints, require = true, unique = unique) { _, _ -> 0.0 }
+        xdRequiredDoubleProp(dbName, unique, indexed = null, constraints = constraints)
+
+fun <R : XdEntity> xdRequiredDoubleProp(dbName: String? = null, unique: Boolean = false, vararg namedOnly: Void, indexed: Boolean?, constraints: Constraints<R, Double?>? = null) =
+        xdCachedProp(dbName, constraints, indexed = indexed, require = true, unique = unique) { _, _ -> 0.0 }
 
 /**
  * Gets from cache or creates a new property delegate for primitive persistent property of type `Double?`.
@@ -438,7 +492,10 @@ fun <R : XdEntity> xdRequiredDoubleProp(dbName: String? = null, unique: Boolean 
  * @see max()
  */
 fun <R : XdEntity> xdNullableDoubleProp(dbName: String? = null, constraints: Constraints<R, Double?>? = null) =
-        xdNullableCachedProp(dbName, constraints = constraints)
+        xdNullableDoubleProp(dbName, indexed = null, constraints = constraints)
+
+fun <R : XdEntity> xdNullableDoubleProp(dbName: String? = null, vararg namedOnly: Void, indexed: Boolean?, constraints: Constraints<R, Double?>? = null) =
+        xdNullableCachedProp(dbName, indexed = indexed, constraints = constraints)
 
 /**
  * Gets from cache or creates a new property delegate for primitive persistent property of type `Boolean`.
@@ -457,7 +514,10 @@ fun <R : XdEntity> xdNullableDoubleProp(dbName: String? = null, constraints: Con
  * @return property delegate to access Xodus database persistent property using Kotlin-property.
  */
 fun <R : XdEntity> xdBooleanProp(dbName: String? = null, constraints: Constraints<R, Boolean?>? = null) =
-        xdCachedProp(dbName, constraints) { _, _ -> false }
+        xdBooleanProp(dbName, indexed = null, constraints = constraints)
+
+fun <R : XdEntity> xdBooleanProp(dbName: String? = null, vararg namedOnly: Void, indexed: Boolean?, constraints: Constraints<R, Boolean?>? = null) =
+        xdCachedProp(dbName, constraints, indexed = indexed) { _, _ -> false }
 
 /**
  * Gets from cache or creates a new property delegate for primitive persistent property of type `Boolean?`.
@@ -476,8 +536,17 @@ fun <R : XdEntity> xdBooleanProp(dbName: String? = null, constraints: Constraint
  * @return property delegate to access Xodus database persistent property using Kotlin-property.
  */
 @Deprecated("Since 2.0.0 works as xdBooleanProp()", ReplaceWith("xdBooleanProp()"), DeprecationLevel.ERROR)
+@Suppress("DEPRECATION_ERROR")
 fun <R : XdEntity> xdNullableBooleanProp(dbName: String? = null, constraints: Constraints<R, Boolean?>? = null) =
-        xdNullableCachedProp(dbName, constraints = constraints)
+        xdNullableBooleanProp(dbName, indexed = null, constraints = constraints)
+
+@Deprecated(
+    "Since 2.0.0 works as xdBooleanProp()",
+    ReplaceWith("xdBooleanProp(dbName = dbName, indexed = indexed, constraints = constraints)"),
+    DeprecationLevel.ERROR
+)
+fun <R : XdEntity> xdNullableBooleanProp(dbName: String? = null, vararg namedOnly: Void, indexed: Boolean?, constraints: Constraints<R, Boolean?>? = null) =
+        xdNullableCachedProp(dbName, indexed = indexed, constraints = constraints)
 
 /**
  * Gets from cache or creates a new property delegate for primitive persistent property of type `String?`.
@@ -495,11 +564,12 @@ fun <R : XdEntity> xdNullableBooleanProp(dbName: String? = null, constraints: Co
  *        Kotlin-property is used as the name of the property in the database.
  * @param constraints closure that has `PropertyConstraintsBuilder` as a receiver. Enables set up of property
  *        constraints that will be checked before transaction flush.
- * @param indexed if `false` the property is excluded from the automatic per-property index that stores
- *        indexing every simple property create (YouTrackDB). Use it for unbounded values: an index key
- *        may not exceed ~2457 bytes there, and a longer value fails the write. An unindexed property is
- *        still readable, writable and usable as a query predicate - the query scans instead of probing an
- *        index. By default is `true`.
+ * @param indexed the indexing request. Omission or `null` records `DEFAULT`, `true` records `FORCE_ON`,
+ *        and `false` records `FORCE_OFF`. For startup, both `DEFAULT` and `FORCE_ON` remain eligible for
+ *        YouTrackDB's automatic per-property indexing. Use `false` for unbounded values: an index key
+ *        may not exceed ~2457 bytes there, and a longer value fails the write. An unindexed property
+ *        remains readable, writable and usable as a query predicate. The query scans instead of
+ *        probing an index.
  * @return property delegate to access Xodus database persistent property using Kotlin-property.
  * @see regex()
  * @see email()
@@ -514,10 +584,10 @@ fun <R : XdEntity> xdNullableBooleanProp(dbName: String? = null, constraints: Co
 fun <R : XdEntity> xdStringProp(
         trimmed: Boolean = false,
         dbName: String? = null,
-        indexed: Boolean = true,
+        indexed: Boolean? = null,
         constraints: Constraints<R, String?>? = null
 ) =
-        XdPropertyCachedProvider {
+        XdPropertyCachedProvider(IndexingIntent.fromIndexed(indexed)) {
             val prop = xdNullableProp(dbName, constraints, indexed = indexed)
             if (trimmed) {
                 prop.wrap(wrap = { it }, unwrap = { it?.trim() })
@@ -547,11 +617,12 @@ fun <R : XdEntity> xdStringProp(
  *        not defined in database. By default throws `RequiredPropertyUndefinedException` on get.
  * @param constraints closure that has `PropertyConstraintsBuilder` as a receiver. Enables set up of property
  *        constraints that will be checked before transaction flush.
- * @param indexed if `false` the property is excluded from the automatic per-property index that stores
- *        indexing every simple property create (YouTrackDB). Use it for unbounded values: an index key
- *        may not exceed ~2457 bytes there, and a longer value fails the write. An unindexed property is
- *        still readable, writable and usable as a query predicate - the query scans instead of probing an
- *        index. By default is `true`.
+ * @param indexed the indexing request. Omission or `null` records `DEFAULT`, `true` records `FORCE_ON`,
+ *        and `false` records `FORCE_OFF`. For startup, both `DEFAULT` and `FORCE_ON` remain eligible for
+ *        YouTrackDB's automatic per-property indexing. Use `false` for unbounded values: an index key
+ *        may not exceed ~2457 bytes there, and a longer value fails the write. An unindexed property
+ *        remains readable, writable and usable as a query predicate. The query scans instead of
+ *        probing an index.
  * @return property delegate to access Xodus database persistent property using Kotlin-property.
  * @see regex()
  * @see email()
@@ -568,9 +639,9 @@ fun <R : XdEntity> xdRequiredStringProp(
         trimmed: Boolean = false,
         dbName: String? = null,
         default: ((R, KProperty<*>) -> String)? = null,
-        indexed: Boolean = true,
+        indexed: Boolean? = null,
         constraints: Constraints<R, String?>? = null
-) = XdPropertyCachedProvider {
+) = XdPropertyCachedProvider(IndexingIntent.fromIndexed(indexed)) {
     val prop = xdProp(
             dbName,
             constraints,
@@ -607,11 +678,12 @@ fun <R : XdEntity> xdRequiredStringProp(
  *        not defined in database.
  * @param constraints closure that has `PropertyConstraintsBuilder` as a receiver. Enables set up of property
  *        constraints that will be checked before transaction flush.
- * @param indexed if `false` the property is excluded from the automatic per-property index that stores
- *        indexing every simple property create (YouTrackDB). Use it for unbounded values: an index key
- *        may not exceed ~2457 bytes there, and a longer value fails the write. An unindexed property is
- *        still readable, writable and usable as a query predicate - the query scans instead of probing an
- *        index. By default is `true`.
+ * @param indexed the indexing request. Omission or `null` records `DEFAULT`, `true` records `FORCE_ON`,
+ *        and `false` records `FORCE_OFF`. For startup, both `DEFAULT` and `FORCE_ON` remain eligible for
+ *        YouTrackDB's automatic per-property indexing. Use `false` for unbounded values: an index key
+ *        may not exceed ~2457 bytes there, and a longer value fails the write. An unindexed property
+ *        remains readable, writable and usable as a query predicate. The query scans instead of
+ *        probing an index.
  * @return property delegate to access Xodus database persistent property using Kotlin-property.
  * @see regex()
  * @see email()
@@ -628,7 +700,7 @@ fun <R : XdEntity> xdRequiredStringProp(
         trimmed: Boolean = false,
         dbName: String? = null,
         default: String,
-        indexed: Boolean = true,
+        indexed: Boolean? = null,
         constraints: Constraints<R, String?>? = null
 ) = xdRequiredStringProp(unique, trimmed, dbName, { _, _ -> default }, indexed, constraints)
 
@@ -655,11 +727,15 @@ fun <R : XdEntity> xdRequiredStringProp(
  * @see future()
  */
 fun <R : XdEntity> xdDateTimeProp(dbName: String? = null, constraints: Constraints<R, DateTime?>? = null) =
-        XdPropertyCachedProvider {
+        xdDateTimeProp(dbName, indexed = null, constraints = constraints)
+
+fun <R : XdEntity> xdDateTimeProp(dbName: String? = null, vararg namedOnly: Void, indexed: Boolean?, constraints: Constraints<R, DateTime?>? = null) =
+        XdPropertyCachedProvider(IndexingIntent.fromIndexed(indexed)) {
             XdNullableProperty<R, Long>(
                     Long::class.java,
                     dbName,
-                    constraints.collect().wrap<R, Long, DateTime> { DateTime(it) }
+                    constraints.collect().wrap<R, Long, DateTime> { DateTime(it) },
+                    indexingIntent = IndexingIntent.fromIndexed(indexed)
             ).wrap({ it?.let { DateTime(it) } }, { it?.millis })
         }
 
@@ -690,13 +766,17 @@ fun <R : XdEntity> xdDateTimeProp(dbName: String? = null, constraints: Constrain
  * @see future()
  */
 fun <R : XdEntity> xdRequiredDateTimeProp(unique: Boolean = false, dbName: String? = null, constraints: Constraints<R, DateTime?>? = null) =
-        XdPropertyCachedProvider {
+        xdRequiredDateTimeProp(unique, dbName, indexed = null, constraints = constraints)
+
+fun <R : XdEntity> xdRequiredDateTimeProp(unique: Boolean = false, dbName: String? = null, vararg namedOnly: Void, indexed: Boolean?, constraints: Constraints<R, DateTime?>? = null) =
+        XdPropertyCachedProvider(IndexingIntent.fromIndexed(indexed)) {
             XdProperty<R, Long>(
                     Long::class.java,
                     dbName,
                     constraints.collect().wrap<R, Long, DateTime> { DateTime(it) },
                     if (unique) XdPropertyRequirement.UNIQUE else XdPropertyRequirement.REQUIRED,
-                    DEFAULT_REQUIRED
+                    DEFAULT_REQUIRED,
+                    indexingIntent = IndexingIntent.fromIndexed(indexed)
             ).wrap({ DateTime(it) }, { it.millis })
         }
 

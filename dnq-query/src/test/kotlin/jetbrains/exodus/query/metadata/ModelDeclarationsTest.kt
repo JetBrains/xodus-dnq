@@ -219,6 +219,25 @@ class ModelDeclarationsTest {
         assertNull(endpoint().copy(oppositeProperty = null, oppositeDatabaseNameOverride = null).oppositeProperty)
     }
 
+    @Test fun `copy equality and hashing distinguish all three indexing requests`() {
+        val intents = listOf(IndexingIntent.DEFAULT, IndexingIntent.FORCE_ON, IndexingIntent.FORCE_OFF)
+        val variants = intents.map { scalar().copy(indexingIntent = it) }
+        assertNotEquals(variants[0], variants[1])
+        assertNotEquals(variants[0], variants[2])
+        assertNotEquals(variants[1], variants[2])
+        assertEquals(3, variants.toSet().size)
+        assertEquals(3, variants.map { it.hashCode() }.toSet().size)
+        for ((intent, declaration) in intents.zip(variants)) {
+            val copied = declaration.copy()
+            assertEquals(intent, copied.indexingIntent)
+            assertEquals(declaration, copied)
+            assertEquals(declaration.hashCode(), copied.hashCode())
+        }
+        assertEquals(listOf(true, true, false), variants.map { it.autoIndexed })
+        assertEquals(IndexingIntent.FORCE_ON, variants.first().copy(autoIndexed = true).indexingIntent)
+        assertEquals(IndexingIntent.FORCE_OFF, scalar().indexingIntent)
+    }
+
     @Test fun `one field at a time participates in structural equality`() {
         val s = scalar()
         assertEquals(s, s.copy())

@@ -17,6 +17,8 @@ package kotlinx.dnq
 
 import com.google.common.truth.Truth.assertThat
 import jetbrains.exodus.entitystore.Entity
+import jetbrains.exodus.query.metadata.IndexingIntent.*
+import jetbrains.exodus.query.metadata.SimplePropertyMetaDataImpl
 import kotlinx.dnq.query.eq
 import kotlinx.dnq.query.filter
 import kotlinx.dnq.query.first
@@ -39,6 +41,8 @@ class UnindexedPropertyTest : DBTest() {
         var indexedPayload by xdStringProp()
         var payload by xdStringProp(indexed = false)
         var requiredPayload by xdRequiredStringProp(indexed = false)
+        var explicitOn by xdStringProp(trimmed = true, indexed = true)
+        var explicitNull by xdDateTimeProp(indexed = null)
     }
 
     override fun registerEntityTypes() {
@@ -57,6 +61,17 @@ class UnindexedPropertyTest : DBTest() {
         assertThat(indexExists("Doc_indexedPayload")).isTrue()
         assertThat(indexExists("Doc_payload")).isFalse()
         assertThat(indexExists("Doc_requiredPayload")).isFalse()
+    }
+
+    @Test
+    fun `live metadata retains intent and its legacy opt-out view`() {
+        val metadata = store.modelMetaData!!.getEntityMetaData(Doc.entityType)!!
+        val expected = mapOf("indexedPayload" to (DEFAULT to true), "payload" to (FORCE_OFF to false),
+            "requiredPayload" to (FORCE_OFF to false), "explicitOn" to (FORCE_ON to true), "explicitNull" to (DEFAULT to true))
+        for ((name, intentAndLegacy) in expected) {
+            val property = metadata.getPropertyMetaData(name) as SimplePropertyMetaDataImpl
+            assertThat(property.indexingIntent to property.isAutoIndexed).isEqualTo(intentAndLegacy)
+        }
     }
 
     @Test
