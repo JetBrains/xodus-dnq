@@ -33,6 +33,7 @@ import kotlinx.dnq.store.container.StoreContainer
 import kotlinx.dnq.util.*
 import kotlinx.dnq.util.DeclarationFactKind.Companion.INDEXES
 import kotlinx.dnq.util.DeclarationFactKind.Companion.KOTLIN_NAME
+import kotlinx.dnq.util.DeclarationFactKind.Companion.LINK_DECLARING_RECEIVER
 import kotlinx.dnq.util.DeclarationFactKind.Companion.LINK_INSTALL_ORIGINS
 import kotlinx.dnq.util.DeclarationFactKind.Companion.LINK_OWNER
 import kotlinx.dnq.util.DeclarationFactKind.Companion.LINK_TARGET
@@ -304,7 +305,16 @@ class ModelRelationshipDeclarationCaptureTest {
         z.replace("cross", XdOneToOneOptionalLink(A, a.ref<A, Z?>("back"), null, null, OnDeletePolicy.CLEAR, OnDeletePolicy.FAIL))
         val paired = guarded { XdModel.captureModelDeclarations(null, lName) }
         assertEquals(miss.declarations, paired.declarations)
-        assertEquals(miss.links + (LinkSlotId("Z", "cross") to LinkProvenance(NATURAL, emptyList())), paired.links)
+        assertEquals(miss.links + (LinkSlotId("Z", "cross") to LinkProvenance(NATURAL, emptyList(), "Z")), paired.links)
+        val parentVisit = LinkSlotId("Z", "parentRole")
+        val inheritedOnly = paired.expectedRelationshipTarget()
+        assertEquals(DeclarationPropertyId("Base", "back"),
+            inheritedOnly.missingOpposites.single { it.slot == parentVisit }.declaration.oppositeProperty)
+        assertTrue(DeclarationSchemaContexts(paired).associations.none { it.visit == parentVisit })
+        val boss = inheritedOnly.edges.getValue("Base__boss_link").uses.single()
+        assertEquals(LinkSlotId("Base", "back"), boss.end.slot)
+        assertEquals("Base", boss.provenance?.declaringType)
+        assertEquals(setOf("Base", "Child"), boss.effectiveSources)
         child.linkProperties["back"] = back
         rename("pp", "qq")
         val hit = guarded { XdModel.captureModelDeclarations(null, lName) }
@@ -313,6 +323,14 @@ class ModelRelationshipDeclarationCaptureTest {
         assertEquals("local", hit.end("Child", "back").databaseName)
         assertEquals(miss.end("Z", "inherited"), hit.end("Z", "inherited"))
         assertEquals(miss.end("Z", "parentRole"), hit.end("Z", "parentRole"))
+        val pair = DeclarationSchemaContexts(hit).associations.single { it.visit == parentVisit }
+        assertEquals(LinkSlotId("Z", "parentRole"), pair.first.slot)
+        assertEquals(LinkSlotId("Child", "back"), pair.second?.slot)
+        val local = hit.expectedRelationshipTarget()
+        assertTrue(local.missingOpposites.none { it.slot == parentVisit })
+        assertEquals(boss, local.edges.getValue("Base__boss_link").uses.single())
+        assertEquals(LinkSlotId("Child", "back"),
+            local.edges.getValue("Child__local_link").uses.single { it.visit == parentVisit }.end.slot)
         assertEquals("qq", hit.end("A", "p").oppositeDatabaseNameOverride)
         assertEquals("pp", hit.end("B", "q").oppositeDatabaseNameOverride)
 
@@ -658,7 +676,18 @@ class ModelRelationshipDeclarationCaptureTest {
         assertEquals(auto, noPlugins.end("N", "automatic").oppositeProperty)
         assertEquals(auto, noPlugins.end("P", "automaticBack").property)
         assertEquals(expectedN, noPlugins.end("P", "automaticBack").oppositeProperty)
-        assertEquals(emptyList(), noPlugins.links.getValue(LinkSlotId("P", "automaticBack")).installedPluginOrdinals)
+        val automatic = LinkSlotId("P", "automaticBack")
+        assertEquals(LinkProvenance(NATURAL, emptyList()), noPlugins.links.getValue(automatic))
+        assertEquals(auto, noPlugins.expectedRelationshipTarget().unlabeledUses.single { it.end.slot == automatic }
+            .end.declaration.property)
+        val proven = guarded {
+            XdModel.captureModelDeclarations(null, lName, mName, opposite, backReference, autoOwner, autoName,
+                LINK_DECLARING_RECEIVER.at(p, "P", autoBack))
+        }
+        val backed = proven.expectedRelationshipTarget().edges.getValue("P__automaticBack_link").uses.single()
+        assertEquals(automatic, backed.end.slot)
+        assertEquals(auto, backed.end.declaration.property)
+        assertEquals("P", backed.provenance?.declaringType)
 
         val first = Plugin(listOf(L::chosen, M::selected, P::naturalPlugin))
         val second = Plugin(listOf(P::naturalPlugin))
@@ -834,6 +863,63 @@ class ModelRelationshipDeclarationCaptureTest {
     }
 
     @Test
+    fun copiedExtensionReceiverFactsMustAgreeWithoutFillingMissingFacts() {
+        for (sourceFirst in listOf(true, false)) isolated {
+            val (source, copyHost) = registerCopiedSlotHosts(sourceFirst)
+            val plugin = Plugin(listOf(Aa::pluginLink))
+            install(plugin)
+            val original = source.linkProperties.getValue("pluginLink")
+            val copy = original.copy()
+            copyHost.linkProperties["pluginLink"] = copy
+            assertSame(original.property, copy.property)
+            val property = DeclarationPropertyId("kotlinx.dnq.ModelRelationshipDeclarationCaptureTestKt", "pluginLink")
+            val traversal = PluginTraversalFacts(emptyArray(), PluginOccurrenceFact(0, plugin, ExtensionVisitFact(property)))
+            val facts = arrayOf(
+                LINK_OWNER.at(source, property.owner, original), KOTLIN_NAME.at(source, "pluginLink", original),
+                LINK_INSTALL_ORIGINS.at(source, InstalledLinkOrigins(0), original),
+                LINK_OWNER.at(copyHost, property.owner, copy), KOTLIN_NAME.at(copyHost, "pluginLink", copy),
+                LINK_INSTALL_ORIGINS.at(copyHost, InstalledLinkOrigins(), copy)
+            )
+            val sourceReceiver = LINK_DECLARING_RECEIVER.at(source, "Aa", original)
+            val copyReceiver = LINK_DECLARING_RECEIVER.at(copyHost, "Aa", copy)
+            val sourceSlot = LinkSlotId("Aa", "pluginLink")
+            val copySlot = LinkSlotId("BB", "pluginLink")
+            val label = "Aa__pluginLink_link"
+            guarded {
+                val last = if (sourceFirst) "BB" else "Aa"
+                assertEquals("Conflicting link declaration receiver for $last::pluginLink",
+                    assertFailsWith<IllegalArgumentException> {
+                        XdModel.captureModelDeclarations(traversal, *facts, sourceReceiver,
+                            LINK_DECLARING_RECEIVER.at(copyHost, "BB", copy))
+                    }.message)
+
+                for ((fact, proven, unknown) in listOf(
+                    Triple(sourceReceiver, sourceSlot, copySlot), Triple(copyReceiver, copySlot, sourceSlot)
+                )) {
+                    val capture = XdModel.captureModelDeclarations(traversal, *facts, fact)
+                    assertEquals("Aa", capture.links.getValue(proven).declaringType)
+                    assertNull(capture.links.getValue(unknown).declaringType)
+                    val target = capture.expectedRelationshipTarget()
+                    assertEquals(proven, target.edges.getValue(label).uses.single().end.slot)
+                    assertEquals(unknown, target.unlabeledUses.single().end.slot)
+                }
+
+                val capture = XdModel.captureModelDeclarations(traversal, *facts, sourceReceiver, copyReceiver)
+                assertEquals("Aa", capture.links.getValue(sourceSlot).declaringType)
+                assertEquals("Aa", capture.links.getValue(copySlot).declaringType)
+                val target = capture.expectedRelationshipTarget()
+                assertFalse("BB__pluginLink_link" in target.edges)
+                val edge = target.edges.getValue(label)
+                assertEquals(LinkProjectionStatus.CONFLICT, edge.status)
+                assertTrue(edge.storage.isEmpty())
+                assertEquals(if (sourceFirst) listOf(sourceSlot, copySlot) else listOf(copySlot, sourceSlot),
+                    edge.uses.map { it.end.slot })
+                assertTrue(edge.uses.all { it.end.declaration.property == property && it.target == "Aa" })
+            }
+        }
+    }
+
+    @Test
     fun memberProofRejectsInstallerClaimsAcrossHostsAndSlotKinds() {
         for (sourceFirst in listOf(true, false)) isolated {
             val (source, copyHost) = registerCopiedSlotHosts(sourceFirst)
@@ -905,6 +991,18 @@ class ModelRelationshipDeclarationCaptureTest {
                 assertEquals("Z", result.scalar("BB", "parent").primitiveTypeName)
                 assertEquals(DeclarationPropertyId("Aa", "ordinary"), result.end("BB", "ordinary").property)
                 assertEquals(DeclarationPropertyId("Aa", "parent"), result.end("BB", "parent").property)
+                val original = LinkSlotId("Aa", "parent")
+                val copied = LinkSlotId("BB", "parent")
+                assertEquals("Aa", result.links.getValue(original).declaringType)
+                assertEquals("Aa", result.links.getValue(copied).declaringType)
+                val target = result.expectedRelationshipTarget()
+                assertFalse("BB__parent_link" in target.edges)
+                val edge = target.edges.getValue("Aa__parent_link")
+                assertEquals(LinkProjectionStatus.CONFLICT, edge.status)
+                assertTrue(edge.storage.isEmpty())
+                assertEquals(if (sourceFirst) listOf(original, copied) else listOf(copied, original),
+                    edge.uses.map { it.end.slot })
+                assertTrue(edge.uses.all { it.end.declaration.property == DeclarationPropertyId("Aa", "parent") })
             }
         }
     }
@@ -1173,3 +1271,4 @@ private var ModelRelationshipDeclarationCaptureTest.L.chosen by xdLink0_1(ModelR
 private var ModelRelationshipDeclarationCaptureTest.M.selected by xdLink0_1(ModelRelationshipDeclarationCaptureTest.P)
 private var ModelRelationshipDeclarationCaptureTest.Host.x by xdStringProp()
 private var ModelRelationshipDeclarationCaptureTest.Aa.extra by xdStringProp()
+private var ModelRelationshipDeclarationCaptureTest.Aa.pluginLink by xdLink0_1(ModelRelationshipDeclarationCaptureTest.Aa)

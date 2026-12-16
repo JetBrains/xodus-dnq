@@ -42,6 +42,8 @@ import kotlinx.dnq.util.DeclarationFactKind.Companion.OPPOSITE_PROPERTY
 import kotlinx.dnq.util.DeclarationFactKind.Companion.SCALAR_INSTALLER
 import kotlinx.dnq.util.DeclarationFactKind.Companion.SCALAR_OWNER
 import kotlinx.dnq.util.DeclarationFactKind.Companion.TYPE_NAME
+import kotlinx.dnq.util.LinkProjectionStatus.*
+import kotlinx.dnq.util.LinkStorageRole.*
 import org.joda.time.DateTime
 import org.junit.Test
 import kotlin.reflect.KProperty1
@@ -332,6 +334,9 @@ class ModelDeclarationSchemaTargetTest {
             listOf(it.slot.host, d.databaseName, d.cardinality, d.onDelete, d.onTargetDelete)
         }
         // The single-child aggregation delegates fix these policies. The directed delegate has different defaults.
+        assertEquals(LinkSlotId("L", "parent"), parentFirst.first.slot)
+        assertEquals(LinkSlotId("Z", "childRole"), parentFirst.second?.slot)
+        assertEquals(DeclarationPropertyId("L", "parent"), parentFirst.second?.declaration?.oppositeProperty)
         assertEquals(listOf("L", "kid", _0_1, CASCADE, CLEAR), literal(parentFirst.first))
         assertEquals(listOf("Z", "dad", _1, CLEAR, CASCADE), literal(parentFirst.second))
         assertEquals(listOf("Z", "good", _0_1, CLEAR, FAIL), literal(selected.single { it.second == null }.first))
@@ -351,8 +356,12 @@ class ModelDeclarationSchemaTargetTest {
         val parent = l.linkProperties.remove("parent")!!
         assertDeclarationTargets(XdModel.declarationSchemaTarget(null, facts[0], facts[1]),
             mapOf("Z" to mapOf("localEntityId" to "LONG true true")))
-        assertTrue(XdModel.captureModelDeclarations(null, facts[0], facts[1]).prepareRuntimeModel()
-            .prepare().getValue("Z").associationEndsMetaData.isEmpty())
+        val missing = XdModel.captureModelDeclarations(null, facts[0], facts[1])
+        assertTrue(DeclarationSchemaContexts(missing).associations.none { it.visit == LinkSlotId("Z", "childRole") })
+        val unresolved = missing.expectedRelationshipTarget().missingOpposites.single()
+        assertEquals(LinkSlotId("Z", "childRole"), unresolved.slot)
+        assertEquals(DeclarationPropertyId("L", "parent"), unresolved.declaration.oppositeProperty)
+        assertTrue(missing.prepareRuntimeModel().prepare().getValue("Z").associationEndsMetaData.isEmpty())
         l.linkProperties["parent"] = parent
         assertEquals(readsBeforeCapture + 1, L.nameReads)
 
@@ -518,6 +527,163 @@ class ModelDeclarationSchemaTargetTest {
             missingParent.prepareRuntimeModel()
         }.message)
     }
+
+    @Test
+    fun expectedLinksPreservePhysicalRolesAndLiteralNames() {
+        val employer = endpoint("Person", "employer", "Company", bounds = _0_1)
+        val person = vertex("Person", employer,
+            endpoint("Person", "upper", "Company", "Employer", bounds = _0_n),
+            endpoint("Person", "slash", "Country", "Country/Region"),
+            endpoint("Person", "underscore", "Country", "Country_Region"),
+            endpoint("Person", "company", "Company", opposite = "staff", kind = ChildEnd, bounds = _1))
+        val company = vertex("Company",
+            endpoint("Company", "staff", "Person", opposite = "company", kind = ParentEnd, bounds = _1_n))
+        val together = projected(person, company, vertex("Country"), vertex("Employee").copy(ancestors = listOf("Person")))
+        val target = together.copy(declarations = ModelDeclarations(together.declarations.types + listOf(
+            vertex("person", endpoint("person", "employer", "Company")),
+            vertex("Other", endpoint("Other", "employer", "Country"))
+        ).associateBy { it.name }), links = together.links + mapOf(
+            LinkSlotId("person", "employer") to LinkProvenance(NATURAL, emptyList(), "person"),
+            LinkSlotId("Other", "employer") to LinkProvenance(NATURAL, emptyList(), "Other")
+        )).expectedRelationshipTarget()
+        assertEquals(setOf("Person__employer_link", "Person__Employer_link", "Person__Country/Region_link",
+            "Person__Country_Region_link", "Company__staff_link", "Person__company_link", "person__employer_link",
+            "Other__employer_link"), target.edges.keys)
+        val direct = target.edges.getValue("Person__employer_link")
+        assertEquals(together.expectedRelationshipTarget().edges.getValue("Person__employer_link"), direct)
+        assertEquals("E", direct.base)
+        assertEquals(RESOLVED, direct.status)
+        val use = direct.uses.single()
+        assertEquals(DeclarationPropertyId("Person", "employer"), use.end.declaration.property)
+        assertEquals(LinkSlotId("Person", "employer"), use.end.slot)
+        assertEquals(setOf("Person", "Employee"), use.effectiveSources)
+        assertEquals(listOf(
+            ExpectedLinkStorage("Person__employer_link", "out", EDGE_OUT, "Person"),
+            ExpectedLinkStorage("Person__employer_link", "in", EDGE_IN, "Company"),
+            ExpectedLinkStorage("Person", "out_Person__employer_link", OUTGOING, "Person__employer_link", _0_1),
+            ExpectedLinkStorage("Company", "in_Person__employer_link", INCOMING, "Person__employer_link")
+        ), direct.storage)
+        assertEquals(listOf(LinkStorageKind.LINK, LinkStorageKind.LINK, LinkStorageKind.LINKBAG, LinkStorageKind.LINKBAG),
+            direct.storage.map { it.role.kind })
+        assertEquals(listOf(
+            ExpectedLinkStorage("Company__staff_link", "out", EDGE_OUT, "Company"),
+            ExpectedLinkStorage("Company__staff_link", "in", EDGE_IN, "Person"),
+            ExpectedLinkStorage("Company", "out_Company__staff_link", OUTGOING, "Company__staff_link", _1_n),
+            ExpectedLinkStorage("Person", "in_Company__staff_link", INCOMING, "Company__staff_link")
+        ), target.edges.getValue("Company__staff_link").storage)
+        assertEquals(listOf(
+            ExpectedLinkStorage("Person__company_link", "out", EDGE_OUT, "Person"),
+            ExpectedLinkStorage("Person__company_link", "in", EDGE_IN, "Company"),
+            ExpectedLinkStorage("Person", "out_Person__company_link", OUTGOING, "Person__company_link", _1),
+            ExpectedLinkStorage("Company", "in_Person__company_link", INCOMING, "Person__company_link")
+        ), target.edges.getValue("Person__company_link").storage)
+        assertEquals(ExpectedLinkStorage("Person", "out_Person__Employer_link", OUTGOING, "Person__Employer_link", _0_n),
+            target.edges.getValue("Person__Employer_link").storage[2])
+        assertEquals(listOf("out_Person__Country/Region_link", "in_Person__Country/Region_link"),
+            target.edges.getValue("Person__Country/Region_link").storage.drop(2).map { it.name })
+        assertEquals(listOf("person", "Company"), target.edges.getValue("person__employer_link").storage.take(2).map { it.referent })
+        assertEquals(listOf("Other", "Country"), target.edges.getValue("Other__employer_link").storage.take(2).map { it.referent })
+    }
+
+    @Test
+    fun samePairConflictsEvenWithEqualStorageAndUnknownOriginGetsNoLabel() {
+        val input = projected(vertex("Origin"), vertex("Target"), vertex("Installed",
+            endpoint("File", "one", "Target", "shared"), endpoint("File", "two", "Target", "shared"),
+            endpoint("File", "unknown", "Target"), endpoint("File", "bad", "Target", "_bad"),
+            endpoint("File", "slash", "Target", "bad/")), vertex("Bad__Type", endpoint("Bad__Type", "valid", "Target")))
+        val one = LinkSlotId("Installed", "one")
+        val two = LinkSlotId("Installed", "two")
+        val known = LinkProvenance(NATURAL, listOf(0), "Origin")
+        val target = input.copy(links = input.links + mapOf(one to known, two to known,
+            LinkSlotId("Installed", "bad") to known, LinkSlotId("Installed", "slash") to known,
+            LinkSlotId("Installed", "unknown") to known.copy(declaringType = null))).expectedRelationshipTarget()
+        val edge = target.edges.getValue("Origin__shared_link")
+        assertEquals(CONFLICT, edge.status)
+        assertTrue(edge.storage.isEmpty())
+        assertEquals(listOf(DeclarationPropertyId("File", "one"), DeclarationPropertyId("File", "two")),
+            edge.uses.map { it.end.declaration.property })
+        assertEquals(listOf(one, two), edge.uses.map { it.end.slot })
+        assertEquals(listOf(setOf("Installed"), setOf("Installed")), edge.uses.map { it.effectiveSources })
+        assertEquals(setOf(LinkSlotId("Installed", "unknown"), LinkSlotId("Installed", "bad"),
+            LinkSlotId("Installed", "slash"), LinkSlotId("Bad__Type", "valid")), target.unlabeledUses.map { it.end.slot }.toSet())
+    }
+
+    @Test
+    fun invalidUnderscoresLeaveEitherNamingComponentUnlabeled() {
+        for ((declaringType, raw) in listOf(
+            "_Person" to "employer", "Person_" to "employer", "Per__son" to "employer",
+            "Person" to "_employer", "Person" to "employer_", "Person" to "em__ployer"
+        )) {
+            val target = projected(vertex(declaringType, endpoint(declaringType, "employer", "Company", raw)),
+                vertex("Company")).expectedRelationshipTarget()
+            assertTrue(target.edges.isEmpty(), "$declaringType / $raw")
+            val use = target.unlabeledUses.single()
+            assertNull(use.label)
+            assertEquals(LinkSlotId(declaringType, "employer"), use.end.slot)
+            assertEquals(declaringType, use.provenance?.declaringType)
+            assertEquals(raw, use.end.declaration.databaseName)
+        }
+    }
+
+    @Test
+    fun sameOriginChecksEachSelectedUseBeforeSharingStorageAndBindingHelpers() {
+        val back = LinkSlotId("S", "back")
+        val field = IndexFieldAddress("Sub", 0, 1)
+        fun project(directedTarget: String) = projected(
+            vertex("A", endpoint("A", "other", "A", "local")),
+            vertex("Z", endpoint("Z", "parentRole", "S", "kids", "back", ParentEnd)),
+            vertex("S", endpoint("S", "back", directedTarget, "local")),
+            vertex("Sub").copy(ancestors = listOf("S"), indexes = listOf(IndexDeclaration("Sub",
+                listOf(IndexFieldDeclaration("code", true), IndexFieldDeclaration("local", false)))))
+        ).copy(indexLinkSlots = mapOf(field to back)).expectedRelationshipTarget()
+
+        val conflict = project("A")
+        val edge = conflict.edges.getValue("S__local_link")
+        assertEquals(CONFLICT, edge.status)
+        assertTrue(edge.storage.isEmpty())
+        assertEquals(listOf(LinkSlotId("Z", "parentRole"), LinkSlotId("S", "back")), edge.uses.map { it.visit })
+        assertEquals(listOf("Z", "A"), edge.uses.map { it.target })
+        assertEquals(listOf(back, back), edge.uses.map { it.end.slot })
+        assertEquals(listOf(DeclarationPropertyId("S", "back"), DeclarationPropertyId("S", "back")),
+            edge.uses.map { it.end.declaration.property })
+        assertTrue(edge.uses.all { it.effectiveSources == setOf("S", "Sub") })
+        assertEquals(listOf(IndexFieldAddress("Sub", 0, 0), field), conflict.indexFields.keys.toList())
+        assertEquals(ExpectedLinkIndexField(IndexFieldDeclaration("code", true), null),
+            conflict.indexFields.getValue(IndexFieldAddress("Sub", 0, 0)))
+        val helper = ExpectedLinkStorage("Sub", "local_targetEntityId", INDEX_HELPER, null)
+        assertEquals(ExpectedLinkIndexField(IndexFieldDeclaration("local", false), back, helper, CONFLICT),
+            conflict.indexFields.getValue(field))
+
+        val identical = project("Z")
+        val shared = identical.edges.getValue("S__local_link")
+        assertEquals(RESOLVED, shared.status)
+        assertEquals(listOf(LinkSlotId("Z", "parentRole"), LinkSlotId("S", "back")), shared.uses.map { it.visit })
+        assertEquals(listOf("Z", "Z"), shared.uses.map { it.target })
+        assertEquals(listOf(
+            ExpectedLinkStorage("S__local_link", "out", EDGE_OUT, "S"),
+            ExpectedLinkStorage("S__local_link", "in", EDGE_IN, "Z"),
+            ExpectedLinkStorage("S", "out_S__local_link", OUTGOING, "S__local_link", _0_1),
+            ExpectedLinkStorage("Z", "in_S__local_link", INCOMING, "S__local_link")
+        ), shared.storage)
+        assertEquals(ExpectedLinkIndexField(IndexFieldDeclaration("local", false), back,
+            ExpectedLinkStorage("Sub", "local_targetEntityId", INDEX_HELPER, "Z"), RESOLVED),
+            identical.indexFields.getValue(field))
+        assertEquals(LinkStorageKind.LINKBAG, identical.indexFields.getValue(field).helper?.role?.kind)
+    }
+
+    private fun vertex(name: String, vararg ends: EndpointDeclaration) =
+        TypeDeclaration(name, false, emptyList(), NATURAL, endpoints = ends.toList())
+
+    private fun endpoint(owner: String, key: String, target: String, raw: String = key, opposite: String? = null,
+                         kind: AssociationEndType = DirectedAssociationEnd, bounds: AssociationEndCardinality = _0_1) =
+        EndpointDeclaration(DeclarationPropertyId(owner, key), raw, null, target,
+            opposite?.let { DeclarationPropertyId(target, it) }, null, bounds, kind, CLEAR, FAIL, NATURAL)
+
+    private fun projected(vararg vertices: TypeDeclaration) = CompleteDeclarationCapture(
+        ModelDeclarations(vertices.associateBy { it.name }), vertices.flatMap { type ->
+            type.endpoints.map { LinkSlotId(type.name, it.property.kotlinName) to LinkProvenance(NATURAL, emptyList(), type.name) }
+        }.toMap(), emptyList(), emptyList(), emptyMap()
+    )
 
     private fun pluginLinkId(key: String) = DeclarationPropertyId("kotlinx.dnq.ModelDeclarationSchemaTargetTestKt", key)
 

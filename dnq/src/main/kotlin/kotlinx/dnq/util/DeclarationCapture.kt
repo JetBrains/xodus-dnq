@@ -86,6 +86,9 @@ internal class DeclarationFactKind<T : Any> private constructor(val label: Strin
         val CONDITIONAL_REQUIRED = DeclarationFactKind<Boolean>("conditional requiredness")
         val BINDING = DeclarationFactKind<DirectBindingFact>("direct binding")
         val LINK_OWNER = DeclarationFactKind<String>("link declaration owner")
+        // Optional proof of the registered extension receiver, attached to the exact current slot.
+        // Kotlin file ownership, installer ordinals and placement alone are not this proof.
+        val LINK_DECLARING_RECEIVER = DeclarationFactKind<String>("registered link declaration receiver")
         val LINK_TARGET = DeclarationFactKind<String>("link target type name")
         val OPPOSITE_PROPERTY = DeclarationFactKind<OppositePropertyFact>("opposite property identity")
         val LINK_INSTALL_ORIGINS = DeclarationFactKind<InstalledLinkOrigins>("link installation origins")
@@ -190,8 +193,10 @@ internal class PluginTraversalFacts(candidates: Array<out PluginLinkCandidate>, 
 
 internal data class ScalarSlotId(val host: String, val key: String)
 internal data class LinkSlotId(val host: String, val key: String)
+internal data class IndexFieldAddress(val owner: String, val indexPosition: Int, val fieldPosition: Int)
 internal data class LinkProvenance(
-    val delegateTargetCategory: RegistrationCategory, val installedPluginOrdinals: List<Int>
+    val delegateTargetCategory: RegistrationCategory, val installedPluginOrdinals: List<Int>,
+    val declaringType: String? = null
 )
 internal data class ExtensionVisit(
     val pluginOrdinal: Int, val extension: ExtensionDeclaration, val matches: List<LinkSlotId>
@@ -208,7 +213,8 @@ internal data class CompleteDeclarationCapture(
     val links: Map<LinkSlotId, LinkProvenance>,
     val extensionVisits: List<ExtensionVisit>,
     val pluginClasses: List<String>,
-    val scalarInstallers: Map<ScalarSlotId, Int?>
+    val scalarInstallers: Map<ScalarSlotId, Int?>,
+    val indexLinkSlots: Map<IndexFieldAddress, LinkSlotId> = emptyMap()
 )
 
 /**
@@ -226,6 +232,7 @@ private class ModelIdentityChecks {
 
     // Observed values can detect conflicts but cannot supply facts at another address.
     private val properties = IdentityHashMap<KProperty1<*, *>, DeclarationPropertyId>()
+    private val linkReceivers = IdentityHashMap<KProperty1<*, *>, String>()
     private val targets = IdentityHashMap<XdEntityType<*>, String>()
     private val scalarTypes = IdentityHashMap<KProperty1<*, *>, Pair<String?, List<String>?>>()
     private val opaqueOpposites = IdentityHashMap<XdLink<*, *>, OppositePropertyFact>()
@@ -239,6 +246,11 @@ private class ModelIdentityChecks {
     fun property(reference: KProperty1<*, *>, id: DeclarationPropertyId, address: String) {
         val previous = properties.put(reference, id)
         require(previous == null || previous == id) { "Conflicting property origin for $address" }
+    }
+
+    fun linkReceiver(reference: KProperty1<*, *>, receiver: String, address: String) {
+        val previous = linkReceivers.put(reference, receiver)
+        require(previous == null || previous == receiver) { "Conflicting link declaration receiver for $address" }
     }
 
     fun scalarType(reference: KProperty1<*, *>, scalar: ScalarDeclaration, address: String) {
@@ -325,6 +337,7 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
         }
         val links = LinkedHashMap<LinkSlotId, LinkProvenance>()
         val scalarInstallers = LinkedHashMap<ScalarSlotId, Int?>()
+        val indexLinkSlots = LinkedHashMap<IndexFieldAddress, LinkSlotId>()
         val candidates = ArrayList<PluginLinkCandidate>()
         val types = model.hierarchy.mapValues { (name, node) ->
             val endpoints = node.linkProperties.map { (key, slot) ->
@@ -338,10 +351,19 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
                 require(origins.pluginOrdinals.size <= 1 && origins.pluginOrdinals.all { it in model.plugins.indices }) {
                     "Invalid link installation origin for $name::$key"
                 }
-                links[LinkSlotId(name, key)] = LinkProvenance(target.category(), origins.pluginOrdinals)
+                val receiver = DeclarationFactKind.LINK_DECLARING_RECEIVER
+                val declaringType = identities.trustedLinks[slot.property]?.owner ?: if (
+                    FactAddress(receiver, node, slot) in supplied
+                ) fact(receiver, node, slot, key, known = null).also {
+                    require(it in model.hierarchy) { "Unregistered link declaration receiver [$it] for $name::$key" }
+                    identities.linkReceiver(slot.property, it, "$name::$key")
+                } else null
+                links[LinkSlotId(name, key)] = LinkProvenance(target.category(), origins.pluginOrdinals, declaringType)
                 captureEndpoint(node, name, key, slot, member, names[target], identities)
             }
-            val declaration = capture(node) { key, slot, member ->
+            val declaration = capture(node, indexLink = { index, position, host, key ->
+                indexLinkSlots[IndexFieldAddress(name, index, position)] = LinkSlotId(names.getValue(host.entityType), key)
+            }) { key, slot, member ->
                 val owner = fact(DeclarationFactKind.SCALAR_OWNER, node, slot, key, if (member) name else null)
                 identities.property(slot.property, DeclarationPropertyId(owner, key), "$name::$key")
                 scalarInstallers[ScalarSlotId(name, key)] =
@@ -359,7 +381,7 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
         return CompleteDeclarationCapture(
             ModelDeclarations(types), Collections.unmodifiableMap(links), visits,
             Collections.unmodifiableList(model.plugins.map { it.javaClass.name }),
-            Collections.unmodifiableMap(scalarInstallers)
+            Collections.unmodifiableMap(scalarInstallers), Collections.unmodifiableMap(indexLinkSlots)
         )
     }
 
@@ -457,6 +479,7 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
 
     fun capture(
         node: XdHierarchyNode,
+        indexLink: ((Int, Int, XdHierarchyNode, String) -> Unit)? = null,
         scalarOwner: ((String, XdHierarchyNode.SimpleProperty, Boolean) -> String)? = null
     ): TypeDeclaration {
         val owner = typeName(node)
@@ -473,10 +496,10 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
             natural.usesGetter("getCompositeIndices", List::class.java, XdNaturalEntityType::class.java)
         ) ExplicitIndexFacts() else null
         // The audited base accessor always supplies an empty list. Never read or copy an override.
-        val indexes = fact(DeclarationFactKind.INDEXES, node, known = knownIndexes).indexes.map { fields ->
-            IndexDeclaration(owner, fields.map { key ->
+        val indexes = fact(DeclarationFactKind.INDEXES, node, known = knownIndexes).indexes.mapIndexed { index, fields ->
+            IndexDeclaration(owner, fields.mapIndexed { position, key ->
                 scalars[key]?.let { IndexFieldDeclaration(it.databaseName, true) }
-                    ?: resolveIndexField(node, key)
+                    ?: resolveIndexField(node, key) { host -> indexLink?.invoke(index, position, host, key) }
                     ?: throw IllegalArgumentException("Cannot build composite index by property ${owner}::$key")
             })
         }
@@ -508,7 +531,9 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
         require(it == key) { "Kotlin name does not match registered slot ${node.entityType.javaClass.name}::$key" }
     }
 
-    private tailrec fun resolveIndexField(node: XdHierarchyNode, key: String): IndexFieldDeclaration? {
+    private tailrec fun resolveIndexField(
+        node: XdHierarchyNode, key: String, onLink: (XdHierarchyNode) -> Unit
+    ): IndexFieldDeclaration? {
         // Match the legacy local scalar, local link, then parent lookup by Kotlin name.
         node.simpleProperties[key]?.let { scalar ->
             val delegate = scalar.delegate.storageDelegate()
@@ -517,9 +542,10 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
         }
         node.linkProperties[key]?.let { link ->
             val name = link.delegate.dbPropertyName ?: kotlinName(node, key, link, trustedProperty(node, key, link)?.name)
+            onLink(node)
             return IndexFieldDeclaration(name, false)
         }
-        return resolveIndexField(node.parentNode ?: return null, key)
+        return resolveIndexField(node.parentNode ?: return null, key, onLink)
     }
 
     private fun databaseName(

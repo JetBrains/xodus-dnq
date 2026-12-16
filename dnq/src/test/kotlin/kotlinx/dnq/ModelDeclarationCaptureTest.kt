@@ -69,13 +69,22 @@ import kotlinx.dnq.util.DeclarationFactKind.Companion.KIND
 import kotlinx.dnq.util.DeclarationFactKind.Companion.KOTLIN_NAME
 import kotlinx.dnq.util.DeclarationFactKind.Companion.LOGICAL_TYPE
 import kotlinx.dnq.util.DeclarationFactKind.Companion.REQUIREMENT
+import kotlinx.dnq.util.DeclarationFactKind.Companion.SCALAR_OWNER
 import kotlinx.dnq.util.DeclarationFactKind.Companion.TYPE_NAME
 import kotlinx.dnq.util.DirectBindingFact
 import kotlinx.dnq.util.ExplicitIndexFacts
+import kotlinx.dnq.util.ExpectedLinkIndexField
+import kotlinx.dnq.util.ExpectedLinkStorage
+import kotlinx.dnq.util.IndexFieldAddress
+import kotlinx.dnq.util.LinkProjectionStatus.*
+import kotlinx.dnq.util.LinkSlotId
+import kotlinx.dnq.util.LinkStorageRole.INDEX_HELPER
 import kotlinx.dnq.util.LogicalScalarType
 import kotlinx.dnq.util.MissingDeclarationFact
 import kotlinx.dnq.util.XdHierarchyNode
+import kotlinx.dnq.util.captureModelDeclarations
 import kotlinx.dnq.util.captureTypeDeclaration
+import kotlinx.dnq.util.expectedRelationshipTarget
 import kotlinx.dnq.util.getPropertyConstraints
 import org.junit.Before
 import org.junit.Test
@@ -136,6 +145,108 @@ class ModelDeclarationCaptureTest {
     class IndexChild(entity: Entity) : IndexParent(entity) {
         companion object : XdNaturalEntityType<IndexChild>("DeclarationCaptureIndexChild") {
             override val compositeIndices: List<List<KProperty1<IndexChild, *>>> = listOf(listOf(IndexChild::inherited))
+        }
+    }
+
+    open class LinkIndexBase(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<LinkIndexBase>("Index_Base")
+        val code by xdStringProp()
+        open var target by xdLink0_1(Plain, dbPropertyName = "db_link")
+    }
+
+    class LinkIndexChild(entity: Entity) : LinkIndexBase(entity) {
+        companion object : XdNaturalEntityType<LinkIndexChild>("Index_Child") {
+            override val compositeIndices = listOf(listOf(LinkIndexChild::code, LinkIndexChild::target))
+        }
+        override var target by xdLink0_1(Plain, dbPropertyName = "db_link")
+        val shadow by xdStringProp()
+    }
+
+    @Test
+    fun `whole capture keeps mixed index positions and resolves local scalars before links`() = withPreparationHierarchy {
+        XdModel.registerNode(Plain)
+        val node = XdModel.registerNode(LinkIndexChild)
+        val indexes = INDEXES.at(node, ExplicitIndexFacts(arrayOf("code", "target")))
+        val address = IndexFieldAddress("Index_Child", 0, 1)
+        val local = XdModel.captureModelDeclarations(null, indexes)
+        assertEquals(mapOf(address to LinkSlotId("Index_Child", "target")), local.indexLinkSlots)
+
+        val localLink = node.linkProperties.remove("target")!!
+        val inherited = XdModel.captureModelDeclarations(null, indexes)
+        assertEquals(mapOf(address to LinkSlotId("Index_Base", "target")), inherited.indexLinkSlots)
+        assertEquals(IndexDeclaration("Index_Child", listOf(
+            IndexFieldDeclaration("code", true), IndexFieldDeclaration("db_link", false))),
+            inherited.declarations.types.getValue("Index_Child").indexes.single())
+        assertEquals(setOf("Index_Base__db_link_link"), inherited.expectedRelationshipTarget().edges.keys)
+
+        node.linkProperties["target"] = localLink
+        val scalar = node.simpleProperties.remove("shadow")!!
+        node.simpleProperties["target"] = scalar
+        val shadowed = XdModel.captureModelDeclarations(null, indexes, KOTLIN_NAME.at(node, "target", scalar),
+            SCALAR_OWNER.at(node, "Index_Child", scalar),
+            LOGICAL_TYPE.at(node, LogicalScalarType("String"), scalar))
+        assertTrue(shadowed.indexLinkSlots.isEmpty())
+        assertEquals(listOf(IndexFieldDeclaration("code", true), IndexFieldDeclaration("target", true)),
+            shadowed.declarations.types.getValue("Index_Child").indexes.single().fields)
+    }
+
+    class OtherIndexTarget(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<OtherIndexTarget>("Index_Other")
+    }
+
+    class SharedLinkIndexChild(entity: Entity) : LinkIndexBase(entity) {
+        companion object : XdNaturalEntityType<SharedLinkIndexChild>("Index_Shared") {
+            override val compositeIndices = listOf(
+                listOf(SharedLinkIndexChild::code, SharedLinkIndexChild::target),
+                listOf(SharedLinkIndexChild::second, SharedLinkIndexChild::target),
+                listOf(SharedLinkIndexChild::second, SharedLinkIndexChild::other),
+                listOf(SharedLinkIndexChild::other)
+            )
+        }
+
+        val second by xdLink0_1(OtherIndexTarget, dbPropertyName = "db_link")
+        val other by xdLink0_1(Plain)
+    }
+
+    @Test
+    fun `whole capture keeps every ordered field when indexes share helpers`() = withPreparationHierarchy {
+        XdModel.registerNode(Plain)
+        val node = XdModel.registerNode(SharedLinkIndexChild)
+        val facts = INDEXES.at(node, ExplicitIndexFacts(arrayOf("code", "target"), arrayOf("second", "target"),
+            arrayOf("second", "other"), arrayOf("other")))
+        val scalar = IndexFieldAddress("Index_Shared", 0, 0)
+        val first = IndexFieldAddress("Index_Shared", 0, 1)
+        val second = IndexFieldAddress("Index_Shared", 1, 0)
+        val firstRepeat = IndexFieldAddress("Index_Shared", 1, 1)
+        val secondRepeat = IndexFieldAddress("Index_Shared", 2, 0)
+        val other = IndexFieldAddress("Index_Shared", 2, 1)
+        val otherRepeat = IndexFieldAddress("Index_Shared", 3, 0)
+        val inheritedSlot = LinkSlotId("Index_Base", "target")
+        val localSlot = LinkSlotId("Index_Shared", "second")
+        val otherSlot = LinkSlotId("Index_Shared", "other")
+        val bindings = linkedMapOf(first to inheritedSlot, second to localSlot, firstRepeat to inheritedSlot,
+            secondRepeat to localSlot, other to otherSlot, otherRepeat to otherSlot)
+        for (complete in listOf(true, false)) {
+            if (complete) XdModel.registerNode(OtherIndexTarget)
+            else XdModel.hierarchy.remove("Index_Other")
+            val capture = XdModel.captureModelDeclarations(null, facts)
+            assertEquals(bindings.entries.toList(), capture.indexLinkSlots.entries.toList())
+            val target = capture.expectedRelationshipTarget()
+            assertEquals(RESOLVED, target.edges.getValue("Index_Base__db_link_link").status)
+            assertEquals(if (complete) RESOLVED else UNRESOLVED, target.edges.getValue("Index_Shared__db_link_link").status)
+
+            val fields = target.indexFields
+            assertEquals(listOf(scalar, first, second, firstRepeat, secondRepeat, other, otherRepeat), fields.keys.toList())
+            assertEquals(ExpectedLinkIndexField(IndexFieldDeclaration("code", true), null), fields.getValue(scalar))
+            val shared = ExpectedLinkStorage("Index_Shared", "db_link_targetEntityId", INDEX_HELPER, null)
+            for (address in listOf(first, second, firstRepeat, secondRepeat)) {
+                assertEquals(ExpectedLinkIndexField(IndexFieldDeclaration("db_link", false), bindings.getValue(address),
+                    shared, if (complete) CONFLICT else UNRESOLVED), fields.getValue(address))
+            }
+            val compatible = ExpectedLinkIndexField(IndexFieldDeclaration("other", false), otherSlot,
+                ExpectedLinkStorage("Index_Shared", "other_targetEntityId", INDEX_HELPER, "DeclarationCapturePlain"), RESOLVED)
+            assertEquals(compatible, fields.getValue(other))
+            assertEquals(compatible, fields.getValue(otherRepeat))
         }
     }
 

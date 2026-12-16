@@ -15,6 +15,7 @@
  */
 package kotlinx.dnq.util
 
+import jetbrains.exodus.query.metadata.AssociationEndCardinality
 import jetbrains.exodus.query.metadata.AssociationEndType
 import jetbrains.exodus.query.metadata.AssociationEndType.*
 import jetbrains.exodus.query.metadata.DeclarationRequirement.REQUIRED
@@ -73,10 +74,13 @@ internal class DeclarationSchemaContexts(capture: CompleteDeclarationCapture) {
     val visits = classes.keys.flatMap { local.getValue(it).values } +
         capture.extensionVisits.flatMap { visit -> visit.matches.map { local.getValue(it.host).getValue(it.key) } }
 
+    fun localOpposite(end: EndpointDeclaration): SelectedEnd? =
+        local[end.oppositeType]?.get(end.oppositeProperty?.kotlinName)
+
     val associations: List<SelectedAssociation> = visits.mapNotNull { source ->
         val (slot, end) = source
         if (end.endType == DirectedAssociationEnd) return@mapNotNull SelectedAssociation(slot, source, null, end.endType)
-        val target = local[end.oppositeType]?.get(end.oppositeProperty?.kotlinName) ?: return@mapNotNull null
+        val target = localOpposite(end) ?: return@mapNotNull null
         val natural = slot.host in classes
         when (end.endType) {
             UndirectedAssociationEnd -> if (slot.host < end.oppositeType ||
@@ -114,3 +118,144 @@ internal fun XdModel.declarationSchemaTarget(
             YouTrackDbDeclarationTarget(name, context.effectiveScalars.values.map { it.declaration },
                 context.required + context.indexedScalars)
         }
+
+internal enum class LinkStorageKind { LINK, LINKBAG }
+
+internal enum class LinkStorageRole(val kind: LinkStorageKind) {
+    EDGE_OUT(LinkStorageKind.LINK), EDGE_IN(LinkStorageKind.LINK),
+    OUTGOING(LinkStorageKind.LINKBAG), INCOMING(LinkStorageKind.LINKBAG), INDEX_HELPER(LinkStorageKind.LINKBAG)
+}
+
+internal enum class LinkProjectionStatus { RESOLVED, UNRESOLVED, CONFLICT }
+
+internal data class ExpectedLinkStorage(
+    val owner: String, val name: String, val role: LinkStorageRole, val referent: String?,
+    val bounds: AssociationEndCardinality? = null
+)
+
+internal data class ExpectedLinkUse(
+    val visit: LinkSlotId, val end: SelectedEnd, val provenance: LinkProvenance?, val target: String,
+    val effectiveSources: Set<String>, val label: String?
+) {
+    val source: String get() = end.slot.host
+
+    fun requirements(label: String) = listOf(
+        ExpectedLinkStorage(label, "out", LinkStorageRole.EDGE_OUT, source),
+        ExpectedLinkStorage(label, "in", LinkStorageRole.EDGE_IN, target),
+        ExpectedLinkStorage(source, "out_$label", LinkStorageRole.OUTGOING, label, end.declaration.cardinality),
+        ExpectedLinkStorage(target, "in_$label", LinkStorageRole.INCOMING, label)
+    )
+}
+
+internal data class ExpectedLinkEdge(
+    val base: String, val uses: List<ExpectedLinkUse>, val status: LinkProjectionStatus,
+    val storage: List<ExpectedLinkStorage>
+)
+
+internal data class ExpectedLinkIndexField(
+    val field: IndexFieldDeclaration, val link: LinkSlotId?, val helper: ExpectedLinkStorage? = null,
+    val status: LinkProjectionStatus? = null
+)
+
+internal data class ExpectedRelationshipTarget(
+    val edges: Map<String, ExpectedLinkEdge>,
+    val unlabeledUses: List<ExpectedLinkUse>,
+    val missingOpposites: List<SelectedEnd>,
+    val indexFields: Map<IndexFieldAddress, ExpectedLinkIndexField>
+)
+
+internal fun CompleteDeclarationCapture.expectedRelationshipTarget(): ExpectedRelationshipTarget {
+    val contexts = DeclarationSchemaContexts(this)
+    val missingOpposites = contexts.visits.filter {
+        it.declaration.endType != DirectedAssociationEnd && contexts.localOpposite(it.declaration) == null
+    }
+    val missingSlots = missingOpposites.map { it.slot }.toSet()
+    val effective = contexts.classes.values.flatMap { context ->
+        (context.type.ancestors + context.type.name).map { it to context.type.name }
+    }.groupBy({ it.first }, { it.second }).mapValues { it.value.toSet() }
+
+    fun use(visit: LinkSlotId, end: SelectedEnd, target: String): ExpectedLinkUse {
+        val provenance = links[end.slot]
+        val raw = end.declaration.databaseName
+        val label = provenance?.declaringType?.takeIf { it in declarations.types }?.let { edgeLabel(it, raw) }
+        return ExpectedLinkUse(visit, end, provenance, target, effective[end.slot.host].orEmpty(), label)
+    }
+
+    val uses = contexts.associations.flatMap { (visit, first, second) ->
+        if (second == null) listOf(use(visit, first, first.declaration.oppositeType))
+        else listOf(use(visit, first, second.slot.host), use(visit, second, first.slot.host))
+    }
+    val edges = uses.mapNotNull { use -> use.label?.let { it to use } }.groupBy({ it.first }, { it.second })
+        .mapValues { (label, candidates) ->
+            // Compare every directed use, including multiple selections of the same installed slot.
+            val requirements = candidates.map { it.requirements(label) }.toSet()
+            val status = when {
+                candidates.map { it.end.declaration.property }.toSet().size > 1 || requirements.size > 1 ->
+                    LinkProjectionStatus.CONFLICT
+                candidates.any { it.source !in contexts.classes || it.target !in contexts.classes ||
+                    it.end.slot in missingSlots } -> LinkProjectionStatus.UNRESOLVED
+                else -> LinkProjectionStatus.RESOLVED
+            }
+            ExpectedLinkEdge("E", candidates, status,
+                if (status == LinkProjectionStatus.RESOLVED) requirements.single() else emptyList())
+        }
+
+    val bySlot = uses.groupBy { it.end.slot }
+    val fields = buildMap {
+        for ((owner, context) in contexts.classes) {
+            for ((index, declaration) in context.type.indexes.withIndex()) {
+                for ((position, field) in declaration.fields.withIndex()) {
+                    val address = IndexFieldAddress(owner, index, position)
+                    if (field.isProperty) {
+                        put(address, ExpectedLinkIndexField(field, null))
+                        continue
+                    }
+                    val slot = indexLinkSlots[address]
+                    val selected = bySlot[slot].orEmpty()
+                    val statuses = selected.map { edges[it.label]?.status }
+                    val status = when {
+                        LinkProjectionStatus.CONFLICT in statuses -> LinkProjectionStatus.CONFLICT
+                        statuses.isNotEmpty() && statuses.all { it == LinkProjectionStatus.RESOLVED } ->
+                            LinkProjectionStatus.RESOLVED
+                        else -> LinkProjectionStatus.UNRESOLVED
+                    }
+                    val referent = if (status == LinkProjectionStatus.RESOLVED) selected.map { it.target }.distinct().single()
+                        else null
+                    put(address, ExpectedLinkIndexField(field, slot,
+                        ExpectedLinkStorage(owner, "${field.databaseName}_targetEntityId", LinkStorageRole.INDEX_HELPER, referent),
+                        status))
+                }
+            }
+        }
+    }
+    // Each field keeps its slot binding, but all claims on one physical helper must agree.
+    val helperStatuses = fields.values.mapNotNull { field ->
+        field.helper?.let { (it.owner to it.name) to field }
+    }.groupBy({ it.first }, { it.second }).mapValues { (_, claims) ->
+        val referents = claims.mapNotNull { it.helper?.referent }.toSet()
+        when {
+            referents.size > 1 || claims.any { it.status == LinkProjectionStatus.CONFLICT } ->
+                LinkProjectionStatus.CONFLICT
+            claims.any { it.status != LinkProjectionStatus.RESOLVED } -> LinkProjectionStatus.UNRESOLVED
+            else -> LinkProjectionStatus.RESOLVED
+        }
+    }
+    val checkedFields = fields.mapValues { (_, field) ->
+        val helper = field.helper ?: return@mapValues field
+        val status = helperStatuses.getValue(helper.owner to helper.name)
+        if (status == LinkProjectionStatus.RESOLVED) field
+        else field.copy(helper = helper.copy(referent = null), status = status)
+    }
+    return ExpectedRelationshipTarget(edges, uses.filter { it.label == null }, missingOpposites, checkedFields)
+}
+
+private fun edgeLabel(declaringType: String, raw: String): String? {
+    fun component(value: String) =
+        value.isNotEmpty() && !value.startsWith('_') && !value.endsWith('_') && "__" !in value
+    if (!component(declaringType) || !component(raw) || '/' in declaringType) return null
+    val slash = raw.indexOf('/')
+    if (slash >= 0 && (slash != raw.lastIndexOf('/') ||
+            raw.getOrNull(slash - 1)?.isLetterOrDigit() != true ||
+            raw.getOrNull(slash + 1)?.isLetterOrDigit() != true)) return null
+    return "${declaringType}__${raw}_link"
+}
