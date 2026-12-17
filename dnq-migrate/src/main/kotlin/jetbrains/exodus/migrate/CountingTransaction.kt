@@ -15,6 +15,7 @@
  */
 package jetbrains.exodus.migrate
 
+import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraph
 import jetbrains.exodus.entitystore.youtrackdb.YTDBPersistentEntityStore
 import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransaction
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity
@@ -86,8 +87,22 @@ internal class CountingTransaction(
     }
 }
 
-internal fun <R> YTDBPersistentEntityStore.withCountingTx(commitEvery: Int, block: (CountingTransaction) -> R): R {
+internal fun YTDBGraph.requireIdleMigrationGraph() {
+    checkTypedCopy(!tx().isOpen, "Typed migration requires an idle target graph transaction")
+}
+
+internal fun <R> YTDBPersistentEntityStore.withCountingTx(
+    commitEvery: Int, typedGraph: YTDBGraph? = null, block: (CountingTransaction) -> R
+): R {
     val tx = CountingTransaction(this, commitEvery)
+    if (typedGraph != null) {
+        check(currentTransaction == null)
+        typedGraph.requireIdleMigrationGraph()
+        return withTypedRelease({ currentTransaction?.takeUnless { it.isFinished }?.abort() }) {
+            tx.begin()
+            block(tx).also { tx.commit() }
+        }
+    }
     tx.begin()
     try {
         val result = block(tx)

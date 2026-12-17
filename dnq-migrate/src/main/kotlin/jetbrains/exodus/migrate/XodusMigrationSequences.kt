@@ -15,11 +15,14 @@
  */
 package jetbrains.exodus.migrate
 
+import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+import com.jetbrains.youtrackdb.internal.core.metadata.sequence.DBSequence
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_SEQUENCE_NAME
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.localEntityIdSequenceName
 import jetbrains.shaded.exodus.bindings.LongBinding
 import jetbrains.shaded.exodus.entitystore.PersistentEntityStore
 import jetbrains.shaded.exodus.entitystore.PersistentStoreTransaction
+import jetbrains.shaded.exodus.env.Cursor
 import jetbrains.shaded.exodus.env.StoreConfig
 import java.util.Locale
 
@@ -28,17 +31,18 @@ internal fun normalizedMigrationSequenceName(name: String): String = name.upperc
 
 /** Saved rows establish presence. Getter-only handles and unsaved cache values are not migration input. */
 internal fun migrationSequenceState(source: PersistentEntityStore): Map<String, Long> = source.withReadonlyTx { tx ->
+    migrationSequenceState(source, tx as PersistentStoreTransaction)
+}
+
+internal fun migrationSequenceState(
+    source: PersistentEntityStore, tx: PersistentStoreTransaction, typed: Boolean = false
+): Map<String, Long> {
     val environment = source.environment
-    val rawTx = (tx as PersistentStoreTransaction).environmentTransaction
+    val rawTx = tx.environmentTransaction
     val saved = linkedMapOf<String, Long>()
     if (environment.storeExists("sequences", rawTx)) {
-        environment.openStore("sequences", StoreConfig.USE_EXISTING, rawTx).openCursor(rawTx).use { cursor ->
-            while (cursor.next) {
-                val key = cursor.key
-                val name = String(key.bytesUnsafe, 0, key.length, Charsets.UTF_8)
-                saved[name] = LongBinding.compressedEntryToLong(cursor.value)
-            }
-        }
+        val cursor = environment.openStore("sequences", StoreConfig.USE_EXISTING, rawTx).openCursor(rawTx)
+        readSavedMigrationSequences(cursor, saved, typed)
     }
     val prefix = source.name
     val localPrefix = "$prefix.entities.sequences#"
@@ -51,7 +55,8 @@ internal fun migrationSequenceState(source: PersistentEntityStore): Map<String, 
     fun add(name: String, value: Long) {
         val nativeName = normalizedMigrationSequenceName(name)
         val previous = normalized.putIfAbsent(nativeName, name)
-        require(previous == null) { "Sequence destination collision: $previous and $name -> $nativeName" }
+        val message = { "Sequence destination collision: $previous and $name -> $nativeName" }
+        if (typed) requireMigrationDestination(previous == null, message) else require(previous == null, message)
         planned[name] = value
     }
     add(CLASS_ID_SEQUENCE_NAME, saved["$prefix.entity.types.sequence"] ?: -1L)
@@ -65,5 +70,69 @@ internal fun migrationSequenceState(source: PersistentEntityStore): Map<String, 
         if (name == "$prefix.entity.types.sequence" || name in irrelevant || localAllocator) continue
         add(name, value)
     }
-    planned
+    return planned
+}
+
+internal fun readSavedMigrationSequences(cursor: Cursor, saved: MutableMap<String, Long>, typed: Boolean) {
+    val read = {
+        while (cursor.next) {
+            val key = cursor.key
+            val name = String(key.bytesUnsafe, 0, key.length, Charsets.UTF_8)
+            saved[name] = LongBinding.compressedEntryToLong(cursor.value)
+        }
+    }
+    if (typed) withTypedRelease(cursor::close, TypedReleaseKind.SEQUENCE_CURSOR_CLOSE, read)
+    else cursor.use { read() }
+}
+
+internal fun DatabaseSessionEmbedded.createTypedMigrationSequences(starts: Map<String, Long>) {
+    val sequences = metadata.sequenceLibrary
+    val missing = starts.filterKeys { sequences.getSequence(it) == null }
+    if (missing.isEmpty()) return
+
+    val side = copy()
+    checkTypedCopy(side !== this, "Typed migration requires a distinct sequence side session")
+    withTypedSequenceSide(
+        isIdle = { !side.isTxActive },
+        rollback = { side.activeTransactionOrNull?.rollback() },
+        close = side::close,
+        recoverSide = { side.metadata.sequenceLibrary.load() },
+        recoverParent = {
+            checkTypedCopy(!isTxActive, "Typed sequence cache recovery requires an idle session")
+            sequences.load()
+        }
+    ) {
+        val sideSequences = side.metadata.sequenceLibrary
+        side.begin()
+        for ((name, start) in missing) {
+            if (sideSequences.getSequence(name) != null) continue
+            sideSequences.createSequence(name, DBSequence.SEQUENCE_TYPE.ORDERED,
+                DBSequence.CreateParams().setStart(start))
+        }
+        side.activeTransactionOrNull?.commit()
+    }
+}
+
+internal fun withTypedSequenceSide(
+    isIdle: () -> Boolean, rollback: () -> Unit, close: () -> Unit,
+    recoverSide: () -> Unit, recoverParent: () -> Unit, work: () -> Unit
+) {
+    var recoverFromParent = false
+    try {
+        withTypedRelease(close, TypedReleaseKind.SEQUENCE_CLOSE) {
+            checkTypedCopy(isIdle(), "Typed migration requires an idle sequence side session")
+            try {
+                withTypedRelease(rollback, TypedReleaseKind.SEQUENCE_ROLLBACK, work)
+            } catch (failure: Throwable) {
+                // Creation can publish uncommitted handles. Reload only from a known idle view.
+                finishTypedRelease(failure, TypedReleaseKind.SEQUENCE_RECOVERY) {
+                    if (isIdle()) recoverSide() else recoverFromParent = true
+                }
+                throw failure
+            }
+        }
+    } catch (failure: Throwable) {
+        if (recoverFromParent) finishTypedRelease(failure, TypedReleaseKind.SEQUENCE_RECOVERY, recoverParent)
+        throw failure
+    }
 }

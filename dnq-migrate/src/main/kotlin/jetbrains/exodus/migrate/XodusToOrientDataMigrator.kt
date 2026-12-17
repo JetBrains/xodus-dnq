@@ -15,6 +15,9 @@
  */
 package jetbrains.exodus.migrate
 
+import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+import com.jetbrains.youtrackdb.internal.core.id.RecordId
+import jetbrains.exodus.entitystore.youtrackdb.RIDEntityId
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import jetbrains.exodus.entitystore.youtrackdb.YTDBComparableSet
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProvider
@@ -33,7 +36,11 @@ import jetbrains.shaded.exodus.bindings.ComparableSet
 import jetbrains.shaded.exodus.entitystore.Entity
 import jetbrains.shaded.exodus.entitystore.EntityId
 import jetbrains.shaded.exodus.entitystore.EntityRemovedInDatabaseException
+import jetbrains.shaded.exodus.entitystore.PersistentEntity
 import jetbrains.shaded.exodus.entitystore.PersistentEntityStore
+import jetbrains.shaded.exodus.entitystore.PersistentStoreTransaction
+import jetbrains.shaded.exodus.entitystore.StoreTransaction
+import java.util.Collections
 import mu.KotlinLogging
 import kotlin.time.Duration
 import kotlin.time.measureTime
@@ -89,6 +96,53 @@ fun migrateDataFromXodusToOrientDb(
     }
 }
 
+internal data class TypedMigrationCopySettings(
+    val mappings: TypedMigrationMappings,
+    val allowSourceBlobOpenFailure: Boolean = false
+)
+
+internal data class TypedMigrationCopyResult(
+    val settings: TypedMigrationCopySettings, val stats: XodusToOrientMigrationStats, val skippedBlobs: Long
+)
+
+/** Source and supplied provider remain caller-owned. Provider preparation is deferred until preflight passes. */
+internal fun copyTypedMigration(
+    source: PersistentEntityStore,
+    settings: TypedMigrationCopySettings,
+    entitiesPerTransaction: Int = 10,
+    prepareTarget: () -> YTDBDatabaseProvider
+): TypedMigrationCopyResult = try {
+    require(entitiesPerTransaction > 0)
+    val sequences = source.withTypedSourceRead { tx ->
+        tx.preflightTypedDestinations(settings.mappings, typedCopy = true)
+        migrationSequenceState(source, tx as PersistentStoreTransaction, typed = true)
+    }
+    val provider = withForeignTypedFailure(prepareTarget)
+    requireTypedCopyUninterrupted()
+    provider.graph.requireIdleMigrationGraph()
+    provider.withTypedTargetSession { XodusMigrationTargetFreshness.inspect(it, typed = true) }
+    val schema = YTDBModelMetaData(provider, YTDBSchemaBuddyImpl(provider, autoInitialize = false))
+    val target = YTDBPersistentEntityStore(provider, "migration", schema)
+    withTypedRelease(target::close, TypedReleaseKind.TARGET_CLOSE) {
+        val migrator = XodusToOrientDataMigrator(source, target, provider, schema, entitiesPerTransaction, typed = settings)
+        TypedMigrationCopyResult(settings, migrator.migrate(sequences), migrator.skippedBlobs)
+    }
+} catch (failure: Throwable) {
+    throw safeTypedMigrationFailure(failure)
+}
+
+internal enum class MigrationCopyPass { ENTITIES, LINKS }
+
+internal data class MigrationCopyCounts(val first: Long = 0, val second: Long = 0)
+
+// A fixture can seed the real copy loops without a multi-billion-row store.
+internal interface MigrationCopyProbe {
+    fun startPosition(pass: MigrationCopyPass, type: String): Long
+    fun startCounts(pass: MigrationCopyPass, type: String): MigrationCopyCounts
+    fun visit(pass: MigrationCopyPass, type: String, position: Long, id: EntityId)
+    fun counts(pass: MigrationCopyPass, type: String, counts: MigrationCopyCounts)
+}
+
 data class XodusToOrientMigrationStats(
     val entityClasses: Int,
     val createEntityClassesDuration: Duration,
@@ -131,9 +185,21 @@ internal class XodusToOrientDataMigrator(
     * */
     private val entitiesPerTransaction: Int = 10,
     private val printProgressAtLeastOnceIn: Int = 5_000,
-    private val mapPropertyName: (String) -> String = { it }
+    private val mapPropertyName: (String) -> String = { it },
+    private val typed: TypedMigrationCopySettings? = null,
+    private val copyProbe: MigrationCopyProbe? = null
 ) {
     private val xEntityIdToOEntityId = HashMap<EntityId, YTDBEntityId>()
+    private val typedGraph get() = typed?.let { orientProvider.graph }
+    private inline fun forEachCopyEntity(
+        entities: Iterable<Entity>, pass: MigrationCopyPass, type: String, copy: (Long, Entity) -> Unit
+    ) {
+        var position = copyProbe?.startPosition(pass, type) ?: 0L
+        for (entity in entities) {
+            copyProbe?.visit(pass, type, position, entity.id)
+            copy(position++, entity)
+        }
+    }
 
     private var entityClassesCount = 0
     private var edgeClassesCount = 0
@@ -154,13 +220,42 @@ internal class XodusToOrientDataMigrator(
     private var copyEntitiesPropertiesAndBlobsTransactions = 0L
     private var copyLinksTransactions = 0L
 
-    fun migrate(): XodusToOrientMigrationStats {
+    var skippedBlobs = 0L
+        private set
+
+    private fun <R> sourceRead(read: (StoreTransaction) -> R): R =
+        if (typed == null) xodus.withReadonlyTx(read) else xodus.withTypedSourceRead(read)
+
+    private fun withTargetSession(work: (DatabaseSessionEmbedded) -> Unit) {
+        if (typed == null) orientProvider.withSession(work) else orientProvider.withTypedTargetSession(work)
+    }
+
+    private fun DatabaseSessionEmbedded.copyDdl(work: (DatabaseSessionEmbedded) -> Unit) {
+        if (typed == null) withTx(work)
+        else {
+            typedGraph?.requireIdleMigrationGraph()
+            checkTypedCopy(!isTxActive, "Typed migration requires an idle target DDL session")
+            withTypedRelease({ if (isTxActive) rollback() }, TypedReleaseKind.DDL_ROLLBACK) {
+                begin()
+                work(this)
+                activeTransactionOrNull?.commit()
+            }
+        }
+    }
+
+    fun migrate(preflightSequences: Map<String, Long>? = null): XodusToOrientMigrationStats {
         log.info { "Starting Xodus -> OrientDB data migration" }
-        // Validate every counter destination before the first migration write, through either entry.
-        val sequences = migrationSequenceState(xodus)
+        val sequences = preflightSequences ?: migrationSequenceState(xodus)
         val createVertexClassesDuration = measureTime {
             createVertexClassesIfAbsent()
-            orientProvider.withSession { it.createSequencesIfAbsent(sequences) }
+            withTargetSession {
+                if (typed != null) {
+                    typedGraph?.requireIdleMigrationGraph()
+                    checkTypedCopy(!it.isTxActive, "Typed migration requires an idle target sequence session")
+                    requireTypedCopyUninterrupted()
+                    it.createTypedMigrationSequences(sequences)
+                } else it.createSequencesIfAbsent(sequences)
+            }
         }
         val (edgeClassesToCreate, copyPropertiesAndBlobsDuration) = measureTimedValue {
             copyPropertiesAndBlobs()
@@ -196,7 +291,12 @@ internal class XodusToOrientDataMigrator(
             copyLinksDuration = copyLinksDuration,
             commitLinksDuration = commitLinksDuration,
 
-            xEntityIdToOEntityId = xEntityIdToOEntityId
+            xEntityIdToOEntityId = if (typed == null) xEntityIdToOEntityId else
+                Collections.unmodifiableMap(xEntityIdToOEntityId.mapValues { (_, id) ->
+                    val rid = RecordId(id.asOId())
+                    checkTypedCopy(rid.isPersistent, "Typed migration requires committed target identities")
+                    RIDEntityId(id.typeId, id.localId, rid, id.getTypeNameOrNull())
+                })
         )
     }
 
@@ -206,11 +306,11 @@ internal class XodusToOrientDataMigrator(
         // in one explicit transaction - pure DDL only; sequence creation happens after it
         // commits, before any data is copied.
         log.info { "1. Copy entity types" }
-        orientProvider.withSession { oSession ->
-            xodus.withReadonlyTx { xTx ->
+        withTargetSession { oSession ->
+            sourceRead { xTx ->
                 val entityTypes = xTx.entityTypes.toSet()
                 log.info { "${entityTypes.size} entity types to copy" }
-                oSession.withTx {
+                oSession.copyDdl {
                     entityTypes.forEachIndexed { i, type ->
                         log.info { "$i $type is being copied" }
                         val oClass = oSession.schema.getClass(type) ?: oSession.schema.createVertexClass(type)
@@ -234,18 +334,19 @@ internal class XodusToOrientDataMigrator(
     private fun copyPropertiesAndBlobs(): Set<String> {
         log.info { "2. Copy entities, their simple properties and blobs" }
         val edgeClassesToCreate = HashSet<String>()
-        xodus.withReadonlyTx { xTx ->
-            orient.withCountingTx(entitiesPerTransaction) { countingTx ->
+        sourceRead { xTx ->
+            orient.withCountingTx(entitiesPerTransaction, typedGraph) { countingTx ->
                 val entityTypes = xTx.entityTypes.toSet()
                 val entityTypesCount = entityTypes.size
                 entityTypes.forEachIndexed { typeIdx, type ->
                     val xEntities = xTx.getAll(type)
                     val xEntitiesCount = xEntities.size()
                     log.info { "$typeIdx/${entityTypesCount} $type $xEntitiesCount entities to copy" }
-                    var properties = 0
-                    var blobs = 0
+                    val seed = copyProbe?.startCounts(MigrationCopyPass.ENTITIES, type)
+                    var properties = seed?.first ?: 0L
+                    var blobs = seed?.second ?: 0L
                     var lastProgressPrintedAt = System.currentTimeMillis()
-                    xEntities.forEachIndexed { xEntityIdx, xEntity ->
+                    forEachCopyEntity(xEntities, MigrationCopyPass.ENTITIES, type) { xEntityIdx, xEntity ->
                         val (oEntity, createVertexDuration) = measureTimedValue {
                             val localEntityId = xEntity.id.localId
 
@@ -254,8 +355,12 @@ internal class XodusToOrientDataMigrator(
                         createEntitiesDuration += createVertexDuration
 
                         copyPropertiesDuration += measureTime {
-                            for ((propName, targetName) in mappedPropertyNames(xEntity, mapPropertyName)) {
-                                val propValue = xEntity.getProperty(propName)
+                            val names = typed?.mappings
+                            val propertiesToCopy = if (names == null) mappedPropertyNames(xEntity, mapPropertyName)
+                                else xEntity.propertyNames.map { it to names.destination(type, MigrationFieldKind.PROPERTY, it) }
+                            for ((propName, targetName) in propertiesToCopy) {
+                                val original = xEntity.getProperty(propName)
+                                val propValue = names?.explicitReplacement(type, propName, original) ?: original
                                 val comparableValue = if (propValue is ComparableSet<*>) {
                                     YTDBComparableSet(propValue.toHashSet())
                                 } else {
@@ -267,7 +372,19 @@ internal class XodusToOrientDataMigrator(
                         }
 
                         copyBlobsDuration += measureTime {
-                            for (blobName in xEntity.blobNames) {
+                            if (typed != null) for (blob in recordedSourceBlobs(xEntity as PersistentEntity, typedCopy = true)) {
+                                val name = typed.mappings.destination(type, MigrationFieldKind.BLOB, blob.identity.name)
+                                val target = BlobIdentity(oEntity.id.toString(), name)
+                                when (val copy = withTypedBlobDiagnostic {
+                                    copyStrictBlob(blob, target, typed.allowSourceBlobOpenFailure) { oEntity.setBlob(name, it) }
+                                }) {
+                                    is BlobCopy.Copied -> blobs++
+                                    is BlobCopy.Skipped -> {
+                                        skippedBlobs++
+                                        log.warn { "Skipped source open: ${copy.site.failure(BlobProblem.OPEN).message}" }
+                                    }
+                                }
+                            } else for (blobName in xEntity.blobNames) {
                                 xEntity.getBlob(blobName)?.let { blobValue ->
                                     oEntity.setBlob(blobName, blobValue)
                                     blobs++
@@ -285,13 +402,15 @@ internal class XodusToOrientDataMigrator(
                             lastProgressPrintedAt = System.currentTimeMillis()
                         }
 
-                        edgeClassesToCreate.addAll(xEntity.linkNames)
+                        if (typed == null) edgeClassesToCreate.addAll(xEntity.linkNames)
+                        else xEntity.linkNames.mapTo(edgeClassesToCreate) { effectiveLink(type, it) }
                     }
 
                     log.info { "${typeIdx}/${entityTypes.size} $type entities copied: $xEntitiesCount, properties copied: $properties, blobs copied: $blobs" }
                     totalEntities += xEntitiesCount
                     totalProperties += properties
                     totalBlobs += blobs
+                    copyProbe?.counts(MigrationCopyPass.ENTITIES, type, MigrationCopyCounts(properties, blobs))
                 }
                 countingTx.commit()
                 copyEntitiesPropertiesAndBlobsTransactions = countingTx.transactionsCommited
@@ -306,8 +425,8 @@ internal class XodusToOrientDataMigrator(
         log.info { "${edgeClassesToCreate.size} edge classes to create" }
         // Schema DDL is transactional in YTDB (XD-1283): create all edge classes in one
         // explicit transaction.
-        orientProvider.withSession { oSession ->
-            oSession.withTx {
+        withTargetSession { oSession ->
+            oSession.copyDdl {
                 edgeClassesToCreate.forEachIndexed { i, edgeClassName ->
                     log.info { "$i $edgeClassName ${edgeClassName.asEdgeClass} is being copied" }
                     oSession.schema.getClass(edgeClassName.asEdgeClass)
@@ -318,33 +437,50 @@ internal class XodusToOrientDataMigrator(
         log.info { "${edgeClassesToCreate.size} edge classes have been created" }
     }
 
+    private fun effectiveLink(type: String, name: String) =
+        typed?.mappings?.destination(type, MigrationFieldKind.LINK, name) ?: name
+
     private fun copyLinks() {
         log.info { "4. Copy links" }
-        xodus.withReadonlyTx { xTx ->
-            orient.withCountingTx(entitiesPerTransaction) { countingTx ->
+        sourceRead { xTx ->
+            orient.withCountingTx(entitiesPerTransaction, typedGraph) { countingTx ->
                 val entityTypes = xTx.entityTypes.toSet()
                 val entityTypesCount = entityTypes.size
                 log.info { "$entityTypesCount entity types to copy links" }
                 var totalEntities = 0L
                 entityTypes.forEachIndexed { typeIdx, type ->
-                    var linksProcessed = 0
-                    var linksCopied = 0
+                    val seed = copyProbe?.startCounts(MigrationCopyPass.LINKS, type)
+                    var linksProcessed = seed?.first ?: 0L
+                    var linksCopied = seed?.second ?: 0L
                     val xEntities = xTx.getAll(type)
                     val xEntitiesCount = xEntities.size()
                     log.info { "$typeIdx/${entityTypesCount} $type $xEntitiesCount entities to copy" }
                     var lastProgressPrintedAt = System.currentTimeMillis()
-                    xEntities.forEachIndexed { xEntityIdx, xEntity ->
+                    forEachCopyEntity(xEntities, MigrationCopyPass.LINKS, type) { xEntityIdx, xEntity ->
                         val oEntityId = xEntityIdToOEntityId.getValue(xEntity.id)
-                        val oEntity = orient.getEntity(oEntityId)
+                        val legacyEntity = if (typed == null) orient.getEntity(oEntityId) else null
 
                         copyLinksDuration += measureTime {
                             for (linkName in xEntity.linkNames) {
+                                // An increment can end the batch. Resolve the typed source anew per label.
+                                val oEntity = legacyEntity ?: orient.getEntity(oEntityId)
+                                val effective = effectiveLink(type, linkName)
                                 val copiedLinks = HashSet<EntityId>()
                                 for (xTargetEntity in xEntity.getLinks(linkName)) {
                                     linksProcessed++
                                     if (copiedLinks.contains(xTargetEntity.id)) continue
 
-                                    try {
+                                    if (typed != null) {
+                                        try {
+                                            xTx.getEntity(xTargetEntity.id)
+                                        } catch (_: EntityRemovedInDatabaseException) {
+                                            continue
+                                        }
+                                        val target = orient.getEntity(xEntityIdToOEntityId.getValue(xTargetEntity.id))
+                                        checkTypedCopy(oEntity.addLink(effective, target), "Target rejected typed link")
+                                        copiedLinks.add(xTargetEntity.id)
+                                        linksCopied++
+                                    } else try {
                                         xTx.getEntity(xTargetEntity.id)
                                         val oTargetId =
                                             xEntityIdToOEntityId.getValue(xTargetEntity.id)
@@ -374,6 +510,7 @@ internal class XodusToOrientDataMigrator(
                     totalEntities += xEntitiesCount
                     totalLinksProcessed += linksProcessed
                     totalLinksCopied += linksCopied
+                    copyProbe?.counts(MigrationCopyPass.LINKS, type, MigrationCopyCounts(linksProcessed, linksCopied))
                 }
                 countingTx.commit()
                 copyLinksTransactions = countingTx.transactionsCommited

@@ -281,7 +281,95 @@ return LeafNode(GremlinQuery.NestedCondition(listOf(getDBName(entityKClass)), co
   3. `createEdgeClassesIfAbsent()` — creates `<linkName>_link` edge classes
   4. `copyLinks()` — copies all relationships as edges, deduplicating as needed
 
-### Target prerequisites and entry points
+### Typed migration from Kotlin
+
+Use the typed API for exact field renames or string value replacements and for separate
+non-blob and blob verification. Rules match original source names and do not chain.
+The legacy command line does not take typed rules.
+
+Mapping rules do not change unmatched names or values, but storage can still change
+unmatched text. For example, the destination can store `a\uD800b` as `a?b` because the
+original contains an unpaired UTF-16 surrogate. The non-blob check accepts this conversion.
+
+If a blob and an ordinary property on the same entity both keep the same name, the blob
+replaces the property in the destination. Both checks can pass without that property.
+Rename one of the fields to keep both.
+
+Use a fresh, dedicated destination at a separate location. Keep both databases offline
+and exclusive to the migration through its checks. The provider does not prove separation
+or that the destination is empty.
+
+Pass an open destination provider. The destination graph must have no active transaction
+when you copy or run either check. Use the launcher if you have a source directory.
+Use the bound copy and check functions if you already own the source store.
+
+```kotlin
+import java.nio.file.Path
+import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProvider
+import jetbrains.exodus.migrate.*
+import jetbrains.shaded.exodus.entitystore.PersistentEntityStore
+
+private val rules = TypedMigrationMappings(
+    names = mapOf(MigrationFieldKey("Item", MigrationFieldKind.BLOB, "oldPayload") to "payload"),
+    strings = mapOf(MigrationStringKey("Item", "status", "waiting") to "pending")
+)
+
+fun migrateDirectory(source: Path, storeName: String, target: YTDBDatabaseProvider): TypedMigrationLaunchResult =
+    launchTypedMigration(source, storeName, target, mappings = rules, checkNonBlob = true, checkBlobs = true)
+
+fun migrateOpenSource(source: PersistentEntityStore, target: YTDBDatabaseProvider): TypedCheckResult {
+    val copy = copyTypedMigration(source, target, mappings = rules)
+    return checkTypedMigration(copy, checkNonBlob = true, checkBlobs = true)
+}
+```
+
+The launcher returns `NoSource` only for confirmed absence and does not access the target
+in that case. Discovery and open failures throw. The caller opens and closes the destination
+provider. Neither the launcher nor the bound functions close it.
+
+Copy closes its temporary destination store wrapper before verification starts. Verification
+rolls back its destination read transaction and then releases the session. The launcher
+closes the source store after those releases and then closes the Xodus environment it opened
+for that store. It attempts to close the environment even if the source store close fails.
+
+The launcher does not move or delete the source as cleanup. Xodus startup repair can still
+truncate or remove source log files. Take a recoverable backup before opening the source.
+
+The bound copier and checker leave both caller-owned stores open. Keep the original stores
+open, unchanged and exclusive through every check. The result binds the mapping and source
+skip policy to those stores. It is not a receipt for later use. Do not use it after either
+store closes or is reopened. The checker may not detect a closed source store when its
+environment stays open.
+
+The launcher and checker default `checkNonBlob` to `true`. If you omit `checkBlobs`,
+it follows `checkNonBlob`. Set both explicitly for a single kind of check. Setting both to
+`false` disables post-copy checks, not the checks before or during copy.
+
+Source blob opening is strict by default. Opt in at launch or copy with
+`allowSourceBlobOpenFailure = true` only if you can accept incomplete data. It permits skips
+for eligible source stream open failures, not cancellation, read or close failures, or
+target failures.
+
+The checker uses the supplied provider's graph. It does not try another reader if a mapped
+blob is missing or unreadable in that view. It still requires the mapped blob whenever the
+source stream opens, even if copy skipped that blob.
+
+Read copy skips and verification skips separately:
+
+| Result | Copy skips | Blob verification skips |
+| --- | --- | --- |
+| Launcher `Migrated` result | `skippedSourceBlobs` | `checks.blobs?.skippedSource` |
+| Bound calls | `TypedCopyResult.skippedSourceBlobs` | `TypedCheckResult.blobs?.skippedSource` |
+
+A `null` blob outcome means blob checking was disabled, not that it found zero matches
+or zero skips. Neither disabled checks nor a run with skips establish complete verification.
+
+The launcher returns success only after all owned releases succeed. A copy, check or release
+failure can leave committed target batches. Preserve both stores, investigate the failure and
+use a fresh destination for any retry. Do not assume rollback of the full migration or that
+the provider is ready for reuse after a release failure.
+
+### Legacy target prerequisites and entry points
 
 Run migration with exclusive, offline access to both databases. Keep applications offline
 until you accept the target data. Both public migration entries inspect the opened target
@@ -302,7 +390,7 @@ in O, V and E. Validate effective application-user permissions, security policie
 scheduled jobs and their effects. Requesting the admin role at creation does not bypass
 persisted permissions or policies. Reassess the permitted names when upgrading the engine.
 
-The launcher returns without target inspection when the source path is missing, empty or
+The legacy launcher returns without target inspection when the source path is missing, empty or
 contains no Xodus files. Otherwise it inspects the target before opening the Xodus environment.
 It then prepares wrappers with automatic schema initialization disabled, copies through the inspected provider, initializes
 the schema, optionally validates, releases resources and performs eligible cleanup.
@@ -379,7 +467,8 @@ The target initializer k means current k. Saved current values, not initializers
 Copy and requested-validation errors reach the caller. Committed target batches can remain,
 so a failed run does not imply an empty target. There is no automatic reset, repair or resume.
 
-Validation is optional. A run with validation disabled reports `validation skipped`.
+Legacy validation is optional. The CLI defaults to validation on and 100 entities per transaction.
+A run with validation disabled reports `validation skipped`.
 Source-file cleanup is eligible only after copy, requested validation, and resource release
 succeed. `dropOldDatabaseAfterMigration=false` moves source files into `xodus_backup`.
 `true` deletes them. Neither value preserves the source in place after success. Cleanup is

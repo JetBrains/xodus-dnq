@@ -25,7 +25,9 @@ import com.jetbrains.youtrackdb.internal.core.metadata.sequence.SequenceLibraryP
 import com.jetbrains.youtrackdb.internal.core.exception.SecurityAccessException
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProvider
+import jetbrains.shaded.exodus.entitystore.PersistentEntityStore
 import jetbrains.shaded.exodus.entitystore.PersistentEntityStores
+import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -34,6 +36,9 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.OutputStream
 import java.io.PrintStream
+import java.net.URLClassLoader
+import java.nio.file.Path
+import java.util.concurrent.TimeUnit
 import kotlin.test.*
 
 class XodusMigrationLifecycleTest {
@@ -180,6 +185,80 @@ class XodusMigrationLifecycleTest {
                         assertFalse(it.hasNext())
                     }
                 } finally { s.rollback() }
+            }
+        }
+    }
+
+    @Test
+    fun `legacy direct calls accept named defaulted and trailing callback forms`() {
+        Fixture().use { f ->
+            f.withOpenSource { source ->
+                val stats = migrateDataFromXodusToOrientDb(
+                    xodus = source, orientProvider = f.provider, entitiesPerTransaction = 1,
+                    mapPropertyName = { if (it == "value") "namedValue" else it }
+                )
+                assertEquals(2L, stats.entities)
+            }
+            f.assertSource()
+            f.reopenTarget()
+            f.assertTarget("original", field = "namedValue")
+        }
+        Fixture().use { f ->
+            f.withOpenSource { source ->
+                assertEquals(2L, migrateDataFromXodusToOrientDb(source, f.provider).entities)
+            }
+            f.assertSource()
+            f.reopenTarget()
+            f.assertTarget("original")
+        }
+        Fixture().use { f ->
+            f.withOpenSource { source ->
+                val stats = migrateDataFromXodusToOrientDb(source, f.provider) {
+                    if (it == "value") "trailingValue" else it
+                }
+                assertEquals(2L, stats.entities)
+            }
+            f.assertSource()
+            f.reopenTarget()
+            f.assertTarget("original", field = "trailingValue")
+        }
+    }
+
+    @Test
+    fun `legacy CLI validates and batches at one hundred when both options are omitted`() {
+        assumeTrue(
+            "The legacy disk path uses a literal plocal: prefix on Linux",
+            System.getProperty("os.name") == "Linux"
+        )
+        for ((count, commits) in listOf(199 to 2, 201 to 3)) {
+            val source = temporary.newFolder()
+            val workDir = temporary.newFolder()
+            val storeName = PersistentEntityStores.newInstance(source).use { store ->
+                store.executeInTransaction { tx ->
+                    repeat(count) { index -> tx.newEntity("Entry").setProperty("label", "entry-$index") }
+                }
+                store.name
+            }
+            assertTrue(source.listFiles().orEmpty().any { it.extension == "xd" })
+            val targetPath = "plocal:target"
+            val report = runLegacyCli(workDir, source, storeName, targetPath)
+            assertContains(report, "Xodus -> OrientDB copy and requested validation completed")
+            assertContains(report, "Validation data stats")
+            val entityStats = report.substringAfter("Data Migration stats", "").substringBefore("edge classes:")
+            assertEquals(
+                listOf("entities: $count", "transactions: $commits"),
+                entityStats.lineSequence().map(String::trim)
+                    .filter { it.startsWith("entities:") || it.startsWith("transactions:") }.toList()
+            )
+
+            assertCliTarget(File(workDir, targetPath), count)
+            val backup = File(source, "xodus_backup")
+            assertTrue(backup.listFiles().orEmpty().any { it.extension == "xd" })
+            assertTrue(source.listFiles().orEmpty().none { it.extension == "xd" })
+            PersistentEntityStores.newInstance(backup).use { store ->
+                store.withReadonlyTx { tx ->
+                    assertEquals((0 until count).map { "entry-$it" }, tx.getAll("Entry").map { it.getProperty("label") })
+                }
             }
         }
     }
@@ -342,6 +421,60 @@ class XodusMigrationLifecycleTest {
         }
     }
 
+    private fun runLegacyCli(workDir: File, source: File, storeName: String, targetPath: String): String {
+        val workerClasspath = System.getProperty("java.class.path").split(File.pathSeparator).map { Path.of(it) }
+        val loaderClasspath = generateSequence(javaClass.classLoader) { it.parent }.filterIsInstance<URLClassLoader>()
+            .flatMap { it.getURLs().asSequence() }.map { Path.of(it.toURI()) }
+        val classpath = (workerClasspath.asSequence() + loaderClasspath)
+            .map { it.toAbsolutePath().normalize() }.distinct().joinToString(File.pathSeparator)
+        val log = File(workDir, "cli.log")
+        val process = ProcessBuilder(
+            Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+            "-DxodusDatabaseDirectory=${source.absolutePath}", "-DxodusStoreName=$storeName",
+            "-DxodusCipherIV=0", "-DxodusMemoryUsagePercentage=10",
+            "-DorientDatabaseType=disk", "-DorientDatabaseDirectory=$targetPath", "-DorientDatabaseName=cliTarget",
+            "-DorientUsername=fixtureAdmin", "-DorientPassword=fixturePassword",
+            "-cp", classpath, "jetbrains.exodus.migrate.MigrateXodusToOrientKt"
+        ).directory(workDir).redirectErrorStream(true).redirectOutput(log).apply {
+            environment().clear()
+            environment()["LC_ALL"] = "C.utf8"
+        }.start()
+        try {
+            assertTrue(process.waitFor(60, TimeUnit.SECONDS), "Legacy CLI did not exit")
+            val output = log.readText()
+            assertEquals(0, process.exitValue(), output)
+            return output
+        } finally {
+            if (process.isAlive) process.destroyForcibly().waitFor(5, TimeUnit.SECONDS)
+        }
+    }
+
+    private fun assertCliTarget(target: File, count: Int) {
+        assertTrue(File(target, "cliTarget").isDirectory, "CLI must write to the specified disk directory")
+        val params = YTDBDatabaseParams.builder()
+            .withDatabasePath(target.absolutePath).withDatabaseName("cliTarget")
+            .withDatabaseType(DatabaseType.DISK).withAppUser("fixtureAdmin", "fixturePassword").build()
+        YouTrackDBFactory.createEmbedded(params).use { manager ->
+            val provider = YTDBDatabaseProviderFactory.createProvider(params, manager)
+            try {
+                provider.withSession { session ->
+                    session.beginReadOnly()
+                    try {
+                        session.query("select localEntityId, label from Entry order by localEntityId").use { rows ->
+                            assertEquals((0 until count).map { it.toLong() to "entry-$it" }, rows.toList().map {
+                                it.getProperty<Long>("localEntityId") to it.getProperty<String>("label")
+                            })
+                        }
+                    } finally {
+                        session.rollback()
+                    }
+                }
+            } finally {
+                provider.close()
+            }
+        }
+    }
+
     private fun captureLauncherReports(action: () -> Unit): List<String> {
         val loggerName = XodusToOrientDataMigratorLauncher::class.java.name
         val logger = LoggerFactory.getLogger(loggerName)
@@ -404,6 +537,9 @@ class XodusMigrationLifecycleTest {
                 store.close()
             }
         }
+
+        fun withOpenSource(run: (PersistentEntityStore) -> Unit) =
+            PersistentEntityStores.newInstance(source).use(run)
 
         fun runEntry(direct: Boolean, target: YTDBDatabaseProvider = provider) {
             if (direct) {
@@ -525,14 +661,15 @@ class XodusMigrationLifecycleTest {
             provider = YTDBDatabaseProviderFactory.createProvider(params, manager)
         }
 
-        fun assertTarget(value: String) {
+        fun assertTarget(value: String, field: String = "value") {
             provider.withSession { session ->
                 session.beginReadOnly()
                 try {
                     assertEquals(2L, session.countClass("type1"))
-                    session.query("select value from type1").use { rows ->
-                        val values = rows.stream().map { it.getString("value") }.toList()
-                        assertEquals(listOf(value, value), values)
+                    session.query("select from type1").use { rows ->
+                        val records = rows.toList()
+                        assertEquals(listOf(value, value), records.map { it.getString(field) })
+                        if (field != "value") assertTrue(records.none { "value" in it.propertyNames })
                     }
                 } finally {
                     session.rollback()
