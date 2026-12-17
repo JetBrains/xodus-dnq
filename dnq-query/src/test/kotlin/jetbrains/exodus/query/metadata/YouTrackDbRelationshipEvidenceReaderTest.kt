@@ -30,10 +30,15 @@ import com.jetbrains.youtrackdb.internal.core.id.RecordIdInternal
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared.ABSTRACT_COLLECTION_ID
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
+import com.jetbrains.youtrackdb.internal.core.record.RecordAbstract
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
+import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
+import io.mockk.every
+import io.mockk.mockk
 import jetbrains.exodus.entitystore.youtrackdb.testutil.InMemoryYouTrackDB
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.Attribution.Declared
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.Attribution.Undeclared
+import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.Cursor
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.EdgeFact
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.Endpoint.Reference
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.Evidence
@@ -46,6 +51,7 @@ import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.Vert
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
+import java.util.concurrent.CancellationException
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -425,34 +431,319 @@ class YouTrackDbRelationshipEvidenceReaderTest {
         assertTrue(vertices.all { it.id.collection in extents.getValue(it.concrete) })
     }
 
-    @Test
-    fun vertexAcquisitionFailurePropagatesWithoutChangingCallerWork() {
+    @Test fun vertexAcquisitionFailurePropagatesWithoutChangingCallerWork() = checkReadFault(ReadFault.ACQUIRE)
+    @Test fun laterHasNextFailurePropagates() = checkReadFault(ReadFault.HAS_NEXT)
+    @Test fun laterNextFailurePropagates() = checkReadFault(ReadFault.NEXT)
+    @Test fun laterCancellationPropagates() = checkReadFault(ReadFault.CANCEL)
+    @Test fun presetInterruptAbortsBeforeAcquisition() = checkReadFault(ReadFault.PRESET_INTERRUPT)
+    @Test fun inFlightInterruptAbortsPartialScan() = checkReadFault(ReadFault.IN_FLIGHT_INTERRUPT)
+    @Test fun closeFailureAbortsAfterExhaustion() = checkReadFault(ReadFault.CLOSE)
+    @Test fun closeFailureFollowsExistingSuppressedFailure() = checkReadFault(ReadFault.ITERATE_AND_CLOSE)
+    @Test fun vertexInventoryFailurePropagatesAtRawEntries() = checkReadFault(ReadFault.INVENTORY)
+    @Test fun vertexValueFailurePropagatesAtCollectionIsEmpty() = checkReadFault(ReadFault.VALUE)
+
+    private enum class ReadFault {
+        ACQUIRE, HAS_NEXT, NEXT, CANCEL, PRESET_INTERRUPT, IN_FLIGHT_INTERRUPT, CLOSE, ITERATE_AND_CLOSE,
+        INVENTORY, VALUE
+    }
+
+    private fun checkReadFault(fault: ReadFault) {
         createClasses()
-        transaction(commit = false) {
-            val source = node("pending source")
-            val edge = source.connect(node("pending target"), "pending edge")
-            val unrelated = node("unrelated write")
-            val tx = activeTransaction
-            val version = tx.mutationVersion
-            val operation = assertNotNull(effectiveReadAtomicOperation)
-            val vertexIds = extents(listOf("V", NODE)).values.flatten()
-            val edgeIds = extents(listOf("E", REL, "SubRel")).values.flatten()
-            val failure = IllegalStateException("vertex acquisition failure")
-            val opened = ExtentOpens()
-            val reader = YouTrackDbRelationshipEvidenceReader(opened) { session, id ->
-                if (id in vertexIds) throw failure
-                YouTrackDbRelationshipEvidenceReader.openNativeExtent(session, id)
+        val baseline = transaction {
+            // More rows than own collections guarantees two rows in one extent without assuming placement.
+            val source = node("source")
+            val target = node("target")
+            (0..extents(listOf(REL)).getValue(REL).size).associate { n ->
+                val label = "seed edge $n"
+                source.connect(target, label)
+                label to ("source" to "target")
             }
-            assertSame(failure, assertFailsWith<IllegalStateException> { reader.read(this) })
-            assertEquals(edgeIds.sorted(), opened.ids.dropLast(1).sorted())
-            assertTrue(opened.ids.last() in vertexIds)
-            assertSame(tx, activeTransaction)
-            assertTrue(tx.isActive)
-            assertSame(operation, effectiveReadAtomicOperation)
-            assertEquals(version, tx.mutationVersion)
-            assertFalse(isClosed)
-            assertEquals(listOf(edge.physical()), (source as EntityImpl).members(OUT))
-            assertEquals("unrelated write", unrelated.getProperty<String>("marker"))
+        }
+        transaction(commit = false) {
+            val seeds = nativeGraph(baseline)
+            val (extent, committedRows) = seeds.values.map { it.edge }.groupBy { it.collection }
+                .entries.first { it.value.distinct().size >= 2 }
+            val source = node("pending source") as VertexEntityImpl
+            val target = node("pending target")
+            val unrelated = node("unrelated write")
+            val edge = source.connect(target, "pending edge")
+            source.setPropertyInternal(SAMPLES, EntityLinkListImpl(source, listOf(edge.identity)))
+            val pending = witness(edge, source, target)
+            // Native iteration can deliver caller overlay rows before the committed rows.
+            val knownRows = committedRows + listOf(pending.edge).filter { it.collection == extent }
+            val graph = seeds + ("pending edge" to pending)
+            val labels = setOf("source", "target", "pending source", "pending target", "unrelated write")
+            val sourceRow = nativeVertices(labels).getValue("pending source")
+            assertEquals(pending.source, sourceRow.physical())
+            val sampleEntry = sourceRow.liveEntries().getValue(SAMPLES)
+            assertEquals(PropertyTypeInternal.LINKLIST, sampleEntry.type)
+            assertEquals(listOf(pending.edge), assertIs<List<*>>(sampleEntry.value).map {
+                assertIs<Identifiable>(it).identity.copyId()
+            })
+            val extraFields = mapOf("pending source" to
+                mapOf(SAMPLES to LiveField(Undeclared, PropertyTypeInternal.LINKLIST, ValueState.POPULATED)))
+            val vertices = graphVertices(labels, graph, extraFields = extraFields)
+            val edgeExtents = extents(listOf("E", REL, "SubRel"))
+            val vertexExtents = extents(listOf("V", NODE))
+            assertTrue(extent in edgeExtents.getValue(REL))
+            val vertexIds = vertexExtents.values.flatten().toSet()
+
+            for (injection in listOf(null, fault)) {
+                val probe = FailureProbe(this, extent, vertexIds, injection)
+                val substitute = probe.instrument(sourceRow)
+                val reader = YouTrackDbRelationshipEvidenceReader { session, id ->
+                    probe.open(session, id, pending.source, substitute)
+                }
+                val tx = activeTransaction
+                tx.query("SELECT 1 AS value").use { query ->
+                    val queries = activeQueries.toMap()
+                    assertTrue(queries.isNotEmpty())
+                    val version = tx.mutationVersion
+                    val operation = assertNotNull(effectiveReadAtomicOperation)
+                    val result = probe.runRead { reader.read(this) }
+
+                    assertSame(tx, activeTransaction)
+                    assertTrue(tx.isActive)
+                    assertSame(operation, effectiveReadAtomicOperation)
+                    assertEquals(version, tx.mutationVersion)
+                    assertFalse(isClosed)
+                    assertFalse(query.isClosed)
+                    assertEquals(queries.keys, activeQueries.keys)
+                    queries.forEach { (id, value) -> assertSame(value, activeQueries[id]) }
+                    assertEquals(1, query.next().getProperty<Int>("value"))
+                    assertSame<Any?>(edge, tx.getRecord(edge.identity))
+                    assertSame<Any?>(unrelated, tx.getRecord(unrelated.identity))
+                    assertEquals("pending edge", edge.getProperty<String>("marker"))
+                    assertEquals("unrelated write", unrelated.getProperty<String>("marker"))
+                    assertEquals(listOf(pending.edge), source.members(OUT))
+                    assertEquals(listOf(pending.edge), (target as EntityImpl).members(IN))
+
+                    probe.assertLifecycle(edgeExtents.values.flatten(), knownRows)
+                    if (injection == null) {
+                        val evidence = result.getOrThrow()
+                        evidence.assertRoster(edgeExtents, graph.values.map { it.edgeFact() }.toSet())
+                        evidence.assertVertices(vertexExtents, vertices)
+                        assertEquals((edgeExtents.values + vertexExtents.values).flatten().sorted(), probe.attempts.sorted())
+                        assertEquals(listOf("inventory", "exists:marker", "exists:$SAMPLES",
+                            "isEmpty:$SAMPLES", "exists:$OUT"), probe.fieldActions)
+                    } else {
+                        val failure = assertNotNull(result.exceptionOrNull(), "Incomplete read returned evidence")
+                        probe.assertFailure(failure)
+                    }
+                }
+            }
+        }
+    }
+
+    private data class ScanEvent(val action: String, val extent: Int)
+
+    private inner class FailureProbe(
+        private val session: DatabaseSessionEmbedded,
+        private val extent: Int,
+        private val vertexIds: Set<Int>,
+        private val fault: ReadFault?
+    ) {
+        private val events = mutableListOf<ScanEvent>()
+        private val rows = mutableListOf<Id>()
+        private val seed = IllegalArgumentException("existing suppressed failure")
+        private val cleanup = IllegalStateException("delegated close failure")
+        private val primary = if (fault == ReadFault.CANCEL) CancellationException("later iteration cancelled")
+            else IllegalStateException("injected $fault")
+        val attempts get() = extentsFor("attempt")
+        val fieldActions get() = events.map { it.action }.filter {
+            it == "inventory" || it.startsWith("exists:") || it == "isEmpty:$SAMPLES"
+        }
+
+        init {
+            if (fault == ReadFault.ITERATE_AND_CLOSE) primary.addSuppressed(seed)
+        }
+
+        private fun event(action: String, id: Int) { events.add(ScanEvent(action, id)) }
+        private fun extentsFor(action: String) = events.filter { it.action == action }.map { it.extent }
+
+        private fun fail(id: Int): Nothing {
+            event("fault", id)
+            throw primary
+        }
+
+        fun open(actual: DatabaseSessionEmbedded, id: Int, selected: Id, substitute: VertexEntityImpl): Cursor {
+            assertSame(session, actual)
+            event("attempt", id)
+            if (fault == ReadFault.ACQUIRE && id in vertexIds) fail(id)
+            val native = YouTrackDbRelationshipEvidenceReader.openNativeExtent(actual, id)
+            event("acquired", id)
+            var delivered = 0
+            var available = false
+            return object : Cursor {
+                override fun hasNext(): Boolean {
+                    event("hasNext", id)
+                    if (id == extent && delivered == 1 &&
+                        fault in setOf(ReadFault.HAS_NEXT, ReadFault.CANCEL, ReadFault.ITERATE_AND_CLOSE)) fail(id)
+                    available = native.hasNext()
+                    event(if (available) "available" else "exhausted", id)
+                    return available
+                }
+
+                override fun next(): RecordAbstract {
+                    event("next", id)
+                    if (id == extent && delivered == 1 && fault == ReadFault.NEXT) {
+                        assertTrue(available, "native hasNext must permit a later retrieval")
+                        fail(id)
+                    }
+                    val row = native.next()
+                    delivered++
+                    if (id == extent) {
+                        rows.add(row.physical())
+                        if (delivered == 1 && fault == ReadFault.IN_FLIGHT_INTERRUPT) {
+                            event("interrupt", id)
+                            Thread.currentThread().interrupt()
+                        }
+                    }
+                    return if (row.physical() == selected) substitute else row
+                }
+
+                override fun close() {
+                    event("close", id)
+                    native.close()
+                    event("closed", id)
+                    if (id == extent && fault == ReadFault.CLOSE) fail(id)
+                    if (id == extent && fault == ReadFault.ITERATE_AND_CLOSE) {
+                        event("cleanup fault", id)
+                        throw cleanup
+                    }
+                }
+            }
+        }
+
+        fun instrument(row: EntityImpl): VertexEntityImpl {
+            val rid = row.identity
+            val id = rid.collectionId
+            val owner = assertNotNull(row.getImmutableSchemaClass(session))
+            assertEquals(NODE, owner.name)
+            val entries = row.liveEntries()
+            // The test chooses the order. The later entry is independently live on this native row.
+            val order = listOf("marker", SAMPLES, OUT)
+            assertEquals(order.toSet(), entries.keys)
+            assertEquals("pending source", entries.getValue("marker").value)
+            assertIs<LinkBag>(entries.getValue(OUT).value)
+            val roster = order.associateWith { name ->
+                val native = entries.getValue(name)
+                mockLike(native).apply {
+                    // The reader reads these fields directly on the test entry.
+                    type = native.type
+                    value = if (name == SAMPLES) {
+                        val list = assertIs<List<*>>(native.value)
+                        object : Collection<Any?> by list {
+                            override fun isEmpty(): Boolean {
+                                event("isEmpty:$SAMPLES", id)
+                                if (fault == ReadFault.VALUE) fail(id)
+                                return list.isEmpty()
+                            }
+                        }
+                    } else native.value
+                    every { exists() } answers { event("exists:$name", id); native.exists() }
+                }
+            }
+            return mockk<VertexEntityImpl>().also { vertex ->
+                every { vertex.identity } returns rid
+                every { vertex.getImmutableSchemaClass(any()) } answers {
+                    assertSame(session, firstArg())
+                    owner
+                }
+                every { vertex.rawEntries } answers {
+                    event("inventory", id)
+                    if (fault == ReadFault.INVENTORY) fail(id)
+                    roster.entries
+                }
+            }
+        }
+
+        fun runRead(read: () -> Evidence): Result<Evidence> {
+            val original = Thread.interrupted()
+            val result: Result<Evidence>
+            try {
+                if (fault == ReadFault.PRESET_INTERRUPT) Thread.currentThread().interrupt()
+                result = runCatching(read)
+                assertEquals(fault == ReadFault.PRESET_INTERRUPT || fault == ReadFault.IN_FLIGHT_INTERRUPT,
+                    Thread.currentThread().isInterrupted)
+            } finally {
+                Thread.interrupted()
+                if (original) Thread.currentThread().interrupt()
+            }
+            assertEquals(original, Thread.currentThread().isInterrupted)
+            return result
+        }
+
+        fun assertLifecycle(edgeIds: List<Int>, knownRows: List<Id>) {
+            val acquired = extentsFor("acquired")
+            assertEquals(acquired, extentsFor("close"))
+            assertEquals(acquired, extentsFor("closed"))
+            assertEquals(acquired.size, acquired.toSet().size)
+            if (fault == ReadFault.PRESET_INTERRUPT) {
+                assertTrue(events.isEmpty())
+                return
+            }
+            if (fault == ReadFault.ACQUIRE) {
+                assertEquals(edgeIds.sorted(), acquired.sorted())
+                val failed = attempts.last()
+                assertTrue(failed in vertexIds)
+                assertEquals(acquired + failed, attempts)
+                assertEquals(ScanEvent("attempt", failed), events[events.lastIndex - 1])
+                assertEquals(ScanEvent("fault", failed), events.last())
+                assertEquals(acquired, events.dropLast(2).filter { it.action == "closed" }.map { it.extent })
+                assertTrue(fieldActions.isEmpty())
+                return
+            }
+            assertEquals(acquired, attempts)
+            if (fault in setOf(ReadFault.HAS_NEXT, ReadFault.NEXT, ReadFault.CANCEL,
+                    ReadFault.IN_FLIGHT_INTERRUPT, ReadFault.ITERATE_AND_CLOSE)) {
+                val first = rows.single()
+                assertTrue(first in knownRows, "first delegated RID $first must have a native witness in $knownRows")
+                assertTrue(fieldActions.isEmpty())
+            } else {
+                assertEquals(knownRows.groupingBy { it }.eachCount(), rows.groupingBy { it }.eachCount())
+            }
+        }
+
+        fun assertFailure(failure: Throwable) {
+            if (fault == ReadFault.PRESET_INTERRUPT || fault == ReadFault.IN_FLIGHT_INTERRUPT) {
+                assertEquals("Relationship evidence read interrupted", assertIs<InterruptedException>(failure).message)
+            } else {
+                assertSame(primary, failure)
+            }
+            val suppressed = failure.suppressed.toList()
+            if (fault == ReadFault.ITERATE_AND_CLOSE) {
+                assertEquals(2, suppressed.size)
+                assertSame(seed, suppressed[0])
+                assertSame(cleanup, suppressed[1])
+            } else {
+                assertTrue(suppressed.isEmpty())
+            }
+
+            val marker = when (fault) {
+                ReadFault.PRESET_INTERRUPT, ReadFault.ACQUIRE -> return
+                ReadFault.IN_FLIGHT_INTERRUPT -> "interrupt"
+                else -> "fault"
+            }
+            val stop = events.indexOf(events.single { it.action == marker })
+            val id = events[stop].extent
+            val tail = listOf(ScanEvent("close", id), ScanEvent("closed", id))
+            val expectedTail = when (fault) {
+                ReadFault.CLOSE -> emptyList()
+                ReadFault.ITERATE_AND_CLOSE -> tail + ScanEvent("cleanup fault", id)
+                else -> tail
+            }
+            assertEquals(expectedTail, events.drop(stop + 1))
+            when (fault) {
+                ReadFault.CLOSE -> assertEquals(listOf("exhausted", "close", "closed"),
+                    events.subList(stop - 3, stop).map { it.action })
+                ReadFault.NEXT -> assertEquals(listOf("available", "next"),
+                    events.subList(stop - 2, stop).map { it.action })
+                ReadFault.INVENTORY -> assertEquals(listOf("inventory"), fieldActions)
+                ReadFault.VALUE -> assertEquals(listOf("inventory", "exists:marker", "exists:$SAMPLES",
+                    "isEmpty:$SAMPLES"), fieldActions)
+                else -> Unit
+            }
         }
     }
 
@@ -590,7 +881,8 @@ class YouTrackDbRelationshipEvidenceReaderTest {
         }
 
     private fun DatabaseSessionEmbedded.graphVertices(
-        labels: Set<String>, graph: Map<String, Witness>, provisionalEdgeClass: String = REL
+        labels: Set<String>, graph: Map<String, Witness>, provisionalEdgeClass: String = REL,
+        extraFields: Map<String, Map<String, LiveField>> = emptyMap()
     ): List<VertexFact> = nativeVertices(labels).map { (label, row) ->
         val id = row.physical()
         val entries = row.liveEntries()
@@ -614,6 +906,7 @@ class YouTrackDbRelationshipEvidenceReaderTest {
                 }
             }
         }
+        fields.putAll(extraFields[label].orEmpty())
         assertEquals(fields.keys, entries.keys, label)
         val concrete = if (label.startsWith("provisional ")) PENDING_NODE else NODE
         assertEquals(concrete, row.getImmutableSchemaClass(this)?.name)
@@ -666,8 +959,10 @@ class YouTrackDbRelationshipEvidenceReaderTest {
         const val REL = "Rel"
         const val PENDING_NODE = "PendingNode"
         const val PENDING_REL = "PendingRel"
+        const val SAMPLES = "samples"
         const val OUT = "out_Rel"
         const val IN = "in_Rel"
+        private inline fun <reified T : Any> mockLike(@Suppress("UNUSED_PARAMETER") exemplar: T): T = mockk<T>()
         fun RID.copyId() = Id(collectionId, collectionPosition)
         fun DBRecord.physical() = identity.copyId()
     }
