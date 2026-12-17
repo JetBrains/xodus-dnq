@@ -17,24 +17,32 @@ package jetbrains.exodus.query.metadata
 
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
+import com.jetbrains.youtrackdb.internal.core.db.record.EntityLinkListImpl
 import com.jetbrains.youtrackdb.internal.core.db.record.record.DBRecord
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Edge
+import com.jetbrains.youtrackdb.internal.core.db.record.record.Identifiable
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RecordHook
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex
 import com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag
 import com.jetbrains.youtrackdb.internal.core.id.RecordId
 import com.jetbrains.youtrackdb.internal.core.id.RecordIdInternal
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared.ABSTRACT_COLLECTION_ID
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import jetbrains.exodus.entitystore.youtrackdb.testutil.InMemoryYouTrackDB
+import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.Attribution.Declared
+import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.Attribution.Undeclared
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.EdgeFact
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.Endpoint.Reference
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.Evidence
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.ExtentOpens
+import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.LiveField
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.Physical
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.Property
+import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.ValueState
+import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.VertexFact
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -131,14 +139,116 @@ class YouTrackDbRelationshipEvidenceReaderTest {
             assertTrue(expected.getValue("SubRel").isNotEmpty())
             assertTrue(hooks.isEmpty())
             assertCold(edge, source, target)
+            val vertexExtents = extents(listOf("V", NODE))
             val opened = ExtentOpens()
             val start = stats.loadedRecords
-            val evidence = YouTrackDbRelationshipEvidenceReader(opened).read(this)
-            assertEquals(1L, (stats.loadedRecords - start).toLong(), "reader entry through return")
-            assertCold(source, target)
+            var edgePhaseChecked = false
+            val reader = YouTrackDbRelationshipEvidenceReader(opened) { session, id ->
+                if (!edgePhaseChecked && id in vertexExtents.values.flatten()) {
+                    assertEquals(1L, (stats.loadedRecords - start).toLong(), "direct edge phase")
+                    assertCold(source, target)
+                    edgePhaseChecked = true
+                }
+                YouTrackDbRelationshipEvidenceReader.openNativeExtent(session, id)
+            }
+            val evidence = reader.read(this)
+            assertTrue(edgePhaseChecked)
             assertEquals(expected, evidence.completedEdgeExtents)
-            assertEquals(expected.values.flatten().sorted(), opened.ids.sorted(), "one native open per exact extent")
+            assertEquals(vertexExtents, evidence.completedVertexExtents)
+            assertEquals((expected.values + vertexExtents.values).flatten().sorted(), opened.ids.sorted())
             assertEquals(listOf(seed.edgeFact()), evidence.edges)
+            assertEquals(setOf(source.evidenceId(), target.evidenceId()), evidence.vertices.map { it.id }.toSet())
+        }
+    }
+
+    @Test
+    fun exactVertexFieldsPreserveUndeclaredAndInheritedRawStates() {
+        createClasses()
+        transaction {
+            val base = schema.getClass(NODE)
+            val child = schema.createClass(CHILD, base)
+            base.createProperty(BASE_HELPER, PropertyType.LINKBAG, base)
+            child.createProperty(CHILD_HELPER, PropertyType.LINKBAG, child)
+            schema.createClass("Ordinary").also { newEntity(it.name).setProperty("marker", "not a vertex") }
+            val source = node("source", CHILD)
+            val target = node("target")
+            val edge = source.connect(target, "one-sided")
+            assertTrue(assertIs<LinkBag>((target as EntityImpl).raw(IN)).remove(edge.identity))
+            source.setProperty(BASE_HELPER, LinkBag(this).apply { add(target.identity) })
+            target.setProperty(BASE_HELPER, LinkBag(this).apply { add(source.identity) })
+            source.setProperty(CHILD_HELPER, LinkBag(this).apply { add(source.identity) })
+            node("absent", CHILD)
+            for ((label, makeValue) in listOf<Pair<String, (EntityImpl, RID) -> Any?>>(
+                "null" to { _, _ -> null },
+                "empty" to { _, _ -> LinkBag(this) },
+                "list" to { vertex, _ -> EntityLinkListImpl(vertex, listOf(edge.identity)) },
+                "bag" to { _, opposite -> LinkBag(this).apply { add(edge.identity, opposite) } }
+            )) {
+                val row = node(label, CHILD) as EntityImpl
+                row.setPropertyInternal(OUT, makeValue(row, target.identity))
+                row.setPropertyInternal(IN, makeValue(row, source.identity))
+            }
+        }
+        val labels = setOf("source", "target", "absent", "null", "empty", "bag", "list")
+        val expected = transaction(readOnly = true) {
+            val rows = nativeVertices(labels)
+            val edge = nativeGraph(mapOf("one-sided" to ("source" to "target"))).getValue("one-sided")
+            val ordinary = LiveField(Undeclared, PropertyTypeInternal.STRING, ValueState.VALUE)
+            val roster = labels.associateWith { mutableMapOf("marker" to ordinary) }
+            val base = Property(NODE, PropertyType.LINKBAG, null, NODE, null, null, false, false)
+            val child = Property(CHILD, PropertyType.LINKBAG, null, CHILD, null, null, false, false)
+            fun bag(label: String, field: String, member: Pair<Id, Id>?, declaration: Property? = null) {
+                val entry = rows.getValue(label).liveEntries().getValue(field)
+                assertEquals(PropertyTypeInternal.LINKBAG, entry.type)
+                assertEquals(listOfNotNull(member), assertIs<LinkBag>(entry.value).iterator().asSequence().map {
+                    it.primaryRid().copyId() to it.secondaryRid().copyId()
+                }.toList())
+                roster.getValue(label)[field] = LiveField(
+                    declaration?.let(::Declared) ?: Undeclared, PropertyTypeInternal.LINKBAG,
+                    if (member == null) ValueState.EMPTY else ValueState.POPULATED
+                )
+            }
+            bag("source", OUT, edge.edge to edge.target)
+            bag("target", IN, null)
+            bag("source", BASE_HELPER, edge.target to edge.target, base)
+            bag("target", BASE_HELPER, edge.source to edge.source, base)
+            bag("source", CHILD_HELPER, edge.source to edge.source, child)
+            // The native roster exposes these exact extra keys. Their names do not establish a role.
+            bag("source", "#baseHelper", edge.target to edge.target)
+            bag("target", "#baseHelper", edge.source to edge.source)
+            for ((field, opposite) in listOf(OUT to edge.target, IN to edge.source)) {
+                bag("empty", field, null)
+                bag("bag", field, edge.edge to opposite)
+                val nullEntry = rows.getValue("null").liveEntries().getValue(field)
+                assertNull(nullEntry.value)
+                roster.getValue("null")[field] = LiveField(Undeclared, nullEntry.type, ValueState.NULL)
+                val listEntry = rows.getValue("list").liveEntries().getValue(field)
+                assertEquals(PropertyTypeInternal.LINKLIST, listEntry.type)
+                assertEquals(listOf(edge.edge), assertIs<List<*>>(listEntry.value).map {
+                    assertIs<Identifiable>(it).identity.copyId()
+                })
+                roster.getValue("list")[field] = LiveField(Undeclared, PropertyTypeInternal.LINKLIST, ValueState.POPULATED)
+                assertNull(rows.getValue("absent").liveEntries()[field])
+            }
+            roster.map { (label, fields) ->
+                val row = rows.getValue(label)
+                assertEquals(fields.keys, row.getPropertyNamesInternal(true, false).toSet(), label)
+                assertEquals(fields.keys, row.liveEntries().keys, label)
+                val concrete = if (label == "target") NODE else CHILD
+                assertEquals(concrete, row.getImmutableSchemaClass(this)?.name)
+                VertexFact(concrete, row.physical().evidenceId(), fields)
+            } to edge.edgeFact()
+        }
+        transaction(readOnly = true) {
+            val opened = ExtentOpens()
+            val reader = YouTrackDbRelationshipEvidenceReader(opened)
+            val vertexExtents = extents(listOf("V", NODE, CHILD))
+            val edgeExtents = extents(listOf("E", REL, "SubRel"))
+            val evidence = reader.read(this)
+            evidence.assertVertices(vertexExtents, expected.first)
+            evidence.assertRoster(edgeExtents, setOf(expected.second))
+            assertEquals((vertexExtents.values + edgeExtents.values).flatten().sorted(), opened.ids.sorted())
+            assertEquals(setOf(BASE_HELPER, CHILD_HELPER), evidence.classes.getValue(CHILD).effective.keys)
         }
     }
 
@@ -155,15 +265,26 @@ class YouTrackDbRelationshipEvidenceReaderTest {
             a.connect(b, "old")
             a.connect(b, "deleted")
             node("c").connect(node("d"), "unrelated")
+            node("gone")
         }
         val baseline = mapOf("keeper" to ("a" to "b"), "old" to ("a" to "b"),
             "deleted" to ("a" to "b"), "unrelated" to ("c" to "d"))
         val changed = baseline - "old" - "deleted" + mapOf(
             "added" to ("a" to "b"), "replacement" to ("b" to "a"), "newEdge" to ("newSource" to "newTarget")
         )
-        val originals = transaction(readOnly = true) { nativeGraph(baseline) }
+        val baselineLabels = setOf("a", "b", "c", "d", "gone")
+        val pendingLabels = baselineLabels - "gone" + setOf("newSource", "newTarget")
+        val (originals, originalVertices) = transaction(readOnly = true) {
+            nativeGraph(baseline).let { it to graphVertices(baselineLabels, it) }
+        }
         val reader = YouTrackDbRelationshipEvidenceReader()
-        val (retained, pendingFacts) = transaction(commit = commit) {
+        val vertexClasses = listOf("V", NODE)
+        val (retained, pendingFacts, pendingVertices) = transaction(commit = commit) {
+            val before = reader.read(this)
+            val vertexExtents = extents(vertexClasses)
+            before.assertGraph(originals)
+            before.assertVertices(vertexExtents, originalVertices)
+            nativeVertices(baselineLabels).getValue("gone").delete()
             val a = load<Vertex>(originals.getValue("keeper").source.native())
             val b = load<Vertex>(originals.getValue("keeper").target.native())
             val added = a.connect(b, "added")
@@ -181,22 +302,36 @@ class YouTrackDbRelationshipEvidenceReaderTest {
                 "added" to witness(added, a, b), "replacement" to witness(replacement, b, a),
                 "newEdge" to witness(edge, source, target)
             )
+            assertEquals(source.physical(), assertIs<RID>((edge as EntityImpl).raw("out")).copyId())
+            assertEquals(target.physical(), assertIs<RID>(edge.raw("in")).copyId())
+            val vertices = graphVertices(pendingLabels, expected)
             val tx = activeTransaction
             val version = tx.mutationVersion
+            val operation = assertNotNull(effectiveReadAtomicOperation)
             val result = reader.read(this)
             result.assertGraph(expected)
+            result.assertVertices(vertexExtents, vertices)
+            before.assertGraph(originals)
+            before.assertVertices(vertexExtents, originalVertices)
             assertSame(tx, activeTransaction)
             assertTrue(tx.isActive)
+            assertSame(operation, effectiveReadAtomicOperation)
             assertEquals(version, tx.mutationVersion)
-            result to expected
+            assertEquals(vertices, graphVertices(pendingLabels, expected))
+            Triple(result, expected, vertices)
         }
         transaction(readOnly = true) {
             val fresh = nativeGraph(if (commit) changed else baseline)
             val stable = if (commit) originals.filterKeys { it == "keeper" || it == "unrelated" } else originals
             assertEquals(stable, fresh.filterKeys { it in stable })
-            reader.read(this).assertGraph(fresh)
+            val vertices = graphVertices(if (commit) pendingLabels else baselineLabels, fresh)
+            if (!commit) assertEquals(originalVertices.toSet(), vertices.toSet())
+            val result = reader.read(this)
+            result.assertGraph(fresh)
+            result.assertVertices(extents(vertexClasses), vertices)
         }
         retained.assertGraph(pendingFacts)
+        assertEquals(pendingVertices.groupingBy { it }.eachCount(), retained.vertices.groupingBy { it }.eachCount())
     }
 
     @Test fun provisionalEdgeAndEndpointsThenCallerCommit() = provisional(commit = true)
@@ -214,14 +349,15 @@ class YouTrackDbRelationshipEvidenceReaderTest {
         val pendingEdgeClasses = if (newEdgeClass) baseEdgeClasses + edgeClass else baseEdgeClasses
         val opened = ExtentOpens()
         val reader = YouTrackDbRelationshipEvidenceReader(opened)
-        val (retained, pendingExtents, pendingEdges) = transaction(commit = commit) {
+        val retained = transaction(commit = commit) {
             val vertexClass = schema.createVertexClass(PENDING_NODE)
             if (newEdgeClass) schema.createClass(edgeClass, schema.getClass(REL))
             val source = newVertex(PENDING_NODE).also { it.setProperty("marker", "provisional source") }
             val target = newVertex(PENDING_NODE).also { it.setProperty("marker", "provisional target") }
             val edge = source.addEdge(target, edgeClass).also { it.setProperty("marker", "provisional edge") }
             val pending = witness(edge, source, target)
-            val extents = edgeExtents(pendingEdgeClasses)
+            val extents = extents(pendingEdgeClasses)
+            val vertexExtents = extents(listOf("V", NODE, PENDING_NODE))
             assertTrue(listOf(edge, source, target).all { assertIs<RecordIdInternal>(it.identity).isTemporary })
             assertTrue(setOf(pending.source, pending.target).size == 2)
             for (id in listOf(pending.source, pending.target)) {
@@ -235,12 +371,21 @@ class YouTrackDbRelationshipEvidenceReaderTest {
             val tx = activeTransaction
             val version = tx.mutationVersion
             val result = reader.read(this)
+            val vertices = graphVertices(
+                setOf("source", "target", "provisional source", "provisional target"),
+                mapOf("lone" to control, "provisional edge" to pending), edgeClass
+            )
             result.assertRoster(extents, edges)
-            assertEquals(extents.values.flatten().sorted(), opened.ids.sorted())
+            result.assertVertices(vertexExtents, vertices)
+            assertEquals((extents.values + vertexExtents.values).flatten().sorted(), opened.ids.sorted())
             assertSame(tx, activeTransaction)
             assertTrue(tx.isActive)
             assertEquals(version, tx.mutationVersion)
-            Triple(result, extents, edges)
+            val checkRetained: () -> Unit = {
+                result.assertRoster(extents, edges)
+                result.assertVertices(vertexExtents, vertices)
+            }
+            checkRetained
         }
         transaction(readOnly = true) {
             val marks = "provisional edge" to ("provisional source" to "provisional target")
@@ -252,16 +397,19 @@ class YouTrackDbRelationshipEvidenceReaderTest {
                 if (newEdgeClass) assertEquals(mapOf(marks.first to added), nativeGraph(mapOf(marks), edgeClass))
                 freshEdges.add(added.edgeFact(edgeClass))
             }
-            val freshExtents = edgeExtents(if (commit) pendingEdgeClasses else baseEdgeClasses)
+            val freshExtents = extents(if (commit) pendingEdgeClasses else baseEdgeClasses)
             assertEquals(commit, schema.getClass(PENDING_NODE) != null)
             if (newEdgeClass) assertEquals(commit, schema.getClass(edgeClass) != null)
-            YouTrackDbRelationshipEvidenceReader().read(this).assertRoster(freshExtents, freshEdges)
-            println("Fresh fixture after caller ${if (commit) "commit" else "rollback"}: graph=$fresh, extents=$freshExtents")
+            val result = YouTrackDbRelationshipEvidenceReader().read(this)
+            result.assertRoster(freshExtents, freshEdges)
+            val vertexClasses = listOf("V", NODE) + if (commit) listOf(PENDING_NODE) else emptyList()
+            val labels = setOf("source", "target") + if (commit) setOf("provisional source", "provisional target") else emptySet()
+            result.assertVertices(extents(vertexClasses), graphVertices(labels, fresh, edgeClass))
         }
-        retained.assertRoster(pendingExtents, pendingEdges)
+        retained()
     }
 
-    private fun DatabaseSessionEmbedded.edgeExtents(names: List<String>) = names.associateWith { name ->
+    private fun DatabaseSessionEmbedded.extents(names: List<String>) = names.associateWith { name ->
         schema.getClass(name).collectionIds.filter { it != ABSTRACT_COLLECTION_ID }.toSet()
     }
 
@@ -271,17 +419,57 @@ class YouTrackDbRelationshipEvidenceReaderTest {
         assertEquals(expected, edges.toSet())
     }
 
+    private fun Evidence.assertVertices(extents: Map<String, Set<Int>>, expected: List<VertexFact>) {
+        assertEquals(extents, completedVertexExtents)
+        assertEquals(expected.groupingBy { it }.eachCount(), vertices.groupingBy { it }.eachCount())
+        assertTrue(vertices.all { it.id.collection in extents.getValue(it.concrete) })
+    }
+
+    @Test
+    fun vertexAcquisitionFailurePropagatesWithoutChangingCallerWork() {
+        createClasses()
+        transaction(commit = false) {
+            val source = node("pending source")
+            val edge = source.connect(node("pending target"), "pending edge")
+            val unrelated = node("unrelated write")
+            val tx = activeTransaction
+            val version = tx.mutationVersion
+            val operation = assertNotNull(effectiveReadAtomicOperation)
+            val vertexIds = extents(listOf("V", NODE)).values.flatten()
+            val edgeIds = extents(listOf("E", REL, "SubRel")).values.flatten()
+            val failure = IllegalStateException("vertex acquisition failure")
+            val opened = ExtentOpens()
+            val reader = YouTrackDbRelationshipEvidenceReader(opened) { session, id ->
+                if (id in vertexIds) throw failure
+                YouTrackDbRelationshipEvidenceReader.openNativeExtent(session, id)
+            }
+            assertSame(failure, assertFailsWith<IllegalStateException> { reader.read(this) })
+            assertEquals(edgeIds.sorted(), opened.ids.dropLast(1).sorted())
+            assertTrue(opened.ids.last() in vertexIds)
+            assertSame(tx, activeTransaction)
+            assertTrue(tx.isActive)
+            assertSame(operation, effectiveReadAtomicOperation)
+            assertEquals(version, tx.mutationVersion)
+            assertFalse(isClosed)
+            assertEquals(listOf(edge.physical()), (source as EntityImpl).members(OUT))
+            assertEquals("unrelated write", unrelated.getProperty<String>("marker"))
+        }
+    }
+
     @Test
     fun rejectsMutatingReadHooksBeforeAnyRecordAccess() {
         createClasses()
         val seed = loneSeed()
-        transaction(commit = false) {
+        for (id in listOf(seed.edge, seed.source)) transaction(commit = false) {
             assertCold(seed.edge, seed.source, seed.target)
             val hook = MutatingHook()
+            val start = stats.loadedRecords
             registerHook(hook)
             try {
-                assertEquals("hook write", load<EntityImpl>(seed.edge.native()).getProperty<String>("marker"))
-                assertEquals(listOf(seed.edge), hook.calls, "native cold READ mutation control")
+                val row = load<EntityImpl>(id.native())
+                assertEquals("hook write", row.getProperty<String>("marker"))
+                assertEquals(1L, (stats.loadedRecords - start).toLong(), "cold native load for $id")
+                assertEquals(listOf(id), hook.calls, "native cold READ mutation control")
             } finally {
                 unregisterHook(hook)
             }
@@ -393,8 +581,49 @@ class YouTrackDbRelationshipEvidenceReaderTest {
         }
     }
 
-    private fun DatabaseSessionEmbedded.node(label: String): Vertex =
-        newVertex(NODE).also { it.setProperty("marker", label) }
+    private fun DatabaseSessionEmbedded.nativeVertices(labels: Set<String>): Map<String, EntityImpl> =
+        activeTransaction.query("select from V").use { rows ->
+            val byMarker = rows.entityStream().iterator().asSequence().map { assertIs<EntityImpl>(it) }
+                .groupBy { assertNotNull(it.getProperty<String>("marker")) }
+            assertEquals(labels, byMarker.keys)
+            byMarker.mapValues { (_, matches) -> matches.single() }
+        }
+
+    private fun DatabaseSessionEmbedded.graphVertices(
+        labels: Set<String>, graph: Map<String, Witness>, provisionalEdgeClass: String = REL
+    ): List<VertexFact> = nativeVertices(labels).map { (label, row) ->
+        val id = row.physical()
+        val entries = row.liveEntries()
+        val marker = entries.getValue("marker")
+        assertEquals(label, marker.value)
+        val fields = mutableMapOf("marker" to LiveField(Undeclared, marker.type, ValueState.VALUE))
+        for ((fieldPrefix, end) in listOf("out_" to Witness::source, "in_" to Witness::target)) {
+            for ((edgeClass, edges) in graph.entries.groupBy { (name, _) ->
+                if (name == "provisional edge") provisionalEdgeClass else REL
+            }) {
+                val field = fieldPrefix + edgeClass
+                val expected = edges.map { it.value }.filter { end(it) == id }.map { it.edge }
+                if (expected.isEmpty()) {
+                    assertNull(entries[field], "$label $field")
+                } else {
+                    assertEquals(expected.groupingBy { it }.eachCount(), row.members(field).groupingBy { it }.eachCount())
+                    val entry = entries.getValue(field)
+                    assertIs<LinkBag>(entry.value)
+                    assertTrue(entry.type == null || entry.type == PropertyTypeInternal.LINKBAG)
+                    fields[field] = LiveField(Undeclared, entry.type, ValueState.POPULATED)
+                }
+            }
+        }
+        assertEquals(fields.keys, entries.keys, label)
+        val concrete = if (label.startsWith("provisional ")) PENDING_NODE else NODE
+        assertEquals(concrete, row.getImmutableSchemaClass(this)?.name)
+        VertexFact(concrete, id.evidenceId(), fields)
+    }
+
+    private fun EntityImpl.liveEntries() = rawEntries.filter { it.value.exists() }.associate { it.key to it.value }
+
+    private fun DatabaseSessionEmbedded.node(label: String, concrete: String = NODE): Vertex =
+        newVertex(concrete).also { it.setProperty("marker", label) }
 
     private fun Vertex.connect(target: Vertex, label: String): Edge =
         addEdge(target, REL).also { it.setProperty("marker", label) }
@@ -431,6 +660,9 @@ class YouTrackDbRelationshipEvidenceReaderTest {
 
     private companion object {
         const val NODE = "Node"
+        const val CHILD = "Child"
+        const val BASE_HELPER = "baseHelper"
+        const val CHILD_HELPER = "childHelper"
         const val REL = "Rel"
         const val PENDING_NODE = "PendingNode"
         const val PENDING_REL = "PendingRel"

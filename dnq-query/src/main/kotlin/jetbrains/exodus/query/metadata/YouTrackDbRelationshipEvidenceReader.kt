@@ -17,13 +17,18 @@ package jetbrains.exodus.query.metadata
 
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
+import com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag
 import com.jetbrains.youtrackdb.internal.core.id.RecordIdInternal
 import com.jetbrains.youtrackdb.internal.core.iterator.RecordIteratorCollection
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared.ABSTRACT_COLLECTION_ID
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
 import com.jetbrains.youtrackdb.internal.core.record.RecordAbstract
 import com.jetbrains.youtrackdb.internal.core.record.impl.EdgeEntityImpl
+import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
+import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 
 /**
  * Reads the active caller transaction outside temporary fresh-committed read blocks.
@@ -31,7 +36,23 @@ import com.jetbrains.youtrackdb.internal.core.record.impl.EdgeEntityImpl
  * Stored values must not run application code on decode. The caller must not serialize
  * a record and then undo a change to it in this transaction.
  */
-internal class YouTrackDbRelationshipEvidenceReader(private val extentOpens: ExtentOpens? = null) {
+internal class YouTrackDbRelationshipEvidenceReader(
+    private val extentOpens: ExtentOpens? = null,
+    private val openExtent: (DatabaseSessionEmbedded, Int) -> Cursor = ::openNativeExtent
+) {
+    interface Cursor : Iterator<RecordAbstract>, AutoCloseable
+
+    companion object {
+        internal fun openNativeExtent(session: DatabaseSessionEmbedded, id: Int): Cursor {
+            val cursor = RecordIteratorCollection<RecordAbstract>(session, id, true)
+            return object : Cursor {
+                override fun hasNext() = cursor.hasNext()
+                override fun next(): RecordAbstract = cursor.next()
+                override fun close() = cursor.close()
+            }
+        }
+    }
+
     // Counts native acquisition attempts without replacing or wrapping the cursor.
     class ExtentOpens {
         private val attempts = mutableListOf<Int>()
@@ -56,18 +77,36 @@ internal class YouTrackDbRelationshipEvidenceReader(private val extentOpens: Ext
 
     data class EdgeFact(val concrete: String, val id: Physical, val source: Endpoint, val target: Endpoint)
 
-    // Returned only after every exact extent closes successfully. Endpoint resolution is independent.
+    sealed interface Attribution {
+        data class Declared(val property: Property) : Attribution
+        data object Undeclared : Attribution
+        data object Unknown : Attribution
+    }
+
+    enum class ValueState { NULL, EMPTY, POPULATED, VALUE, UNRESOLVED }
+
+    // The raw entry may not expose a storage tag. That does not make a readable value unresolved.
+    data class LiveField(val attribution: Attribution, val observedType: PropertyTypeInternal?, val state: ValueState)
+
+    // A missing key is an absent field on this row, regardless of its declaration.
+    data class VertexFact(val concrete: String, val id: Physical, val fields: Map<String, LiveField>)
+
+    // Returned only after all extents and field rosters complete and all cursors close.
+    // Endpoint and field-value claims do not follow from inventory completion.
     data class Evidence(
         val classes: Map<String, ClassFact>, val completedEdgeExtents: Map<String, Set<Int>>,
-        val edges: List<EdgeFact>
+        val edges: List<EdgeFact>, val completedVertexExtents: Map<String, Set<Int>>, val vertices: List<VertexFact>
     )
 
     fun read(session: DatabaseSessionEmbedded): Evidence {
         check(session.activeTransaction.isActive) { "Relationship evidence requires an active transaction" }
-        check(session.hooks.isEmpty()) { "Session READ hooks can mutate relationship evidence" }
+        rejectHooks(session)
+        checkInterrupted()
 
         val schema = session.schema
-        val classes = schema.classes.associateBy { it.name }
+        val inventory = schema.classes
+        val classes = inventory.associateBy { it.name }
+        check(classes.size == inventory.size) { "Duplicate class in relationship schema inventory" }
         val facts = classes.mapValues { (_, cls) ->
             ClassFact(
                 cls.superClassesNames.toList(),
@@ -75,50 +114,100 @@ internal class YouTrackDbRelationshipEvidenceReader(private val extentOpens: Ext
                 cls.propertiesMap.keys.associateWith { checkNotNull(cls.getProperty(it)).copyFact() }
             )
         }
-        val extents = classes.filterValues { it.isEdgeType }.mapValues { (name, cls) ->
-            cls.collectionIds.filter { it != ABSTRACT_COLLECTION_ID }.toSet().also { ids ->
-                check(cls.isAbstract || ids.isNotEmpty()) { "No own edge extent for $name" }
+        val owners = mutableSetOf<Int>()
+        fun extents(isKind: (SchemaClass) -> Boolean) = classes.filterValues(isKind).mapValues { (name, cls) ->
+            val ids = cls.collectionIds.filter { it != ABSTRACT_COLLECTION_ID }
+            check(cls.isAbstract || ids.isNotEmpty()) { "No own extent for $name" }
+            for (id in ids) {
+                check(schema.getClassByCollectionId(id)?.name == name && owners.add(id)) {
+                    "Uncertain extent owner: $id for $name"
+                }
             }
+            ids.toSet()
         }
-        val owners = mutableMapOf<Int, String>()
-        for ((name, ids) in extents) for (id in ids) {
-            check(schema.getClassByCollectionId(id)?.name == name && owners.put(id, name) == null) {
-                "Uncertain edge extent owner: $id for $name"
-            }
-        }
+        val edgeExtents = extents { it.isEdgeType }
+        val vertexExtents = extents { it.isVertexType }
 
-        val seen = mutableSetOf<Physical>()
-        val edges = buildList {
-            for ((id, owner) in owners) {
-                extentOpens?.opening(id)
-                RecordIteratorCollection<RecordAbstract>(session, id, true).use { cursor ->
-                    for (record in cursor) {
-                        val edge = record as? EdgeEntityImpl ?: error("Non-edge record in edge extent $id")
-                        val rid = edge.identity
-                        val physical = rid.copyId()
-                        check(rid.isUsable() && physical.collection == id &&
-                            edge.getImmutableSchemaClass(session)?.name == owner && seen.add(physical)) {
-                            "Uncertain edge identity or class: $physical in $owner"
-                        }
-                        val entries = edge.rawEntries
-                        fun endpoint(field: String): Endpoint {
-                            val value = entries.singleOrNull { it.key == field && it.value.exists() }?.value?.value
-                            return if (value is RID && value.isUsable()) Endpoint.Reference(value.copyId())
-                            else Endpoint.Unresolved("No usable raw RID for $field")
-                        }
-                        add(EdgeFact(owner, physical, endpoint("out"), endpoint("in")))
+        val edges = scan<EdgeEntityImpl, EdgeFact>(session, edgeExtents) { edge, owner, physical ->
+            val entries = edge.rawEntries
+            fun endpoint(field: String): Endpoint {
+                val value = entries.singleOrNull { it.key == field && it.value.exists() }?.value?.value
+                return if (value is RID && value.isUsable()) Endpoint.Reference(value.copyId())
+                else Endpoint.Unresolved("No usable raw RID for $field")
+            }
+            EdgeFact(owner, physical, endpoint("out"), endpoint("in"))
+        }
+        val vertices = scan<VertexEntityImpl, VertexFact>(session, vertexExtents) { vertex, owner, physical ->
+            val fields = buildMap {
+                // Raw inventory may materialize values. Do not recover from an unsafe decode.
+                for ((name, entry) in vertex.rawEntries) {
+                    if (!entry.exists()) continue
+                    checkInterrupted()
+                    val property = facts.getValue(owner).effective[name]
+                    val attribution = when {
+                        property == null -> Attribution.Undeclared
+                        facts[property.owner]?.declared?.get(name) == property -> Attribution.Declared(property)
+                        else -> Attribution.Unknown
+                    }
+                    val value = entry.value
+                    val state = when (value) {
+                        null -> ValueState.NULL
+                        is LinkBag -> collectionState(!value.iterator().hasNext())
+                        is Collection<*> -> collectionState(value.isEmpty())
+                        is Map<*, *> -> collectionState(value.isEmpty())
+                        else -> ValueState.VALUE
+                    }
+                    check(put(name, LiveField(attribution, entry.type, state)) == null) {
+                        "Duplicate live field $name on $physical"
                     }
                 }
             }
+            VertexFact(owner, physical, fields)
         }
-        return Evidence(facts, extents, edges)
+        checkInterrupted()
+        return Evidence(facts, edgeExtents, edges, vertexExtents, vertices)
+    }
+
+    private inline fun <reified R : EntityImpl, F> scan(
+        session: DatabaseSessionEmbedded, extents: Map<String, Set<Int>>, copy: (R, String, Physical) -> F
+    ): List<F> = buildList {
+        val seen = mutableSetOf<Physical>()
+        for ((owner, ids) in extents) for (id in ids) {
+            checkInterrupted()
+            rejectHooks(session)
+            extentOpens?.opening(id)
+            openExtent(session, id).use { cursor ->
+                while (true) {
+                    checkInterrupted()
+                    if (!cursor.hasNext()) break
+                    val row = cursor.next() as? R ?: error("Wrong record kind in extent $id for $owner")
+                    val rid = row.identity
+                    val physical = rid.copyId()
+                    check(rid.isUsable() && physical.collection == id &&
+                        row.getImmutableSchemaClass(session)?.name == owner && seen.add(physical)) {
+                        "Uncertain record identity or class: $physical in $owner"
+                    }
+                    add(copy(row, owner, physical))
+                }
+            }
+        }
+    }
+
+    private fun collectionState(empty: Boolean) = if (empty) ValueState.EMPTY else ValueState.POPULATED
+
+    private fun rejectHooks(session: DatabaseSessionEmbedded) {
+        check(session.hooks.isEmpty()) { "Session READ hooks can mutate relationship evidence" }
+    }
+
+    private fun checkInterrupted() {
+        if (Thread.currentThread().isInterrupted) throw InterruptedException("Relationship evidence read interrupted")
     }
 
     private fun SchemaProperty.copyFact() =
         Property(ownerClass.name, type, linkedType, linkedClass?.name, min, max, isMandatory, isNotNull)
 
     // Temporary records can belong to provisional collections.
-    private fun RID.isUsable() = (collectionId >= 0 && isPersistent) ||
-        (collectionId != -1 && (this as? RecordIdInternal)?.isTemporary == true)
+    private fun RID.isUsable() = collectionPosition != -1L && ((collectionId >= 0 && isPersistent) ||
+        (collectionId != -1 && (this as? RecordIdInternal)?.isTemporary == true))
     private fun RID.copyId() = Physical(collectionId, collectionPosition)
 }
