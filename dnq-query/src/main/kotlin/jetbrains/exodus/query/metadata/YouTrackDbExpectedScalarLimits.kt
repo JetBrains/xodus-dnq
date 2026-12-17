@@ -80,6 +80,9 @@ private inline fun ExpectedScalarEndpoint.include(
     copy(candidate = candidate?.let { strongest(it, value) } ?: value)
 }
 
+internal fun ScalarDeclaration.supportedYouTrackDbScalarWidth(storage: EngineType): LongRange? =
+    limitDomain()?.takeIf { it.storage == storage }?.width
+
 private data class LimitDomain(val storage: EngineType, val width: LongRange) {
     val kind get() = if (storage == EngineType.STRING) ConstraintKind.LENGTH else ConstraintKind.NUMERIC_RANGE
 }
