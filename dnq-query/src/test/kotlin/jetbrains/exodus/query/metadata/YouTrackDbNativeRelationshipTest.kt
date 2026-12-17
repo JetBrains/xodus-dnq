@@ -116,7 +116,9 @@ class YouTrackDbNativeRelationshipTest {
             assertEquals(source, owners.getValue("source").rid())
             assertEquals(target, owners.getValue("target").rid())
             owners.getValue("source").assertUnlisted(OUT, "stored outgoing omission")
+            owners.getValue("source").assertUnlisted(IN, "stored source incoming omission")
             owners.getValue("target").assertUnlisted(IN, "stored incoming omission")
+            owners.getValue("target").assertUnlisted(OUT, "stored target outgoing omission")
         }
 
         val endpointIds = setOf(source, target)
