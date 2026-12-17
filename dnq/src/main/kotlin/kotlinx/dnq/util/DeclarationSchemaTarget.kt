@@ -37,12 +37,32 @@ internal data class SelectedAssociation(
 
 internal data class DeclarationClassContext(
     val type: TypeDeclaration,
-    val effectiveScalars: Map<String, VisibleScalar>,
+    val scalarCandidates: Map<String, List<VisibleScalar>>,
     val required: Set<String>,
     val conditionalRequiredCandidates: Set<String>,
     val ownIndexes: List<IndexDeclaration>,
-    val indexedScalars: Set<String>
-)
+    val indexesByScalar: Map<String, List<IndexDeclaration>>
+) {
+    val effectiveScalars = scalarCandidates.mapValues { (_, candidates) -> candidates.last() }
+    val indexedScalars: Set<String> get() = indexesByScalar.keys
+}
+
+internal fun scalarClassContext(name: String, type: TypeDeclaration, ancestry: List<TypeDeclaration>): DeclarationClassContext {
+    val visible = ancestry.flatMap { host ->
+        host.scalars.map { VisibleScalar(ScalarSlotId(host.name, it.property.kotlinName), it) }
+    }
+    // Gather requirements and index facts before choosing one scalar per database name.
+    // A child declaration can replace the inherited scalar type without removing those constraints.
+    val required = visible.filter { it.declaration.requirement == REQUIRED }.map { it.declaration.databaseName }.toSet()
+    val unique = visible.filter { it.declaration.requirement == UNIQUE }.map {
+        IndexDeclaration(name, listOf(IndexFieldDeclaration(it.declaration.databaseName, true)))
+    }
+    val indexesByScalar = (unique + ancestry.flatMap { it.indexes }).flatMap { index ->
+        index.fields.filter { it.isProperty }.distinct().map { it.databaseName to index }
+    }.groupBy({ it.first }, { it.second })
+    return DeclarationClassContext(type, visible.groupBy { it.declaration.databaseName }, required,
+        ancestry.flatMap { it.conditionalRequiredCandidates }.toSet(), unique + type.indexes, indexesByScalar)
+}
 
 internal class DeclarationSchemaContexts(capture: CompleteDeclarationCapture) {
     private val types = capture.declarations.types
@@ -50,19 +70,7 @@ internal class DeclarationSchemaContexts(capture: CompleteDeclarationCapture) {
         val ancestry = (type.ancestors + name).map { ancestor ->
             requireNotNull(types[ancestor]) { "Class [$name] requires missing superclass [$ancestor]" }
         }
-        val visible = ancestry.flatMap { host ->
-            host.scalars.map { VisibleScalar(ScalarSlotId(host.name, it.property.kotlinName), it) }
-        }
-        // Gather requirements and index facts before choosing one scalar per database name.
-        // A child declaration can replace the inherited scalar type without removing those constraints.
-        val required = visible.filter { it.declaration.requirement == REQUIRED }.map { it.declaration.databaseName }.toSet()
-        val unique = visible.filter { it.declaration.requirement == UNIQUE }.map {
-            IndexDeclaration(name, listOf(IndexFieldDeclaration(it.declaration.databaseName, true)))
-        }
-        val indexed = (unique + ancestry.flatMap { it.indexes }).flatMap { it.fields }
-            .filter { it.isProperty }.map { it.databaseName }.toSet()
-        DeclarationClassContext(type, visible.associateBy { it.declaration.databaseName }, required,
-            ancestry.flatMap { it.conditionalRequiredCandidates }.toSet(), unique + type.indexes, indexed)
+        scalarClassContext(name, type, ancestry)
     }
 
     private val local = types.mapValues { (host, type) ->
