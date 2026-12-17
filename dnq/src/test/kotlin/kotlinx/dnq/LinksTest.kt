@@ -33,7 +33,7 @@ class SuggestionIssue(entity: Entity) : XdEntity(entity) {
 class Suggestion(entity: Entity) : XdEntity(entity) {
     companion object : XdNaturalEntityType<Suggestion>()
 
-    var issue by xdLink1(SuggestionIssue)
+    var issue: SuggestionIssue by xdLink1(SuggestionIssue::suggestions)
 }
 
 
@@ -105,24 +105,22 @@ class LinksTest : DBTest() {
     }
 
     /**
-     * Reproduces the application integration path where the transient store uses a custom
-     * QueryEngine subclass instead of DNQ's XdQueryEngine.
-     *
-     * The forward link is unidirectional, so the inverse collection must query
-     * Suggestion.issue == issue. The current one-to-many delegate instead falls back to
-     * issue.getLinks("suggestions"), which is an outgoing-link lookup on YouTrackDB.
+     * The declarations are reciprocal, but the fixture stores only the forward edge.
+     * With a plain QueryEngine, the inverse collection must follow incoming issue edges
+     * because the outgoing suggestions lookup finds no stored edge.
      */
     @Test
-    fun `inverse unidirectional one to many link is readable with a generic query engine`() {
+    fun `inverse one to many link is readable from a forward-only edge with a generic query engine`() {
         store.queryEngine = QueryEngine(store.modelMetaData, store.persistentStore)
 
         val issue = store.transactional {
             val issue = SuggestionIssue.new()
-            Suggestion.new { this.issue = issue }
+            Suggestion.new { entity.setLink("issue", issue.entity) }
             issue
         }
 
         store.transactional {
+            assertThat(issue.entity.getLinks("suggestions")).isEmpty()
             assertThat(issue.suggestions.toList()).hasSize(1)
         }
     }
