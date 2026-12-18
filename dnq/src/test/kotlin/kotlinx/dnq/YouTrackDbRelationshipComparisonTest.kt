@@ -21,7 +21,7 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeIntern
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType as StoredType
 import jetbrains.exodus.entitystore.Entity
 import jetbrains.exodus.query.metadata.*
-import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
+import jetbrains.exodus.query.metadata.AssociationEndCardinality.*
 import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.FAIL
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
@@ -519,6 +519,404 @@ class YouTrackDbRelationshipComparisonTest {
             assertEquals(listOf(LinkDiagnostic(finding, "HelperLocal", helper, INDEX_HELPER, expected, actual)),
                 result.diagnostics.filter { it.role == INDEX_HELPER && it.context == "HelperLocal" })
         }
+
+    @Test
+    fun outgoingLimitsUseIndependentLiteralsForEveryRange() {
+        val bag: Property = property("A", StoredType.LINKBAG, label)
+        val ranges = listOf(
+            _0_1 to bag.copy(min = "0", max = "1", mandatory = false, notNull = false),
+            _1 to bag.copy(min = "1", max = "1", mandatory = true, notNull = true),
+            _0_n to bag.copy(min = "0", max = null, mandatory = false, notNull = true),
+            _1_n to bag.copy(min = "1", max = null, mandatory = true, notNull = true)
+        )
+        for ((range, storedBag) in ranges) {
+            fun check(readback: Property, vararg expected: LinkDiagnostic) =
+                assertEquals(expected.toList(), compare(withOutgoing(storedBag = readback), a.withRange(range)).outgoingLimits,
+                    "$range against $readback")
+
+            check(storedBag)
+            check(storedBag.copy(min = null), limit(MINIMUM, storedBag.min, null))
+            if (range == _1) {
+                check(storedBag.copy(min = "0"), limit(MINIMUM, "1", "0"))
+                check(storedBag.copy(max = "5"), limit(MAXIMUM, "1", "5"))
+            }
+            val wrongMax = if (storedBag.max == "1") null else "1"
+            check(storedBag.copy(max = wrongMax), limit(MAXIMUM, storedBag.max, wrongMax))
+            check(storedBag.copy(mandatory = !storedBag.mandatory),
+                limit(MANDATORY, storedBag.mandatory.toString(), (!storedBag.mandatory).toString()))
+            if (range == _1 || range == _1_n) {
+                check(storedBag.copy(notNull = false), limit(NOT_NULL, "true", "false"))
+            } else {
+                val optional: Property = storedBag.copy(notNull = !storedBag.notNull)
+                val result = compare(withOutgoing(storedBag = optional), a.withRange(range))
+                assertEquals(emptyList(), result.outgoingLimits)
+                assertEquals(optional, result.fields.single { it.context == "A" && it.requirement.role == OUTGOING }.property)
+            }
+        }
+    }
+
+    @Test
+    fun outgoingLimitsRequireVerifiedDirectionAndCompatibleStoredMetadata() {
+        val exactBag: Property = property("A", StoredType.LINKBAG, label)
+        val exact: Evidence = withOutgoing(storedBag = exactBag.copy(min = "0"))
+        assertEquals(listOf(limit(MAXIMUM, "1", null)), compare(exact, a).outgoingLimits)
+        assertEquals(listOf(limit(UNRESOLVED)), compare(exact, a, bindings = emptyMap()).outgoingLimits)
+
+        val legacy = "Employer_link"
+        val name = "out_Employer_link"
+        val bag: Property = property("A", StoredType.LINKBAG, legacy)
+        val observed: Property = bag.copy(min = "0")
+        val verified = mapOf(identityA to legacy)
+        val fixture: Evidence = withOutgoing(stored(legacy), observed, name)
+        val max = limit(MAXIMUM, "1", null, name = name)
+        val unknown = limit(UNRESOLVED, name = name)
+        assertEquals(listOf(max), compare(fixture, a, bindings = verified).outgoingLimits)
+        assertEquals(listOf(limit(UNRESOLVED)), compare(fixture, a, bindings = emptyMap()).outgoingLimits)
+        val unresolved = listOf(unknown, unknown.copy(context = "Child"))
+        val incomingOnA: Evidence = fixture.replace("A", cls("V", prop("in_Employer_link", observed)))
+        val incomingOnly: Evidence = incomingOnA.replace("Child", cls("A"))
+        assertEquals(unresolved, compare(incomingOnly, a, bindings = verified).outgoingLimits)
+        val invalidBags: List<Property> = listOf(observed.copy(type = StoredType.LINKLIST),
+            observed.copy(linkedType = StoredType.STRING), observed.copy(linkedClass = label))
+        for (bad: Property in invalidBags) {
+            assertEquals(unresolved, compare(withOutgoing(fixture, bad, name), a, bindings = verified).outgoingLimits)
+        }
+        val classLookalike: Evidence = fixture.replace(legacy, cls("V"))
+        assertEquals(unresolved, compare(classLookalike, a, bindings = verified).outgoingLimits)
+        val childFirst = a.copy(effectiveSources = linkedSetOf("Child", "A"))
+        assertEquals(unresolved.reversed(), compare(classLookalike, childFirst, bindings = verified).outgoingLimits)
+        assertEquals(unresolved, compare(classLookalike, childFirst, bindings = verified, closed = model - "A").outgoingLimits)
+        val noReferent = compare(withOutgoing(fixture, observed.copy(linkedClass = null), name), a, bindings = verified)
+        assertEquals(listOf(unknown, max), noReferent.outgoingLimits)
+    }
+
+    @Test
+    fun reciprocalEndNeedsItsOwnOutgoingBag() {
+        val back = use("X", "X", "back", "Employee", "A", "X__Employee_link", setOf("X")).withRange(_1_n)
+        val backIdentity = RelationshipIdentity(RelationshipOrigin("X", DeclarationPropertyId("X", "back")), "X__Employee_link")
+        val bindings = mapOf(identityA to label, backIdentity to "X__Employee_link")
+        val bag: Property = property("A", StoredType.LINKBAG, label)
+        val view: Evidence = withOutgoing(storedBag = bag.copy(min = "0", max = "1")).replace("X__Employee_link", cls("E"))
+        val complete = view.copy(completedEdgeExtents = view.completedEdgeExtents + ("X__Employee_link" to setOf(22)))
+        val unmatched = compare(complete, a, back, bindings = bindings)
+        assertEquals(listOf(limit(UNRESOLVED, owner = "X", name = "out_X__Employee_link")), unmatched.outgoingLimits)
+        val backBag: Property = property("X", StoredType.LINKBAG, "X__Employee_link")
+        val x: ClassFact = complete.classes.getValue("X")
+        val fields = x.declared + ("out_X__Employee_link" to backBag.copy(min = "1", notNull = true))
+        val matched = compare(complete.replace("X", x.copy(declared = fields, effective = fields)), a, back, bindings = bindings)
+        assertEquals(listOf(limit(MANDATORY, "true", "false", "X", "out_X__Employee_link")), matched.outgoingLimits)
+    }
+
+    @Test
+    fun outgoingLimitsFollowTheActualOwnerButNotAnInheritedShadow() {
+        val bag: Property = property("A", StoredType.LINKBAG, label)
+        val observed: Property = bag.copy(min = "0")
+        val inheritedUse = use("A", "Child", "link", "Employer", "X", label, setOf("Child"))
+        val view: Evidence = withOutgoing(storedBag = observed)
+        val drift = limit(MAXIMUM, "1", null)
+        assertEquals(listOf(drift), compare(view, a, inheritedUse).outgoingLimits)
+        assertEquals(listOf(drift), compare(view, inheritedUse).outgoingLimits)
+        val grandchild = inheritedUse.copy(end = inheritedUse.end.copy(slot = LinkSlotId("Grandchild", "link")),
+            effectiveSources = setOf("Grandchild"))
+        val shadow = prop(outgoing, observed.copy(owner = "Child"))
+        val withShadow: Evidence = view.replace("Child", cls("A", shadow))
+        val sameName: Evidence = withShadow.replace("Grandchild", ClassFact(listOf("Child"), emptyMap(), mapOf(shadow)))
+        val grandchildTarget = ExpectedRelationshipTarget(mapOf(label to ExpectedLinkEdge("E", listOf(grandchild),
+            LinkProjectionStatus.RESOLVED, emptyList())), emptyList(), emptyList(), emptyMap())
+        val sources = model + "Grandchild"
+        val result = compareYouTrackDbRelationships(scalar, grandchildTarget, sources, sources,
+            RelationshipView(sameName, mapOf(identityA to label)))
+        assertTrue(result.claims.single().resolved)
+        assertEquals(FieldOwnership.INHERITED, result.fields.single { it.requirement.role == OUTGOING }.ownership)
+        assertEquals(listOf(limit(UNRESOLVED, owner = "Grandchild")), result.outgoingLimits)
+        val unresolvedChild = listOf(limit(UNRESOLVED, owner = "Child"))
+        val localShadow = compare(withShadow, inheritedUse)
+        assertTrue(localShadow.claims.single().resolved)
+        assertEquals(FieldOwnership.SHADOWED, localShadow.fields.single { it.requirement.role == OUTGOING }.ownership)
+        assertEquals(unresolvedChild, localShadow.outgoingLimits)
+        assertEquals(unresolvedChild,
+            compare(view.replace("Child", cls("V", prop(outgoing, observed))), inheritedUse).outgoingLimits)
+        val inconsistent = ClassFact(listOf("A"), emptyMap(), mapOf(prop(outgoing, observed.copy(max = "1"))))
+        assertEquals(unresolvedChild, compare(view.replace("Child", inconsistent), inheritedUse).outgoingLimits)
+    }
+
+    @Test
+    fun conflictingOutgoingReadbacksDoNotOverrideEachOther() {
+        val initial: Property = property("A", StoredType.LINKBAG, label)
+        val bag: Property = initial.copy(min = "0")
+        val view: Evidence = withOutgoing(storedBag = bag).replace("B",
+            cls("V", prop(outgoing, bag.copy(owner = "B", max = "5"))))
+        val bindings = mapOf(identityA to label, identityB to label)
+        val driftB = limit(MAXIMUM, "1", "5", owner = "B")
+        assertEquals(listOf(limit(MAXIMUM, "1", null), driftB), compare(view, a, b, bindings = bindings).outgoingLimits)
+        val child = ClassFact(listOf("A"), emptyMap(), mapOf(prop(outgoing, bag.copy(max = "1"))))
+        assertEquals(listOf(limit(UNRESOLVED, owner = "Child"), limit(UNRESOLVED), driftB),
+            compare(view.replace("Child", child), a, b, bindings = bindings).outgoingLimits)
+    }
+
+    @Test
+    fun incompleteAncestryCanContestOnlyTheReadbackOfItsKnownOwner() {
+        val initial: Property = property("A", StoredType.LINKBAG, label)
+        val bag: Property = initial.copy(min = "0")
+        val otherLabel = "B__Employer_link"
+        val otherName = "out_B__Employer_link"
+        val view: Evidence = withOutgoing(storedBag = bag)
+            .replace("B", cls("V", prop(otherName, bag.copy(owner = "B", linkedClass = otherLabel, max = "5"))))
+            .replace(otherLabel, cls("E"))
+        val bindings = mapOf(identityA to label, identityB to otherLabel)
+        val unknown = listOf(limit(UNRESOLVED), limit(UNRESOLVED, owner = "Child"))
+        val driftA = limit(MAXIMUM, "1", null)
+        val independent = listOf(limit(UNRESOLVED, owner = "B", name = otherName),
+            limit(MAXIMUM, "1", "5", owner = "B", name = otherName))
+        val child = ClassFact(listOf("A", "Missing"), emptyMap(), mapOf(prop(outgoing, bag)))
+        fun readback(property: Property) = compare(
+            view.replace("Child", child.copy(effective = mapOf(prop(outgoing, property)))), a, b, bindings = bindings
+        ).outgoingLimits
+        assertEquals(unknown + driftA + independent, readback(bag))
+        val competing: Property = bag.copy(max = "1")
+        for (lookalike: Property in listOf(competing.copy(type = StoredType.LINKLIST),
+            competing.copy(linkedType = StoredType.STRING), competing.copy(linkedClass = "E"),
+            competing.copy(owner = "B"))) {
+            assertEquals(unknown + driftA + independent, readback(lookalike))
+        }
+        assertEquals(unknown + independent, readback(competing))
+    }
+
+    @Test
+    fun omittedIntermediateCanContestOneSettingDespiteIncompleteAncestry() {
+        val declared: Property = property("A", StoredType.LINKBAG, label)
+        val bag: Property = declared.copy(min = "1")
+        val otherLabel = "B__Employer_link"
+        val otherName = "out_B__Employer_link"
+        val view: Evidence = withOutgoing(storedBag = bag)
+            .replace("B", cls("V", prop(otherName, bag.copy(owner = "B", linkedClass = otherLabel, min = "0", max = "5"))))
+            .replace(otherLabel, cls("E"))
+        val complete: Evidence = view.copy(completedVertexExtents = view.completedVertexExtents + ("Mid" to emptySet()),
+            completedEdgeExtents = view.completedEdgeExtents + (otherLabel to emptySet()))
+        val bindings = mapOf(identityA to label, identityB to otherLabel)
+        val unknownA = limit(UNRESOLVED)
+        val unknownChild = limit(UNRESOLVED, owner = "Child")
+        val minA = limit(MINIMUM, "0", "1")
+        val maxA = limit(MAXIMUM, "1", null)
+        val maxB = limit(MAXIMUM, "1", "5", "B", otherName)
+        val unknownB = limit(UNRESOLVED, owner = "B", name = otherName)
+        fun checkView(midBases: List<String>, childBases: List<String>, mid: Property?,
+                      vararg uses: ExpectedLinkUse): List<LinkDiagnostic> {
+            val midFields: Map<String, Property> = if (mid == null) emptyMap() else mapOf(prop(outgoing, mid))
+            val fixture: Evidence = complete.replace("Mid", ClassFact(midBases, emptyMap(), midFields))
+                .replace("Child", ClassFact(childBases, emptyMap(), mapOf(prop(outgoing, bag))))
+            return compare(fixture, *(uses.takeIf { it.isNotEmpty() } ?: arrayOf(a, b)), bindings = bindings).outgoingLimits
+        }
+        val singlePath = listOf("Mid")
+        val missingAtLeaf = listOf("Mid", "Missing")
+        val missingAtMid = listOf("A", "Missing")
+        val throughA = listOf("A")
+        assertEquals(listOf(minA, maxA, maxB), checkView(throughA, singlePath, bag))
+        val contradiction: Property = bag.copy(max = "1")
+        assertEquals(listOf(unknownChild, unknownA, minA, maxB), checkView(throughA, singlePath, contradiction))
+        val incomplete = listOf(unknownA, unknownChild, minA)
+        assertEquals(incomplete + listOf(maxA, unknownB, maxB), checkView(throughA, missingAtLeaf, bag))
+        assertEquals(incomplete + listOf(unknownB, maxB), checkView(throughA, missingAtLeaf, contradiction))
+        assertEquals(listOf(unknownB, maxB) + incomplete, checkView(throughA, missingAtLeaf, contradiction, b, a))
+        assertEquals(incomplete + listOf(unknownB, maxB), checkView(missingAtMid, singlePath, bag.copy(max = "5")))
+        assertEquals(incomplete + listOf(maxA, unknownB, maxB), checkView(throughA, missingAtLeaf, null))
+        assertEquals(listOf(unknownChild, unknownA, minA, maxB),
+            checkView(listOf("A", "Mid"), singlePath, contradiction))
+    }
+
+    @Test
+    fun ambiguousLeafDoesNotEraseKnownReadbackOnAnAlternateBranch() {
+        val declared: Property = property("A", StoredType.LINKBAG, label)
+        val bag: Property = declared.copy(min = "1", max = "5")
+        val conflicting: Property = bag.copy(max = null)
+        val view: Evidence = withOutgoing(storedBag = bag)
+        val complete: Evidence = view.copy(completedVertexExtents = view.completedVertexExtents +
+            listOf("Left", "Mid", "Other").associateWith { emptySet<Int>() })
+        fun inherited(bases: List<String>, readback: Property?): ClassFact =
+            ClassFact(bases, emptyMap(), if (readback == null) emptyMap() else mapOf(prop(outgoing, readback)))
+        val parents = listOf("Left", "Other", "Mid")
+        val fork: Evidence = complete.replace("Left", inherited(listOf("A"), bag))
+            .replace("Other", cls("V", prop(outgoing, bag.copy(owner = "Other"))))
+            .replace("Child", inherited(parents, bag))
+        val expected = listOf(limit(UNRESOLVED, owner = "Child"), limit(MINIMUM, "0", "1"))
+        val max = limit(MAXIMUM, "1", "5")
+        fun withMid(readback: Property?): Evidence = fork.replace("Mid", inherited(listOf("A"), readback))
+        assertEquals(expected + max, compare(withMid(null), a).outgoingLimits)
+        for (incompatible: Property in listOf(
+            conflicting.copy(type = StoredType.LINKLIST), conflicting.copy(linkedType = StoredType.STRING),
+            conflicting.copy(linkedClass = "E"), conflicting.copy(owner = "Other"), bag
+        )) {
+            assertEquals(expected + max, compare(withMid(incompatible), a).outgoingLimits)
+        }
+        val contested: Evidence = withMid(conflicting)
+        val disputed = listOf(limit(UNRESOLVED, owner = "Child"), limit(UNRESOLVED), limit(MINIMUM, "0", "1"))
+        assertEquals(disputed, compare(contested, a).outgoingLimits)
+        val reordered = a.copy(effectiveSources = linkedSetOf("Child", "A"))
+        assertEquals(disputed, compare(contested.replace("Child", inherited(parents.reversed(), bag)), reordered).outgoingLimits)
+        val diamond = listOf("Left", "Mid")
+        assertEquals(listOf(expected.last(), max),
+            compare(withMid(bag).replace("Child", inherited(diamond, bag)), a).outgoingLimits)
+        assertEquals(disputed, compare(contested.replace("Child", inherited(diamond, bag)), a).outgoingLimits)
+        val locallyShadowed: Evidence = fork.replace("Mid", ClassFact(listOf("A"),
+            mapOf(prop(outgoing, bag.copy(owner = "Mid"))), mapOf(prop(outgoing, conflicting))))
+        assertEquals(expected + max, compare(locallyShadowed, a).outgoingLimits)
+        val ambiguousMid: Evidence = fork.replace("Mid", inherited(listOf("A", "Other"), conflicting))
+        assertEquals(expected + max, compare(ambiguousMid, a).outgoingLimits)
+
+        val inheritedUse = use("A", "Child", "link", "Employer", "X", label, setOf("Child"))
+        val incomplete: Evidence = withMid(bag).replace("Child", inherited(listOf("Mid", "Missing"), bag))
+        assertEquals(listOf(limit(UNRESOLVED, owner = "Child")), compare(incomplete, inheritedUse).outgoingLimits)
+    }
+
+    @Test
+    fun mixedRolePathsExposeVertexReadbacksButCannotTestifyThemselves() {
+        val initial: Property = property("A", StoredType.LINKBAG, label)
+        val declared: Property = initial.copy(min = "1", max = "5")
+        val contradiction: Property = declared.copy(max = null)
+        val other: Property = declared.copy(owner = "Other")
+        val separate: Property = declared.copy(owner = "B", min = "0", max = "7")
+        val view: Evidence = withOutgoing(storedBag = declared)
+            .replace("Other", cls("V", prop(outgoing, other)))
+            .replace("B", cls("V", prop(outgoing, separate)))
+        val complete: Evidence = view.copy(completedVertexExtents = view.completedVertexExtents +
+            listOf("Left", "Mid", "Other", "Mixed").associateWith { emptySet<Int>() })
+        fun inherited(bases: List<String>, readback: Property): ClassFact =
+            ClassFact(bases, emptyMap(), mapOf(prop(outgoing, readback)))
+        val fork: Evidence = complete.replace("Left", inherited(listOf("A"), declared))
+        val bindings = mapOf(identityA to label, RelationshipIdentity(bOrigin, label) to label)
+        val disjoint = b.copy(label = label)
+        fun checkPath(parents: List<String>, mid: Property, leaf: Property = declared): List<LinkDiagnostic> {
+            val fixture: Evidence = fork.replace("Mid", inherited(listOf("A"), mid))
+                .replace("Mixed", inherited(listOf("Mid", "E"), contradiction))
+                .replace("Child", inherited(parents, leaf))
+            return compare(fixture, a, disjoint, bindings = bindings).outgoingLimits
+        }
+        val unknownChild = limit(UNRESOLVED, owner = "Child")
+        val minA = limit(MINIMUM, "0", "1")
+        val maxA = limit(MAXIMUM, "1", "5")
+        val maxB = limit(MAXIMUM, "1", "7", owner = "B")
+        val agreed = listOf(unknownChild, minA, maxA, maxB)
+        val disputed = listOf(unknownChild, limit(UNRESOLVED), minA, maxB)
+        val parents = listOf("Left", "Other", "Mid")
+        assertEquals(agreed, checkPath(parents, declared))
+        assertEquals(disputed, checkPath(parents, contradiction))
+        val mixedLeaf = listOf("Mid", "E")
+        assertEquals(agreed, checkPath(mixedLeaf, declared))
+        assertEquals(agreed, checkPath(mixedLeaf, declared, contradiction))
+        assertEquals(disputed, checkPath(listOf("Mid"), declared, contradiction))
+        val mixedBranch = listOf("Left", "Other", "Mixed")
+        assertEquals(agreed, checkPath(mixedBranch, declared))
+
+        assertEquals(disputed, checkPath(parents + "E", contradiction))
+        assertEquals(disputed, checkPath(mixedBranch.reversed(), contradiction))
+        // The missing base leaves B's same-label contract overlap unresolved.
+        assertEquals(listOf(limit(UNRESOLVED), unknownChild, limit(UNRESOLVED, owner = "B"), minA),
+            checkPath(mixedBranch + "Missing", contradiction))
+    }
+
+    @Test
+    fun aContestedMaximumDoesNotHideTheSameDeclarationsMinimumDrift() {
+        val bag: Property = property("A", StoredType.LINKBAG, label)
+        val observed: Property = bag.copy(min = "1")
+        val view: Evidence = withOutgoing(storedBag = observed)
+        val drift = listOf(limit(MINIMUM, "0", "1"), limit(MAXIMUM, "1", null))
+        assertEquals(drift, compare(view, a).outgoingLimits)
+        val unknownChild = limit(UNRESOLVED, owner = "Child")
+        val shadow: Evidence = view.replace("Child", cls("A", prop(outgoing, observed.copy(owner = "Child", max = "1"))))
+        val shadowResult = compare(shadow, a)
+        assertEquals(listOf(unknownChild) + drift, shadowResult.outgoingLimits)
+        assertTrue(LinkDiagnostic(OWNER, "Child", outgoing, OUTGOING, "A", "Child") in shadowResult.diagnostics)
+        val child = ClassFact(listOf("A"), emptyMap(), mapOf(prop(outgoing, observed.copy(max = "1"))))
+        assertEquals(listOf(unknownChild, limit(UNRESOLVED), drift.first()),
+            compare(view.replace("Child", child), a).outgoingLimits)
+    }
+
+    @Test
+    fun openVerifiedClaimCanContestAnInheritedSourceOnItsLabel() {
+        val bag: Property = property("A", StoredType.LINKBAG, label)
+        val otherLabel = "X__Employee_link"
+        val otherName = "out_$otherLabel"
+        val other = use("X", "X", "back", "Employee", "A", otherLabel, setOf("X"))
+        val otherIdentity = RelationshipIdentity(RelationshipOrigin("X", DeclarationPropertyId("X", "back")), otherLabel)
+        val observed: Property = bag.copy(min = "0")
+        val otherBag: Property = property("X", StoredType.LINKBAG, otherLabel)
+        val view: Evidence = withOutgoing(storedBag = observed)
+            .replace("A", cls("B", prop(outgoing, observed)))
+            .replace("X", cls("V", prop(otherName, otherBag.copy(min = "0"))))
+            .replace(otherLabel, cls("E"))
+        val complete = view.copy(completedEdgeExtents = view.completedEdgeExtents + (otherLabel to setOf(22)))
+        val rival = b.copy(label = label).withRange(_0_n)
+        val bindings = mapOf(identityA to label, RelationshipIdentity(bOrigin, label) to label, otherIdentity to otherLabel)
+        val unknownB = limit(UNRESOLVED, owner = "B")
+        val driftOther = limit(MAXIMUM, "1", null, owner = "X", name = otherName)
+        val independent = listOf(unknownB, limit(MAXIMUM, "1", null), driftOther)
+        assertEquals(independent, compare(complete, a, rival, other, bindings = bindings).outgoingLimits)
+        val open = model - "B"
+        assertEquals(listOf(unknownB, limit(UNRESOLVED), driftOther),
+            compare(complete, a, rival, other, bindings = bindings, closed = open).outgoingLimits)
+        val disjoint: Evidence = complete.replace("A", cls("V", prop(outgoing, observed)))
+        assertEquals(independent, compare(disjoint, a, rival, other, bindings = bindings, closed = open).outgoingLimits)
+        val shared: ClassFact = disjoint.classes.getValue("Child").copy(bases = listOf("A", "B"))
+        val overlapping: Evidence = disjoint.replace("Child", shared)
+        assertEquals(listOf(unknownB, limit(UNRESOLVED), driftOther),
+            compare(overlapping, a, rival, other, bindings = bindings, closed = open).outgoingLimits)
+        val incomplete: Evidence = disjoint.replace("Unlisted", ClassFact(listOf("A", "Missing"), emptyMap(), emptyMap()))
+        val partial = listOf(limit(UNRESOLVED), unknownB, limit(UNRESOLVED, owner = "X", name = otherName), driftOther)
+        assertEquals(partial, compare(incomplete, a, rival, other, bindings = bindings, closed = open).outgoingLimits)
+        val expanded = rival.copy(effectiveSources = setOf("B", "A", "Child"))
+        assertEquals(listOf(unknownB, limit(UNRESOLVED), limit(UNRESOLVED, owner = "Child"), driftOther),
+            compare(complete, a, expanded, other, bindings = bindings).outgoingLimits)
+    }
+
+    @Test
+    fun outgoingLimitsCheckMultipleBasesWithoutTrustingMalformedPaths() {
+        val bag: Property = property("A", StoredType.LINKBAG, label)
+        val observed: Property = bag.copy(min = "0")
+        val child = ClassFact(listOf("A", "B"), emptyMap(), mapOf(prop(outgoing, observed)))
+        val view: Evidence = withOutgoing(storedBag = observed).replace("Child", child)
+        val inheritedUse = use("A", "Child", "link", "Employer", "X", label, setOf("Child"))
+        assertEquals(listOf(limit(MAXIMUM, "1", null)), compare(view, inheritedUse).outgoingLimits)
+        val shadow: Property = observed.copy(owner = "B")
+        assertEquals(listOf(limit(UNRESOLVED, owner = "Child")),
+            compare(view.replace("B", cls("V", prop(outgoing, shadow))), inheritedUse).outgoingLimits)
+        for (badBase in listOf("Child", "Missing")) {
+            assertEquals(listOf(limit(UNRESOLVED, owner = "Child")),
+                compare(view.replace("Child", child.copy(bases = listOf("A", badBase))), inheritedUse).outgoingLimits)
+        }
+    }
+
+    @Test
+    fun contestedOutgoingLimitsDoNotHideIndependentDriftInAnIncompleteView() {
+        val bag: Property = property("A", StoredType.LINKBAG, label)
+        val view: Evidence = withOutgoing(storedBag = bag.copy(min = "0")).replace("B",
+            cls("V", prop(outgoing, bag.copy(owner = "B", min = "0", max = "1", mandatory = true))))
+        val partial = view.copy(completedEdgeExtents = emptyMap(), completedVertexExtents = emptyMap())
+        val contest = a.withRange(_1)
+        val bindings = mapOf(identityA to label, identityB to label)
+        val unknownA = limit(UNRESOLVED)
+        val unknownB = limit(UNRESOLVED, owner = "B")
+        val driftB = limit(MANDATORY, "false", "true", owner = "B")
+        assertEquals(listOf(unknownA, unknownB, driftB), compare(partial, a, contest, b, bindings = bindings).outgoingLimits)
+        assertEquals(listOf(unknownA, unknownA.copy(context = "Child"), unknownB, driftB),
+            compare(partial, a, a.copy(target = "Uncaptured"), b, bindings = bindings).outgoingLimits)
+        assertEquals(listOf(unknownA), compare(partial, a.withRange(_0_n)).outgoingLimits)
+        val driftA = limit(MAXIMUM, "1", null)
+        assertEquals(listOf(unknownA, driftA), compare(partial, a).outgoingLimits)
+        val unboundB = unknownB.copy(field = "out_B__Employer_link")
+        assertEquals(listOf(unboundB, unknownA, driftA), compare(partial, a, b).outgoingLimits)
+        assertEquals(listOf(unboundB, unknownA), compare(partial, a, b, closed = model - "B").outgoingLimits)
+    }
+
+    private fun ExpectedLinkUse.withRange(range: AssociationEndCardinality) =
+        copy(end = end.copy(declaration = end.declaration.copy(cardinality = range)))
+
+    private fun withOutgoing(evidence: Evidence = stored(), storedBag: Property, name: String = outgoing): Evidence =
+        evidence.replace("A", cls("V", prop(name, storedBag)))
+            .replace("Child", ClassFact(listOf("A"), emptyMap(), mapOf(prop(name, storedBag))))
+
+    private fun limit(finding: LinkFinding, expected: String? = null, observed: String? = null,
+                      owner: String = "A", name: String = outgoing) =
+        LinkDiagnostic(finding, owner, name, OUTGOING, expected, observed)
 
     private fun compare(evidence: Evidence, vararg uses: ExpectedLinkUse,
                         bindings: Map<RelationshipIdentity, String> = mapOf(identityA to label),

@@ -16,6 +16,8 @@
 package kotlinx.dnq.util
 
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
+import jetbrains.exodus.query.metadata.AssociationEndCardinality
+import jetbrains.exodus.query.metadata.AssociationEndCardinality.*
 import jetbrains.exodus.query.metadata.DeclarationPropertyId
 import jetbrains.exodus.query.metadata.YouTrackDbMigrationComparison
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.*
@@ -39,7 +41,9 @@ internal data class RelationshipClaim(
     val requirements: List<ExpectedLinkStorage>, val resolved: Boolean
 )
 
-internal enum class LinkFinding { UNRESOLVED, MISSING, EXTRA, BASE, PAYLOAD, OWNER, TYPE, REFERENT }
+internal enum class LinkFinding {
+    UNRESOLVED, MISSING, EXTRA, BASE, PAYLOAD, OWNER, TYPE, REFERENT, MINIMUM, MAXIMUM, MANDATORY, NOT_NULL
+}
 internal data class LinkDiagnostic(
     val finding: LinkFinding, val context: String, val field: String?, val role: LinkStorageRole?,
     val expected: String? = null, val observed: String? = null, val row: Physical? = null
@@ -59,7 +63,8 @@ internal data class YouTrackDbRelationshipComparison(
     val scalar: YouTrackDbMigrationComparison, val claims: List<RelationshipClaim>,
     val missingOpposites: List<SelectedEnd>, val conflicts: List<LinkConflict>, val diagnostics: List<LinkDiagnostic>,
     val fields: List<LinkFieldCheck>, val raw: List<RawLinkField>,
-    val dependencies: Map<IndexFieldAddress, LinkDependency>, val evidence: Evidence
+    val dependencies: Map<IndexFieldAddress, LinkDependency>, val evidence: Evidence,
+    val outgoingLimits: List<LinkDiagnostic> // No findings here does not establish overall agreement.
 )
 
 /** [closedSources] names model owners whose projected applicable source classes are complete. */
@@ -104,7 +109,8 @@ internal fun compareYouTrackDbRelationships(
         }
     comparison.helpers(dependencies, modelClasses)
     return YouTrackDbRelationshipComparison(scalar, claims, target.missingOpposites, comparison.conflicts,
-        comparison.diagnostics, comparison.fields, comparison.raw, dependencies, view.stored)
+        comparison.diagnostics, comparison.fields, comparison.raw, dependencies, view.stored,
+        comparison.outgoingLimits(claims, unverified, openUnverifiedSource))
 }
 
 private class RelationshipChecks(private val stored: Evidence, private val closedSources: Set<String>) {
@@ -208,6 +214,250 @@ private class RelationshipChecks(private val stored: Evidence, private val close
         val signatures = bound.groupBy { it.signature() }.values
         for (edge in scope.flatMap { edges[it].orEmpty() }) endpoints(label, edge, signatures, mayShare)
     }
+
+    private data class LimitContract(val identity: RelationshipIdentity, val target: String,
+                                     val bounds: AssociationEndCardinality)
+
+    // Only roots and classes whose direct parents are all established can enter this set.
+    private val completeLineages by lazy {
+        val children = mutableMapOf<String, MutableList<String>>()
+        val pending = stored.classes.mapValuesTo(hashMapOf()) { (context, cls) ->
+            for (base in cls.bases) children.getOrPut(base) { mutableListOf() }.add(context)
+            cls.bases.size
+        }
+        val ready = ArrayDeque(pending.keys.filter { pending.getValue(it) == 0 })
+        buildSet {
+            while (ready.isNotEmpty()) {
+                val context = ready.removeFirst()
+                add(context)
+                for (child in children[context].orEmpty()) {
+                    val remaining = pending.getValue(child) - 1
+                    pending[child] = remaining
+                    if (remaining == 0) ready.addLast(child)
+                }
+            }
+        }
+    }
+
+    private fun Set<String>.isVertexLineage() = "V" in this && "E" !in this
+
+    private data class OutgoingReadback(val compatible: Boolean = true, val differences: Set<LinkFinding> = emptySet()) {
+        fun including(declared: Property, observed: Property?, canTestify: Boolean = true): OutgoingReadback {
+            if (declared == observed) return this
+            if (observed == null || observed.owner != declared.owner || observed.type != declared.type ||
+                observed.linkedType != declared.linkedType || observed.linkedClass != declared.linkedClass) {
+                return if (compatible) copy(compatible = false) else this
+            }
+            if (!canTestify) return this
+            return copy(differences = buildSet {
+                addAll(differences)
+                if (observed.min != declared.min) add(LinkFinding.MINIMUM)
+                if (observed.max != declared.max) add(LinkFinding.MAXIMUM)
+                if (observed.mandatory != declared.mandatory) add(LinkFinding.MANDATORY)
+                if (observed.notNull != declared.notNull) add(LinkFinding.NOT_NULL)
+            })
+        }
+    }
+
+    private data class OutgoingLineage(val owners: List<String>, val readback: OutgoingReadback)
+
+    private fun singleParentFields(name: String): (String) -> OutgoingLineage? {
+        val empty = OutgoingLineage(emptyList(), OutgoingReadback())
+        val cache = mutableMapOf<String, OutgoingLineage?>()
+        return fun(context: String): OutgoingLineage? {
+            if (context in cache) return cache[context]
+            val path = ArrayDeque<String>()
+            var next: String? = context
+            while (next != null && next !in cache) {
+                path.addFirst(next)
+                next = stored.classes.getValue(next).bases.singleOrNull()
+            }
+            var parent = if (next == null) empty else cache[next]
+            for (node in path) {
+                val cls = stored.classes.getValue(node)
+                val local = name in cls.declared
+                // Multiple bases and shadows need full declaration attribution.
+                parent = if (parent == null || cls.bases.size > 1 || local && parent.owners.isNotEmpty()) null else {
+                    val owners = if (local) listOf(node) else parent.owners
+                    val declared = owners.singleOrNull()?.let { stored.classes.getValue(it).declared.getValue(name) }
+                    OutgoingLineage(owners, if (declared == null) parent.readback else
+                        parent.readback.including(declared, cls.effective[name], ancestry.getValue(node).isVertexLineage()))
+                }
+                cache[node] = parent
+            }
+            return parent
+        }
+    }
+
+    private fun outgoingDeclaration(owner: String, name: String, label: String): Property? =
+        stored.classes.getValue(owner).declared.getValue(name).takeIf {
+            it.owner == owner && it.type == PropertyType.LINKBAG && it.linkedType == null &&
+                (it.linkedClass == null || it.linkedClass == label)
+        }
+
+    private fun visitKnownReadbacks(roots: Set<String>, name: String, label: String,
+                                    contest: (String, Set<LinkFinding>) -> Unit) {
+        if (roots.isEmpty()) return
+        val children = mutableMapOf<String, MutableList<String>>()
+        val known = roots.toMutableSet()
+        val pending = ArrayDeque(roots)
+        while (pending.isNotEmpty()) {
+            val node = pending.removeFirst()
+            for (base in stored.classes.getValue(node).bases) {
+                if (base !in stored.classes) continue
+                children.getOrPut(base) { mutableListOf() }.add(node)
+                if (known.add(base)) pending.addLast(base)
+            }
+        }
+
+        // Propagate no declaration, one owner, or ambiguity. Shadows count even when their shape is wrong.
+        // Each node changes at most twice, including inside cycles.
+        val owners = mutableMapOf<String, String?>()
+        fun include(node: String, owner: String?) {
+            if (node !in owners) owners[node] = owner
+            else if (owners[node] != null && owners[node] != owner) owners[node] = null
+            else return
+            pending.addLast(node)
+        }
+        for (node in known) {
+            if (name in stored.classes.getValue(node).declared) include(node, node)
+        }
+        while (pending.isNotEmpty()) {
+            val node = pending.removeFirst()
+            for (child in children[node].orEmpty()) include(child, owners.getValue(node))
+        }
+        for ((node, owner) in owners) {
+            if (owner == null || !ancestry.getValue(node).isVertexLineage()) continue
+            val observed = stored.classes.getValue(node).effective[name] ?: continue
+            val declared = outgoingDeclaration(owner, name, label) ?: continue
+            contest(owner, OutgoingReadback().including(declared, observed).differences)
+        }
+    }
+
+    private fun descendantScopesOverlap(owner: String, source: String): Boolean {
+        val owned = descendants.getValue(owner)
+        val rival = descendants.getValue(source)
+        return if (owned.size <= rival.size) owned.any { source in ancestry.getValue(it) }
+        else rival.any { owner in ancestry.getValue(it) }
+    }
+
+    fun outgoingLimits(claims: List<RelationshipClaim>, unverified: List<RelationshipClaim>,
+                       openUnverifiedSource: Boolean): List<LinkDiagnostic> = buildList {
+        val unverifiedContexts = unverified.flatMapTo(hashSetOf()) { it.use.effectiveSources + it.use.source }
+        val possibleOwners = unverifiedContexts.flatMapTo(hashSetOf()) { ancestry[it].orEmpty() }
+        val unknownUnverifiedOwner = unverifiedContexts.any { it !in stored.classes } ||
+            possibleOwners.any { it !in stored.classes }
+        fun unresolved(context: String, name: String?) {
+            add(LinkDiagnostic(LinkFinding.UNRESOLVED, context, name, OUTGOING))
+        }
+        for (claim in unverified) unresolved(claim.use.source, claim.outgoing()?.name)
+        val incompleteDescendants = mutableMapOf<String, Boolean>()
+        for ((label, group) in claims.filter { it.verified }.groupBy { checkNotNull(it.label) }) {
+            val name = "out_$label"
+            val edgeLineage = ancestry[label].orEmpty()
+            val actualEdge = label != "E" && label in completeLineages && "E" in edgeLineage && "V" !in edgeLineage
+            val edgeCovered by lazy { complete(label, stored.completedEdgeExtents) }
+            fun covered(owner: String) = owner in closedSources && edgeCovered && complete(owner, stored.completedVertexExtents)
+            if (!actualEdge) {
+                for (claim in group) {
+                    val req = checkNotNull(claim.outgoing())
+                    if (!covered(req.owner)) unresolved(req.owner, name)
+                    for (context in claim.use.effectiveSources + req.owner) unresolved(context, name)
+                }
+                continue
+            }
+            val singleParent = singleParentFields(name)
+            val contenders = mutableMapOf<String, MutableSet<LimitContract?>>()
+            val unlocated = mutableSetOf<LimitContract?>()
+            val open = mutableSetOf<Pair<String, LimitContract?>>()
+            val disputed = mutableMapOf<String, MutableSet<LinkFinding>>()
+            fun contest(owner: String, differences: Set<LinkFinding>) {
+                if (differences.isNotEmpty()) disputed.getOrPut(owner) { hashSetOf() }.addAll(differences)
+            }
+            val fallbackRoots = hashSetOf<String>()
+            val witnesses = mutableMapOf<String, Pair<Property, LimitContract>>()
+            val cleanWitnesses = hashSetOf<String>()
+            for (claim in group) {
+                val req = checkNotNull(claim.outgoing())
+                val contract = if (claim.resolved) {
+                    LimitContract(RelationshipIdentity(checkNotNull(claim.origin), checkNotNull(claim.use.label)),
+                        claim.use.target, checkNotNull(req.bounds))
+                } else null
+                val contexts = claim.use.effectiveSources + req.owner
+                if (req.owner !in closedSources) open += req.owner to contract
+                if (!covered(req.owner)) unresolved(req.owner, name)
+                for (context in contexts) {
+                    val lineage = ancestry[context].orEmpty()
+                    val located = context in completeLineages
+                    val summary = if (located) singleParent(context) else null
+                    val declarations = summary?.owners ?: lineage.filter { stored.classes[it]?.declared?.containsKey(name) == true }
+                    if (!located) unlocated += contract
+                    // Even an unresolved end can contest a declaration it could be using.
+                    for (owner in declarations) contenders.getOrPut(owner) { hashSetOf() }.add(contract)
+                    val relevantPath = req.owner in lineage && "V" in lineage
+                    val sourceLineage = relevantPath && lineage.isVertexLineage()
+                    // A mixed-role context cannot prove a witness, but its known vertex bases can testify.
+                    if (relevantPath && (summary == null || !sourceLineage)) fallbackRoots += context
+                    val owner = declarations.singleOrNull()
+                    if (!located || !sourceLineage || owner == null ||
+                        owner != req.owner && owner != claim.origin?.declaringType) {
+                        unresolved(context, name)
+                        continue
+                    }
+                    val declared = outgoingDeclaration(owner, name, label)
+                    if (declared == null) {
+                        unresolved(context, name)
+                        continue
+                    }
+                    val readback = summary?.readback ?: lineage.fold(OutgoingReadback()) { seen, node ->
+                        val bases = ancestry.getValue(node)
+                        if (owner in bases) seen.including(declared, stored.classes.getValue(node).effective[name],
+                            bases.isVertexLineage())
+                        else seen
+                    }
+                    if (summary != null) contest(owner, readback.differences)
+                    if (!readback.compatible || contract == null || readback.differences.isNotEmpty()) {
+                        unresolved(context, name)
+                    }
+                    if (!readback.compatible || contract == null) continue
+                    if (readback.differences.isEmpty()) cleanWitnesses += owner
+                    if (declared.linkedClass == null) unresolved(owner, name)
+                    witnesses[owner] = declared to contract
+                }
+            }
+            visitKnownReadbacks(fallbackRoots, name, label, ::contest)
+            for ((owner, witness) in witnesses) {
+                val (prop, contract) = witness
+                // An open source can also compete through a shared descendant not listed in its claim.
+                val openCompetitor = open.any { (source, other) ->
+                    other != contract && (source !in completeLineages || incompleteDescendants.getOrPut(owner) {
+                        descendants.getValue(owner).any { it !in completeLineages }
+                    } || descendantScopesOverlap(owner, source))
+                }
+                if (openCompetitor || openUnverifiedSource || unknownUnverifiedOwner ||
+                    owner in possibleOwners || contenders.getValue(owner).any { it != contract } ||
+                    unlocated.any { it != contract }) {
+                    unresolved(owner, name)
+                    continue
+                }
+                val differences = disputed[owner].orEmpty()
+                if (differences.isNotEmpty() && owner in cleanWitnesses) unresolved(owner, name)
+                val required = contract.bounds == _1 || contract.bounds == _1_n
+                val max = if (contract.bounds.isMultiple) null else "1"
+                fun compare(finding: LinkFinding, expected: String?, observed: String?) {
+                    if (finding !in differences && expected != observed) {
+                        add(LinkDiagnostic(finding, owner, name, OUTGOING, expected, observed))
+                    }
+                }
+                compare(LinkFinding.MINIMUM, if (required) "1" else "0", prop.min)
+                compare(LinkFinding.MAXIMUM, max, prop.max)
+                compare(LinkFinding.MANDATORY, required.toString(), prop.mandatory.toString())
+                if (required) compare(LinkFinding.NOT_NULL, "true", prop.notNull.toString())
+            }
+        }
+    }.distinct()
+
+    private fun RelationshipClaim.outgoing() = requirements.singleOrNull { it.role == OUTGOING }
 
     private fun extraAdjacency(label: String, claims: List<RelationshipClaim>, covered: Boolean) {
         val outgoing = claims.flatMap { it.use.effectiveSources }.toSet()
