@@ -34,6 +34,7 @@ import kotlinx.dnq.singleton.XdSingletonEntityType
 import kotlinx.dnq.store.container.StoreContainer
 import kotlinx.dnq.util.*
 import kotlinx.dnq.util.DeclarationFactKind.Companion.INDEXES
+import kotlinx.dnq.util.DeclarationFactKind.Companion.INHERITED_SCALAR_INDEXES
 import kotlinx.dnq.util.DeclarationFactKind.Companion.KOTLIN_NAME
 import kotlinx.dnq.util.DeclarationFactKind.Companion.LINK_INSTALL_ORIGINS
 import kotlinx.dnq.util.DeclarationFactKind.Companion.LINK_OWNER
@@ -146,6 +147,99 @@ class ModelDeclarationSchemaTargetTest {
             override val entityType = "C"
         }
         val orderedBack: A? by xdLink0_1<C, A>(A::ordered)
+    }
+
+    open class PinRoot(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<PinRoot>(storeContainer = PreparationNoStore)
+        val serial by xdRequiredStringProp(unique = true, indexed = false)
+        val other by xdStringProp(dbName = "other_db", indexed = false)
+    }
+
+    open class PinChild(entity: Entity) : PinRoot(entity) {
+        companion object : XdNaturalEntityType<PinChild>(storeContainer = PreparationNoStore),
+            XdInheritedScalarIndexes<PinChild> {
+            override val nonUniqueIndexedProperties: List<KProperty1<in PinChild, *>>
+                get() = error("Pin getter")
+        }
+    }
+
+    class PinLeaf(entity: Entity) : PinChild(entity) {
+        companion object : XdNaturalEntityType<PinLeaf>(storeContainer = PreparationNoStore)
+    }
+
+    @Test
+    fun capturedPinsStayOrderedAndSeparateFromDetachedUniqueIndexes() = isolated {
+        val leaf = XdModel.registerNode(PinLeaf)
+        val child = leaf.parentNode!!
+        val bindings = InheritedScalarBindings(XdModel.hierarchy)
+        val resolved = bindings.resolveIndexFacts(child, listOf(PinChild::other, PinRoot::serial, PinRoot::other))
+        val capture = XdModel.captureModelDeclarations(null, INHERITED_SCALAR_INDEXES.at(child, resolved))
+        val withoutPins = XdModel.captureModelDeclarations(null,
+            INHERITED_SCALAR_INDEXES.at(child, bindings.resolveIndexFacts(child, emptyList())))
+        val pins = listOf(
+            CapturedInheritedScalarIndex(ScalarSlotId("PinRoot", "other"), "other_db", "String"),
+            CapturedInheritedScalarIndex(ScalarSlotId("PinRoot", "serial"), "serial", "String")
+        )
+        assertEquals(mapOf("PinRoot" to emptyList(), "PinChild" to pins, "PinLeaf" to emptyList()),
+            capture.inheritedScalarIndexes)
+        val livePins = bindings.resolve(child, listOf(PinRoot::other, PinRoot::serial))
+        assertEquals(withoutPins.declarations, capture.declarations)
+        val root = capture.declarations.types.getValue("PinRoot")
+        assertTrue(root.scalars.all { it.indexingIntent == FORCE_OFF })
+        assertEquals(DeclarationRequirement.UNIQUE, root.scalars.single { it.databaseName == "serial" }.requirement)
+        assertFailsWith<UnsupportedOperationException> {
+            (capture.inheritedScalarIndexes as MutableMap).clear()
+        }
+        assertFailsWith<UnsupportedOperationException> {
+            (capture.inheritedScalarIndexes.getValue("PinChild") as MutableList).clear()
+        }
+
+        XdModel.hierarchy.clear()
+        val baseline = withoutPins.prepareRuntimeModel().prepare()
+        val rebuilt = capture.prepareRuntimeModel().prepare()
+        for ((name, metadata) in rebuilt) {
+            val entity = metadata as EntityMetaDataImpl
+            val expectedPins = if (name == "PinChild") livePins else emptyList()
+            assertEquals(expectedPins, entity.inheritedScalarIndexes)
+            val optedOut = entity.getPropertyMetaData("other_db") as SimplePropertyMetaDataImpl
+            assertEquals(FORCE_OFF, optedOut.indexingIntent)
+            assertFalse(optedOut.isAutoIndexed)
+            fun keys(indexes: Set<Index>) = indexes.map { index ->
+                index.ownerEntityType to index.fields.map { it.name to it.isProperty }
+            }
+            assertEquals(listOf(name to listOf("serial" to true)), keys(entity.ownIndexes))
+            assertEquals(keys(baseline.getValue(name).ownIndexes), keys(entity.ownIndexes))
+        }
+        val childPins = (rebuilt.getValue("PinChild") as EntityMetaDataImpl).inheritedScalarIndexes
+        assertFailsWith<UnsupportedOperationException> { childPins.clear() }
+    }
+
+    @Test
+    fun captureRequiresCurrentResolvedPinFacts() = isolated {
+        val child = XdModel.registerNode(PinChild)
+        val root = child.parentNode!!
+        val bindings = InheritedScalarBindings(XdModel.hierarchy)
+        val kind = INHERITED_SCALAR_INDEXES
+        assertEquals("Missing declaration fact inherited non-unique indexes for ${PinChild.javaClass.name}",
+            assertFailsWith<MissingDeclarationFact> { XdModel.captureModelDeclarations() }.message)
+
+        val wrongRequester = bindings.resolveIndexFacts(root, emptyList())
+        assertEquals("Inherited non-unique indexes do not address type [PinChild]",
+            assertFailsWith<IllegalArgumentException> {
+                XdModel.captureModelDeclarations(null, kind.at(child, wrongRequester))
+            }.message)
+
+        val resolved = bindings.resolveIndexFacts(child, listOf(PinRoot::other))
+        val slot = root.simpleProperties.getValue("other")
+        root.simpleProperties["other"] = slot.copy()
+        assertEquals("Invalid inherited non-unique index on PinChild for PinRoot::other",
+            assertFailsWith<IllegalArgumentException> {
+                XdModel.captureModelDeclarations(null, kind.at(child, resolved))
+            }.message)
+        val current = InheritedScalarBindings(XdModel.hierarchy).resolveIndexFacts(child, listOf(PinRoot::other))
+        assertEquals(listOf(ScalarSlotId("PinRoot", "other")),
+            XdModel.captureModelDeclarations(null, kind.at(child, current))
+                .inheritedScalarIndexes.getValue("PinChild").map { it.slot })
     }
 
     @Test
@@ -507,7 +601,9 @@ class ModelDeclarationSchemaTargetTest {
         val links = z.endpoints.associate {
             LinkSlotId("Z", it.property.kotlinName) to LinkProvenance(NATURAL, emptyList())
         } + (naturalChild to LinkProvenance(NON_NATURAL, emptyList()))
-        val capture = CompleteDeclarationCapture(types, links, emptyList(), emptyList(), emptyMap())
+        val capture = CompleteDeclarationCapture(types, links, emptyList(), emptyList(), emptyMap(),
+            mapOf("A" to emptyList(), "S" to emptyList(), "Z" to emptyList()),
+            types.types.keys.associateWith { emptyList() })
         fun selected(input: CompleteDeclarationCapture) = DeclarationSchemaContexts(input).associations.map {
             "${it.first.slot.host}.${it.first.declaration.databaseName}->${it.second?.declaration?.databaseName}"
         }
@@ -682,7 +778,8 @@ class ModelDeclarationSchemaTargetTest {
     private fun projected(vararg vertices: TypeDeclaration) = CompleteDeclarationCapture(
         ModelDeclarations(vertices.associateBy { it.name }), vertices.flatMap { type ->
             type.endpoints.map { LinkSlotId(type.name, it.property.kotlinName) to LinkProvenance(NATURAL, emptyList(), type.name) }
-        }.toMap(), emptyList(), emptyList(), emptyMap()
+        }.toMap(), emptyList(), emptyList(), emptyMap(),
+        inheritedScalarIndexes = emptyMap(), indexKeys = emptyMap()
     )
 
     private fun pluginLinkId(key: String) = DeclarationPropertyId("kotlinx.dnq.ModelDeclarationSchemaTargetTestKt", key)
@@ -775,7 +872,8 @@ class ModelDeclarationSchemaTargetTest {
                 "R" to TypeDeclaration("R", false, emptyList(), NON_NATURAL, endpoints = listOf(r))))
             return CompleteDeclarationCapture(types, emptyMap(), visits.map { slot ->
                 ExtensionVisit(0, ExtensionDeclaration("Plugin", DeclarationPropertyId("Plugin", slot.key)), listOf(slot))
-            }, listOf("Plugin"), emptyMap())
+            }, listOf("Plugin"), emptyMap(), if (natural) mapOf("F" to emptyList()) else emptyMap(),
+                types.types.keys.associateWith { emptyList() })
         }
         for ((input, expectedOrder) in listOf(
             capture(false, forward, forward, reverse) to listOf(forward, forward, reverse),
@@ -888,7 +986,8 @@ class ModelDeclarationSchemaTargetTest {
             }
         }.toMap()
         val input = CompleteDeclarationCapture(ModelDeclarations(linkedMapOf("A" to a, "B" to b)),
-            links, emptyList(), emptyList(), emptyMap())
+            links, emptyList(), emptyList(), emptyMap(), mapOf("A" to emptyList(), "B" to emptyList()),
+            mapOf("A" to emptyList(), "B" to emptyList()))
         assertEquals(listOf("alpha", "children", "direct"), DeclarationSchemaContexts(input).associations.map { it.visit.key })
         val graph = input.prepareRuntimeModel().prepare()
         val parent = graph.getValue("A")

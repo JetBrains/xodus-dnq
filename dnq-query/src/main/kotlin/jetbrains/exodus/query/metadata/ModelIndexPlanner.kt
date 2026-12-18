@@ -35,10 +35,21 @@ internal data class ModelIndexField(
         get() = declaration != null && comparison != null && optional != null && options != null
 }
 
-/** Only eligible mapped scalars belong here. A missing exact intent is not DEFAULT. */
-internal data class ModelIndexScalar(val field: ModelIndexField, val intent: IndexingIntent?)
+/**
+ * Only eligible mapped scalars belong here. A missing exact intent is not DEFAULT.
+ * Model-only inputs can already establish eligibility to match ancestors. Declaration adapters
+ * set [allowAncestorReuse] from getter proof for this requester and slot.
+ */
+internal data class ModelIndexScalar(
+    val field: ModelIndexField, val intent: IndexingIntent?, val allowAncestorReuse: Boolean = true
+)
 
-internal data class ExplicitModelIndex(val fields: List<ModelIndexField>, val unique: Boolean)
+/** [declaredIndexPosition] is the zero-based ordinal in the owner's current index declarations. */
+internal data class ExplicitModelIndex(
+    val fields: List<ModelIndexField>,
+    val unique: Boolean,
+    val declaredIndexPosition: Int? = null
+)
 
 /**
  * [scalars] includes inherited requests as resolved on this class.
@@ -64,10 +75,12 @@ internal data class ModelIndexDefinition(
 
 internal enum class ModelIndexOrigin { EXPLICIT, AUTOMATIC }
 
+/** Use [request]'s owner and ordered fields with [declaredIndexPosition] to locate a declared field. */
 internal data class ModelIndexCoverage(
     val origin: ModelIndexOrigin,
     val request: ModelIndexDefinition,
-    val backing: ModelIndexDefinition
+    val backing: ModelIndexDefinition,
+    val declaredIndexPosition: Int? = null
 )
 
 internal data class ModelIndexPlan(
@@ -88,29 +101,32 @@ internal fun planModelIndexes(types: Collection<ModelIndexType>, autoIndex: Bool
     val coverage = mutableListOf<ModelIndexCoverage>()
 
     for (type in parentFirst(byName)) {
-        fun record(request: ModelIndexDefinition, origin: ModelIndexOrigin) {
+        fun record(
+            request: ModelIndexDefinition, origin: ModelIndexOrigin, declaredIndexPosition: Int? = null,
+            allowAncestorReuse: Boolean = false
+        ) {
             // Equal unknowns do not justify sharing, even for an exact local match.
             val resolved = request.fields.all { it.resolved }
             val backing = when {
                 !resolved -> null
                 origin == ModelIndexOrigin.EXPLICIT -> reusable[request]
-                else -> coveringIndex(request, type, byName, reusable)
+                else -> coveringIndex(request, type, byName, reusable, allowAncestorReuse)
             }
             if (backing == null) {
                 required += request
                 if (resolved) reusable[request] = request
             }
-            coverage += ModelIndexCoverage(origin, request, backing ?: request)
+            coverage += ModelIndexCoverage(origin, request, backing ?: request, declaredIndexPosition)
         }
 
         for (index in type.explicit) {
             val request = ModelIndexDefinition(type.name, index.fields.toList(), index.unique)
-            record(request, ModelIndexOrigin.EXPLICIT)
+            record(request, ModelIndexOrigin.EXPLICIT, index.declaredIndexPosition)
         }
         for (scalar in type.scalars) {
             if (!scalar.requestsIndex(type.name, autoIndex)) continue
             val request = ModelIndexDefinition(type.name, listOf(scalar.field), unique = false)
-            record(request, ModelIndexOrigin.AUTOMATIC)
+            record(request, ModelIndexOrigin.AUTOMATIC, allowAncestorReuse = scalar.allowAncestorReuse)
         }
     }
     return ModelIndexPlan(required, coverage)
@@ -127,11 +143,15 @@ private fun coveringIndex(
     request: ModelIndexDefinition,
     type: ModelIndexType,
     byName: Map<String, ModelIndexType>,
-    reusable: Map<ModelIndexDefinition, ModelIndexDefinition>
+    reusable: Map<ModelIndexDefinition, ModelIndexDefinition>,
+    allowAncestorReuse: Boolean
 ): ModelIndexDefinition? {
     // Definition equality compares the complete ordered key, not just its database names.
     reusable[request]?.let { return it }
     reusable[request.copy(unique = true)]?.let { return it }
+
+    // An ancestor cannot supply a local scalar or an inherited scalar without reuse proof.
+    if (!allowAncestorReuse || request.fields.single().declaration?.owner == type.name) return null
 
     var ancestor = type.parent
     while (ancestor != null) {

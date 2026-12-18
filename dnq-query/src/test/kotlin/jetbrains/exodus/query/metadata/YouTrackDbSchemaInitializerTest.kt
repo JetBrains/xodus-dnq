@@ -377,6 +377,71 @@ class YouTrackDbSchemaInitializerTest {
     }
 
     @Test
+    fun `ancestor unique scalar stays required in committed descendant schema`() {
+        fun EntityMetaDataImpl.baseProperties() {
+            property("code", "string")
+            property("automatic", "int")
+            propertiesMetaData = listOf(SimplePropertyMetaDataImpl("pinned", "int").apply { isAutoIndexed = false })
+        }
+
+        fun metadata(includeShadow: Boolean) = model {
+            entity("Base") {
+                baseProperties()
+                index("code")
+            }
+            entity("Child", "Base") {
+                baseProperties()
+                inheritedScalarIndexes = listOf(InheritedScalarDeclaration("pinned", "Base", "int"))
+                property("branchKey", "int")
+                index("branchKey")
+            }
+            entity("Grandchild", "Child") { baseProperties() }
+            entity("Sibling", "Base") {
+                baseProperties()
+                property("branchKey", "int")
+            }
+            if (includeShadow) entity("Shadow", "Base") { property("code", "string") }
+        }
+
+        fun assertCommittedFlags(includeShadow: Boolean) {
+            orientDb.withSession { session ->
+                fun checkField(type: String, field: String, owner: String, required: Boolean) {
+                    val property = assertNotNull(session.schema.getClass(type).getProperty(field), "$type.$field")
+                    assertEquals("$type.$field owner", owner, property.ownerClass.name)
+                    assertEquals("$type.$field mandatory", required, property.isMandatory)
+                    assertEquals("$type.$field notNull", required, property.isNotNull)
+                }
+
+                for (type in listOf("Base", "Child", "Grandchild", "Sibling")) {
+                    checkField(type, "code", "Base", required = true)
+                    checkField(type, "automatic", "Base", required = false)
+                    checkField(type, "pinned", "Base", required = false)
+                }
+                checkField("Child", "branchKey", "Child", required = true)
+                checkField("Sibling", "branchKey", "Sibling", required = false)
+                if (includeShadow) checkField("Shadow", "code", "Shadow", required = false)
+            }
+        }
+
+        orientDb.withSession { session ->
+            val result = session.applySchemaInTx(metadata(includeShadow = false), indexForEverySimpleProperty = true)
+            result.indices.checkIndex("Base", unique = false, "automatic")
+            result.indices.checkIndex("Child", unique = false, "pinned")
+            assertEquals(setOf("Child_pinned"), result.declarationOnlyNames)
+        }
+        assertCommittedFlags(includeShadow = false)
+
+        orientDb.withSession { session ->
+            session.withTx {
+                val base = it.schema.getClass("Base")
+                it.schema.createClass("Shadow", base).createProperty("code", PropertyType.STRING).setMandatory(true)
+            }
+            session.applySchemaInTx(metadata(includeShadow = true), indexForEverySimpleProperty = true)
+        }
+        assertCommittedFlags(includeShadow = true)
+    }
+
+    @Test
     fun `unique index forbids to create vertices with the same property value`() {
         val model = model {
             entity("type1") {

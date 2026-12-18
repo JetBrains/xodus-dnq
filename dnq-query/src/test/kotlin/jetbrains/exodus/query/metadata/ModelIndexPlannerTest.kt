@@ -128,6 +128,50 @@ class ModelIndexPlannerTest {
     }
 
     @Test
+    fun `declared positions survive parent first ordering and shared backings`() {
+        val rating = title.copy(
+            field = IndexFieldDeclaration("rating", true), declaration = DeclarationPropertyId("Root", "rating")
+        )
+        val parent = ModelIndexType("Root", explicit = listOf(ExplicitModelIndex(listOf(rating), true, 0)))
+        val child = ModelIndexType(
+            "Child", "Root", setOf("Root"), scalars = listOf(scalar(title, FORCE_ON)),
+            explicit = listOf(
+                ExplicitModelIndex(listOf(title), true),
+                ExplicitModelIndex(listOf(title, rating), true, 0),
+                ExplicitModelIndex(listOf(title, rating), true, 1)
+            )
+        )
+        val parentIndex = index("Root", rating, unique = true)
+        val generated = index("Child", title, unique = true)
+        val composite = index("Child", title, rating, unique = true)
+        val plan = planModelIndexes(listOf(child, parent), false)
+        assertPlan(plan, listOf(parentIndex, generated, composite), listOf(
+            ModelIndexCoverage(ModelIndexOrigin.EXPLICIT, parentIndex, parentIndex, 0),
+            explicit(generated, generated),
+            ModelIndexCoverage(ModelIndexOrigin.EXPLICIT, composite, composite, 0),
+            ModelIndexCoverage(ModelIndexOrigin.EXPLICIT, composite, composite, 1),
+            automatic(index("Child", title), generated)
+        ))
+        assertSame(plan.coverage[2].backing, plan.coverage[3].backing)
+    }
+
+    @Test
+    fun `automatic requests without ancestor reuse proof still match local definitions`() {
+        val root = ModelIndexType("Root", explicit = listOf(ExplicitModelIndex(listOf(title), true)))
+        val child = ModelIndexType("Child", "Root", setOf("Root"),
+            scalars = listOf(ModelIndexScalar(title, FORCE_ON, allowAncestorReuse = false)))
+        val rootIndex = index("Root", title, unique = true)
+        val request = index("Child", title)
+        assertPlan(planModelIndexes(listOf(root, child), false), listOf(rootIndex, request),
+            listOf(explicit(rootIndex, rootIndex), automatic(request, request)))
+
+        val local = index("Child", title, unique = true)
+        val withLocal = child.copy(explicit = listOf(ExplicitModelIndex(listOf(title), true)))
+        assertPlan(planModelIndexes(listOf(root, withLocal), false), listOf(rootIndex, local),
+            listOf(explicit(rootIndex, rootIndex), explicit(local, local), automatic(request, local)))
+    }
+
+    @Test
     fun `a mixed composite prefix covers neither a local nor an inherited scalar`() {
         val root = ModelIndexType(
             "Root", scalars = listOf(scalar(title)),
@@ -199,6 +243,62 @@ class ModelIndexPlannerTest {
                 automatic(index("Leaf", title), inherited)
             )
         )
+    }
+
+    @Test
+    fun `wide leaves probe ancestors only for inherited requests`() {
+        for (size in listOf(16, 32)) {
+            val root = ModelIndexType("Root", explicit = listOf(ExplicitModelIndex(listOf(title), unique = true)))
+            val rootIndex = index("Root", title, unique = true)
+            val chain = (1 until size).fold(listOf(root)) { types, i ->
+                types + ModelIndexType("Middle$i", types.last().name)
+            }
+            val scope = CountingOwnerScope(chain.map { it.name }.toSet())
+            val required = mutableListOf(rootIndex)
+            val coverage = mutableListOf(explicit(rootIndex, rootIndex))
+            val leaves = (0 until size).map { leaf ->
+                val owner = "Leaf${leaf.toString().padStart(2, '0')}"
+                val localFields = (0 until size).map { slot ->
+                    val name = "slot$slot"
+                    title.copy(field = IndexFieldDeclaration(name, true), declaration = DeclarationPropertyId(owner, name))
+                }
+                val unique = index(owner, localFields[0], unique = true)
+                val nonunique = index(owner, localFields[1])
+                required += listOf(unique, nonunique)
+                coverage += listOf(explicit(unique, unique), explicit(nonunique, nonunique))
+                localFields.forEachIndexed { slot, field ->
+                    val request = index(owner, field)
+                    val backing = when (slot) {
+                        0 -> unique
+                        1 -> nonunique
+                        else -> request.also { required += it }
+                    }
+                    coverage += automatic(request, backing)
+                }
+                coverage += automatic(index(owner, title), rootIndex)
+                ModelIndexType(
+                    owner, chain.last().name, scope,
+                    localFields.map { scalar(it) } + scalar(title, FORCE_ON),
+                    listOf(ExplicitModelIndex(unique.fields, unique = true), ExplicitModelIndex(nonunique.fields, unique = false))
+                )
+            }
+
+            val plan = planModelIndexes(leaves.reversed() + chain.reversed(), autoIndex = true)
+            assertEquals(size * size, scope.probes, "Only the inherited request on each leaf walks the chain")
+            assertPlan(plan, required, coverage, "size=$size")
+        }
+    }
+
+    // The planner checks scope membership once per ancestor visited.
+    private class CountingOwnerScope(private val owners: Set<String>) : AbstractSet<String>() {
+        var probes = 0
+            private set
+        override val size get() = owners.size
+        override fun iterator() = owners.iterator()
+        override fun contains(element: String): Boolean {
+            probes++
+            return element in owners
+        }
     }
 
     @Test

@@ -370,9 +370,11 @@ internal class StartupIndexFields(private val owner: SchemaClass) : SchemaClass 
         return resolved[propertyName]
     }
 
-    fun definition(request: DeferredIndex, kind: String): IndexDefinition? {
+    fun definition(request: DeferredIndex, kind: String): IndexDefinition? =
+        definition(request.properties.toList(), kind)
+
+    fun definition(fields: List<String>, kind: String): IndexDefinition? {
         // Use creation order and mirror the pin's extractFieldTypes through the same cache.
-        val fields = request.properties.toList()
         return try {
             val types = fields.map { field ->
                 if (field == "@rid") {
@@ -392,7 +394,7 @@ internal class StartupIndexFields(private val owner: SchemaClass) : SchemaClass 
 
 private fun difference(attribute: String, expected: Any?, installed: Any?) = "$attribute requested $expected, installed $installed"
 
-private fun IndexDefinition.differenceFrom(actual: IndexDefinition, omissionCheck: StartupIndexOmissionCheck?): String? = when {
+internal fun IndexDefinition.differenceFrom(actual: IndexDefinition, omissionCheck: StartupIndexOmissionCheck?): String? = when {
     properties != actual.properties -> difference("fields", properties, actual.properties)
     !types.contentEquals(actual.types) -> difference("key types", types.toList(), actual.types.toList())
     javaClass != actual.javaClass -> difference("definition type", javaClass.simpleName, actual.javaClass.simpleName)

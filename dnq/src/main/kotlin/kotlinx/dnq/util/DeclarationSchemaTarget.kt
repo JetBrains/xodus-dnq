@@ -30,6 +30,15 @@ import jetbrains.exodus.query.metadata.YouTrackDbDeclarationTarget
 import kotlinx.dnq.XdModel
 
 internal data class VisibleScalar(val slot: ScalarSlotId, val declaration: ScalarDeclaration)
+
+internal fun requiredScalarNames(visible: List<VisibleScalar>): Set<String> = visible.asSequence()
+    .map { it.declaration }.filter { it.requirement == REQUIRED }.map { it.databaseName }.toSet()
+
+internal fun indexedScalarNames(visible: List<VisibleScalar>, indexes: Sequence<IndexDeclaration>): Set<String> = buildSet {
+    for ((_, scalar) in visible) if (scalar.requirement == UNIQUE) add(scalar.databaseName)
+    for (index in indexes) for (field in index.fields) if (field.isProperty) add(field.databaseName)
+}
+
 internal data class SelectedEnd(val slot: LinkSlotId, val declaration: EndpointDeclaration)
 internal data class SelectedAssociation(
     val visit: LinkSlotId, val first: SelectedEnd, val second: SelectedEnd?, val selectingKind: AssociationEndType
@@ -55,12 +64,11 @@ internal class DeclarationSchemaContexts(capture: CompleteDeclarationCapture) {
         }
         // Gather requirements and index facts before choosing one scalar per database name.
         // A child declaration can replace the inherited scalar type without removing those constraints.
-        val required = visible.filter { it.declaration.requirement == REQUIRED }.map { it.declaration.databaseName }.toSet()
+        val required = requiredScalarNames(visible)
         val unique = visible.filter { it.declaration.requirement == UNIQUE }.map {
             IndexDeclaration(name, listOf(IndexFieldDeclaration(it.declaration.databaseName, true)))
         }
-        val indexed = (unique + ancestry.flatMap { it.indexes }).flatMap { it.fields }
-            .filter { it.isProperty }.map { it.databaseName }.toSet()
+        val indexed = indexedScalarNames(visible, ancestry.asSequence().flatMap { it.indexes })
         DeclarationClassContext(type, visible.associateBy { it.declaration.databaseName }, required,
             ancestry.flatMap { it.conditionalRequiredCandidates }.toSet(), unique + type.indexes, indexed)
     }
