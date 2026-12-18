@@ -37,6 +37,7 @@ import jetbrains.exodus.query.metadata.RegistrationCategory
 import jetbrains.exodus.query.metadata.ScalarDeclaration
 import jetbrains.exodus.query.metadata.TypeDeclaration
 import kotlinx.dnq.XdEntityType
+import kotlinx.dnq.XdInheritedScalarIndexes
 import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdModelPlugin
 import kotlinx.dnq.XdNaturalEntityType
@@ -76,6 +77,7 @@ internal class DeclarationFactKind<T : Any> private constructor(val label: Strin
     companion object {
         val TYPE_NAME = DeclarationFactKind<String>("type name")
         val INDEXES = DeclarationFactKind<ExplicitIndexFacts>("explicit indexes")
+        val INHERITED_SCALAR_INDEXES = DeclarationFactKind<InheritedScalarIndexFacts>("inherited non-unique indexes")
         val KOTLIN_NAME = DeclarationFactKind<String>("Kotlin name")
         val LOGICAL_TYPE = DeclarationFactKind<LogicalScalarType>("logical scalar type")
         val DATABASE_NAME = DeclarationFactKind<String>("database name")
@@ -192,6 +194,9 @@ internal class PluginTraversalFacts(candidates: Array<out PluginLinkCandidate>, 
 }
 
 internal data class ScalarSlotId(val host: String, val key: String)
+internal data class CapturedInheritedScalarIndex(
+    val slot: ScalarSlotId, val databaseName: String, val primitiveTypeName: String
+)
 internal data class LinkSlotId(val host: String, val key: String)
 internal data class IndexFieldAddress(val owner: String, val indexPosition: Int, val fieldPosition: Int)
 internal data class LinkProvenance(
@@ -207,6 +212,9 @@ internal data class ExtensionVisit(
  * [scalarInstallers] has an entry for every surviving scalar slot. Null means no plugin installed it.
  * [links] also carries installation provenance. [extensionVisits] records current selection.
  * A plugin can select a slot in the current traversal without having installed it.
+ * [inheritedScalarIndexes] records ordered nonunique pins by requesting natural type.
+ * [indexKeys] retains ordered Kotlin slot keys beside the database-named index declarations.
+ * [originalInheritedGetters] lists ancestor slots whose declaring getter is effective on each requester.
  */
 internal data class CompleteDeclarationCapture(
     val declarations: ModelDeclarations,
@@ -214,17 +222,26 @@ internal data class CompleteDeclarationCapture(
     val extensionVisits: List<ExtensionVisit>,
     val pluginClasses: List<String>,
     val scalarInstallers: Map<ScalarSlotId, Int?>,
-    val indexLinkSlots: Map<IndexFieldAddress, LinkSlotId> = emptyMap()
+    val inheritedScalarIndexes: Map<String, List<CapturedInheritedScalarIndex>>,
+    val indexKeys: Map<String, List<List<String>>>,
+    val indexLinkSlots: Map<IndexFieldAddress, LinkSlotId> = emptyMap(),
+    val originalInheritedGetters: Map<String, Set<ScalarSlotId>> = emptyMap()
 )
 
 /**
  * Captures the whole model after registration has completed. Keep registration stable during the call.
  * Supply current evaluated facts under the same rules as [captureTypeDeclaration]. Plugin evidence describes
  * the current extension traversal and exact candidate slots, not values cached from installation.
+ * Supply [InheritedScalarBindings.resolveIndexFacts] for each natural type that opts into inherited scalar indexing.
+ * An empty list requires evidence too.
  */
 internal fun XdModel.captureModelDeclarations(
     traversal: PluginTraversalFacts? = null, vararg facts: DeclarationFact<*>
 ): CompleteDeclarationCapture = TypeCapture(facts).captureModel(this, traversal)
+
+internal fun projectLiveIndexDeclarations(
+    nodes: Map<String, XdHierarchyNode>, autoIndex: Boolean, facts: Array<out DeclarationFact<*>>
+): DeclarationIndexPlan = TypeCapture(facts).planLiveIndexes(nodes, autoIndex)
 
 private class ModelIdentityChecks {
     val trustedLinks = IdentityHashMap<KProperty1<*, *>, DeclarationPropertyId>()
@@ -308,6 +325,42 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
         }
     }
 
+    fun planLiveIndexes(nodes: Map<String, XdHierarchyNode>, autoIndex: Boolean): DeclarationIndexPlan {
+        val natural = nodes.filterValues { it.entityType is XdNaturalEntityType<*> }
+        val names = natural.entries.associate { (name, node) ->
+            require(name == typeName(node)) { "Inconsistent registered type $name" }
+            node to name
+        }
+        val indexLinkSlots = LinkedHashMap<IndexFieldAddress, LinkSlotId>()
+        val types = natural.mapValues { (name, node) ->
+            val ancestors = ArrayList<String>()
+            val visited = hashSetOf(node)
+            for (parent in generateSequence(node.parentNode) { it.parentNode }) {
+                require(visited.add(parent)) { "Invalid registered ancestry for $name" }
+                ancestors += requireNotNull(names[parent]) { "Class [$name] requires a registered natural superclass" }
+            }
+            val scalars = node.simpleProperties.mapValues { (key, slot) ->
+                val member = trustedProperty(node, key, slot)
+                val owner = fact(DeclarationFactKind.SCALAR_OWNER, node, slot, key, if (member != null) name else null)
+                captureScalar(node, owner, key, slot, member, conditionalCandidates = null, wholeModel = true)
+            }
+            val keys = indexKeys(node)
+            val indexes = indexes(node, name, scalars, keys) { index, position, host, key ->
+                indexLinkSlots[IndexFieldAddress(name, index, position)] = LinkSlotId(names.getValue(host), key)
+            }
+            DeclarationIndexType(ancestors.asReversed(), scalars.values.toList(),
+                node.linkProperties.mapValues { (key, slot) -> slot.delegate.dbPropertyName ?: key }, indexes, keys)
+        }
+        val pins = types.mapValues { (name, type) ->
+            captureInheritedScalarIndexes(natural, name, type.ancestors) { types.getValue(it).scalars }
+        }
+        checkUnused()
+        val originalGetters = captureOriginalInheritedGetters(natural, types.mapValues { it.value.ancestors }) {
+            types.getValue(it).scalars
+        }
+        return planDeclarationIndexes(types, pins, indexLinkSlots, originalGetters, autoIndex)
+    }
+
     fun captureModel(model: XdModel, traversal: PluginTraversalFacts?): CompleteDeclarationCapture {
         val names = IdentityHashMap<XdEntityType<*>, String>()
         val nodes = model.hierarchy.values.toSet()
@@ -337,6 +390,7 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
         }
         val links = LinkedHashMap<LinkSlotId, LinkProvenance>()
         val scalarInstallers = LinkedHashMap<ScalarSlotId, Int?>()
+        val indexKeys = LinkedHashMap<String, List<List<String>>>()
         val indexLinkSlots = LinkedHashMap<IndexFieldAddress, LinkSlotId>()
         val candidates = ArrayList<PluginLinkCandidate>()
         val types = model.hierarchy.mapValues { (name, node) ->
@@ -361,9 +415,13 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
                 links[LinkSlotId(name, key)] = LinkProvenance(target.category(), origins.pluginOrdinals, declaringType)
                 captureEndpoint(node, name, key, slot, member, names[target], identities)
             }
-            val declaration = capture(node, indexLink = { index, position, host, key ->
-                indexLinkSlots[IndexFieldAddress(name, index, position)] = LinkSlotId(names.getValue(host.entityType), key)
-            }) { key, slot, member ->
+            val declaration = capture(
+                node,
+                recordIndexKeys = { indexKeys[name] = it },
+                indexLink = { index, position, host, key ->
+                    indexLinkSlots[IndexFieldAddress(name, index, position)] = LinkSlotId(names.getValue(host.entityType), key)
+                }
+            ) { key, slot, member ->
                 val owner = fact(DeclarationFactKind.SCALAR_OWNER, node, slot, key, if (member) name else null)
                 identities.property(slot.property, DeclarationPropertyId(owner, key), "$name::$key")
                 scalarInstallers[ScalarSlotId(name, key)] =
@@ -377,12 +435,89 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
             declaration.copy(endpoints = endpoints)
         }
         val visits = captureVisits(model.plugins, traversal, candidates, names)
+        val natural = types.filterValues { it.registrationCategory == RegistrationCategory.NATURAL }
+        val inheritedScalarIndexes = natural.mapValues { (name, type) ->
+            captureInheritedScalarIndexes(model.hierarchy, name, type.ancestors) { types.getValue(it).scalars }
+        }
         checkUnused()
+        val originalGetters = captureOriginalInheritedGetters(model.hierarchy, natural.mapValues { it.value.ancestors }) {
+            types.getValue(it).scalars
+        }
         return CompleteDeclarationCapture(
             ModelDeclarations(types), Collections.unmodifiableMap(links), visits,
             Collections.unmodifiableList(model.plugins.map { it.javaClass.name }),
-            Collections.unmodifiableMap(scalarInstallers), Collections.unmodifiableMap(indexLinkSlots)
+            Collections.unmodifiableMap(scalarInstallers), Collections.unmodifiableMap(inheritedScalarIndexes),
+            Collections.unmodifiableMap(indexKeys), Collections.unmodifiableMap(indexLinkSlots), originalGetters
         )
+    }
+
+    private fun captureOriginalInheritedGetters(
+        nodes: Map<String, XdHierarchyNode>,
+        ancestorsByRequester: Map<String, List<String>>,
+        scalars: (String) -> List<ScalarDeclaration>
+    ): Map<String, Set<ScalarSlotId>> {
+        val bindings = InheritedScalarBindings(nodes)
+        val members = HashMap<String, List<Pair<ScalarSlotId, KProperty1<*, *>>>>()
+        return buildMap {
+            for ((requester, ancestors) in ancestorsByRequester) {
+                val node = nodes.getValue(requester)
+                val proven = buildSet {
+                    for (host in ancestors) {
+                        val owner = nodes.getValue(host)
+                        val declared = members.getOrPut(host) {
+                            scalars(host).mapNotNull { scalar ->
+                                if (scalar.indexingIntent == IndexingIntent.FORCE_OFF ||
+                                    scalar.property.owner != host || !scalar.isIndexableScalar()
+                                ) return@mapNotNull null
+                                val key = scalar.property.kotlinName
+                                val slot = owner.simpleProperties[key] ?: return@mapNotNull null
+                                trustedProperty(owner, key, slot)?.let { ScalarSlotId(host, key) to it }
+                            }
+                        }
+                        for ((slot, member) in declared) {
+                            if (bindings.usesDeclaringGetter(node, owner, member)) add(slot)
+                        }
+                    }
+                }
+                if (proven.isNotEmpty()) put(requester, proven)
+            }
+        }
+    }
+
+    private fun captureInheritedScalarIndexes(
+        nodes: Map<String, XdHierarchyNode>, name: String, ancestors: List<String>,
+        scalars: (String) -> List<ScalarDeclaration>
+    ): List<CapturedInheritedScalarIndex> {
+        val node = nodes.getValue(name)
+        if (node.entityType !is XdInheritedScalarIndexes<*>) return emptyList()
+        // Capture checks resolved facts against this snapshot without reading model getters.
+        val resolved = fact(DeclarationFactKind.INHERITED_SCALAR_INDEXES, node, known = null)
+        require(resolved.requester === node) { "Inherited non-unique indexes do not address type [$name]" }
+        if (resolved.pins.isEmpty()) return emptyList()
+
+        val effective = HashMap<String, VisibleScalar>()
+        val aliases = HashMap<String, Int>()
+        for (host in ancestors + name) {
+            for (scalar in scalars(host)) {
+                val key = scalar.property.kotlinName
+                effective[key] = VisibleScalar(ScalarSlotId(host, key), scalar)
+                aliases.merge(scalar.databaseName, 1, Int::plus)
+            }
+        }
+        val seen = HashSet<ScalarSlotId>()
+        return Collections.unmodifiableList(resolved.pins.map { pin ->
+            val (field, owner, primitiveType) = pin.declaration
+            val slot = ScalarSlotId(owner, pin.key)
+            val scalar = effective[pin.key]
+            require(owner != name && nodes[owner] === pin.owner &&
+                pin.owner.entityType is XdNaturalEntityType<*> &&
+                pin.owner.simpleProperties[pin.key] === pin.slot && scalar?.slot == slot &&
+                scalar.declaration.property.owner == owner && scalar.declaration.databaseName == field &&
+                scalar.declaration.kind == PropertyType.PRIMITIVE && scalar.declaration.primitiveTypeName == primitiveType &&
+                aliases[field] == 1 && seen.add(slot)
+            ) { "Invalid inherited non-unique index on $name for $owner::${pin.key}" }
+            CapturedInheritedScalarIndex(slot, field, primitiveType)
+        })
     }
 
     private fun scalarInstaller(
@@ -479,6 +614,7 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
 
     fun capture(
         node: XdHierarchyNode,
+        recordIndexKeys: ((List<List<String>>) -> Unit)? = null,
         indexLink: ((Int, Int, XdHierarchyNode, String) -> Unit)? = null,
         scalarOwner: ((String, XdHierarchyNode.SimpleProperty, Boolean) -> String)? = null
     ): TypeDeclaration {
@@ -491,28 +627,39 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
             captureScalar(node, declaringOwner, key, scalar, property, conditionalCandidates,
                 wholeModel = scalarOwner != null)
         }
-        val natural = node.entityType as? XdNaturalEntityType<*>
-        val knownIndexes = if (natural == null ||
-            natural.usesGetter("getCompositeIndices", List::class.java, XdNaturalEntityType::class.java)
-        ) ExplicitIndexFacts() else null
-        // The audited base accessor always supplies an empty list. Never read or copy an override.
-        val indexes = fact(DeclarationFactKind.INDEXES, node, known = knownIndexes).indexes.mapIndexed { index, fields ->
-            IndexDeclaration(owner, fields.mapIndexed { position, key ->
-                scalars[key]?.let { IndexFieldDeclaration(it.databaseName, true) }
-                    ?: resolveIndexField(node, key) { host -> indexLink?.invoke(index, position, host, key) }
-                    ?: throw IllegalArgumentException("Cannot build composite index by property ${owner}::$key")
-            })
-        }
+        val keys = indexKeys(node)
+        val indexes = indexes(node, owner, scalars, keys, indexLink)
+        recordIndexKeys?.invoke(keys)
         return TypeDeclaration(
             name = owner,
             isAbstract = Modifier.isAbstract(node.entityType.javaClass.enclosingClass.modifiers),
             ancestors = ancestors,
-            registrationCategory = if (natural == null) RegistrationCategory.NON_NATURAL else RegistrationCategory.NATURAL,
+            registrationCategory = node.entityType.category(),
             scalars = scalars.values.toList(),
             conditionalRequiredCandidates = conditionalCandidates,
             indexes = indexes,
             identity = IdentityDeclaration("localEntityId", "LONG")
         )
+    }
+
+    private fun indexKeys(node: XdHierarchyNode): List<List<String>> {
+        val natural = node.entityType as? XdNaturalEntityType<*>
+        val known = if (natural == null ||
+            natural.usesGetter("getCompositeIndices", List::class.java, XdNaturalEntityType::class.java)
+        ) ExplicitIndexFacts() else null
+        // The audited base accessor always supplies an empty list. Never read or copy an override.
+        return fact(DeclarationFactKind.INDEXES, node, known = known).indexes
+    }
+
+    private fun indexes(
+        node: XdHierarchyNode, owner: String, scalars: Map<String, ScalarDeclaration>, keys: List<List<String>>,
+        indexLink: ((Int, Int, XdHierarchyNode, String) -> Unit)? = null
+    ): List<IndexDeclaration> = keys.mapIndexed { index, fields ->
+        IndexDeclaration(owner, fields.mapIndexed { position, key ->
+            scalars[key]?.let { IndexFieldDeclaration(it.databaseName, true) }
+                ?: resolveIndexField(node, key) { host -> indexLink?.invoke(index, position, host, key) }
+                ?: throw IllegalArgumentException("Cannot build composite index by property $owner::$key")
+        })
     }
 
     private fun typeName(node: XdHierarchyNode): String =
@@ -567,7 +714,7 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
         key: String,
         scalar: XdHierarchyNode.SimpleProperty,
         property: KProperty1<*, *>?,
-        conditionalCandidates: MutableSet<String>,
+        conditionalCandidates: MutableSet<String>?,
         wholeModel: Boolean
     ): ScalarDeclaration {
         val name = kotlinName(node, key, scalar, property?.name)
@@ -589,10 +736,14 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
             if (storage.usesGetter("getRequirement", XdPropertyRequirement::class.java, base)) {
                 DeclarationRequirement.valueOf(storage.requirement.name)
             } else null)
+        val id = DeclarationPropertyId(owner, name)
+        if (conditionalCandidates == null) {
+            return ScalarDeclaration(id, databaseName, kind, type.name, type.parameters, indexed, requirement)
+        }
         val (descriptors, conditionalRequired) = constraints(node, key, scalar, direct, storage)
         val binding = fact(DeclarationFactKind.BINDING, node, scalar, key, direct.safeBinding())
         if (conditionalRequired) conditionalCandidates.add(databaseName)
-        return ScalarDeclaration(DeclarationPropertyId(owner, name), databaseName, kind, type.name, type.parameters,
+        return ScalarDeclaration(id, databaseName, kind, type.name, type.parameters,
             indexed, requirement, descriptors, binding.descriptor)
     }
 

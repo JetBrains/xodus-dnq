@@ -126,7 +126,9 @@ class ModelDeclarationScalarOwnershipTest {
         ))
         val grandchild = type("Grandchild", listOf("Root", "Child"))
         val sibling = type("Sibling", listOf("Root"))
-        val classes = capture(grandchild, child, sibling, root).expectedScalarOwnership()
+        val classes = capture(grandchild, child, sibling, root,
+            indexKeys = mapOf("Grandchild" to emptyList(), "Child" to emptyList(), "Sibling" to emptyList(),
+                "Root" to emptyList())).expectedScalarOwnership()
         assertOwner(classes.lookup("Child", "alias"), "Root", "alias", EngineType.INTEGER)
         assertOwner(classes.lookup("Child", "indirect"), "Root", "indirect", EngineType.LINK)
         assertOwner(classes.lookup("Grandchild", "set"), "Root", "set", EngineType.EMBEDDEDSET, EngineType.INTEGER)
@@ -153,7 +155,10 @@ class ModelDeclarationScalarOwnershipTest {
             constraints = listOf(bounds, opaque)
         )))
         val leaf = type("Leaf", listOf("Root", "Middle", "Child"))
-        val capture = capture(leaf, child, middle, root)
+        val capture = capture(leaf, child, middle, root, indexKeys = mapOf(
+            "Leaf" to emptyList(), "Child" to emptyList(),
+            "Middle" to listOf(listOf("top"), listOf("top", "extra")), "Root" to emptyList()
+        ))
         val classes = capture.expectedScalarOwnership()
         val lookup = classes.lookup("Leaf", "shared")
         assertOwner(lookup, "Root", "shared", EngineType.LONG)
@@ -185,7 +190,7 @@ class ModelDeclarationScalarOwnershipTest {
             scalar("Child", "unknown", "Token"), scalar("Child", "badSet", "Set"),
             scalar("Child", "unproved").copy(requirement = REQUIRED), scalar("Child", "identity", "Long", "localEntityId")
         ), conditional = setOf("notCaptured"))
-        val capture = capture(root, child)
+        val capture = capture(root, child, indexKeys = mapOf("Root" to emptyList(), "Child" to emptyList()))
         val classes = capture.copy(scalarInstallers = capture.scalarInstallers - ScalarSlotId("Child", "unproved"))
             .expectedScalarOwnership()
         val conflict = classes.lookup("Child", "shared")
@@ -212,7 +217,9 @@ class ModelDeclarationScalarOwnershipTest {
         val child = type("Child", listOf("Root"))
         val leaf = type("Leaf", listOf("Root", "Child"))
         val sibling = type("Sibling", listOf("Root"))
-        val capture = capture(root, child, leaf, sibling)
+        val capture = capture(root, child, leaf, sibling, indexKeys = mapOf(
+            "Root" to emptyList(), "Child" to emptyList(), "Leaf" to emptyList(), "Sibling" to emptyList()
+        ))
         val missing = ScalarSlotId("Child", "lost")
         val classes = capture.copy(scalarInstallers = capture.scalarInstallers + (missing to null))
             .expectedScalarOwnership()
@@ -240,7 +247,10 @@ class ModelDeclarationScalarOwnershipTest {
         for ((ancestors, gap) in cases) {
             val broken = type("Broken", ancestors, listOf(scalar("Broken", "value")))
             val cycle = type("Cycle", listOf("Broken"))
-            val classes = capture(root, parent, detached, broken, cycle).expectedScalarOwnership()
+            val classes = capture(root, parent, detached, broken, cycle, indexKeys = mapOf(
+                "Root" to emptyList(), "Parent" to emptyList(), "Detached" to emptyList(),
+                "Broken" to emptyList(), "Cycle" to emptyList()
+            )).expectedScalarOwnership()
             assertEquals(gap, classes.getValue("Broken").lineageGap, ancestors.toString())
             assertGap(classes.lookup("Broken", "value"), gap)
             assertEquals(ScalarSlotId("Broken", "value"), classes.lookup("Broken", "value").selected?.slot)
@@ -261,9 +271,14 @@ class ModelDeclarationScalarOwnershipTest {
     ) = ScalarDeclaration(DeclarationPropertyId(origin, key), stored, kind, type, element?.let { listOf(it) },
         IndexingIntent.DEFAULT, OPTIONAL)
 
-    private fun capture(vararg types: TypeDeclaration) = CompleteDeclarationCapture(
+    private fun capture(
+        vararg types: TypeDeclaration,
+        indexKeys: Map<String, List<List<String>>>
+    ) = CompleteDeclarationCapture(
         ModelDeclarations(types.associateBy { it.name }), emptyMap(), emptyList(), emptyList(),
-        types.flatMap { host -> host.scalars.map { ScalarSlotId(host.name, it.property.kotlinName) } }.associateWith { null }
+        types.flatMap { host -> host.scalars.map { ScalarSlotId(host.name, it.property.kotlinName) } }.associateWith { null },
+        inheritedScalarIndexes = types.filter { it.registrationCategory == NATURAL }.associate { it.name to emptyList() },
+        indexKeys = indexKeys
     )
 
     private fun Map<String, ExpectedScalarClass>.lookup(host: String, name: String) = getValue(host).lookups.getValue(name)

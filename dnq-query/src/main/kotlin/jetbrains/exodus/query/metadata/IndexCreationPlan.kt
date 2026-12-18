@@ -82,29 +82,31 @@ internal fun DatabaseSessionEmbedded.planIndexCreation(
     val transactional = HashMap<String, Set<DeferredIndex>>()
     val nonTransactional = HashMap<String, Set<DeferredIndex>>()
     for ((ownerName, ownerIndices) in pendingByOwner) {
-        val ownerClass = try {
-            schema.getClass(ownerName)
-        } catch (e: Throwable) {
-            log.debug(e) { "Could not inspect $ownerName for index creation; using non-transactional creation" }
-            null
-        }
-
-        val isEmpty = try {
-            ownerClass != null && (
-                ownerClass.isEmptyForTransactionalIndexCreation(createdClasses) ||
-                    holdsNoCommittedRecords(ownerClass)
-                )
-        } catch (e: Throwable) {
-            log.debug(e) { "Could not establish whether $ownerName is empty; using non-transactional creation" }
-            false
-        }
-        if (isEmpty) {
+        if (canCreateIndexTransactionally(ownerName, createdClasses)) {
             transactional[ownerName] = ownerIndices
         } else {
             nonTransactional[ownerName] = ownerIndices
         }
     }
     return IndexCreationPlan(transactional, nonTransactional)
+}
+
+internal fun DatabaseSessionEmbedded.canCreateIndexTransactionally(
+    ownerName: String,
+    createdClasses: Set<String>
+): Boolean {
+    val ownerClass = try {
+        schema.getClass(ownerName) ?: return false
+    } catch (e: Throwable) {
+        log.debug(e) { "Could not inspect $ownerName for index creation; using non-transactional creation" }
+        return false
+    }
+    return try {
+        ownerClass.isEmptyForTransactionalIndexCreation(createdClasses) || holdsNoCommittedRecords(ownerClass)
+    } catch (e: Throwable) {
+        log.debug(e) { "Could not establish whether $ownerName is empty; using non-transactional creation" }
+        false
+    }
 }
 
 private fun SchemaClass.isEmptyForTransactionalIndexCreation(createdClasses: Set<String>): Boolean {

@@ -83,7 +83,15 @@ class ModelDeclarationStoredScalarComparisonTest {
         val orphan = ScalarSlotId("ScalarFree", "unknownKey")
         val capture = CompleteDeclarationCapture(ModelDeclarations(types.associateBy { it.name }), emptyMap(),
             emptyList(), emptyList(), listOf(ScalarSlotId("Base", "baseScore"), ScalarSlotId("Child", "childScore"),
-                ScalarSlotId("Child", "missingKey"), ScalarSlotId("Broken", "thresholdKey"), orphan).associateWith { null })
+                ScalarSlotId("Child", "missingKey"), ScalarSlotId("Broken", "thresholdKey"), orphan).associateWith { null },
+            inheritedScalarIndexes = types.filter { it.registrationCategory == NATURAL }
+                .associate { it.name to emptyList() },
+            indexKeys = mapOf(
+                "Base" to emptyList(), "Child" to listOf(listOf("childScore")),
+                "Leaf" to emptyList(), "ScalarFree" to emptyList(),
+                // Broken's index key has no captured scalar declaration.
+                "Broken" to listOf(listOf("indexOnly"))
+            ))
 
         val tx = s.begin()
         try {

@@ -160,6 +160,11 @@ private fun TransientEntityStore.registerCustomTypes(node: XdHierarchyNode) {
 }
 
 // Use the same modeled parent names as entity assembly, without walking ancestor chains.
+// Plan from registered slots before assembly adds inherited copies to logical ownIndexes.
+internal fun planLiveDeclarationIndexes(
+    nodes: Map<String, XdHierarchyNode>, autoIndex: Boolean, vararg facts: DeclarationFact<*>
+): DeclarationIndexPlan = projectLiveIndexDeclarations(nodes, autoIndex, facts)
+
 private fun inheritedEvidenceOwners(nodes: Map<String, XdHierarchyNode>): Set<String> {
     val children = nodes.entries.groupBy { it.value.parentNode?.entityType?.entityType }
     return buildSet {
@@ -369,6 +374,17 @@ internal fun ModelMetaDataImpl.addEntityMetaData(
 
 }
 
+internal class ResolvedInheritedScalarIndex(
+    val owner: XdHierarchyNode,
+    val key: String,
+    val slot: XdHierarchyNode.SimpleProperty,
+    val declaration: InheritedScalarDeclaration
+)
+
+internal class InheritedScalarIndexFacts(val requester: XdHierarchyNode, pins: List<ResolvedInheritedScalarIndex>) {
+    val pins: List<ResolvedInheritedScalarIndex> = java.util.List.copyOf(pins)
+}
+
 /** Assembly-local evidence. Negative lookups are memoized as well as hits. */
 internal class InheritedScalarBindings(
     private val modeled: Map<String, XdHierarchyNode>,
@@ -467,14 +483,24 @@ internal class InheritedScalarBindings(
             !Modifier.isStatic(getter.modifiers) && effectiveGetter(enclosingClass(node), getter) == getter
     }
 
-    fun resolve(node: XdHierarchyNode, references: List<KProperty1<*, *>>): List<InheritedScalarDeclaration> {
+    fun resolve(node: XdHierarchyNode, references: List<KProperty1<*, *>>): List<InheritedScalarDeclaration> =
+        resolvePins(node, references).map { it.declaration }
+
+    /** Resolves evaluated references while the registered hierarchy is stable. */
+    fun resolveIndexFacts(node: XdHierarchyNode, references: List<KProperty1<*, *>>): InheritedScalarIndexFacts =
+        InheritedScalarIndexFacts(node, resolvePins(node, references))
+
+    private fun resolvePins(
+        node: XdHierarchyNode, references: List<KProperty1<*, *>>
+    ): List<ResolvedInheritedScalarIndex> {
         val entityClass = enclosingClass(node)
         return references.map { reference ->
             fun invalid(): Nothing = throw IllegalArgumentException(
                 "Cannot declare non-unique index on ${node.entityType.entityType}::${reference.name}: expected an unambiguous inherited scalar"
             )
             val (receiver, referenceGetter) = reference(reference)
-            val declaration = property(node, reference.name) ?: invalid()
+            val key = reference.name
+            val declaration = property(node, key) ?: invalid()
             val owner = declaration.node.entityType
             val property = declaration.property
             val getter = getter(property.property) ?: invalid()
@@ -487,8 +513,9 @@ internal class InheritedScalarBindings(
                 effectiveGetter(entityClass, getter) != getter || aliasCount(node, field) != 1 ||
                 field == LOCAL_ENTITY_ID_PROPERTY_NAME || property.delegate.propertyType != PropertyType.PRIMITIVE
             ) invalid()
-            InheritedScalarDeclaration(field, owner.entityType, scalar.simpleName)
-        }.distinct()
+            ResolvedInheritedScalarIndex(declaration.node, key, property,
+                InheritedScalarDeclaration(field, owner.entityType, scalar.simpleName))
+        }.distinctBy { it.declaration }
     }
 
     private inline fun <K, V : Any> MutableMap<K, V?>.memo(key: K, compute: () -> V?): V? {

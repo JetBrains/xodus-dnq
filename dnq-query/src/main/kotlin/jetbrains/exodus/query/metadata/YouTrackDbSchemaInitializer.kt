@@ -575,8 +575,9 @@ internal class YouTrackDbSchemaInitializer(
                 * process Superclass1 before Subclass1. That is why we have to process entities in
                 * the topologically sorted order.
                 * */
+                val requiredIndexedScalars = HashMap<String, MutableSet<String>>()
                 for (dnqEntity in sortedEntities) {
-                    createSimplePropertiesIfAbsent(dnqEntity)
+                    createSimplePropertiesIfAbsent(dnqEntity, requiredIndexedScalars)
                 }
             }
 
@@ -941,29 +942,37 @@ internal class YouTrackDbSchemaInitializer(
 
     // Simple properties
 
-    private fun createSimplePropertiesIfAbsent(dnqEntity: EntityMetaData) {
+    private fun createSimplePropertiesIfAbsent(
+        dnqEntity: EntityMetaData,
+        requiredIndexedScalars: MutableMap<String, MutableSet<String>>
+    ) {
         appendLine(dnqEntity.type)
 
         val oClass = oSession.schema.getClass(dnqEntity.type)
+        val ownIndexFields = dnqEntity.ownIndexes.flatMap { it.fields }
 
         withPadding {
             for (propertyMetaData in dnqEntity.propertiesMetaData) {
                 if (propertyMetaData is PropertyMetaDataImpl) {
-                    val required = propertyMetaData.name in dnqEntity.requiredProperties
+                    val propertyName = propertyMetaData.name
+                    val required = propertyName in dnqEntity.requiredProperties
                     /*
                      Xodus does not let a property be null/empty if it is in an index.
                      Check out TransientSessionImpl.checkBeforeSaveChangesConstraints() for details.
                      Xodus explicitly prohibits empty values for indexed simple properties (it throws more or less understandable exception).
                      Xodus implicitly prohibits empty values for indexed links (it crashes with null pointer exception).
                      */
-                    val requiredBecauseOfIndex =
-                        dnqEntity.ownIndexes.any { index -> index.fields.any { it.name == propertyMetaData.name } }
-                    oClass.applySimpleProperty(propertyMetaData, required || requiredBecauseOfIndex)
+                    val requiredBecauseOfIndex = ownIndexFields.any { it.name == propertyName }
+                    val ownUniqueScalar = requiredBecauseOfIndex &&
+                        ownIndexFields.any { it.isProperty && it.name == propertyName }
+                    oClass.applySimpleProperty(
+                        propertyMetaData, required || requiredBecauseOfIndex, requiredIndexedScalars, ownUniqueScalar
+                    )
                 }
             }
 
             val prop = SimplePropertyMetaDataImpl(LOCAL_ENTITY_ID_PROPERTY_NAME, "long")
-            oClass.applySimpleProperty(prop, true)
+            oClass.applySimpleProperty(prop, true, requiredIndexedScalars)
             // we need this index regardless what we have in indexForEverySimpleProperty
             // the index for localEntityId must not be unique, otherwise it will not let the same localEntityId
             // for subtypes of a supertype
@@ -973,7 +982,9 @@ internal class YouTrackDbSchemaInitializer(
 
     private fun SchemaClass.applySimpleProperty(
         simpleProp: PropertyMetaDataImpl,
-        required: Boolean
+        required: Boolean,
+        requiredIndexedScalars: MutableMap<String, MutableSet<String>>,
+        ownUniqueScalar: Boolean = false
     ) {
         val mapping = simpleProp.toYouTrackDbProperty()
         val propertyName = mapping.name
@@ -1004,7 +1015,15 @@ internal class YouTrackDbSchemaInitializer(
                     addIndex(index)
                 } else { // primitive types
                     val oProperty = createPropertyIfAbsent(propertyName, mapping.type)
-                    oProperty.setRequirement(required)
+                    // An optional descendant must not clear the requirement on the owner's unique field.
+                    if (required || oProperty.name !in requiredIndexedScalars[oProperty.ownerClass.name].orEmpty()) {
+                        oProperty.setRequirement(required)
+                    }
+                    if (ownUniqueScalar && propertyName != LOCAL_ENTITY_ID_PROPERTY_NAME &&
+                        oProperty.ownerClass.name == name
+                    ) {
+                        requiredIndexedScalars.getOrPut(name) { HashSet() }.add(oProperty.name)
+                    }
                     /*
                     * A property may opt out of the automatic per-property index
                     * (SimplePropertyMetaDataImpl.isAutoIndexed, `xdStringProp(indexed = false)` in DNQ).

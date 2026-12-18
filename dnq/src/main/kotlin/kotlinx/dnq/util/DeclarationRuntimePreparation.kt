@@ -45,6 +45,9 @@ internal fun CompleteDeclarationCapture.prepareRuntimeModel(): ModelMetaDataImpl
                     propertiesMetaData = context.effectiveScalars.values.map { it.declaration.toSimplePropertyMetaData() }
                     requiredProperties = LinkedHashSet(context.required)
                     setRequiredIfProperties(LinkedHashSet(context.conditionalRequiredCandidates))
+                    inheritedScalarIndexes = this@prepareRuntimeModel.inheritedScalarIndexes.getValue(name).map { pin ->
+                        InheritedScalarDeclaration(pin.databaseName, pin.slot.host, pin.primitiveTypeName)
+                    }
                     ownIndexes = context.ownIndexes.mapTo(LinkedHashSet()) { index ->
                         IndexImpl().apply {
                             ownerEntityType = index.owner

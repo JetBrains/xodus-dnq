@@ -196,6 +196,9 @@ internal fun DatabaseSessionEmbedded.initializeComplementaryPropertiesForNewInde
     }
 }
 
+internal fun legacyIndexName(owner: String, keys: Collection<String>, unique: Boolean): String =
+    "${owner}_${keys.sorted().joinToString("_")}${if (unique) "_unique" else ""}".replace(' ', '_')
+
 internal data class DeferredIndex(
     val ownerVertexName: String,
     val indexName: String,
@@ -204,7 +207,7 @@ internal data class DeferredIndex(
 ) {
     constructor(ownerVertexName: String, properties: Set<String>, unique: Boolean) : this(
         ownerVertexName,
-        indexName = "${ownerVertexName}_${properties.sorted().joinToString("_")}${if (unique) "_unique" else ""}".replace(' ', '_'),
+        indexName = legacyIndexName(ownerVertexName, properties, unique),
         properties,
         unique = unique
     )
