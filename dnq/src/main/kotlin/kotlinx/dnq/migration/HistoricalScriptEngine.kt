@@ -21,6 +21,7 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityEntry
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
+import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransaction.TXSTATUS
 import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransactionImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_CUSTOM_PROPERTY_NAME
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.IGNORED_SUFFIXES
@@ -59,22 +60,28 @@ internal class HistoricalScriptEngine(
         reportFailure: (position: Int) -> Unit,
     ) {
         if (scripts.isEmpty()) return
+        check(executingRun.get() == null) { "Historical script runs cannot overlap on one thread" }
         transaction.requireActiveWritableTransaction()
         check(transaction.getStore().getCurrentTransaction() === transaction) { "Not the caller's current transaction" }
         val run = Run(transaction, writableFields.mapValues { it.value.toSet() }, afterNativeWrite)
-        scripts.forEachIndexed { index, script ->
-            try {
-                run.checkActive()
-                script(run)
-                run.checkActive()
-            } catch (failure: Throwable) {
-                val original = run.invalidate(failure)
+        executingRun.set(run)
+        try {
+            scripts.forEachIndexed { index, script ->
                 try {
-                    reportFailure(index + 1)
-                } finally {
-                    throw original
+                    run.checkActive()
+                    script(run)
+                    run.checkActive()
+                } catch (failure: Throwable) {
+                    val original = run.invalidate(failure)
+                    try {
+                        reportFailure(index + 1)
+                    } finally {
+                        throw original
+                    }
                 }
             }
+        } finally {
+            executingRun.remove()
         }
     }
 
@@ -86,6 +93,7 @@ internal class HistoricalScriptEngine(
         private val session = transaction.activeYtdbSession()
         private val native = session.activeTransaction
         private val id = native.id
+        private val operation = checkNotNull(native.atomicOperation) { "No writable native transaction" }
         private val thread = Thread.currentThread()
         private var failure: Throwable? = null
 
@@ -94,10 +102,10 @@ internal class HistoricalScriptEngine(
         fun checkActive() {
             check(failure == null) { "Historical script run failed" }
             check(Thread.currentThread() === thread && !session.isClosed &&
-                session.activeTransactionOrNull === native && native.id == id &&
+                session.activeTransactionOrNull === native && native.id == id && native.status == TXSTATUS.BEGUN &&
+                native.atomicOperation === operation && session.effectiveReadAtomicOperation === operation &&
                 transaction.getStore().getCurrentTransaction() === transaction &&
-                transaction.activeYtdbSession() === session &&
-                session.effectiveReadAtomicOperation === native.atomicOperation
+                transaction.activeYtdbSession() === session
             ) { "Historical script transaction is no longer active" }
             check(session.hooks.isEmpty()) { "Native record hooks can change historical rows" }
         }
@@ -154,6 +162,7 @@ internal class HistoricalScriptEngine(
 
             override fun writeText(name: String, value: String?) {
                 checkActive()
+                check(executingRun.get() === this@Run) { "Only the executing run can write through this row" }
                 val type = checkNotNull(row.schemaClassName)
                 require(writableFields[type]?.contains(name) == true && isApplicationName(name) &&
                     row.field(blobHashProperty(name)) == null && row.field(blobSizeProperty(name)) == null
@@ -164,6 +173,9 @@ internal class HistoricalScriptEngine(
                 }
                 val old = requireNotNull(row.field(name)) { "No stored field: $type.$name" }
                 require(old.value == null || old.value is String) { "Not stored text: $type.$name" }
+                require(value == null || Charsets.UTF_8.newEncoder().canEncode(value)) {
+                    "Text cannot be stored as UTF-8: $type.$name"
+                }
                 try {
                     if (value == null) row.removeProperty<Any?>(name) else row.setProperty(name, value)
                     afterNativeWrite()
@@ -180,6 +192,7 @@ internal class HistoricalScriptEngine(
     }
 
     companion object {
+        private val executingRun = ThreadLocal<Run>()
         private val textName = Regex("[A-Za-z][A-Za-z0-9_]*")
 
         private fun isApplicationName(name: String): Boolean {
