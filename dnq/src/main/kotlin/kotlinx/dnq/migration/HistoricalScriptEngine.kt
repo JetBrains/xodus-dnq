@@ -103,13 +103,18 @@ internal class HistoricalScriptEngine(
             check(failure == null) { "Historical script run failed" }
             val inactiveMessage = "Historical script transaction is no longer active"
             check(Thread.currentThread() === thread) { inactiveMessage }
-            if (session.isClosed ||
-                session.activeTransactionOrNull !== native || native.id != id || native.status != TXSTATUS.BEGUN ||
-                native.atomicOperation !== operation || session.effectiveReadAtomicOperation !== operation ||
-                transaction.getStore().getCurrentTransaction() !== transaction ||
-                transaction.activeYtdbSession() !== session
-            ) {
-                val mismatch = IllegalStateException(inactiveMessage)
+            val reason = when {
+                session.isClosed ||
+                    session.activeTransactionOrNull !== native || native.id != id || native.status != TXSTATUS.BEGUN ||
+                    native.atomicOperation !== operation || session.effectiveReadAtomicOperation !== operation ||
+                    transaction.getStore().getCurrentTransaction() !== transaction -> inactiveMessage
+                // Session retrieval requires an active transaction.
+                transaction.isFinished -> "The transaction is finished"
+                transaction.activeYtdbSession() !== session -> inactiveMessage
+                else -> null
+            }
+            if (reason != null) {
+                val mismatch = IllegalStateException(reason)
                 throw if (executingRun.get() === this) invalidate(mismatch) else mismatch
             }
             check(session.hooks.isEmpty()) { "Native record hooks can change historical rows" }

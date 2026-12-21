@@ -19,6 +19,7 @@ import YouTrackDBFactory
 import com.jetbrains.youtrackdb.api.DatabaseType
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
+import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraph
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import jetbrains.exodus.entitystore.youtrackdb.*
@@ -324,6 +325,87 @@ class HistoricalScriptEngineTest {
         assertFalse(laterScriptEntered)
         assertNotNull(accessFailures).forEach { (access, rejection) ->
             assertIs<IllegalStateException>(rejection, "$access must reject after restoring the read view")
+        }
+    }
+
+    @Test
+    fun caughtFinishedTransactionStopsTheSameRun() {
+        var caught: IllegalStateException? = null
+        lateinit var caughtStack: List<StackTraceElement>
+        var accessFailures: Map<String, Throwable?>? = null
+        val reports = mutableListOf<Int>()
+        var laterScriptEntered = false
+        var failure: Throwable? = null
+        trial { store, tx, session, baseline ->
+            val graph = tx.g().graph as YTDBGraph
+            val native = session.activeTransaction
+            val operation = checkNotNull(native.atomicOperation)
+            val stagedName = "Ada"
+            val expected = baseline.edit(1L) { put(NAME, stagedName) }
+            fun assertOriginalStorageOperation() {
+                assertSame(tx, store.getCurrentTransaction())
+                assertSame(native, session.activeTransaction)
+                assertTrue(native.isActive)
+                assertSame(operation, native.atomicOperation)
+                assertSame(operation, session.effectiveReadAtomicOperation)
+                assertTrue(operation.isActive)
+            }
+            lateinit var handles: Handles
+            try {
+                failure = runCatching {
+                    HistoricalScriptEngine().run(tx, writes, listOf({
+                        val scan = rows(BASE, includeDescendants = false)
+                        val row = scan.single()
+                        handles = Handles(scan, scan.iterator(), row)
+                        row.writeText(NAME, stagedName)
+                        assertEquals(expected, session.snapshot(), "Staged state after the first edit")
+                    }, {
+                        graph.withSuspendedTransaction<Unit, RuntimeException> {
+                            assertTrue(tx.isFinished)
+                            assertFalse(session.isClosed)
+                            assertOriginalStorageOperation()
+                            val rejection = assertFailsWith<IllegalStateException> { handles.row.text(NAME) }
+                            assertEquals("The transaction is finished", rejection.message)
+                            caught = rejection
+                            caughtStack = rejection.stackTrace.toList()
+                        }
+                        assertFalse(tx.isFinished)
+                        assertSame(session, tx.activeYtdbSession())
+                        accessFailures = mapOf<String, () -> Any?>(
+                            "row text" to { handles.row.text(NAME) },
+                            "row field presence" to { handles.row.has(NAME) },
+                            "row local identity" to { handles.row.localId },
+                            "scan count" to { handles.scan.count() },
+                            "scan iterator" to { handles.scan.iterator() },
+                            "saved iterator hasNext" to { handles.iterator.hasNext() },
+                            "saved iterator next" to { handles.iterator.next() },
+                            // A valid write of the same value does not change the expected raw data.
+                            "row write" to { handles.row.writeText(NAME, stagedName) },
+                        ).mapValues { (_, access) -> runCatching(access).exceptionOrNull() }
+                    }, {
+                        laterScriptEntered = true
+                    }), { reports += it })
+                }.exceptionOrNull()
+                assertFalse(tx.isFinished)
+                assertSame(session, tx.activeYtdbSession())
+                assertOriginalStorageOperation()
+                assertEquals(expected, session.snapshot(), "Staged state before caller rollback")
+            } finally {
+                tx.abort()
+            }
+            baseline
+        }
+        // Check the run outcome after both raw comparisons, even if the run continued.
+        val original = assertNotNull(caught, "No finished transaction rejection was captured. Run failure: $failure")
+        assertSame(original, failure,
+            "The caught finished transaction rejection must stop the run and reach the caller. " +
+                "Access failures: $accessFailures. Later script entered: $laterScriptEntered. " +
+                "Returned normally: ${failure == null}. Reports: $reports. Raw comparisons passed.")
+        assertEquals(caughtStack, original.stackTrace.toList())
+        assertEquals(listOf(2), reports)
+        assertFalse(laterScriptEntered)
+        assertNotNull(accessFailures).forEach { (access, rejection) ->
+            assertIs<IllegalStateException>(rejection, "$access must reject after restoring the graph transaction")
         }
     }
 
