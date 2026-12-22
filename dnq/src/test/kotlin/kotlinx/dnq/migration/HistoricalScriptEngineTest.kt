@@ -192,6 +192,64 @@ class HistoricalScriptEngineTest {
     }
 
     @Test
+    fun repeatedClearsPreserveNativeRemovalEvidence() = trial(ordinary = true) { _, tx, session, baseline ->
+        val nativeRow = session.activeTransaction.query("select from $CHILD").use {
+            it.vertexStream().findFirst().orElseThrow() as EntityImpl
+        }
+        val fields = mapOf(CHILD to setOf("number", "numbers", NOTE))
+        HistoricalScriptEngine().run(tx, fields, listOf({
+            val row = rows(CHILD).single()
+            row.writeValue("number", Int::class, null)
+            row.clearValues("numbers", Int::class)
+            val first = nativeRow.dirtyProperties.toSet() to nativeRow.propertiesCount
+            assertEquals(setOf("number", "numbers"), first.first)
+
+            row.writeValue("number", Int::class, null)
+            row.writeValues("numbers", Int::class, emptySet<Int>())
+            assertEquals(first, nativeRow.dirtyProperties.toSet() to nativeRow.propertiesCount,
+                "Repeated clears must preserve the native changed names and property count")
+            assertFalse(row.has("number"))
+            assertFalse(row.has("numbers"))
+            assertFailsWith<IllegalArgumentException> { row.clearValues("numbers", Long::class) }
+            assertFailsWith<IllegalArgumentException> { row.writeText("newText", null) }
+
+            assertTrue(row.has(NOTE))
+            assertNull(row.text(NOTE))
+            row.writeText(NOTE, null)
+            assertFalse(row.has(NOTE))
+            assertTrue(NOTE in nativeRow.dirtyProperties)
+        }), ::unexpectedFailure)
+        val expected = baseline.edit(2L) { keys.removeAll(listOf("number", "numbers", NOTE)) }
+        assertExact(expected, session.snapshot())
+        tx.abort()
+        baseline
+    }
+
+    @Test
+    fun presentEmptyDeclaredSetRequiresExactTypeWithoutWritePermission() = trial(ordinary = true) { _, tx, session, baseline ->
+        val nativeRow = session.activeTransaction.query("select from $CHILD").use {
+            it.vertexStream().findFirst().orElseThrow() as EntityImpl
+        }
+        val entry = nativeRow.rawEntries.single { it.key == "emptySet" && it.value.exists() }.value
+        assertTrue(assertIs<EmbeddedSet<*>>(entry.value).isEmpty())
+        HistoricalScriptEngine().run(tx, emptyMap(), listOf({
+            val row = rows(CHILD).single()
+            assertTrue(row.has("emptySet"))
+            assertEquals(emptySet(), row.values("emptySet", Int::class))
+            assertFailsWith<IllegalArgumentException>("A present empty integer set must reject Long") {
+                row.values("emptySet", Long::class)
+            }
+            assertFalse(row.has("absentSet"))
+            assertEquals(emptySet(), row.values("absentSet", Long::class))
+            assertTrue(row.has("nullSet"))
+            assertEquals(emptySet(), row.values("nullSet", Long::class))
+        }), ::unexpectedFailure)
+        assertExact(baseline, session.snapshot())
+        tx.abort()
+        baseline
+    }
+
+    @Test
     fun callerCommitsExactOrdinaryValues() = exactOrdinaryValues(commit = true)
 
     @Test
@@ -321,6 +379,30 @@ class HistoricalScriptEngineTest {
     }
 
     @Test
+    fun callerCommitsDirectMembershipEdits() = directMembershipEdits(commit = true)
+
+    @Test
+    fun callerRollsBackDirectMembershipEdits() = directMembershipEdits(commit = false)
+
+    private fun directMembershipEdits(commit: Boolean) = trial(ordinary = true) { _, tx, session, baseline ->
+        val members = setOf(2, 3)
+        val expected = baseline.edit(2L) { put("numbers", members) }
+        val laterReads = mutableListOf<Set<Int>>()
+        HistoricalScriptEngine().run(tx, mapOf(CHILD to setOf("numbers")), listOf({
+            val row = rows(CHILD).single()
+            assertTrue(row.addMember("numbers", Int::class, 3))
+            assertTrue(row.removeMember("numbers", Int::class, 1))
+            assertExact(expected, session.snapshot())
+        }, {
+            laterReads += rows(CHILD).single().values("numbers", Int::class)
+        }), ::unexpectedFailure)
+        assertEquals(listOf(members), laterReads)
+        assertExact(expected, session.snapshot())
+        if (commit) tx.commit() else tx.abort()
+        if (commit) expected else baseline
+    }
+
+    @Test
     fun caughtSetMutationFailureKeepsEarlierEditsUntilCallerRollback() = trial(ordinary = true) { store, tx, session, baseline ->
         val native = session.activeTransaction
         val original = IllegalStateException("planned set mutation failure")
@@ -328,6 +410,9 @@ class HistoricalScriptEngineTest {
         val entries = mutableListOf<Int>()
         val reports = mutableListOf<Int>()
         var edits = 0
+        var mutationFailure: Throwable? = null
+        var readFailure: Throwable? = null
+        var clearFailure: Throwable? = null
         lateinit var retained: Row
         val failure = assertFailsWith<IllegalStateException> {
             HistoricalScriptEngine { if (++edits == 2) throw original }.run(
@@ -337,11 +422,9 @@ class HistoricalScriptEngineTest {
                     retained.writeValue("number", Int::class, 12)
                 }, {
                     entries += 2
-                    assertSame(original, assertFailsWith<IllegalStateException> {
-                        retained.removeMember("numbers", Int::class, 1)
-                    })
-                    assertFailsWith<IllegalStateException> { retained.values("numbers", Int::class) }
-                    assertFailsWith<IllegalStateException> { retained.clearValues("numbers", Int::class) }
+                    mutationFailure = runCatching { retained.removeMember("numbers", Int::class, 1) }.exceptionOrNull()
+                    readFailure = runCatching { retained.values("numbers", Int::class) }.exceptionOrNull()
+                    clearFailure = runCatching { retained.clearValues("numbers", Int::class) }.exceptionOrNull()
                 }, {
                     entries += 3
                 }), { reports += it },
@@ -351,6 +434,9 @@ class HistoricalScriptEngineTest {
         assertEquals(stack, failure.stackTrace.toList())
         assertEquals(listOf(1, 2), entries)
         assertEquals(listOf(2), reports)
+        assertSame(original, mutationFailure)
+        assertIs<IllegalStateException>(readFailure, "Set read after failure")
+        assertIs<IllegalStateException>(clearFailure, "Set clear after failure")
         assertSame(tx, store.getCurrentTransaction())
         assertSame(native, session.activeTransaction)
         assertTrue(native.isActive)
@@ -360,27 +446,39 @@ class HistoricalScriptEngineTest {
     }
 
     @Test
-    fun caughtIdentityRefusalDuringSetInputStopsBeforeNativeWrite() = trial(ordinary = true) { _, tx, session, baseline ->
+    fun caughtIdentityRefusalDuringSetInputStopsBeforeNativeWrite() =
+        identityRefusalDuringSetInput("numbers", listOf(9))
+
+    @Test
+    fun caughtIdentityRefusalDuringEmptySetInputRejectsAbsentClear() =
+        identityRefusalDuringSetInput("absentSet", emptyList())
+
+    private fun identityRefusalDuringSetInput(
+        field: String,
+        input: List<Int>,
+    ) = trial(ordinary = true) { _, tx, session, baseline ->
         val reports = mutableListOf<Int>()
         var nativeWrites = 0
         var laterEntered = false
         lateinit var refusal: IllegalArgumentException
+        var writeFailure: Throwable? = null
         val propagated = assertFailsWith<IllegalArgumentException> {
-            HistoricalScriptEngine { nativeWrites++ }.run(tx, mapOf(CHILD to setOf("numbers", LOCAL)), listOf({
+            HistoricalScriptEngine { nativeWrites++ }.run(tx, mapOf(CHILD to setOf(field, LOCAL)), listOf({
                 val row = rows(CHILD).single()
                 val values = object : AbstractSet<Int>() {
-                    override val size = 1
+                    override val size = input.size
                     override fun iterator(): Iterator<Int> {
                         refusal = assertFailsWith { row.writeValue(LOCAL, Long::class, 3L) }
-                        return listOf(9).iterator()
+                        return input.iterator()
                     }
                 }
-                assertFailsWith<IllegalStateException> { row.writeValues("numbers", Int::class, values) }
+                writeFailure = runCatching { row.writeValues(field, Int::class, values) }.exceptionOrNull()
             }, {
                 laterEntered = true
             }), { reports += it })
         }
         assertSame(refusal, propagated)
+        assertIs<IllegalStateException>(writeFailure)
         assertEquals(0, nativeWrites)
         assertEquals(listOf(1), reports)
         assertFalse(laterEntered)
@@ -737,7 +835,8 @@ class HistoricalScriptEngineTest {
         val engine = HistoricalScriptEngine { if (caughtWrite) throw original }
         val entries = mutableListOf<Int>()
         val failedPositions = mutableListOf<Int>()
-        var checkedWhilePoisoned = false
+        var writeFailure: Throwable? = null
+        var accessFailures: Map<String, Throwable?>? = null
         lateinit var handles: Handles
         val failure = assertFailsWith<IllegalArgumentException> {
             engine.run(tx, writes, listOf({
@@ -746,10 +845,9 @@ class HistoricalScriptEngineTest {
                 val row = scan.single { it.localId == 1L }
                 handles = Handles(scan, scan.iterator(), row)
                 if (caughtWrite) {
-                    assertSame(original, assertFailsWith<IllegalArgumentException> { row.writeText(NAME, "Ada") })
-                    handles.assertInvalid()
-                    assertFailsWith<IllegalStateException> { rows(BASE) }
-                    checkedWhilePoisoned = true
+                    writeFailure = runCatching { row.writeText(NAME, "Ada") }.exceptionOrNull()
+                    val accesses = handles.accesses() + ("scope.rows" to { rows(BASE) })
+                    accessFailures = accesses.mapValues { (_, access) -> runCatching(access).exceptionOrNull() }
                 } else {
                     row.writeText(NAME, "Ada")
                     throw original
@@ -762,7 +860,14 @@ class HistoricalScriptEngineTest {
         assertEquals(stack, failure.stackTrace.toList())
         assertEquals(listOf(1), entries)
         assertEquals(listOf(1), failedPositions)
-        assertEquals(caughtWrite, checkedWhilePoisoned)
+        if (caughtWrite) {
+            assertSame(original, writeFailure)
+            assertNotNull(accessFailures).forEach { (name, rejection) ->
+                assertIs<IllegalStateException>(rejection, name)
+            }
+        } else {
+            assertNull(accessFailures)
+        }
         assertSame(native, session.activeTransaction)
         assertEquals(baseline.edit(1L) { put(NAME, "Ada") }, session.snapshot())
         handles.assertInvalid()
@@ -838,15 +943,19 @@ class HistoricalScriptEngineTest {
     }
 
     private class Handles(val scan: Scan, val iterator: Iterator<Row>, val row: Row) {
+        fun accesses(): Map<String, () -> Any?> = mapOf(
+            "scan.count" to { scan.count() },
+            "scan.iterator" to { scan.iterator() },
+            "iterator.hasNext" to { iterator.hasNext() },
+            "iterator.next" to { iterator.next() },
+            "row.localId" to { row.localId },
+            "row.has" to { row.has(NAME) },
+            "row.text" to { row.text(NAME) },
+            "row.writeText" to { row.writeText(NAME, "stale") },
+        )
+
         fun assertInvalid() {
-            assertFailsWith<IllegalStateException> { scan.count() }
-            assertFailsWith<IllegalStateException> { scan.iterator() }
-            assertFailsWith<IllegalStateException> { iterator.hasNext() }
-            assertFailsWith<IllegalStateException> { iterator.next() }
-            assertFailsWith<IllegalStateException> { row.localId }
-            assertFailsWith<IllegalStateException> { row.has(NAME) }
-            assertFailsWith<IllegalStateException> { row.text(NAME) }
-            assertFailsWith<IllegalStateException> { row.writeText(NAME, "stale") }
+            accesses().forEach { (name, access) -> assertFailsWith<IllegalStateException>(name) { access() } }
         }
     }
 
@@ -934,11 +1043,12 @@ class HistoricalScriptEngineTest {
                 for ((name, fieldType) in scalarTypes) base.createProperty(name, fieldType)
                 base.createProperty("newText", PropertyType.STRING)
                 base.createProperty("shadow", PropertyType.STRING)
-                for (name in listOf("numbers", "nullSet", "absentSet")) {
+                for (name in listOf("numbers", "nullSet", "absentSet", "emptySet")) {
                     base.createProperty(name, PropertyType.EMBEDDEDSET, PropertyType.INTEGER)
                 }
                 scalarStart.forEach { (name, value) -> setProperty(name, value) }
                 newEmbeddedSet<Int>("numbers", PropertyType.INTEGER).addAll(listOf(1, 2))
+                newEmbeddedSet<Int>("emptySet", PropertyType.INTEGER)
                 setProperty("nullSet", null)
                 setProperty("shadow", "ordinary text with a storage companion")
                 setProperty("_shadow_string_blob_hash", null)
@@ -1059,7 +1169,8 @@ class HistoricalScriptEngineTest {
         ))
         private val protectedText = "Text 😀".repeat(2500)
         private val ordinaryStart = scalarStart + mapOf(
-            "numbers" to setOf(1, 2), "nullSet" to null, "shadow" to "ordinary text with a storage companion",
+            "numbers" to setOf(1, 2), "emptySet" to emptySet<Int>(), "nullSet" to null,
+            "shadow" to "ordinary text with a storage companion",
             "_shadow_string_blob_hash" to null, "_largeText_string_blob_hash" to protectedText.hashCode(),
             "_largeText_blob_size" to 27_502L, "_binaryData_blob_size" to 3L, "binaryInline" to listOf(6.toByte()),
         )

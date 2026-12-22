@@ -19,6 +19,8 @@ import com.jetbrains.youtrackdb.internal.core.iterator.RecordIteratorCollection
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaClassInternal
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
 import com.jetbrains.youtrackdb.internal.core.query.collection.embedded.EmbeddedSet
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityEntry
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
@@ -189,16 +191,25 @@ internal class HistoricalScriptEngine(
             }
 
             override fun <T : Any> values(name: String, type: KClass<T>): Set<T> = read {
-                scalarType(type)
-                snapshot(name, type)
+                val nativeType = scalarType(type)
+                val stored = row.field(name)?.value
+                val values = snapshot(name, type, stored)
+                if (stored != null && values.isEmpty()) {
+                    val cls = storedClass()
+                    require(declarations(cls, name).all { it.matches(name, nativeType, set = true) }) {
+                        "No compatible storage type: ${cls.name}.$name"
+                    }
+                }
+                values
             }
 
             override fun writeValue(name: String, type: KClass<*>, value: Any?) {
                 val nativeType = requireWritable(name, ValueType(type))
                 checkedValue(name, type, row.field(name)?.value)
                 val next = writableValue(name, type, value)
+                if (next == null) return clear(name)
                 mutate(name, next, { checkedValue(name, type, row.field(name)?.value) }) {
-                    if (next == null) row.removeProperty<Any?>(name) else row.setProperty(name, next, nativeType)
+                    row.setProperty(name, next, nativeType)
                 }
             }
 
@@ -206,10 +217,16 @@ internal class HistoricalScriptEngine(
                 val nativeType = requireWritable(name, ValueType(type, set = true))
                 snapshot(name, type)
                 val next = values.orEmpty().mapTo(linkedSetOf()) { requireNotNull(writableValue(name, type, it)) }
-                mutate(name, next.takeUnless { it.isEmpty() }, { snapshot(name, type) }) {
-                    if (next.isEmpty()) row.removeProperty<Any?>(name)
-                    else row.newEmbeddedSet<Any>(name, nativeType).addAll(next)
+                if (next.isEmpty()) return clear(name)
+                mutate(name, next, { snapshot(name, type) }) {
+                    row.newEmbeddedSet<Any>(name, nativeType).addAll(next)
                 }
+            }
+
+            private fun clear(name: String) {
+                checkActive()
+                if (row.field(name) == null) return
+                mutate(name, null, { null }) { row.removeProperty<Any?>(name) }
             }
 
             override fun addMember(name: String, type: KClass<*>, value: Any): Boolean =
@@ -232,8 +249,8 @@ internal class HistoricalScriptEngine(
                 return true
             }
 
-            private fun <T : Any> snapshot(name: String, type: KClass<T>): Set<T> {
-                val stored = row.field(name)?.value ?: return emptySet()
+            private fun <T : Any> snapshot(name: String, type: KClass<T>, stored: Any? = row.field(name)?.value): Set<T> {
+                if (stored == null) return emptySet()
                 require(stored is EmbeddedSet<*>) { "Not a stored scalar set: $name" }
                 return stored.mapTo(linkedSetOf()) { member(name, type, it) }
             }
@@ -251,23 +268,30 @@ internal class HistoricalScriptEngine(
                 ) { unapproved }
 
                 val nativeType = scalarType(shape.scalar)
-                val cls = checkNotNull(session.schema.getClass(type)) { "Unknown historical class: $type" }
-                val declarations = (sequenceOf(cls) + cls.allSuperClasses.asSequence())
-                    .flatMap { it.declaredProperties.asSequence() }
-                    .filter { it.name.equals(name, ignoreCase = true) }
-                    .toList()
+                val cls = storedClass(type)
+                val declarations = declarations(cls, name)
                 val compatible = if (declarations.isEmpty()) {
                     !cls.isStrictMode && undeclaredFields[type]?.get(name) == shape
                 } else {
-                    declarations.all {
-                        it.name == name && if (shape.set) {
-                            it.type == PropertyType.EMBEDDEDSET && it.linkedType == nativeType && it.linkedClass == null
-                        } else it.type == nativeType
-                    }
+                    declarations.all { it.matches(name, nativeType, shape.set) }
                 }
                 require(compatible) { "No compatible storage type: $type.$name" }
                 return nativeType
             }
+
+            private fun storedClass(type: String = checkNotNull(row.schemaClassName)): SchemaClass =
+                checkNotNull(session.schema.getClass(type)) { "Unknown historical class: $type" }
+
+            private fun declarations(cls: SchemaClass, name: String): List<SchemaProperty> =
+                (sequenceOf(cls) + cls.allSuperClasses.asSequence())
+                    .flatMap { it.declaredProperties.asSequence() }
+                    .filter { it.name.equals(name, ignoreCase = true) }
+                    .toList()
+
+            private fun SchemaProperty.matches(name: String, nativeType: PropertyType, set: Boolean): Boolean =
+                this.name == name && if (set) {
+                    type == PropertyType.EMBEDDEDSET && linkedType == nativeType && linkedClass == null
+                } else type == nativeType
 
             private inline fun mutate(name: String, expected: Any?, stored: () -> Any?, edit: () -> Unit) {
                 checkActive()
