@@ -16,6 +16,7 @@
 package kotlinx.dnq.util
 
 import jetbrains.exodus.query.metadata.DeclarationPropertyId
+import kotlinx.dnq.util.LinkProjectionStatus.CONFLICT
 import kotlinx.dnq.util.LinkProjectionStatus.RESOLVED
 import kotlinx.dnq.util.LinkProjectionStatus.UNRESOLVED
 
@@ -40,6 +41,17 @@ internal class ExpectedRelationshipMapping(capture: CompleteDeclarationCapture) 
         for (use in projection.unlabeledUses) putIfAbsent(use.end.slot, use)
     }
 
+    private val invalidIndexSlots = buildMap<LinkSlotId, LinkProjectionStatus> {
+        for (field in indexFields.values) {
+            val slot = field.link ?: continue
+            when (field.status) {
+                CONFLICT -> put(slot, CONFLICT)
+                UNRESOLVED -> putIfAbsent(slot, UNRESOLVED)
+                else -> Unit
+            }
+        }
+    }
+
     private val bindings = buildMap<LinkSlotId, ExpectedRelationshipBinding> {
         val fieldsBySlot = mutableMapOf<LinkSlotId, MutableMap<IndexFieldAddress, ExpectedLinkIndexField>>()
         for ((address, field) in indexFields) {
@@ -49,7 +61,7 @@ internal class ExpectedRelationshipMapping(capture: CompleteDeclarationCapture) 
         for ((slot, use) in uses) {
             val label = use.label ?: continue
             val edge = projection.edges.getValue(label)
-            if (edge.status == RESOLVED) {
+            if (edge.status == RESOLVED && slot !in invalidIndexSlots) {
                 put(slot, ExpectedRelationshipBinding(label, use, edge, fieldsBySlot[slot].orEmpty()))
             }
         }
@@ -67,7 +79,8 @@ internal class ExpectedRelationshipMapping(capture: CompleteDeclarationCapture) 
             "Relationship $declaration does not match ${use.end.declaration.property} at $slot"
         }
         return requireNotNull(bindings[slot]) {
-            val status = use.label?.let { projection.edges.getValue(it).status } ?: UNRESOLVED
+            val status = invalidIndexSlots[slot]
+                ?: use.label?.let { projection.edges.getValue(it).status } ?: UNRESOLVED
             "$status expected relationship $declaration at $slot"
         }
     }

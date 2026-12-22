@@ -26,6 +26,7 @@ import org.junit.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class ExpectedRelationshipMappingTest {
     @Test
@@ -228,6 +229,42 @@ class ExpectedRelationshipMappingTest {
             "Base__db_link_link", _0_1), inherited.edge.storage[2])
         assertEquals(listOf(DeclarationPropertyId("Base", "link"), DeclarationPropertyId("Child", "local")),
             listOf(inherited.use.end.declaration.property, overridden.use.end.declaration.property))
+    }
+
+    @Test
+    fun invalidHelperClaimsRejectOnlyTheAffectedBindingsAndRemainVisible() {
+        val first = IndexFieldAddress("Child", 0, 1)
+        val local = IndexFieldAddress("Child", 1, 0)
+        val safe = IndexFieldAddress("Child", 1, 1)
+        val baseSlot = LinkSlotId("Base", "baseLink")
+        val childSlot = LinkSlotId("Child", "localLink")
+        val input = capture(vertex("Base", endpoint("Base", "baseLink", "A", "shared")),
+            vertex("Child", endpoint("Child", "localLink", "B", "shared"), endpoint("Child", "safe", "A"),
+                ancestors = listOf("Base"), indexes = listOf(
+                    IndexDeclaration("Child", listOf(IndexFieldDeclaration("code", true), IndexFieldDeclaration("shared", false))),
+                    IndexDeclaration("Child", listOf(IndexFieldDeclaration("shared", false), IndexFieldDeclaration("safe", false))))),
+            vertex("A")).copy(indexLinkSlots = linkedMapOf(first to baseSlot, local to childSlot,
+                safe to LinkSlotId("Child", "safe")))
+        for (complete in listOf(true, false)) {
+            val capture = if (complete) input.copy(declarations = input.declarations.copy(
+                types = input.declarations.types + ("B" to vertex("B")))) else input
+            val mapping = ExpectedRelationshipMapping(capture)
+            val status = if (complete) LinkProjectionStatus.CONFLICT else LinkProjectionStatus.UNRESOLVED
+            assertEquals(listOf(IndexFieldAddress("Child", 0, 0), first, local, safe), mapping.indexFields.keys.toList())
+            assertEquals(status, mapping.indexFields.getValue(first).status)
+            assertEquals(status, mapping.indexFields.getValue(local).status)
+            assertEquals(ExpectedLinkStorage("Child", "shared_targetEntityId", INDEX_HELPER, null),
+                mapping.indexFields.getValue(first).helper)
+            for ((property, slot) in listOf(DeclarationPropertyId("Base", "baseLink") to baseSlot,
+                DeclarationPropertyId("Child", "localLink") to childSlot)) {
+                val failure = assertFailsWith<IllegalArgumentException> { mapping.select(property, slot) }
+                assertTrue(failure.message.orEmpty().startsWith("$status "))
+            }
+            val independent = mapping.select(DeclarationPropertyId("Child", "safe"), LinkSlotId("Child", "safe"))
+            assertEquals("Child__safe_link", independent.label)
+            assertEquals(ExpectedLinkStorage("Child", "safe_targetEntityId", INDEX_HELPER, "A"),
+                independent.indexFields.getValue(safe).helper)
+        }
     }
 
     private fun vertex(name: String, vararg ends: EndpointDeclaration, ancestors: List<String> = emptyList(),
