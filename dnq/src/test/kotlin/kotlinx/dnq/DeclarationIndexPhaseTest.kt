@@ -106,6 +106,47 @@ class DeclarationIndexPhaseTest {
     }
 
     @Test
+    fun nativeWritesRollbackRejectDuplicateTargetsAndMaintainBothCompositeIndexes() {
+        val ids = create()
+        val child = ids.getValue("child")
+        val target = ids.getValue("a")
+        fun DatabaseSessionEmbedded.addTarget() {
+            activeTransaction.loadVertex(child).addEdge(activeTransaction.loadVertex(target), edgeNames.getValue(local))
+        }
+        fun DatabaseSessionEmbedded.checkAddition() {
+            phase.verify(this, all)
+            withTx {
+                val expected = listOf(child)
+                assertEquals(expected, installed(mixed).getRids(this, CompositeKey("second", target)).use { it.toList() })
+                assertEquals(expected, installed(both).getRids(this, CompositeKey(target, ids.getValue("b"))).use { it.toList() })
+            }
+        }
+        val kept = session {
+            phase.build(this, all, emptySet())
+            val before = indexIds(all)
+            val tx = begin()
+            addTarget()
+            tx.rollback()
+            phase.verify(this, all)
+            assertEntries(ids, "second")
+            val duplicate = assertFailsWith<RecordDuplicatedException> {
+                withTx {
+                    activeTransaction.loadVertex(child).addEdge(activeTransaction.loadVertex(ids.getValue("d")),
+                        edgeNames.getValue(remote))
+                }
+            }
+            assertEquals(solo, duplicate.indexName)
+            assertEquals(ids.getValue("d"), duplicate.key)
+            phase.verify(this, all)
+            assertEntries(ids, "second")
+            withTx { addTarget() }
+            checkAddition()
+            before
+        }
+        session { checkAddition(); assertEquals(kept, indexIds(all)) }
+    }
+
+    @Test
     fun duplicatePreservesLogicalOrderCleansOnlyAttemptAndRetriesAfterCorrection() {
         val ids = create(duplicate = true)
         val kept = session {

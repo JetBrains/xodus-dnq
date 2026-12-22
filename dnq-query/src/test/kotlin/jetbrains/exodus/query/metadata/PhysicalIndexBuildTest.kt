@@ -21,6 +21,8 @@ import com.jetbrains.youtrackdb.internal.core.collate.DefaultCollate
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.INTEGER
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINK
+import io.mockk.every
+import io.mockk.mockkObject
 import jetbrains.exodus.entitystore.youtrackdb.testutil.InMemoryYouTrackDB
 import jetbrains.exodus.query.metadata.PhysicalIndexStatus.CONFIRMED_MISSING
 import jetbrains.exodus.query.metadata.PhysicalIndexStatus.UNVERIFIABLE
@@ -259,6 +261,38 @@ class PhysicalIndexBuildTest {
                 ExplicitModelIndex(listOf(scalar("Item", "key")), true)
             ))), autoIndex = false
         ))
+    }
+
+    @Test
+    fun failedCleanupReadPreservesDuplicateAndBlocksReuseOfThePartialRegistration() = db.withSession { s ->
+        val plan = s.preparePhaseSchema()
+        s.withTx {
+            repeat(2) { s.activeTransaction.newVertex("Item").setProperty("key", 7) }
+        }
+        val name = deferredIndexes.single()
+        val manager = s.sharedContext.indexManager
+        fun build() = s.buildVerifiedIndexPhase(deferredIndexes, emptySet(), {
+            BoundIndexPhase(plan.map { BoundPhaseIndex(it, null) }) { VerifiedIndexMembership(s, emptyMap()) }
+        }) { _, failure -> failure }
+
+        // Fail the pre-drop read of the failed registration, not preflight or the populated fill.
+        val cleanup = IllegalStateException("cleanup catalog unavailable")
+        val schema = s.schema
+        mockkObject(schema) {
+            every { schema.indexExists(name) } answers {
+                val exists = callOriginal()
+                if (exists && !s.isTxActive) throw cleanup
+                exists
+            }
+            val primary = assertFailsWith<RecordDuplicatedException> { build() }
+            assertEquals(name, primary.indexName)
+            assertEquals(7, primary.key)
+            assertSame(cleanup, primary.suppressed.single())
+        }
+        val retained = s.withTx { assertNotNull(manager.getIndex(s, name)).indexId }
+        val rejection = assertFailsWith<IllegalStateException> { build() }
+        assertTrue(rejection.message.orEmpty().contains("missingCount="))
+        s.withTx { assertEquals(retained, assertNotNull(manager.getIndex(s, name)).indexId) }
     }
 
     @Test
