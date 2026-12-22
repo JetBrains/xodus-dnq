@@ -147,7 +147,7 @@ private class PhysicalIndexView(
     private val classes = HashMap<String, SchemaClass?>()
     private val lookups = StartupIndexOmissionCheck()
     private val covered = HashMap<Pair<String, String>, Boolean>()
-    private var nativeSubclasses: MutableMap<String, Collection<SchemaClass>>? = null
+    private var nativeScopes: MutableMap<String, NativeScope>? = null
 
     private fun owner(name: String): SchemaClass? {
         if (name !in classes) classes[name] = reads.owner(schema, name)?.takeIf { it.name == name }
@@ -234,10 +234,11 @@ private class PhysicalIndexView(
         val owner = owner(planned.owner) ?: return unknown("No exact schema class for ${planned.owner}")
         if (!owner.isVertexType) return conflict("Native index owner ${owner.name} is not a vertex class")
         val collections = collectionNames(owner) ?: return unknown("Unresolved collection coverage for ${owner.name}")
-        verifyNativeFields(owner, planned.components)?.let { return it }
-        val subclasses = nativeSubclasses ?: HashMap<String, Collection<SchemaClass>>().also { nativeSubclasses = it }
-        for (scope in subclasses.getOrPut(owner.name) { owner.allSubclasses }) {
-            verifyNativeFields(scope, planned.components)?.let { return it }
+        val scopes = nativeScopes ?: HashMap<String, NativeScope>().also { nativeScopes = it }
+        val scope = scopes.getOrPut(owner.name) { NativeScope(owner) }
+        for (component in planned.components) {
+            val check = scope.checkBinding(component)
+            if (check.status != PhysicalIndexStatus.COMPATIBLE) return check
         }
 
         val kind = if (planned.unique) "UNIQUE" else "NOTUNIQUE"
@@ -256,21 +257,29 @@ private class PhysicalIndexView(
         return compareInstalled(actual, owner.name, collections, kind, expected, specifications)
     }
 
-    private fun verifyNativeFields(scope: SchemaClass, components: List<NativeIndexComponent>): IndexDefinitionCheck? {
-        val fields = lookups.fields(scope)
-        for (component in components) {
-            val key = component.property
-            val field = fields.getProperty(key) ?: return unknown("Missing effective field ${scope.name}.$key")
-            val matches = when (component) {
-                is NativeIndexComponent.Scalar -> field.matchesScalar(key, component.binding)
-                is NativeIndexComponent.LinkBagByValue ->
-                    field.name == key && field.ownerClass.name == component.declaringClass &&
-                        field.type == PropertyType.LINKBAG &&
-                        field.linkedClass?.takeIf { it.isEdgeType }?.name == component.edgeClass
+    private inner class NativeScope(private val owner: SchemaClass) {
+        private val subclasses = owner.allSubclasses
+        private val checkedBindings = HashMap<NativeIndexComponent, IndexDefinitionCheck>()
+
+        fun checkBinding(component: NativeIndexComponent): IndexDefinitionCheck =
+            checkedBindings.getOrPut(component) {
+                verifyNativeField(owner, component)
+                    ?: subclasses.firstNotNullOfOrNull { verifyNativeField(it, component) }
+                    ?: compatible
             }
-            if (!matches) return conflict("Effective field ${scope.name}.$key differs from the planned binding")
+    }
+
+    private fun verifyNativeField(scope: SchemaClass, component: NativeIndexComponent): IndexDefinitionCheck? {
+        val key = component.property
+        val field = lookups.fields(scope).getProperty(key) ?: return unknown("Missing effective field ${scope.name}.$key")
+        val matches = when (component) {
+            is NativeIndexComponent.Scalar -> field.matchesScalar(key, component.binding)
+            is NativeIndexComponent.LinkBagByValue ->
+                field.name == key && field.ownerClass.name == component.declaringClass &&
+                    field.type == PropertyType.LINKBAG &&
+                    field.linkedClass?.takeIf { it.isEdgeType }?.name == component.edgeClass
         }
-        return null
+        return if (matches) null else conflict("Effective field ${scope.name}.$key differs from the planned binding")
     }
 
     private fun compareInstalled(
