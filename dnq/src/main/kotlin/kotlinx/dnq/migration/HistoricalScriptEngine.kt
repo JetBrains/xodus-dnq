@@ -219,7 +219,7 @@ internal class HistoricalScriptEngine(
             for ((type, fields) in targets) {
                 val cls = storedClass(type)
                 val names = sortedMapOf<String, String>(String.CASE_INSENSITIVE_ORDER)
-                val mandatory = mutableSetOf<String>()
+                val mandatory = mutableMapOf<String, Boolean>()
                 val notNull = mutableSetOf<String>()
                 val declared = mutableSetOf<String>()
                 for ((name, shape) in fields) {
@@ -246,7 +246,7 @@ internal class HistoricalScriptEngine(
                             "Unsupported constraints: $type.$name"
                         }
                         declared += name
-                        if (property.isMandatory) mandatory += name
+                        if (final && property.isMandatory) mandatory[name] = false
                         if (property.isNotNull) notNull += name
                     }
                     for (index in (owner as SchemaClassInternal).classIndexesInternal) {
@@ -262,6 +262,7 @@ internal class HistoricalScriptEngine(
                         check(!reserved(key)) { "Occupied temporary storage: $type.$key" }
                         val name = names[key] ?: continue
                         require(key == name) { "Protected or ambiguous storage: $type.$key" }
+                        if (mandatory.isNotEmpty()) mandatory.replace(name, true)
                         val value = entry.value
                         if (value == null) {
                             check(!final || name !in notNull) { "Null target: $type.$name" }
@@ -269,10 +270,17 @@ internal class HistoricalScriptEngine(
                             val shape = fields.getValue(name)
                             if (final || name in declared) checkStored("$type.$name", shape, entry)
                             else requireOrdinary("$type.$name", value)
+                            if (final && name !in declared && value is EmbeddedSet<*> && value.isEmpty()) {
+                                check(undeclaredFields[type]?.get(name) == shape) {
+                                    "Unproven empty set type: $type.$name"
+                                }
+                            }
                         }
                     }
-                    if (final) for (name in mandatory) {
-                        check(row.field(name) != null) { "Missing mandatory target: $type.$name" }
+                    // Reuse the flags for the next row instead of scanning its entries once per required name.
+                    for (field in mandatory) {
+                        check(field.value) { "Missing mandatory target: $type.${field.key}" }
+                        field.setValue(false)
                     }
                 }
             }

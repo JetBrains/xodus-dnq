@@ -641,6 +641,27 @@ class HistoricalScriptEngineTest {
     }
 
     @Test
+    fun emptyUndeclaredSetNeedsIndependentTypeEvidenceAtCompletion() = trial(ordinary = true) { _, tx, session, baseline ->
+        session.child().newEmbeddedSet<Short>("freeSet", PropertyType.SHORT)
+        val matching = mapOf(CHILD to mapOf("freeSet" to ValueType(Short::class, set = true)))
+        val other = mapOf(CHILD to mapOf("freeSet" to ValueType(String::class, set = true)))
+        for (fields in listOf(emptyMap(), ordinaryUndeclared)) {
+            val failure = assertFailsWith<IllegalStateException> {
+                HistoricalScriptEngine(fields, other).run(tx, emptyMap(), emptyList(), ::unexpectedFailure)
+            }
+            assertContains(failure.message.orEmpty(), "Unproven empty set type: $CHILD.freeSet")
+        }
+        HistoricalScriptEngine(ordinaryUndeclared, matching).run(tx, emptyMap(), emptyList(), ::unexpectedFailure)
+        assertExact(baseline.edit(2L) { put("freeSet", emptySet<Short>()) }, session.snapshot())
+        HistoricalScriptEngine(ordinaryUndeclared, other).run(tx, mapOf(CHILD to setOf("freeSet")), listOf({
+            rows(CHILD).single().writeValues("freeSet", String::class, setOf("a"))
+        }), ::unexpectedFailure)
+        assertExact(baseline.edit(2L) { put("freeSet", setOf("a")) }, session.snapshot())
+        tx.abort()
+        baseline
+    }
+
+    @Test
     fun unownedPhysicalResidueBlocksCompletion() = trial { _, tx, session, baseline ->
         val failure = assertFailsWith<IllegalStateException> {
             HistoricalScriptEngine(targets = textTargets).run(tx, writes, listOf({
@@ -676,16 +697,21 @@ class HistoricalScriptEngineTest {
     @Test
     fun clearingTemporariesCannotConcealMissingMandatoryData() = trial(prepare = {
         schema.getClass(BASE).getProperty(NAME).setMandatory(true).setNotNull(true)
+        schema.getClass(BASE).getProperty(NOTE).setMandatory(true)
     }) { _, tx, session, baseline ->
+        val engine = HistoricalScriptEngine(targets = mapOf(BASE to mapOf(
+            NAME to ValueType(String::class), NOTE to ValueType(String::class)
+        )))
+        engine.run(tx, writes, emptyList(), ::unexpectedFailure)
         val failure = assertFailsWith<IllegalStateException> {
-            HistoricalScriptEngine(targets = textTargets).run(tx, writes, listOf({
+            engine.run(tx, writes, listOf({
                 val row = rows(CHILD).single()
                 row.writeValues(NAME, Int::class, setOf(1))
                 assertTrue(row.removeMember(NAME, Int::class, 1))
                 assertFalse(row.has(NAME))
             }), ::unexpectedFailure)
         }
-        assertContains(failure.message.orEmpty(), "Missing mandatory target")
+        assertContains(failure.message.orEmpty(), "Missing mandatory target: $CHILD.$NAME")
         assertEquals(baseline.edit(2L) { remove(NAME) }, session.snapshot())
         tx.abort()
         baseline
