@@ -28,7 +28,8 @@ import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader
  * Only preparation opens extents; all later operations use endpoint buckets and the caller's overlay.
  */
 internal class YouTrackDbRelationshipEndpoints(
-    private val session: DatabaseSessionEmbedded, labels: Set<String>
+    private val session: DatabaseSessionEmbedded, labels: Set<String>,
+    extentOpens: YouTrackDbRelationshipEvidenceReader.ExtentOpens?
 ) {
     data class Edge(val rid: RID, val source: RID, val target: RID)
 
@@ -65,6 +66,7 @@ internal class YouTrackDbRelationshipEndpoints(
                 check(id >= 0 && schema.getClassByCollectionId(id)?.name == label && owners.put(id, label) == null) {
                     "Uncertain extent owner: $id for [$label]"
                 }
+                extentOpens?.opening(id)
                 YouTrackDbRelationshipEvidenceReader.openNativeExtent(session, id).use { rows ->
                     while (rows.hasNext()) {
                         if (Thread.currentThread().isInterrupted) throw InterruptedException("Endpoint preparation interrupted")

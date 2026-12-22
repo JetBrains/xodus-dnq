@@ -13,6 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+@file:Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
+
 package kotlinx.dnq
 
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
@@ -25,6 +27,7 @@ import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_n
 import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.*
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
+import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.ExtentOpens
 import kotlinx.dnq.util.*
 import org.junit.Rule
 import org.junit.Test
@@ -127,6 +130,26 @@ class YouTrackDbBoundRelationshipViewTest {
         }
     }
 
+    @Test fun pendingEdgeIsStillVisibleWhenBothBagsOmitItBeforeOrAfterPreparation() = fixture {
+        for (prepareFirst in listOf(false, true)) candidateWrite(false) {
+            val source = candidateRow("Child", "empty")
+            val prepared = if (prepareFirst) view() else null
+            val target = candidateVertex("Target", 16)
+            val rid = source.addEdge(target, EDGE).identity
+            assertFalse(rid.isPersistent)
+            assertTrue(source.raw(OUT).remove(rid))
+            assertTrue(target.raw(IN).remove(rid))
+            val view = prepared ?: view()
+            val before = activeTransaction.mutationVersion
+            assertContains(assertFailsWith<IllegalStateException> { view.targets(source, slot) }.message.orEmpty(), OUT)
+            assertContains(assertFailsWith<IllegalStateException> { view.sources(target, slot, "Child") }.message.orEmpty(), IN)
+            assertContains(assertFailsWith<IllegalStateException> {
+                YouTrackDbRelationshipEditPlan.clear(view, source, slot)
+            }.message.orEmpty(), OUT)
+            assertEquals(before, activeTransaction.mutationVersion)
+        }
+    }
+
     @Test fun wrongEdgeAndOppositeIdsAreRejectedSeparatelyOnEachSide() = fixture {
         for (incoming in listOf(false, true)) for (wrongEdge in listOf(false, true)) candidateWrite(false) {
             val source = candidateRow("Child", "source")
@@ -161,8 +184,31 @@ class YouTrackDbBoundRelationshipViewTest {
             assertFailsWith<IllegalStateException> { plan.claim(this) }
             assertTrue(source.raw(HELPER).remove(target.identity))
             assertFailsWith<IllegalStateException> { view.sources(target, slot, "Child") }
+            val omitted = listOf(selection.copy(requiredHelpers = emptySet()))
+            assertFailsWith<IllegalArgumentException> { YouTrackDbBoundRelationshipView.prepare(this, capture, omitted) }
+            assertContains(assertFailsWith<IllegalStateException> {
+                YouTrackDbBoundRelationshipView.prepare(this, capture, omitted, setOf(address))
+            }.message.orEmpty(), HELPER)
             assertFailsWith<IllegalArgumentException> {
-                YouTrackDbBoundRelationshipView.prepare(this, capture, listOf(selection.copy(requiredHelpers = emptySet())))
+                YouTrackDbBoundRelationshipView.prepare(this, capture.copy(indexLinkSlots = emptyMap()), omitted)
+            }
+        }
+    }
+
+    @Test fun explicitNativeScopeCannotSilentlyIgnoreUndeclaredHelperMembers() {
+        val native = listOf(selection.copy(requiredHelpers = emptySet()))
+        RelationshipCandidateStore(folder.newFolder()).open {
+            candidateWrite { candidateSetup(capture, native) }
+            candidateWrite(false) {
+                val source = candidateVertex("Child", 1)
+                val target = candidateVertex("Target", 2)
+                val view = YouTrackDbBoundRelationshipView.prepare(this, capture, native, setOf(address))
+                val plan = YouTrackDbRelationshipEditPlan.add(view, source, slot, target)
+                assertTrue(plan.additions.single().binding.requiredHelpers.isEmpty())
+                source.setProperty(HELPER, LinkBag(this).apply { add(target.identity) })
+                assertContains(assertFailsWith<IllegalStateException> {
+                    YouTrackDbRelationshipEditPlan.add(view, source, slot, target)
+                }.message.orEmpty(), "Occupied helper")
             }
         }
     }
@@ -176,7 +222,10 @@ class YouTrackDbBoundRelationshipViewTest {
                 val source = candidateRow("Child", "source")
                 val target = candidateRow("Target", "target")
                 val empty = candidateRow("Child", "empty")
-                val view = view()
+                val opened = ExtentOpens()
+                val view = YouTrackDbBoundRelationshipView.prepare(this, capture, listOf(selection), extentOpens = opened)
+                val extents = schema.getClass(EDGE).collectionIds.toList()
+                assertEquals(extents, opened.ids)
                 val baseline = stats.loadedRecords
                 repeat(3) { step ->
                     empty.setProperty("step", step)
@@ -184,6 +233,7 @@ class YouTrackDbBoundRelationshipViewTest {
                     assertEquals(listOf(source.identity), view.sources(target, slot, "Child").map { it.asOId() })
                     assertTrue(view.targets(empty, slot).isEmpty())
                 }
+                assertEquals(extents, opened.ids, "Repeated reads reopened the prepared edge class")
                 assertEquals(baseline, stats.loadedRecords, "Unexpected additional storage loads after preparation")
             }
         }

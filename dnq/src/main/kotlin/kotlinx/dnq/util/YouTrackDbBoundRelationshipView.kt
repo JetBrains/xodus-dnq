@@ -24,6 +24,7 @@ import jetbrains.exodus.entitystore.youtrackdb.RIDEntityId
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME
 import jetbrains.exodus.entitystore.youtrackdb.requireClassId
 import jetbrains.exodus.entitystore.youtrackdb.requireSchemaClass
+import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.ExtentOpens
 import kotlinx.dnq.util.RelationshipOperationCheck.Prepared
 import kotlinx.dnq.util.RelationshipOperationCheck.Rejected
 import kotlinx.dnq.util.YouTrackDbRelationshipEndpoints.Edge
@@ -35,13 +36,14 @@ internal data class BoundRelationshipEdge(
 /** Inactive direct operations. Keep this prepared batch for the lifetime of the caller transaction. */
 internal class YouTrackDbBoundRelationshipView private constructor(
     val session: DatabaseSessionEmbedded, capture: CompleteDeclarationCapture,
-    selections: List<RelationshipSchemaSelection>, nativeIndexes: Set<IndexFieldAddress>
+    selections: List<RelationshipSchemaSelection>, nativeIndexes: Set<IndexFieldAddress>, extentOpens: ExtentOpens?
 ) {
     companion object {
         fun prepare(
             session: DatabaseSessionEmbedded, capture: CompleteDeclarationCapture,
-            selections: List<RelationshipSchemaSelection>, nativeIndexes: Set<IndexFieldAddress> = emptySet()
-        ) = YouTrackDbBoundRelationshipView(session, capture, selections, nativeIndexes)
+            selections: List<RelationshipSchemaSelection>, nativeIndexes: Set<IndexFieldAddress> = emptySet(),
+            extentOpens: ExtentOpens? = null
+        ) = YouTrackDbBoundRelationshipView(session, capture, selections, nativeIndexes, extentOpens)
     }
 
     val contexts = DeclarationSchemaContexts(capture)
@@ -49,21 +51,39 @@ internal class YouTrackDbBoundRelationshipView private constructor(
     private val selected = selections.associateBy({ it.slot }, { it.copy(requiredHelpers = it.requiredHelpers.toSet()) })
     private data class Context(val slot: LinkSlotId, val source: String, val target: String?)
     private val bindings = mutableMapOf<Context, Prepared>()
+    private val excludedHelpers = mutableMapOf<Pair<LinkSlotId, String>, MutableSet<String>>()
     private val endpoints: YouTrackDbRelationshipEndpoints
 
     init {
         require(selected.size == selections.size) { "Duplicate relationship selection" }
         val mapping = ExpectedRelationshipMapping(capture)
         val labels = hashSetOf<String>()
+        val unresolvedOwners = mapping.indexFields.entries.mapNotNullTo(hashSetOf()) { (position, field) ->
+            position.owner.takeIf { !field.field.isProperty && field.link == null }
+        }
         for ((declaration, slot, helpers) in selections) {
             val expected = mapping.select(declaration, slot)
             require(expected.indexFields.keys.containsAll(helpers) && expected.indexFields.keys.all {
-                (it in helpers) xor (it in nativeIndexes)
+                it.owner in expected.use.effectiveSources && ((it in helpers) xor (it in nativeIndexes))
             }) { "Incomplete or conflicting helper scope for $slot" }
+            require(unresolvedOwners.none { it in expected.use.effectiveSources }) { "Unresolved index scope for $slot" }
+            for ((address, field) in expected.indexFields) {
+                if (address !in nativeIndexes) continue
+                // An explicit native-only scope does not prove any index. Never let it mask an
+                // installed or occupied helper and leave the latter stale after a write.
+                val name = requireNotNull(field.helper).name
+                for (context in expected.use.effectiveSources) {
+                    if (context != address.owner && address.owner !in contexts.classes.getValue(context).type.ancestors) continue
+                    check(session.schema.getClass(context)?.existsProperty(name) == false) {
+                        "Cannot exclude existing helper [$context.$name] at $address"
+                    }
+                    excludedHelpers.getOrPut(slot to context) { hashSetOf() }.add(name)
+                }
+            }
             labels.add(expected.label)
         }
         require(nativeIndexes.all { mapping.indexFields[it]?.link in selected }) { "Unknown native relationship index scope" }
-        endpoints = YouTrackDbRelationshipEndpoints(session, labels)
+        endpoints = YouTrackDbRelationshipEndpoints(session, labels, extentOpens)
     }
 
     fun stamp() = endpoints.stamp()
@@ -97,8 +117,15 @@ internal class YouTrackDbBoundRelationshipView private constructor(
         }
     }
 
-    fun binding(source: VertexEntityImpl, slot: LinkSlotId, target: VertexEntityImpl? = null): Prepared =
-        bind(slot, type(source), target?.let(::type))
+    fun binding(source: VertexEntityImpl, slot: LinkSlotId, target: VertexEntityImpl? = null): Prepared {
+        val context = type(source)
+        if (excludedHelpers.isNotEmpty()) excludedHelpers[slot to context]?.let { names ->
+            check(source.rawEntries.none { it.key in names && it.value.exists() }) {
+                "Occupied helper in native-only scope for $slot on ${source.identity}"
+            }
+        }
+        return bind(slot, context, target?.let(::type))
+    }
 
     fun targets(source: VertexEntityImpl, slot: LinkSlotId): List<RIDEntityId> {
         val rows = outgoing(source, slot)
@@ -165,6 +192,15 @@ internal class YouTrackDbBoundRelationshipView private constructor(
         val version = stamp()
         incoming(target, binding)
         requireCurrent(session, version)
+    }
+
+    /** The inverse direction can contain an orphan even when the edited end is empty. */
+    fun checkReciprocal(owner: VertexEntityImpl, slot: LinkSlotId, edges: List<BoundRelationshipEdge>) {
+        val reverse = incoming(owner, bind(slot, slot.host, type(owner)))
+        val expected = edges.mapTo(hashSetOf()) { it.target.identity }
+        require(expected.size == edges.size && reverse.all { expected.remove(it.source) } && expected.isEmpty()) {
+            "Missing or ambiguous reciprocal relationship at $slot for ${owner.identity}"
+        }
     }
 
     private fun incoming(target: VertexEntityImpl, binding: Prepared): List<Edge> {

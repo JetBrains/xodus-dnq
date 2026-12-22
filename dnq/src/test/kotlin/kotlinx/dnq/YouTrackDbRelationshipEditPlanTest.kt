@@ -232,17 +232,26 @@ class YouTrackDbRelationshipEditPlanTest {
             val source = candidateVertex("Owner", 1, "source")
             val target = candidateVertex("Target", 1, "target")
             candidateVertex("Owner", 2, "wrong")
+            candidateVertex("Target", 2, "validNew")
             source.addEdge(target, "Owner__link_link").setProperty("marker", "forward")
         }
         candidateWrite {
             val source = candidateRow("Owner", "source")
             val target = candidateRow("Target", "target")
             val wrong = candidateRow("Owner", "wrong")
+            val validNew = candidateRow("Target", "validNew")
             val view = view(capture, selections)
             val version = view.stamp()
             assertContains(assertFailsWith<IllegalStateException> {
-                YouTrackDbRelationshipEditPlan.set(view, source, LinkSlotId("Owner", "link"), wrong)
+                YouTrackDbRelationshipEditPlan.set(view, wrong, LinkSlotId("Owner", "link"), source)
             }.message.orEmpty(), "CONFLICT")
+            // The empty back end has an unpaired incoming edge from the other direction.
+            assertContains(assertFailsWith<IllegalArgumentException> {
+                YouTrackDbRelationshipEditPlan.clear(view, target, LinkSlotId("Target", "back"))
+            }.message.orEmpty(), "reciprocal")
+            assertContains(assertFailsWith<IllegalArgumentException> {
+                YouTrackDbRelationshipEditPlan.set(view, source, LinkSlotId("Owner", "link"), validNew)
+            }.message.orEmpty(), "reciprocal")
             assertContains(assertFailsWith<IllegalArgumentException> {
                 YouTrackDbRelationshipEditPlan.remove(view, source, LinkSlotId("Owner", "link"), target)
             }.message.orEmpty(), "reciprocal")

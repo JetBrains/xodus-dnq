@@ -131,7 +131,9 @@ internal class YouTrackDbRelationshipEditPlan private constructor(
             val key = EndKey(source.identity, slot)
             return occupied.getOrPut(key) {
                 val binding = view.binding(source, slot)
-                Occupancy(source, slot, view.outgoing(source, slot), binding)
+                val edges = view.outgoing(source, slot)
+                opposite(binding)?.let { view.checkReciprocal(source, it, edges) }
+                Occupancy(source, slot, edges, binding)
             }
         }
 
@@ -151,16 +153,11 @@ internal class YouTrackDbRelationshipEditPlan private constructor(
         private fun pair(edge: BoundRelationshipEdge): BoundRelationshipEdge? {
             val slot = opposite(edge.binding) ?: return null
             val reverse = load(edge.target, slot)
-            val matches = reverse.edges.filter { it.target.identity == edge.source.identity }
-            val forward = load(edge.source, edge.binding.expected.use.end.slot)
-            require(forward.edges.count { it.target.identity == edge.target.identity } == 1 &&
-                matches.size == 1 && matches.single().rid != edge.rid &&
-                reverse.binding.expected.use.end.declaration.oppositeProperty == edge.binding.expected.use.end.declaration.property &&
-                opposite(reverse.binding) == edge.binding.expected.use.end.slot &&
-                matches.single().binding.expected.use.end.slot == slot) {
+            val match = reverse.edges.singleOrNull { it.target.identity == edge.source.identity }
+            require(match != null && match.rid != edge.rid && opposite(reverse.binding) == edge.binding.expected.use.end.slot) {
                 "Missing or ambiguous reciprocal edge for ${edge.rid} at $slot"
             }
-            return matches.single()
+            return match
         }
 
         private fun erase(edge: BoundRelationshipEdge) {
