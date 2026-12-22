@@ -90,14 +90,16 @@ internal fun DatabaseSessionEmbedded.verifyNativeIndexEntries(
     }) { view ->
         plan.map { (definition, entries) ->
             view.withCompatibleNativeIndex(definition, NativeIndexEntryCheck::DefinitionRejected) { index ->
-                compareEntries(index, entries)
+                compareEntries(index, HashSet(entries))
             }
         }
     }
 }
 
-private fun DatabaseSessionEmbedded.compareEntries(index: Index, expected: Set<NativeIndexEntry>): NativeIndexEntryCheck {
-    val remaining = HashSet(expected)
+/** Consume a private expectation set; never copy the phase's entire source inventory a second time. */
+internal fun DatabaseSessionEmbedded.compareEntries(
+    index: Index, remaining: MutableSet<NativeIndexEntry>
+): NativeIndexEntryCheck {
     var unexpectedCount = 0L
     var unexpectedExample: NativeIndexEntry? = null
     fun consume(key: Any?, source: RID) {

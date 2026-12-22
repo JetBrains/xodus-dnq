@@ -16,6 +16,9 @@
 package kotlinx.dnq.util
 
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+import jetbrains.exodus.database.exceptions.UniqueIndexViolationException
+import jetbrains.exodus.query.metadata.BoundIndexPhase
+import jetbrains.exodus.query.metadata.BoundPhaseIndex
 import jetbrains.exodus.query.metadata.IndexDefinitionCheck
 import jetbrains.exodus.query.metadata.ModelIndexDefinition
 import jetbrains.exodus.query.metadata.NativeIndexComponent
@@ -25,9 +28,12 @@ import jetbrains.exodus.query.metadata.PhysicalIndexDefinition
 import jetbrains.exodus.query.metadata.PhysicalIndexStatus.INCOMPATIBLE
 import jetbrains.exodus.query.metadata.PhysicalIndexStatus.UNVERIFIABLE
 import jetbrains.exodus.query.metadata.PhysicalIndexView
+import jetbrains.exodus.query.metadata.VerifiedIndexMembership
+import jetbrains.exodus.query.metadata.buildVerifiedIndexPhase
 import jetbrains.exodus.query.metadata.inPhysicalIndexView
 import jetbrains.exodus.query.metadata.legacyIndexName
 import jetbrains.exodus.query.metadata.lowerIndexDefinitionsForComparison
+import jetbrains.exodus.query.metadata.rejection
 import java.util.Collections
 import java.util.concurrent.CancellationException
 
@@ -69,6 +75,52 @@ internal fun interface NativeLinkBindingReader {
         session: DatabaseSessionEmbedded,
         requests: Map<IndexFieldAddress, NativeLinkBindingRequest>
     ): NativeLinkBindingEvidence
+}
+
+/**
+ * The binding provider verifies the writer and installed storage for the exact captured declaration.
+ * In the same transaction, verify both stored bag IDs against independent edge endpoints for every
+ * requested occurrence and class. Include every source with no edges, even when its bag is absent.
+ */
+internal interface NativeIndexPhaseEvidence : NativeLinkBindingReader {
+    fun readMembership(
+        session: DatabaseSessionEmbedded,
+        requests: Map<IndexFieldAddress, VerifiedNativeLinkBinding>
+    ): CheckedIndexMembership
+}
+
+internal class CheckedIndexMembership(
+    val checked: Map<IndexFieldAddress, VerifiedNativeLinkBinding>,
+    val membership: VerifiedIndexMembership
+)
+
+/**
+ * Inactive. The caller owns exclusive access, selection and cumulative phase requirements.
+ * Both providers must be bound to the same detached capture. There is no default provider.
+ */
+internal class DeclarationIndexPhases(
+    capture: CompleteDeclarationCapture,
+    autoIndex: Boolean,
+    expectedLinks: (CompleteDeclarationCapture) -> NativeLinkIndexAdapter,
+    evidence: (CompleteDeclarationCapture) -> NativeIndexPhaseEvidence,
+    private val separatelyManagedNames: Set<String>
+) {
+    private val plan = capture.planIndexes(autoIndex)
+    private val modeled = lowerIndexDefinitionsForComparison(plan.model)
+    private val expected = expectedLinks(capture)
+    private val reader = evidence(capture)
+
+    fun build(session: DatabaseSessionEmbedded, selected: Set<String>, requiredInstalled: Set<String>) {
+        session.buildVerifiedIndexPhase(selected, requiredInstalled, { view ->
+            DeclarationIndexComparison(session, view, modeled).phase(plan, expected, reader, separatelyManagedNames)
+        }) { declaration, failure ->
+            val fields = declaration.fields.map { it.field.databaseName }
+            UniqueIndexViolationException(declaration.owner, fields.first(),
+                "Duplicate key for ${declaration.owner} $fields: ${failure.key}").apply { initCause(failure) }
+        }
+    }
+
+    fun verify(session: DatabaseSessionEmbedded, due: Set<String>) = build(session, emptySet(), due)
 }
 
 /** Definition evidence only, not a phase build plan or proof of its entries. */
@@ -120,6 +172,38 @@ private class DeclarationIndexComparison(
     private val candidates = modeled.map(::Candidate)
     private val tx = session.activeTransaction
     private val mutationVersion = tx.mutationVersion
+    private var bindings: Map<IndexFieldAddress, VerifiedNativeLinkBinding> = emptyMap()
+
+    fun phase(
+        plan: DeclarationIndexPlan,
+        expectedLinks: NativeLinkIndexAdapter,
+        reader: NativeIndexPhaseEvidence,
+        reserved: Set<String>
+    ): BoundIndexPhase {
+        resolve(plan, expectedLinks, reader, reserved)
+        val indexes = candidates.map { candidate ->
+            candidate.failure?.let { throw it.rejection(candidate.name ?: candidate.modeled.backing.owner) }
+            BoundPhaseIndex(candidate.modeled, candidate.native)
+        }
+        return BoundIndexPhase(indexes) { due ->
+            val requests = buildMap {
+                for (index in indexes) {
+                    if (index.name !in due || index.native == null) continue
+                    for (request in index.modeled.coverage) for ((position, field) in request.request.fields.withIndex()) {
+                        if (field.field.isProperty) continue
+                        val address = request.linkAddress(position)
+                        put(address, bindings.getValue(address))
+                    }
+                }
+            }
+            if (requests.isEmpty()) VerifiedIndexMembership(session, emptyMap())
+            else {
+                val proof = reader.readMembership(session, requests)
+                check(proof.checked == requests) { "Incomplete or different membership coverage for ${requests.keys}" }
+                proof.membership
+            }
+        }
+    }
 
     fun compare(
         plan: DeclarationIndexPlan,
@@ -127,16 +211,22 @@ private class DeclarationIndexComparison(
         bindingReader: NativeLinkBindingReader,
         reserved: Set<String>
     ): List<DeclarationIndexCheck> {
-        if (candidates.any(Candidate::hasLinks)) prepareNative(plan, expectedLinks, bindingReader)
-        if (!sameView()) {
-            val failure = unverifiable("Native index evidence changed the caller transaction")
-            return candidates.map { DeclarationIndexCheck(it.modeled.backing, it.name, failure) }
-        }
-        checkNames(reserved)
+        resolve(plan, expectedLinks, bindingReader, reserved)
         return candidates.map { index ->
             val check = index.failure ?: if (index.hasLinks) view.compareNative(checkNotNull(index.native))
                 else view.compareScalar(index.modeled)
             DeclarationIndexCheck(index.modeled.backing, index.name, check)
+        }
+    }
+
+    private fun resolve(
+        plan: DeclarationIndexPlan, expected: NativeLinkIndexAdapter, reader: NativeLinkBindingReader, reserved: Set<String>
+    ) {
+        if (candidates.any(Candidate::hasLinks)) prepareNative(plan, expected, reader)
+        if (sameView()) checkNames(reserved)
+        else {
+            val failure = unverifiable("Native index evidence changed the caller transaction")
+            for (candidate in candidates) candidate.failure = failure
         }
     }
 
@@ -170,9 +260,12 @@ private class DeclarationIndexComparison(
                 rejectBindings(requests, evidence)
                 return
             }
-            is NativeLinkBindingEvidence.Complete -> verifyBindings(requests, evidence.bindings)?.let {
-                blockNative(it)
-                return
+            is NativeLinkBindingEvidence.Complete -> {
+                verifyBindings(requests, evidence.bindings)?.let {
+                    blockNative(it)
+                    return
+                }
+                bindings = evidence.bindings
             }
         }
         for ((position, index) in candidates.withIndex()) {

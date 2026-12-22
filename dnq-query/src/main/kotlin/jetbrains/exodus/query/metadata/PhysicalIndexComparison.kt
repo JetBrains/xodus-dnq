@@ -79,6 +79,13 @@ internal data class NativeIndexDefinition(
     val includesNulls: Boolean
 )
 
+internal fun NativeIndexDefinition.specifications() = components.map {
+    when (it) {
+        is NativeIndexComponent.Scalar -> it.property
+        is NativeIndexComponent.LinkBagByValue -> "${it.property} by value"
+    }
+}
+
 internal data class IndexDefinitionCheck(
     val status: PhysicalIndexStatus,
     val detail: String? = null,
@@ -186,6 +193,12 @@ internal class PhysicalIndexView(
         return compare(actual)
     }
 
+    /** Only after compatible comparison in this view. Recheck that the same roster handle is still installed. */
+    fun compareEntries(name: String, remaining: MutableSet<NativeIndexEntry>): NativeIndexEntryCheck =
+        compareCatalog(name, NativeIndexEntryCheck::DefinitionRejected) { index ->
+            session.compareEntries(checkNotNull(index), remaining)
+        }
+
     fun compareScalar(planned: PhysicalIndexDefinition): IndexDefinitionCheck = readEvidence({ it }) {
         val name = planned.name ?: return@readEvidence unknown("Unresolved index name")
         compareCatalog(name, { it }) { actual -> compareScalar(planned, actual) }
@@ -291,19 +304,24 @@ internal class PhysicalIndexView(
         }
 
         val kind = if (planned.unique) "UNIQUE" else "NOTUNIQUE"
-        val specifications = planned.components.map {
-            when (it) {
-                is NativeIndexComponent.Scalar -> it.property
-                is NativeIndexComponent.LinkBagByValue -> "${it.property} by value"
-            }
-        }
+        val specifications = planned.specifications()
         val expected = lookups.fields(owner).definition(specifications, kind)
             ?: return unknown("Cannot derive the native engine definition")
         expected.isNullValuesIgnored = !planned.includesNulls
+        // Creation takes bare scalar names. The pin renders a non-default scalar collation
+        // in fieldsToIndex, independently of the link's mandatory extraction mode.
+        val readback = expected.fieldsToIndex
         if (!expected.isAutomatic || expected.className != owner.name || expected.properties != keys ||
-            expected.fieldsToIndex != specifications || !expected.hasNativeComponents(planned.components)
+            readback.size != specifications.size || !expected.hasNativeComponents(planned.components)
         ) return unknown("Derived engine definition differs from the planned native keys")
-        return compareInstalled(actual, owner.name, collections, kind, expected, specifications)
+        for ((position, field) in readback.withIndex()) {
+            val component = planned.components[position]
+            val wanted = if (component is NativeIndexComponent.Scalar &&
+                component.binding.comparison == CaseInsensitiveCollate::class.java.name
+            ) "${component.property} collate ${CaseInsensitiveCollate.NAME}" else specifications[position]
+            if (field != wanted) return unknown("Derived native field $position differs: expected $wanted, found $field")
+        }
+        return compareInstalled(actual, owner.name, collections, kind, expected, readback)
     }
 
     private fun scopeFor(owner: SchemaClass): NativeScope {
