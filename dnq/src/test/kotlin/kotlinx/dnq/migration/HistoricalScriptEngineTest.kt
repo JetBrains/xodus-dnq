@@ -250,6 +250,38 @@ class HistoricalScriptEngineTest {
     }
 
     @Test
+    fun presentEmptyUndeclaredSetRequiresKnownExactTypeWithoutWritePermission() = trial(ordinary = true) { _, tx, session, baseline ->
+        val nativeRow = session.activeTransaction.query("select from $CHILD").use {
+            it.vertexStream().findFirst().orElseThrow() as EntityImpl
+        }
+        val storedClass = checkNotNull(session.schema.getClass(checkNotNull(nativeRow.schemaClassName)))
+        assertEquals(CHILD, storedClass.name)
+        assertTrue((listOf(storedClass) + storedClass.allSuperClasses).none { cls ->
+            cls.declaredProperties.any { it.name.equals("freeSet", ignoreCase = true) }
+        })
+        nativeRow.newEmbeddedSet<Short>("freeSet", PropertyType.SHORT)
+        val entry = nativeRow.rawEntries.single { it.key == "freeSet" && it.value.exists() }.value
+        assertTrue(assertIs<EmbeddedSet<*>>(entry.value).isEmpty())
+
+        HistoricalScriptEngine(undeclaredFields = ordinaryUndeclared).run(tx, emptyMap(), listOf({
+            val row = rows(CHILD).single()
+            assertTrue(row.has("freeSet"))
+            assertEquals(emptySet(), row.values("freeSet", Short::class))
+            assertFailsWith<IllegalArgumentException>("A present empty undeclared Short set must reject Long") {
+                row.values("freeSet", Long::class)
+            }
+        }), ::unexpectedFailure)
+
+        HistoricalScriptEngine().run(tx, emptyMap(), listOf({
+            val row = rows(CHILD).single()
+            assertEquals(emptySet(), row.values("freeSet", Long::class))
+        }), ::unexpectedFailure)
+        assertExact(baseline.edit(2L) { put("freeSet", emptySet<Short>()) }, session.snapshot())
+        tx.abort()
+        baseline
+    }
+
+    @Test
     fun callerCommitsExactOrdinaryValues() = exactOrdinaryValues(commit = true)
 
     @Test

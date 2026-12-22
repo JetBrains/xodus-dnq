@@ -195,8 +195,16 @@ internal class HistoricalScriptEngine(
                 val stored = row.field(name)?.value
                 val values = snapshot(name, type, stored)
                 if (stored != null && values.isEmpty()) {
-                    val cls = storedClass()
-                    require(declarations(cls, name).all { it.matches(name, nativeType, set = true) }) {
+                    val storedType = checkNotNull(row.schemaClassName)
+                    val cls = storedClass(storedType)
+                    val declarations = declarations(cls, name)
+                    val compatible = if (declarations.isNotEmpty()) {
+                        declarations.all { it.matches(name, nativeType, set = true) }
+                    } else {
+                        val supplied = undeclaredFields[storedType]?.get(name)?.takeIf { it.set }
+                        supplied == null || supplied.scalar == type
+                    }
+                    require(compatible) {
                         "No compatible storage type: ${cls.name}.$name"
                     }
                 }
@@ -279,7 +287,7 @@ internal class HistoricalScriptEngine(
                 return nativeType
             }
 
-            private fun storedClass(type: String = checkNotNull(row.schemaClassName)): SchemaClass =
+            private fun storedClass(type: String): SchemaClass =
                 checkNotNull(session.schema.getClass(type)) { "Unknown historical class: $type" }
 
             private fun declarations(cls: SchemaClass, name: String): List<SchemaProperty> =
