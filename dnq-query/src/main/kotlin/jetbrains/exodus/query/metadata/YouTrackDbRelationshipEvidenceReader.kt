@@ -23,6 +23,7 @@ import com.jetbrains.youtrackdb.internal.core.iterator.RecordIteratorCollection
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared.ABSTRACT_COLLECTION_ID
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.Schema
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
 import com.jetbrains.youtrackdb.internal.core.record.RecordAbstract
@@ -69,6 +70,8 @@ internal class YouTrackDbRelationshipEvidenceReader(
         val bases: List<String>, val declared: Map<String, Property>, val effective: Map<String, Property>
     )
 
+    data class SchemaFacts(val classes: Map<String, ClassFact>, val abstractClasses: Set<String>)
+
     data class Physical(val collection: Int, val position: Long)
     sealed interface Endpoint {
         data class Reference(val id: Physical) : Endpoint
@@ -98,22 +101,70 @@ internal class YouTrackDbRelationshipEvidenceReader(
         val edges: List<EdgeFact>, val completedVertexExtents: Map<String, Set<Int>>, val vertices: List<VertexFact>
     )
 
-    fun read(session: DatabaseSessionEmbedded): Evidence {
+    data class BagMember(val primary: Physical, val secondary: Physical)
+
+    data class MembershipEvidence(
+        val inventory: Evidence, val members: Map<Physical, Map<String, List<BagMember>>>
+    )
+
+    /** Installed class and property facts without opening record extents. */
+    fun readSchema(session: DatabaseSessionEmbedded): SchemaFacts {
+        check(session.activeTransaction.isActive) { "Relationship schema evidence requires an active transaction" }
+        checkInterrupted()
+        return schemaSnapshot(schemaClasses(session.schema))
+    }
+
+    /** Read only requested fields on exact classes and their ancestors, plus the edge's declaration roster. */
+    fun readSchemaFields(session: DatabaseSessionEmbedded, fields: Map<String, Set<String>>, edge: String): SchemaFacts {
+        check(session.activeTransaction.isActive) { "Relationship schema evidence requires an active transaction" }
+        val schema = session.schema
+        val classes = linkedMapOf<String, SchemaClass>()
+        val requested = mutableMapOf<String, MutableSet<String>>()
+        fun include(name: String, names: Set<String>) {
+            checkInterrupted()
+            val cls = classes[name] ?: schema.getClass(name)?.takeIf { it.name == name }?.also { classes[name] = it }
+                ?: return
+            val visited = requested[name]
+            if (visited == null) requested[name] = names.toMutableSet()
+            else if (!visited.addAll(names)) return
+            for (base in cls.superClassesNames) include(base, names)
+        }
+        for ((name, names) in fields) include(name, names)
+        return schemaSnapshot(classes, requested, edge)
+    }
+
+    fun read(session: DatabaseSessionEmbedded): Evidence = read(session, emptyMap(), null)
+
+    /** Read raw pairs for specified concrete classes and fields in the caller's fresh committed view. */
+    fun readMembers(session: DatabaseSessionEmbedded, fields: Map<String, Set<String>>): MembershipEvidence {
+        val tx = session.activeTransaction
+        check(tx.isActive && session.txSchemaState == null && tx.recordOperationsCount == 0 &&
+            tx.indexOperations.isEmpty() && !tx.isCallBackProcessingInProgress) {
+            "Stored relationship evidence requires a committed caller view"
+        }
+        val version = tx.mutationVersion
+        val members = mutableMapOf<Physical, MutableMap<String, List<BagMember>>>()
+        val inventory = read(session, fields) { row, name, pairs ->
+            members.getOrPut(row) { mutableMapOf() }[name] = pairs
+        }
+        check(session.activeTransaction === tx && tx.mutationVersion == version) {
+            "Caller transaction changed during relationship member read"
+        }
+        return MembershipEvidence(inventory, members)
+    }
+
+    private fun read(
+        session: DatabaseSessionEmbedded,
+        memberFields: Map<String, Set<String>>,
+        onMembers: ((Physical, String, List<BagMember>) -> Unit)?
+    ): Evidence {
         check(session.activeTransaction.isActive) { "Relationship evidence requires an active transaction" }
         rejectHooks(session)
         checkInterrupted()
 
         val schema = session.schema
-        val inventory = schema.classes
-        val classes = inventory.associateBy { it.name }
-        check(classes.size == inventory.size) { "Duplicate class in relationship schema inventory" }
-        val facts = classes.mapValues { (_, cls) ->
-            ClassFact(
-                cls.superClassesNames.toList(),
-                cls.declaredProperties.associate { it.name to it.copyFact() },
-                cls.propertiesMap.keys.associateWith { checkNotNull(cls.getProperty(it)).copyFact() }
-            )
-        }
+        val classes = schemaClasses(schema)
+        val facts = schemaFacts(classes)
         val owners = mutableSetOf<Int>()
         fun extents(isKind: (SchemaClass) -> Boolean) = classes.filterValues(isKind).mapValues { (name, cls) ->
             val ids = cls.collectionIds.filter { it != ABSTRACT_COLLECTION_ID }
@@ -138,6 +189,7 @@ internal class YouTrackDbRelationshipEvidenceReader(
             EdgeFact(owner, physical, endpoint("out"), endpoint("in"))
         }
         val vertices = scan<VertexEntityImpl, VertexFact>(session, vertexExtents) { vertex, owner, physical ->
+            val watched = memberFields[owner].orEmpty()
             val fields = buildMap {
                 // Raw inventory may materialize values. Do not recover from an unsafe decode.
                 for ((name, entry) in vertex.rawEntries) {
@@ -150,11 +202,19 @@ internal class YouTrackDbRelationshipEvidenceReader(
                         else -> Attribution.Unknown
                     }
                     val value = entry.value
-                    val state = when (value) {
-                        null -> ValueState.NULL
-                        is LinkBag -> collectionState(!value.iterator().hasNext())
-                        is Collection<*> -> collectionState(value.isEmpty())
-                        is Map<*, *> -> collectionState(value.isEmpty())
+                    val state = when {
+                        value == null -> ValueState.NULL
+                        onMembers != null && name in watched -> {
+                            check(value is LinkBag && (entry.type == null || entry.type == PropertyTypeInternal.LINKBAG)) {
+                                "Unreadable relationship bag [$owner.$name] on $physical"
+                            }
+                            val pairs = bagMembers(value, owner, name, physical)
+                            if (pairs.isNotEmpty()) onMembers(physical, name, pairs)
+                            collectionState(pairs.isEmpty())
+                        }
+                        value is LinkBag -> collectionState(!value.iterator().hasNext())
+                        value is Collection<*> -> collectionState(value.isEmpty())
+                        value is Map<*, *> -> collectionState(value.isEmpty())
                         else -> ValueState.VALUE
                     }
                     check(put(name, LiveField(attribution, entry.type, state)) == null) {
@@ -166,6 +226,44 @@ internal class YouTrackDbRelationshipEvidenceReader(
         }
         checkInterrupted()
         return Evidence(facts, edgeExtents, edges, vertexExtents, vertices)
+    }
+
+    private fun schemaClasses(schema: Schema): Map<String, SchemaClass> {
+        val inventory = schema.classes
+        val classes = inventory.associateBy { it.name }
+        check(classes.size == inventory.size) { "Duplicate class in relationship schema inventory" }
+        return classes
+    }
+
+    private fun schemaSnapshot(
+        classes: Map<String, SchemaClass>, fields: Map<String, Set<String>>? = null, edge: String? = null
+    ): SchemaFacts {
+        val facts = schemaFacts(classes, fields, edge)
+        val abstractClasses = buildSet { for ((name, cls) in classes) if (cls.isAbstract) add(name) }
+        checkInterrupted()
+        return SchemaFacts(facts, abstractClasses)
+    }
+
+    private fun schemaFacts(
+        classes: Map<String, SchemaClass>, fields: Map<String, Set<String>>? = null, edge: String? = null
+    ): Map<String, ClassFact> = classes.mapValues { (name, cls) ->
+        checkInterrupted()
+        val wanted = fields?.getValue(name)
+        ClassFact(
+            cls.superClassesNames.toList(),
+            buildMap {
+                for (prop in cls.declaredProperties) {
+                    if (wanted == null || name == edge || prop.name in wanted) put(prop.name, prop.copyFact())
+                }
+            },
+            if (wanted == null) cls.propertiesMap.keys.associateWith { checkNotNull(cls.getProperty(it)).copyFact() }
+            else buildMap {
+                for (field in wanted) {
+                    val prop = cls.getProperty(field)
+                    if (prop?.name == field) put(field, prop.copyFact())
+                }
+            }
+        )
     }
 
     private inline fun <reified R : EntityImpl, F> scan(
@@ -190,6 +288,24 @@ internal class YouTrackDbRelationshipEvidenceReader(
                     add(copy(row, owner, physical))
                 }
             }
+        }
+    }
+
+    private fun bagMembers(bag: LinkBag, owner: String, name: String, row: Physical): List<BagMember> {
+        val members = bag.iterator()
+        if (!members.hasNext()) return emptyList()
+        return buildList {
+            do {
+                checkInterrupted()
+                val member = members.next()
+                val primary = member.primaryRid()
+                val secondary = member.secondaryRid()
+                check(primary.isPersistent && secondary.isPersistent) {
+                    "Invalid stored relationship IDs [$owner.$name] on $row: $primary, $secondary"
+                }
+                val id = primary.copyId()
+                add(BagMember(id, if (primary == secondary) id else secondary.copyId()))
+            } while (members.hasNext())
         }
     }
 
