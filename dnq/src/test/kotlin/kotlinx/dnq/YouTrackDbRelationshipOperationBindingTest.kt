@@ -91,6 +91,7 @@ class YouTrackDbRelationshipOperationBindingTest {
     fun distinguishesIncompatibleInstalledShapeFromMissingEvidence() {
         val cases = listOf(
             Triple("wrong target", CONFLICT, "REFERENT expected [Target], found [Other]"),
+            Triple("narrow target", CONFLICT, "REFERENT expected [Target], found [TargetChild]"),
             Triple("untyped in", UNVERIFIABLE, "UNRESOLVED expected [Target]"),
             Triple("missing in", UNVERIFIABLE, "Base__Shared_link.in"),
             Triple("wrong bag", CONFLICT, "REFERENT expected [Base__Shared_link], found [E]"),
@@ -104,7 +105,8 @@ class YouTrackDbRelationshipOperationBindingTest {
             write { seedClasses(fault != "wrong lineage"); install(baseStore, fault) }
             observe {
                 val source = if (fault == "unknown class") "Unknown" else "Child"
-                rejected(binder.bind(this, base, source), status, reason)
+                val target = if (fault == "narrow target") "TargetChild" else null
+                rejected(binder.bind(this, base, source, target), status, reason)
                 if (fault == "wrong target") {
                     assertEquals("Other", schema.getClass("Base__Shared_link").getProperty("in").linkedClass.name)
                 }
@@ -114,23 +116,29 @@ class YouTrackDbRelationshipOperationBindingTest {
 
     @Test
     fun requiresAnExactUnambiguousHelperAtItsOriginalAddress() {
-        for (helperOwner in listOf(null, "Base", "Child")) withStore {
+        val installedHelpers = listOf(null to "Target", "Base" to "Target", "Child" to "Other", "Child" to "Target")
+        for ((helperOwner, helperTarget) in installedHelpers) withStore {
             val binder = YouTrackDbRelationshipOperationBinding(model(indexed = true))
             val selection = base.copy(requiredHelpers = setOf(baseIndex))
             write {
                 seedClasses(); install(baseStore)
                 if (helperOwner != null) schema.getClass(helperOwner).createProperty("Shared_targetEntityId", LINKBAG,
-                    schema.getClass("Target"))
+                    schema.getClass(helperTarget))
             }
             observe {
                 val result = binder.bind(this, selection, "Child")
-                if (helperOwner == "Child") {
+                if (helperOwner == "Child" && helperTarget == "Target") {
                     val helper = assertIs<Prepared>(result).requiredHelpers.getValue(baseIndex)
                     assertEquals(listOf("Child", "Shared_targetEntityId", "Target"), listOf(helper.owner, helper.name, helper.referent))
+                    assertEquals("Target", schema.getClass("Child").getProperty("Shared_targetEntityId").linkedClass.name)
+                    val scalar = IndexFieldAddress("Child", 0, 0)
+                    val wrongPosition = binder.bind(this, selection.copy(requiredHelpers = setOf(scalar)), "Child")
+                    assertEquals(scalar, rejected(wrongPosition, CONFLICT, "selects null").helperAddress)
                     val ambiguous = YouTrackDbRelationshipOperationBinding(model(indexed = true, shared = true))
                     assertEquals(baseIndex, rejected(ambiguous.bind(this, selection, "Child"), CONFLICT, "Unusable helper").helperAddress)
                 } else {
                     val failure = rejected(result, if (helperOwner == null) UNVERIFIABLE else CONFLICT, "Shared_targetEntityId")
+                    if (helperTarget == "Other") assertContains(failure.reason, "REFERENT expected [Target], found [Other]")
                     assertEquals(baseIndex, failure.helperAddress)
                 }
             }
@@ -157,7 +165,9 @@ class YouTrackDbRelationshipOperationBindingTest {
         when (fault) {
             "missing in" -> Unit
             "untyped in" -> edge.createProperty("in", LINK)
-            else -> edge.createProperty("in", LINK, schema.getClass(if (fault == "wrong target") "Other" else "Target"))
+            "wrong target" -> edge.createProperty("in", LINK, schema.getClass("Other"))
+            "narrow target" -> edge.createProperty("in", LINK, schema.getClass("TargetChild"))
+            else -> edge.createProperty("in", LINK, schema.getClass("Target"))
         }
         val owner = schema.getClass(if (fault == "wrong owner") "Child" else stored.owner)
         if (fault == "wrong role") owner.createProperty(stored.outgoing, STRING)
