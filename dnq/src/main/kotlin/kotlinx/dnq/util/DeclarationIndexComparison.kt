@@ -27,7 +27,7 @@ import jetbrains.exodus.query.metadata.PhysicalIndexStatus.UNVERIFIABLE
 import jetbrains.exodus.query.metadata.PhysicalIndexView
 import jetbrains.exodus.query.metadata.inPhysicalIndexView
 import jetbrains.exodus.query.metadata.legacyIndexName
-import jetbrains.exodus.query.metadata.lowerPhysicalIndexPlan
+import jetbrains.exodus.query.metadata.lowerIndexDefinitionsForComparison
 import java.util.Collections
 import java.util.concurrent.CancellationException
 
@@ -88,7 +88,7 @@ internal fun DatabaseSessionEmbedded.compareDeclarationIndexDefinitions(
     check(isTxActive) { "Declaration index comparison requires an active caller transaction" }
     // Leave link slots unresolved in the scalar lowerer; verified native fields never become its keys.
     val modeled = try {
-        lowerPhysicalIndexPlan(plan.model)
+        lowerIndexDefinitionsForComparison(plan.model)
     } catch (e: IllegalArgumentException) {
         val failure = unverifiable("Invalid declaration index plan: ${e.message}", e)
         return plan.model.required.map { DeclarationIndexCheck(it, null, failure) }

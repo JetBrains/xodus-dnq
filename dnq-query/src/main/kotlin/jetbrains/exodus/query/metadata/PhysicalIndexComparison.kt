@@ -243,6 +243,9 @@ internal class PhysicalIndexView(
         readEvidence({ NativeIndexScopeCheck.Rejected(it) }) {
             val owner = owner(ownerName)
                 ?: return@readEvidence NativeIndexScopeCheck.Rejected(unknown("No exact schema class for $ownerName"))
+            if (!owner.isVertexType) return@readEvidence NativeIndexScopeCheck.Rejected(
+                conflict("Native index owner $ownerName is not a vertex class")
+            )
             val classes = if (collectionNames(owner) == null) null else scopeFor(owner).sourceClasses
             if (classes == null) return@readEvidence NativeIndexScopeCheck.Rejected(
                 unknown("Unresolved native source scope for $ownerName")

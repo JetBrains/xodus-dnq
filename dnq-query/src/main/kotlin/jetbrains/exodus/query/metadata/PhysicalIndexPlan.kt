@@ -40,6 +40,16 @@ internal fun lowerPhysicalIndexPlan(
     plan: ModelIndexPlan,
     separatelyManagedNames: Collection<String> = emptyList(),
     linkHelperKeys: (ModelIndexCoverage) -> Map<Int, String?>? = { null }
+): List<PhysicalIndexDefinition> =
+    lowerPhysicalIndexDefinitions(plan, linkHelperKeys).also { requireDistinctPhysicalIndexNames(it, separatelyManagedNames) }
+
+/** Keep colliding names for read-only diagnostics and leave every link field unresolved. */
+internal fun lowerIndexDefinitionsForComparison(plan: ModelIndexPlan): List<PhysicalIndexDefinition> =
+    lowerPhysicalIndexDefinitions(plan) { null }
+
+private fun lowerPhysicalIndexDefinitions(
+    plan: ModelIndexPlan,
+    linkHelperKeys: (ModelIndexCoverage) -> Map<Int, String?>?
 ): List<PhysicalIndexDefinition> {
     // The planner shares by backing identity. Equal unresolved definitions can still be distinct.
     val coverageByBacking = IdentityHashMap<ModelIndexDefinition, MutableList<ModelIndexCoverage>>()
@@ -59,7 +69,7 @@ internal fun lowerPhysicalIndexPlan(
         val knownKeys = keys.filterNotNull()
         val name = if (knownKeys.size == keys.size) legacyIndexName(backing.owner, knownKeys, backing.unique) else null
         PhysicalIndexDefinition(backing, keys, name, coverage)
-    }.also { requireDistinctPhysicalIndexNames(it, separatelyManagedNames) }
+    }
 }
 
 internal fun requireDistinctPhysicalIndexNames(

@@ -42,6 +42,7 @@ import kotlinx.dnq.util.ExpectedNativeLinkField
 import kotlinx.dnq.util.IndexFieldAddress
 import kotlinx.dnq.util.LinkSlotId
 import kotlinx.dnq.util.NativeLinkBindingEvidence
+import kotlinx.dnq.util.NativeLinkBindingReader
 import kotlinx.dnq.util.NativeLinkIndexAdapter
 import kotlinx.dnq.util.NativeLinkIndexResult
 import kotlinx.dnq.util.VerifiedNativeLinkBinding
@@ -63,41 +64,59 @@ class DeclarationIndexDefinitionComparisonTest {
     private val local = ModelIndexField(IndexFieldDeclaration("local", false), null, LINK, null, null, null)
     private val mixed = ModelIndexDefinition("Sub", listOf(code, local), unique = true)
     private val scalar = ModelIndexDefinition("Sub", listOf(rank), unique = false)
-    private val later = ModelIndexDefinition("Sub", listOf(local), unique = false)
+    private val later = ModelIndexDefinition("Sibling", listOf(local.copy(field = IndexFieldDeclaration("other", false)), code), unique = false)
     private val mixedField = IndexFieldAddress("Sub", 0, 1)
     private val sharedField = IndexFieldAddress("Leaf", 2, 1)
-    private val laterField = IndexFieldAddress("Sub", 4, 0)
+    private val laterField = IndexFieldAddress("Sibling", 4, 0)
     private val slot = LinkSlotId("S", "back")
+    private val laterSlot = LinkSlotId("Sibling", "other")
 
     private val plan = DeclarationIndexPlan(ModelIndexPlan(listOf(mixed, scalar, later), listOf(
         ModelIndexCoverage(EXPLICIT, mixed, mixed, declaredIndexPosition = 0),
         ModelIndexCoverage(EXPLICIT, mixed.copy(owner = "Leaf"), mixed, declaredIndexPosition = 2),
         ModelIndexCoverage(EXPLICIT, scalar, scalar, declaredIndexPosition = 1),
         ModelIndexCoverage(EXPLICIT, later, later, declaredIndexPosition = 4)
-    )), mapOf(mixedField to slot, sharedField to slot, laterField to slot,
+    )), mapOf(mixedField to slot, sharedField to slot, laterField to laterSlot,
         IndexFieldAddress("Sub", 0, 0) to LinkSlotId("S", "scalarDecoy")))
 
+    private val expectedField = ExpectedNativeLinkField("S", "out_S__local_link", "S__local_link", "Z")
     private val expected = NativeLinkIndexAdapter {
-        val field = ExpectedNativeLinkField("S", "out_S__local_link", "S__local_link", "Z")
-        NativeLinkIndexResult.Complete(mapOf(laterField to field, sharedField to field, mixedField to field))
+        val other = ExpectedNativeLinkField("Sibling", "out_Sibling__other_link", "Sibling__other_link", "Z")
+        NativeLinkIndexResult.Complete(mapOf(laterField to other, sharedField to expectedField, mixedField to expectedField))
     }
 
     // Controlled proof input, not a relationship writer or a production verifier.
     private val installed = VerifiedNativeLinkBinding(
         LinkSlotId("S", "back"), setOf("Sub", "Leaf"), "S", "out_S__local_link", "S__local_link", "Z"
     )
-    private val bindings = mapOf(sharedField to installed, mixedField to installed, laterField to installed)
+    private val laterInstalled = VerifiedNativeLinkBinding(
+        LinkSlotId("Sibling", "other"), setOf("Sibling"), "Sibling", "out_Sibling__other_link", "Sibling__other_link", "Z"
+    )
+    private val bindings = mapOf(sharedField to installed, mixedField to installed, laterField to laterInstalled)
+
+    // The fixture can supply evidence only for the slots and class scopes it independently describes.
+    private fun reader(reply: NativeLinkBindingEvidence = NativeLinkBindingEvidence.Complete(bindings)) =
+        NativeLinkBindingReader { _, requests ->
+            val mismatch = (bindings.keys + requests.keys).firstOrNull { address ->
+                val request = requests[address]
+                val known = bindings[address]
+                request == null || known == null ||
+                    request.slot != known.slot || request.sourceClasses != known.checkedSourceClasses
+            }
+            if (mismatch == null) reply else NativeLinkBindingEvidence.Rejected(
+                mismatch, null, NativeLinkBindingEvidence.Rejected.Kind.UNVERIFIABLE, "Fixture scope or slot differs"
+            )
+        }
 
     @Test
-    fun comparesFullOrderedPlanWithAnInheritedNativeField() = withCatalog {
+    fun comparesFullOrderedPlanWithDistinctNativeSlotsAndScopes() = withCatalog(installLater = true) {
         val tx = activeTransaction
         val before = schema.indexes.toSet()
-        val checks = compareDeclarationIndexDefinitions(plan, expected, { _, _ ->
-            NativeLinkBindingEvidence.Complete(bindings)
-        }, emptySet())
+        val checks = compareDeclarationIndexDefinitions(plan, expected, reader(), emptySet())
 
-        assertEquals(listOf("Sub_code_out_S__local_link_unique", "Sub_rank", "Sub_out_S__local_link"), checks.map { it.name })
-        assertEquals(listOf(COMPATIBLE, COMPATIBLE, CONFIRMED_MISSING), checks.map { it.check.status }, checks.toString())
+        assertEquals(listOf("Sub_code_out_S__local_link_unique", "Sub_rank", "Sibling_code_out_Sibling__other_link"),
+            checks.map { it.name })
+        assertEquals(listOf(COMPATIBLE, COMPATIBLE, COMPATIBLE), checks.map { it.check.status }, checks.toString())
         for (i in plan.model.required.indices) assertSame(plan.model.required[i], checks[i].backing)
         assertEquals(before, schema.indexes)
         assertSame(tx, activeTransaction)
@@ -115,36 +134,51 @@ class DeclarationIndexDefinitionComparisonTest {
             bindings + (sharedField to installed.copy(slot = LinkSlotId("S", "different"))) to sharedField
         )
         for ((reply, location) in incomplete) {
-            val checks = compareDeclarationIndexDefinitions(plan, expected, { _, _ ->
-                NativeLinkBindingEvidence.Complete(reply)
-            }, emptySet())
+            val checks = compareDeclarationIndexDefinitions(plan, expected,
+                reader(NativeLinkBindingEvidence.Complete(reply)), emptySet())
             assertEquals(plan.model.required, checks.map { it.backing })
             assertEquals(listOf(UNVERIFIABLE, COMPATIBLE, UNVERIFIABLE), checks.map { it.check.status }, checks.toString())
             assertContains(checks.last().check.detail.orEmpty(), location.toString())
         }
 
-        val wrongTarget = compareDeclarationIndexDefinitions(plan, expected, { _, _ ->
-            NativeLinkBindingEvidence.Complete(bindings + (sharedField to installed.copy(targetVertexClass = "Other")))
-        }, emptySet())
+        val wrongTarget = compareDeclarationIndexDefinitions(plan, expected,
+            reader(NativeLinkBindingEvidence.Complete(bindings + (sharedField to installed.copy(targetVertexClass = "Other")))),
+            emptySet())
         assertEquals(listOf(INCOMPATIBLE, COMPATIBLE, CONFIRMED_MISSING), wrongTarget.map { it.check.status }, wrongTarget.toString())
         assertContains(wrongTarget.first().check.detail.orEmpty(), sharedField.toString())
 
-        val rejected = compareDeclarationIndexDefinitions(plan, expected, { _, _ ->
-            NativeLinkBindingEvidence.Rejected(laterField, "Leaf", NativeLinkBindingEvidence.Rejected.Kind.CONFLICT,
+        val rejected = compareDeclarationIndexDefinitions(plan, expected, reader(
+            NativeLinkBindingEvidence.Rejected(laterField, "Sibling", NativeLinkBindingEvidence.Rejected.Kind.CONFLICT,
                 "Writer field differs from installed field")
-        }, emptySet())
+        ), emptySet())
         assertEquals(listOf(UNVERIFIABLE, COMPATIBLE, INCOMPATIBLE), rejected.map { it.check.status }, rejected.toString())
-        assertContains(rejected.last().check.detail.orEmpty(), "$laterField for Leaf")
+        assertContains(rejected.last().check.detail.orEmpty(), "$laterField for Sibling")
 
-        val reserved = compareDeclarationIndexDefinitions(plan, expected, { _, _ ->
-            NativeLinkBindingEvidence.Complete(bindings)
-        }, setOf("Sub_code_out_S__local_link_unique"))
+        val reserved = compareDeclarationIndexDefinitions(plan, expected, reader(), setOf("Sub_code_out_S__local_link_unique"))
         assertEquals(listOf(INCOMPATIBLE, COMPATIBLE, CONFIRMED_MISSING), reserved.map { it.check.status }, reserved.toString())
         assertContains(reserved.first().check.detail.orEmpty(), "separately managed")
+
+        val edgeIndex = ModelIndexDefinition("S__local_link", listOf(local), unique = false)
+        val edgeAddress = IndexFieldAddress("S__local_link", 0, 0)
+        val invalidOwner = DeclarationIndexPlan(ModelIndexPlan(listOf(edgeIndex), listOf(
+            ModelIndexCoverage(EXPLICIT, edgeIndex, edgeIndex, declaredIndexPosition = 0)
+        )), mapOf(edgeAddress to slot))
+        val incompatibleOwner = compareDeclarationIndexDefinitions(invalidOwner, NativeLinkIndexAdapter {
+            NativeLinkIndexResult.Complete(mapOf(edgeAddress to expectedField))
+        }, reader(), emptySet()).single()
+        assertEquals(INCOMPATIBLE, incompatibleOwner.check.status, incompatibleOwner.check.detail)
+
+        val collisionBackings = listOf(scalar, scalar.copy(), ModelIndexDefinition("Sub", listOf(code), unique = false))
+        val collision = DeclarationIndexPlan(ModelIndexPlan(collisionBackings, collisionBackings.mapIndexed { i, backing ->
+            ModelIndexCoverage(EXPLICIT, backing, backing, declaredIndexPosition = i)
+        }), emptyMap())
+        val collisionChecks = compareDeclarationIndexDefinitions(collision, expected, reader(), emptySet())
+        assertEquals(listOf("Sub_rank", "Sub_rank", "Sub_code"), collisionChecks.map { it.name })
+        assertEquals(listOf(INCOMPATIBLE, INCOMPATIBLE, CONFIRMED_MISSING), collisionChecks.map { it.check.status })
         assertEquals(before, schema.indexes)
     }
 
-    private fun withCatalog(action: DatabaseSessionEmbedded.() -> Unit) {
+    private fun withCatalog(installLater: Boolean = false, action: DatabaseSessionEmbedded.() -> Unit) {
         val factory = YouTrackDBInternal.embedded(temporaryFolder.root.absolutePath, YouTrackDBConfig.defaultConfig(), false)
         factory.newYouTrackDb().use { db ->
             db.create("native_bindings", DatabaseType.DISK, "admin", "password", "admin")
@@ -154,10 +188,13 @@ class DeclarationIndexDefinitionComparisonTest {
                     val declaring = schema.createVertexClass("S")
                     val owner = schema.createClass("Sub", declaring)
                     schema.createClass("Leaf", owner)
-                    schema.createClass("Sibling", declaring)
+                    val sibling = schema.createClass("Sibling", declaring)
                     val target = schema.createVertexClass("Z")
                     val edge = schema.createClass("S__local_link", schema.getClass("E"))
                     edge.createProperty("in", LINK, target)
+                    val otherEdge = schema.createClass("Sibling__other_link", schema.getClass("E"))
+                    otherEdge.createProperty("in", LINK, target)
+                    sibling.createProperty("out_Sibling__other_link", LINKBAG, otherEdge)
                     declaring.createProperty("code", INTEGER)
                     declaring.createProperty("rank", INTEGER)
                     declaring.createProperty("out_S__local_link", LINKBAG, edge)
@@ -168,6 +205,9 @@ class DeclarationIndexDefinitionComparisonTest {
                 owner.createIndex("Sub_code_out_S__local_link_unique", "UNIQUE", null, options,
                     *arrayOf("code", "out_S__local_link by value"))
                 owner.createIndex("Sub_rank", "NOTUNIQUE", null, options, *arrayOf("rank"))
+                if (installLater) session.schema.getClass("Sibling").createIndex(
+                    "Sibling_code_out_Sibling__other_link", "NOTUNIQUE", null, options, *arrayOf("out_Sibling__other_link by value", "code")
+                )
                 session.beginReadOnly()
                 try {
                     session.action()
