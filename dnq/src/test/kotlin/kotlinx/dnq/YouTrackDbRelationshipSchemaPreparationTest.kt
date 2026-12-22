@@ -38,14 +38,15 @@ class YouTrackDbRelationshipSchemaPreparationTest {
 
     @Test
     fun createsTypedSchemaAndReadsBackInheritedAndOverriddenFields() = withStore {
-        val setup = YouTrackDbRelationshipSchemaPreparation(capture(), listOf(base, child))
+        val setup = YouTrackDbRelationshipSchemaPreparation(capture(abstractBase = true), listOf(base, child))
         write { seedClasses() }
         observe { assertFailsWith<IllegalStateException> { setup.verifyInstalled(this) } }
-        write {
-            setup.prepareNewStore(this)
-            setup.prepareNewStore(this)
-        }
+        write { setup.prepareNewStore(this) }
+        val prepared = observe { schemaSnapshot() }
+        write { setup.prepareNewStore(this) }
         observe {
+            assertEquals(prepared, schemaSnapshot())
+            assertEquals(listOf("V", "Base"), schema.getClass("Child").superClassesNames)
             setup.verifyInstalled(this)
             assertField("Base__shared_link", "out", "Base__shared_link", LINK, "Base")
             assertField("Base__shared_link", "in", "Base__shared_link", LINK, "Target")
@@ -66,7 +67,8 @@ class YouTrackDbRelationshipSchemaPreparationTest {
         val faults = mapOf("edge" to "Incompatible edge [Base__shared_link]", "shadow" to "Shadowed field",
             "type" to "TYPE expected [LINKBAG]", "referent" to "REFERENT expected [Base__shared_link]",
             "bounds" to "Incompatible outgoing bounds", "flags" to "Incompatible outgoing bounds",
-            "lineage" to "Vertex [Child] requires direct base [Base]", "uncovered" to "Uncovered subclass [Unknown]")
+            "lineage" to "Vertex [Child] requires direct base [Base]", "uncovered" to "Uncovered subclass [Unknown]",
+            "abstract" to "Modeled concrete vertex [Child] is abstract")
         for ((fault, message) in faults) withStore {
             val setup = YouTrackDbRelationshipSchemaPreparation(capture(), listOf(selection("Base", "ahead"), base))
             write {
@@ -74,6 +76,7 @@ class YouTrackDbRelationshipSchemaPreparationTest {
                 newVertex("Base").setProperty("marker", "retained")
                 if (fault == "edge") schema.createVertexClass("Base__shared_link")
                 if (fault == "uncovered") schema.createClass("Unknown", schema.getClass("Base"))
+                if (fault == "abstract") schema.getClass("Child").setAbstract(true)
                 if (fault in listOf("shadow", "type", "referent", "bounds", "flags")) {
                     val edge = schema.createClass("Base__shared_link", schema.getClass("E"))
                     val owner = schema.getClass(if (fault == "shadow") "Child" else "Base")
@@ -91,6 +94,21 @@ class YouTrackDbRelationshipSchemaPreparationTest {
                 assertEquals(before, schemaSnapshot())
                 query("select marker from Base").use { assertEquals("retained", it.next().getProperty<String>("marker")) }
             }
+        }
+    }
+
+    @Test
+    fun freshReadbackRejectsAbstractEdgeWithMatchingFields() = withStore {
+        val setup = YouTrackDbRelationshipSchemaPreparation(capture(), listOf(base))
+        write {
+            seedClasses()
+            setup.prepareNewStore(this)
+        }
+        write { schema.getClass("Base__shared_link").setAbstract(true) }
+        observe {
+            assertField("Base__shared_link", "out", "Base__shared_link", LINK, "Base")
+            assertContains(assertFailsWith<IllegalStateException> { setup.verifyInstalled(this) }.message.orEmpty(),
+                "Abstract edge [Base__shared_link]")
         }
     }
 
@@ -131,7 +149,8 @@ class YouTrackDbRelationshipSchemaPreparationTest {
 
     private fun DatabaseSessionEmbedded.seedClasses(childBase: String = "Base") {
         schema.createVertexClass("Base")
-        schema.createClass("Child", schema.getClass(childBase))
+        val child = schema.createVertexClass("Child")
+        if (childBase != "V") child.addSuperClass(schema.getClass(childBase))
         schema.createVertexClass("Target")
         schema.createClass("TargetChild", schema.getClass("Target"))
     }
@@ -174,14 +193,14 @@ class YouTrackDbRelationshipSchemaPreparationTest {
         try { it.block() } finally { it.activeTransaction.rollback() }
     }
 
-    private fun capture(indexed: Boolean = false, shared: Boolean = false): CompleteDeclarationCapture {
+    private fun capture(indexed: Boolean = false, shared: Boolean = false, abstractBase: Boolean = false): CompleteDeclarationCapture {
         val childIndex = IndexFieldAddress("Child", 1, 0)
         val indexes = if (!indexed) emptyList() else buildList {
             add(IndexDeclaration("Child", listOf(IndexFieldDeclaration("code", true), IndexFieldDeclaration("shared", false))))
             if (shared) add(IndexDeclaration("Child", listOf(IndexFieldDeclaration("shared", false))))
         }
         val types = listOf(
-            TypeDeclaration("Base", false, emptyList(), NATURAL,
+            TypeDeclaration("Base", abstractBase, emptyList(), NATURAL,
                 endpoints = listOf(endpoint("Base", "link", "shared", _0_1), endpoint("Base", "ahead", "ahead", _0_n))),
             TypeDeclaration("Child", false, listOf("Base"), NATURAL, indexes = indexes,
                 endpoints = listOf(endpoint("Child", "link", "shared", _1_n))),

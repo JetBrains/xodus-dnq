@@ -70,6 +70,8 @@ internal class YouTrackDbRelationshipEvidenceReader(
         val bases: List<String>, val declared: Map<String, Property>, val effective: Map<String, Property>
     )
 
+    data class SchemaFacts(val classes: Map<String, ClassFact>, val abstractClasses: Set<String>)
+
     data class Physical(val collection: Int, val position: Long)
     sealed interface Endpoint {
         data class Reference(val id: Physical) : Endpoint
@@ -99,11 +101,15 @@ internal class YouTrackDbRelationshipEvidenceReader(
         val edges: List<EdgeFact>, val completedVertexExtents: Map<String, Set<Int>>, val vertices: List<VertexFact>
     )
 
-    /** Same installed facts as [read], without opening record extents. */
-    fun readSchema(session: DatabaseSessionEmbedded): Map<String, ClassFact> {
+    /** Installed class and property facts without opening record extents. */
+    fun readSchema(session: DatabaseSessionEmbedded): SchemaFacts {
         check(session.activeTransaction.isActive) { "Relationship schema evidence requires an active transaction" }
         checkInterrupted()
-        return schemaFacts(schemaClasses(session.schema)).also { checkInterrupted() }
+        val classes = schemaClasses(session.schema)
+        val facts = schemaFacts(classes)
+        val abstractClasses = buildSet { for ((name, cls) in classes) if (cls.isAbstract) add(name) }
+        checkInterrupted()
+        return SchemaFacts(facts, abstractClasses)
     }
 
     fun read(session: DatabaseSessionEmbedded): Evidence {

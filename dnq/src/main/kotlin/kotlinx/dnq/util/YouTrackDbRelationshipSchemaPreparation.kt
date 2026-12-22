@@ -19,7 +19,7 @@ import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import jetbrains.exodus.query.metadata.DeclarationPropertyId
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader
-import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.ClassFact
+import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.SchemaFacts
 import kotlinx.dnq.util.LinkStorageRole.*
 
 internal data class RelationshipSchemaSelection(
@@ -66,7 +66,8 @@ internal class YouTrackDbRelationshipSchemaPreparation(
         }
     }
     private val coveredClasses = fields.keys.mapTo(hashSetOf()) { it.first }
-    private val vertexParents = buildMap<String, String> {
+    private data class VertexContract(val parent: String, val requiresConcrete: Boolean)
+    private val vertices = buildMap<String, VertexContract> {
         for ((context, _) in fields.keys) if (context !in edges) {
             var name = context
             require(name != "V" && name != "E") { "Reserved relationship class [$name]" }
@@ -75,7 +76,7 @@ internal class YouTrackDbRelationshipSchemaPreparation(
                     "Missing modeled vertex [$name]"
                 }
                 val parent = type.ancestors.lastOrNull() ?: "V"
-                put(name, parent)
+                put(name, VertexContract(parent, !type.isAbstract))
                 name = parent
             }
         }
@@ -108,9 +109,17 @@ internal class YouTrackDbRelationshipSchemaPreparation(
         preflight(YouTrackDbRelationshipEvidenceReader().readSchema(session), false)
     }
 
-    private fun preflight(stored: Map<String, ClassFact>, allowCreate: Boolean): Pair<List<String>, List<ExpectedLinkStorage>> {
-        for ((name, parent) in vertexParents) {
-            check(stored[name]?.bases?.singleOrNull() == parent) { "Vertex [$name] requires direct base [$parent]" }
+    private fun preflight(facts: SchemaFacts, allowCreate: Boolean): Pair<List<String>, List<ExpectedLinkStorage>> {
+        val (stored, abstractClasses) = facts
+        for ((name, vertex) in vertices) {
+            val parent = vertex.parent
+            val bases = stored[name]?.bases
+            // DNQ adds the modeled parent to a vertex initially created over V.
+            check(bases?.singleOrNull() == parent ||
+                parent != "V" && bases?.size == 2 && "V" in bases && parent in bases) {
+                "Vertex [$name] requires direct base [$parent]"
+            }
+            check(!vertex.requiresConcrete || name !in abstractClasses) { "Modeled concrete vertex [$name] is abstract" }
         }
         val missingEdges = buildList {
             for ((label, base) in edges) {
@@ -120,6 +129,7 @@ internal class YouTrackDbRelationshipSchemaPreparation(
                     check(allowCreate) { "Missing edge [$label]" }
                     add(label)
                 } else {
+                    check(label !in abstractClasses) { "Abstract edge [$label] cannot hold relationship records" }
                     check(cls.bases.singleOrNull() == base && cls.declared.keys.all { it == "out" || it == "in" }) {
                         "Incompatible edge [$label]: expected direct base [$base] and only endpoint fields"
                     }
