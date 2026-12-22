@@ -19,16 +19,23 @@ import YouTrackDBFactory
 import com.jetbrains.youtrackdb.api.DatabaseType
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
+import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraph
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
+import com.jetbrains.youtrackdb.internal.core.query.collection.embedded.EmbeddedSet
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import jetbrains.exodus.entitystore.youtrackdb.*
 import kotlinx.dnq.XdModel
 import kotlinx.dnq.migration.HistoricalScriptEngine.Row
 import kotlinx.dnq.migration.HistoricalScriptEngine.Scan
+import kotlinx.dnq.migration.HistoricalScriptEngine.ValueType
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.*
@@ -147,6 +154,239 @@ class HistoricalScriptEngineTest {
         assertEquals(listOf(true, true), unchanged)
         assertEquals(1, nativeWrites)
         assertEquals(expected, staged)
+    }
+
+    @Test
+    fun textWritesToInitiallyAbsentFields() = trial(ordinary = true) { _, tx, session, baseline ->
+        val results = mutableListOf<Throwable?>()
+        HistoricalScriptEngine(ordinaryUndeclared).run(tx, mapOf(CHILD to setOf("newText", "freeText")), listOf({
+            val row = rows(CHILD).single()
+            for (name in listOf("newText", "freeText")) {
+                assertFalse(row.has(name))
+                results += runCatching { row.writeText(name, "new 😀") }.exceptionOrNull()
+            }
+        }), ::unexpectedFailure)
+        assertEquals(listOf<Throwable?>(null, null), results)
+        val expected = baseline.edit(2L) { putAll(mapOf("newText" to "new 😀", "freeText" to "new 😀")) }
+        assertEquals(expected, session.snapshot())
+        tx.commit()
+        expected
+    }
+
+    @Test
+    fun nativeOrdinaryValuesRoundTrip() = trial(ordinary = true) { _, tx, session, baseline ->
+        assertNotNull(session.schema.getClass(CHILD).getProperty("newText"))
+        assertNull(session.schema.getClass(CHILD).getProperty("freeText"))
+        val row = session.activeTransaction.query("select from $CHILD").use {
+            it.vertexStream().findFirst().orElseThrow() as EntityImpl
+        }
+        row.setProperty("newText", "new 😀")
+        row.setProperty("freeText", "new 😀")
+        row.newEmbeddedSet<Short>("freeSet", PropertyType.SHORT).add(7.toShort())
+        val expected = baseline.edit(2L) {
+            putAll(mapOf("newText" to "new 😀", "freeText" to "new 😀", "freeSet" to setOf(7.toShort())))
+        }
+        assertExact(expected, session.snapshot())
+        tx.commit()
+        expected
+    }
+
+    @Test
+    fun callerCommitsExactOrdinaryValues() = exactOrdinaryValues(commit = true)
+
+    @Test
+    fun callerRollsBackExactOrdinaryValues() = exactOrdinaryValues(commit = false)
+
+    private fun exactOrdinaryValues(commit: Boolean) = trial(ordinary = true) { store, tx, session, baseline ->
+        val native = session.activeTransaction
+        val operation = native.atomicOperation
+        var edits = 0
+        val entries = mutableListOf<Int>()
+        val supplied = mutableSetOf(8, 9)
+        lateinit var retained: Row
+        lateinit var original: Set<Int>
+        val expected = baseline.edit(2L) {
+            putAll(scalarEnd)
+            putAll(mapOf("numbers" to setOf(8, 9), "freeSet" to setOf(7.toShort()), "freeText" to "Stored 😀"))
+            remove(NOTE)
+        }
+        val fields = scalarTypes.keys + setOf(
+            NOTE, "numbers", "absentSet", "nullSet", "freeSet", "freeText", "unknown", "newText", "shadow",
+            "largeText", "_largeText_string_blob_hash", "_largeText_blob_size", "_shadow_string_blob_hash",
+            "binaryData", "_binaryData_blob_size", "binaryInline", "out_reserved", "link_targetEntityId",
+        )
+        HistoricalScriptEngine(ordinaryUndeclared) { edits++ }.run(tx, mapOf(CHILD to fields), listOf({
+            val row = rows(CHILD).single()
+            retained = row
+            entries += 1
+            original = row.values("numbers", Int::class)
+            assertEquals(setOf(1, 2), original)
+            assertTrue(row.has("nullSet"))
+            assertFalse(row.has("absentSet"))
+            assertEquals(emptySet(), row.values("nullSet", Int::class))
+            assertEquals(emptySet(), row.values("absentSet", Int::class))
+            assertTrue(row.has(NOTE))
+            assertNull(row.text(NOTE))
+            assertFailsWith<IllegalArgumentException> { row.value("number", Long::class) }
+            assertFailsWith<IllegalArgumentException> { row.values("numbers", Long::class) }
+            assertFailsWith<IllegalArgumentException> { row.value("numbers", Int::class) }
+            assertFailsWith<IllegalArgumentException> { row.values("number", Int::class) }
+            assertFailsWith<IllegalArgumentException> { row.writeValue("number", Int::class, 7L) }
+            assertFailsWith<IllegalArgumentException> { row.writeValue("number", Long::class, 7L) }
+            assertFailsWith<IllegalArgumentException> { row.writeValue("newText", Int::class, 7) }
+            assertFailsWith<IllegalArgumentException> { row.writeValue("number", Number::class, 7) }
+            assertFailsWith<IllegalArgumentException> { row.writeText("unknown", "unknown type") }
+            assertFailsWith<IllegalArgumentException> { row.writeValues("numbers", Int::class, setOf(1, 2L)) }
+            assertFailsWith<IllegalArgumentException> { row.writeValues("numbers", Int::class, setOf(null)) }
+            assertFailsWith<IllegalArgumentException> { row.addMember("numbers", Int::class, 1L) }
+            assertFailsWith<IllegalArgumentException> { row.removeMember("numbers", Int::class, 1L) }
+            assertFailsWith<IllegalArgumentException> { row.addMember("numbers", Long::class, 1L) }
+            for (name in fields - scalarTypes.keys - ordinaryEditNames) {
+                assertFailsWith<IllegalArgumentException>(name) { row.writeText(name, "unsafe") }
+                assertFailsWith<IllegalArgumentException>(name) { row.writeText(name, null) }
+            }
+            assertFalse(row.removeMember("nullSet", Int::class, 1))
+            assertTrue(row.has("nullSet"))
+            assertEquals(0, edits)
+            assertExact(baseline, session.snapshot())
+            for ((name, value) in scalarStart) {
+                val read = assertNotNull(row.value(name, value::class))
+                assertEquals(value.javaClass, read.javaClass, name)
+                assertEquals(value, read, name)
+                row.writeValue(name, value::class, scalarEnd.getValue(name))
+            }
+            assertTrue(row.addMember("numbers", Int::class, 3))
+            val inserted = row.values("numbers", Int::class)
+            assertEquals(setOf(1, 2, 3), inserted)
+            val actualEdits = edits
+            assertFalse(row.addMember("numbers", Int::class, 3))
+            assertFalse(row.removeMember("numbers", Int::class, 99))
+            assertEquals(actualEdits, edits)
+            assertTrue(row.removeMember("numbers", Int::class, 1))
+            assertEquals(setOf(2, 3), row.values("numbers", Int::class))
+            row.writeValues("numbers", Int::class, supplied)
+            supplied.clear()
+            assertEquals(setOf(1, 2), original)
+            assertEquals(setOf(1, 2, 3), inserted)
+            assertTrue(row.addMember("absentSet", Int::class, 1))
+            assertTrue(row.removeMember("absentSet", Int::class, 1))
+            assertEquals(emptySet(), row.values("absentSet", Int::class))
+            assertTrue(row.addMember("absentSet", Int::class, 2))
+            row.clearValues("absentSet", Int::class)
+            assertFalse(row.has("absentSet"))
+            row.writeValues("absentSet", Int::class, setOf(2))
+            row.writeValues("absentSet", Int::class, emptySet<Int>())
+            assertFalse(row.has("absentSet"))
+            row.writeValues("absentSet", Int::class, setOf(3))
+            row.writeValues("absentSet", Int::class, null)
+            assertFalse(row.has("absentSet"))
+            row.writeValues("freeSet", Short::class, setOf(7.toShort()))
+            row.writeText("freeText", "First")
+            row.writeText("freeText", "Second")
+            assertEquals("Second", row.text("freeText"))
+            row.writeText("freeText", null)
+            assertFalse(row.has("freeText"))
+            row.writeText("freeText", "Stored 😀")
+            row.writeText(NOTE, null)
+            assertExact(expected, session.snapshot())
+        }, {
+            entries += 2
+            val row = rows(CHILD).single()
+            for ((name, value) in scalarEnd) {
+                val read = assertNotNull(row.value(name, value::class))
+                assertEquals(value.javaClass, read.javaClass, name)
+                assertEquals(value, read, name)
+            }
+            assertEquals(setOf(8, 9), row.values("numbers", Int::class))
+            assertEquals(setOf(7.toShort()), row.values("freeSet", Short::class))
+            assertEquals("Stored 😀", row.text("freeText"))
+            assertFalse(row.has(NOTE))
+            assertFalse(row.has("absentSet"))
+            assertTrue(row.has("nullSet"))
+            assertEquals(emptySet(), row.values("nullSet", Int::class))
+        }), ::unexpectedFailure)
+        assertSame(tx, store.getCurrentTransaction())
+        assertSame(native, session.activeTransaction)
+        assertTrue(native.isActive)
+        assertSame(operation, native.atomicOperation)
+        assertEquals(listOf(1, 2), entries)
+        assertExact(expected, session.snapshot())
+        if (commit) tx.commit() else tx.abort()
+        store.inReplacement {
+            assertFailsWith<IllegalStateException> { retained.values("numbers", Int::class) }
+            assertFailsWith<IllegalStateException> { retained.addMember("numbers", Int::class, 10) }
+            assertEquals(setOf(1, 2), original)
+        }
+        if (commit) expected else baseline
+    }
+
+    @Test
+    fun caughtSetMutationFailureKeepsEarlierEditsUntilCallerRollback() = trial(ordinary = true) { store, tx, session, baseline ->
+        val native = session.activeTransaction
+        val original = IllegalStateException("planned set mutation failure")
+        val stack = original.stackTrace.toList()
+        val entries = mutableListOf<Int>()
+        val reports = mutableListOf<Int>()
+        var edits = 0
+        lateinit var retained: Row
+        val failure = assertFailsWith<IllegalStateException> {
+            HistoricalScriptEngine { if (++edits == 2) throw original }.run(
+                tx, mapOf(CHILD to setOf("number", "numbers")), listOf({
+                    entries += 1
+                    retained = rows(CHILD).single()
+                    retained.writeValue("number", Int::class, 12)
+                }, {
+                    entries += 2
+                    assertSame(original, assertFailsWith<IllegalStateException> {
+                        retained.removeMember("numbers", Int::class, 1)
+                    })
+                    assertFailsWith<IllegalStateException> { retained.values("numbers", Int::class) }
+                    assertFailsWith<IllegalStateException> { retained.clearValues("numbers", Int::class) }
+                }, {
+                    entries += 3
+                }), { reports += it },
+            )
+        }
+        assertSame(original, failure)
+        assertEquals(stack, failure.stackTrace.toList())
+        assertEquals(listOf(1, 2), entries)
+        assertEquals(listOf(2), reports)
+        assertSame(tx, store.getCurrentTransaction())
+        assertSame(native, session.activeTransaction)
+        assertTrue(native.isActive)
+        assertExact(baseline.edit(2L) { putAll(mapOf("number" to 12, "numbers" to setOf(2))) }, session.snapshot())
+        tx.abort()
+        baseline
+    }
+
+    @Test
+    fun caughtIdentityRefusalDuringSetInputStopsBeforeNativeWrite() = trial(ordinary = true) { _, tx, session, baseline ->
+        val reports = mutableListOf<Int>()
+        var nativeWrites = 0
+        var laterEntered = false
+        lateinit var refusal: IllegalArgumentException
+        val propagated = assertFailsWith<IllegalArgumentException> {
+            HistoricalScriptEngine { nativeWrites++ }.run(tx, mapOf(CHILD to setOf("numbers", LOCAL)), listOf({
+                val row = rows(CHILD).single()
+                val values = object : AbstractSet<Int>() {
+                    override val size = 1
+                    override fun iterator(): Iterator<Int> {
+                        refusal = assertFailsWith { row.writeValue(LOCAL, Long::class, 3L) }
+                        return listOf(9).iterator()
+                    }
+                }
+                assertFailsWith<IllegalStateException> { row.writeValues("numbers", Int::class, values) }
+            }, {
+                laterEntered = true
+            }), { reports += it })
+        }
+        assertSame(refusal, propagated)
+        assertEquals(0, nativeWrites)
+        assertEquals(listOf(1), reports)
+        assertFalse(laterEntered)
+        assertExact(baseline, session.snapshot())
+        tx.abort()
+        baseline
     }
 
     @Test
@@ -621,6 +861,7 @@ class HistoricalScriptEngineTest {
 
     private fun trial(
         reopenMessage: () -> String? = { null },
+        ordinary: Boolean = false,
         work: (YTDBPersistentEntityStore, YTDBStoreTransactionImpl, DatabaseSessionEmbedded, Map<Long, Stored>) ->
             Map<Long, Stored>,
     ) {
@@ -630,7 +871,7 @@ class HistoricalScriptEngineTest {
         val writer = YouTrackDBFactory.createEmbedded(params) as YouTrackDBImpl
         val expected = writer.use { manager ->
             manager.create(DB, DatabaseType.DISK, params.youTrackDBConfig, USER, PASSWORD, "admin")
-            manager.open(DB, USER, PASSWORD).use { it.seed() }
+            manager.open(DB, USER, PASSWORD).use { it.seed(ordinary) }
             val provider = YTDBDatabaseProviderImpl(params, manager)
             try {
                 YTDBPersistentEntityStore(provider, DB, YTDBSchemaBuddyImpl(provider, autoInitialize = false)).use { store ->
@@ -644,7 +885,10 @@ class HistoricalScriptEngineTest {
                             WRONG to 8, HELPER to "protected", "unapproved" to "preserved"),
                         2L to mapOf(LOCAL to 2L, NAME to "  ", DISPLAY to "child", NOTE to null),
                         3L to mapOf(LOCAL to 3L, NAME to "  Control  ", DISPLAY to "control"),
-                    ), baseline.mapValues { it.value.fields })
+                    ).mapValues { (id, fields) ->
+                        if (ordinary && id == 2L) fields + ordinaryStart + nativeBlobs(baseline.getValue(id).fields) else fields
+                    }, baseline.mapValues { it.value.fields })
+                    if (ordinary) assertFieldTypes(ordinaryStart, baseline.getValue(2L).fields)
                     work(store, tx, session, baseline)
                 }
             } finally {
@@ -657,7 +901,9 @@ class HistoricalScriptEngineTest {
             fresh.open(DB, USER, PASSWORD).use { session ->
                 session.beginReadOnly()
                 try {
-                    assertEquals(expected, session.snapshot(), reopenMessage())
+                    val stored = session.snapshot()
+                    assertEquals(expected, stored, reopenMessage())
+                    if (ordinary) assertExact(expected, stored)
                 } finally {
                     session.activeTransaction.rollback()
                 }
@@ -665,7 +911,7 @@ class HistoricalScriptEngineTest {
         }
     }
 
-    private fun DatabaseSessionEmbedded.seed() = withTx { s ->
+    private fun DatabaseSessionEmbedded.seed(ordinary: Boolean) = withTx { s ->
         // Write the disk fixture without the script engine or application model.
         val base = s.schema.createVertexClass(BASE).setCustom("classId", "81")
         for (field in listOf(NAME, DISPLAY, NOTE, HELPER, "unapproved")) base.createProperty(field, PropertyType.STRING)
@@ -682,7 +928,31 @@ class HistoricalScriptEngineTest {
             setProperty(HELPER, "protected")
             setProperty("unapproved", "preserved")
         }
-        s.seedRow(CHILD, 2L, "  ", "child").setProperty(NOTE, null)
+        s.seedRow(CHILD, 2L, "  ", "child").apply {
+            setProperty(NOTE, null)
+            if (ordinary) {
+                for ((name, fieldType) in scalarTypes) base.createProperty(name, fieldType)
+                base.createProperty("newText", PropertyType.STRING)
+                base.createProperty("shadow", PropertyType.STRING)
+                for (name in listOf("numbers", "nullSet", "absentSet")) {
+                    base.createProperty(name, PropertyType.EMBEDDEDSET, PropertyType.INTEGER)
+                }
+                scalarStart.forEach { (name, value) -> setProperty(name, value) }
+                newEmbeddedSet<Int>("numbers", PropertyType.INTEGER).addAll(listOf(1, 2))
+                setProperty("nullSet", null)
+                setProperty("shadow", "ordinary text with a storage companion")
+                setProperty("_shadow_string_blob_hash", null)
+                val textBytes = ByteArrayOutputStream().also { out ->
+                    DataOutputStream(out).use { it.writeUTF(protectedText) }
+                }.toByteArray()
+                setProperty("largeText", s.newBlob(textBytes))
+                setProperty("_largeText_string_blob_hash", protectedText.hashCode())
+                setProperty("_largeText_blob_size", textBytes.size.toLong())
+                setProperty("binaryData", s.newBlob(byteArrayOf(3, 4, 5)))
+                setProperty("_binaryData_blob_size", 3L)
+                setProperty("binaryInline", byteArrayOf(6))
+            }
+        }
         s.seedRow(CONTROL, 3L, "  Control  ", "control")
     }
 
@@ -701,7 +971,12 @@ class HistoricalScriptEngineTest {
                 result.vertexStream().map { vertex ->
                     val row = vertex as EntityImpl
                     val fields = row.getPropertyNamesInternal(true, false).associateWith { name ->
-                        row.rawEntries.single { it.key == name && it.value.exists() }.value.value
+                        when (val value = row.rawEntries.single { it.key == name && it.value.exists() }.value.value) {
+                            is EmbeddedSet<*> -> value.toSet()
+                            is RID -> BlobState(value.toString(), loadBlob(value).toStream().toList())
+                            is ByteArray -> value.toList()
+                            else -> value
+                        }
                     }
                     val concreteType = assertNotNull(row.schemaClassName)
                     val classId = assertNotNull(schema.getClass(concreteType)?.getCustom("classId")).toInt()
@@ -711,6 +986,34 @@ class HistoricalScriptEngineTest {
         }
         return records.associateBy { assertIs<Long>(it.fields[LOCAL]) }.also {
             assertEquals(records.size, it.size, "Distinct stored local identities")
+        }
+    }
+
+    private data class BlobState(val identity: String, val bytes: List<Byte>)
+
+    private fun nativeBlobs(fields: Map<String, Any?>): Map<String, BlobState> {
+        val text = assertIs<BlobState>(fields["largeText"])
+        DataInputStream(ByteArrayInputStream(text.bytes.toByteArray())).use {
+            assertEquals(protectedText, it.readUTF())
+            assertEquals(-1, it.read())
+        }
+        val binary = assertIs<BlobState>(fields["binaryData"])
+        assertEquals(listOf<Byte>(3, 4, 5), binary.bytes)
+        return mapOf("largeText" to text, "binaryData" to binary)
+    }
+
+    private fun assertExact(expected: Map<Long, Stored>, actual: Map<Long, Stored>) {
+        assertEquals(expected, actual)
+        expected.forEach { (id, row) -> assertFieldTypes(row.fields, actual.getValue(id).fields) }
+    }
+
+    private fun assertFieldTypes(expected: Map<String, Any?>, actual: Map<String, Any?>) {
+        expected.forEach { (name, value) ->
+            val stored = actual[name]
+            if (value !is Set<*>) assertEquals(value?.javaClass, stored?.javaClass, name)
+            if (value is Set<*> && stored is Set<*>) {
+                assertEquals(value.map { it?.javaClass }.toSet(), stored.map { it?.javaClass }.toSet(), name)
+            }
         }
     }
 
@@ -733,6 +1036,33 @@ class HistoricalScriptEngineTest {
         private const val WRONG = "wrong"
         private const val HELPER = "_protected_string_blob_hash"
         private val writes = mapOf(BASE to setOf(NAME, DISPLAY, NOTE, LOCAL, WRONG, HELPER), CHILD to setOf(NAME, DISPLAY))
+
+        private val scalarTypes = mapOf(
+            "flag" to PropertyType.BOOLEAN, "word" to PropertyType.STRING,
+            "small" to PropertyType.BYTE, "shortValue" to PropertyType.SHORT, "number" to PropertyType.INTEGER,
+            "longValue" to PropertyType.LONG, "fraction" to PropertyType.FLOAT, "ratio" to PropertyType.DOUBLE,
+        )
+        private val scalarStart = mapOf<String, Any>(
+            "flag" to true, "word" to "Start 😀", "small" to 7.toByte(), "shortValue" to 7.toShort(),
+            "number" to 7, "longValue" to 7L, "fraction" to 7.25f, "ratio" to 7.25,
+        )
+        private val scalarEnd = mapOf<String, Any>(
+            "flag" to false, "word" to "End 😀", "small" to 9.toByte(), "shortValue" to 9.toShort(),
+            "number" to 9, "longValue" to 9L, "fraction" to -9.5f, "ratio" to -9.5,
+        )
+        private val ordinaryEditNames = setOf(NOTE, "numbers", "absentSet", "nullSet", "freeSet", "freeText", "newText")
+        private val ordinaryUndeclared = mapOf(CHILD to mapOf(
+            "freeText" to ValueType(String::class), "freeSet" to ValueType(Short::class, set = true),
+            "newText" to ValueType(Int::class), "largeText" to ValueType(String::class),
+            "binaryData" to ValueType(String::class), "binaryInline" to ValueType(String::class),
+            "out_reserved" to ValueType(String::class), "link_targetEntityId" to ValueType(String::class),
+        ))
+        private val protectedText = "Text 😀".repeat(2500)
+        private val ordinaryStart = scalarStart + mapOf(
+            "numbers" to setOf(1, 2), "nullSet" to null, "shadow" to "ordinary text with a storage companion",
+            "_shadow_string_blob_hash" to null, "_largeText_string_blob_hash" to protectedText.hashCode(),
+            "_largeText_blob_size" to 27_502L, "_binaryData_blob_size" to 3L, "binaryInline" to listOf(6.toByte()),
+        )
 
         private fun unexpectedFailure(position: Int): Nothing = fail("Unexpected failed script: $position")
 
