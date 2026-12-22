@@ -136,13 +136,8 @@ internal class YouTrackDbRelationshipMembership(
                 "Outgoing cardinality $bounds violated by ${wanted.size} edges for ${where()}"
             }
         }
-        val targets = if (helper) wanted.values.toSet() else emptySet()
-        val expectedSize = if (helper) targets.size else wanted.size
         if (actual.isNotEmpty()) {
-            val seen = hashSetOf<Physical>()
-            for ((primary, secondary) in actual) {
-                check(seen.add(primary)) { "Duplicate stored ID $primary for ${where()}" }
-                val opposite = if (helper) primary.takeIf { it in targets } else wanted[primary]
+            fun verifyPair(primary: Physical, secondary: Physical, opposite: Physical?) {
                 check(opposite != null) {
                     val dangling = if (helper) primary !in vertices else edges.none { it.id == primary }
                     "${if (dangling) "Dangling" else "Unexpected"} stored ID $primary for ${where()}"
@@ -158,7 +153,23 @@ internal class YouTrackDbRelationshipMembership(
                     "Wrong stored opposite ID $secondary ($reason) for $primary in ${where()}; expected $opposite"
                 }
             }
+            if (helper) {
+                // A helper carries one target occurrence per edge, even when targets repeat.
+                val remaining = hashMapOf<Physical, Int>()
+                for (target in wanted.values) remaining[target] = remaining.getOrDefault(target, 0) + 1
+                for ((primary, secondary) in actual) {
+                    val count = remaining.getOrDefault(primary, 0)
+                    verifyPair(primary, secondary, primary.takeIf { count != 0 })
+                    if (count == 1) remaining.remove(primary) else remaining[primary] = count - 1
+                }
+            } else {
+                val seen = hashSetOf<Physical>()
+                for ((primary, secondary) in actual) {
+                    check(seen.add(primary)) { "Duplicate stored ID $primary for ${where()}" }
+                    verifyPair(primary, secondary, wanted[primary])
+                }
+            }
         }
-        check(actual.size == expectedSize) { "Missing stored members for ${where()}: ${actual.size} of $expectedSize" }
+        check(actual.size == wanted.size) { "Missing stored members for ${where()}: ${actual.size} of ${wanted.size}" }
     }
 }

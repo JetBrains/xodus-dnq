@@ -90,6 +90,7 @@ class YouTrackDbRelationshipMembershipTest {
             Triple("dangling", "dangling vertex", OUT),
             Triple("edge", "Unexpected stored ID", OUT),
             Triple("incoming", "Wrong stored opposite ID", IN),
+            Triple("duplicate", "Duplicate stored ID", OUT),
             Triple("missing", "Missing stored members", OUT),
             Triple("unexpected", "Unexpected stored ID", OUT)
         )
@@ -97,7 +98,7 @@ class YouTrackDbRelationshipMembershipTest {
             val fixture = fixture()
             write { fixture.seed(this) }
             write {
-                val source = row("Child", "source")
+                val source = vertex("Child", "source")
                 val target = vertex("Target", "target")
                 val edge = row(EDGE, "edge")
                 val idle = row("Child", "idle")
@@ -111,6 +112,11 @@ class YouTrackDbRelationshipMembershipTest {
                         replace(source, OUT, other.identity to target.identity)
                     }
                     "incoming" -> replace(target, IN, edge.identity to idle.identity)
+                    "duplicate" -> {
+                        source.addEdge(vertex("Target", "other"), EDGE)
+                        val first = edge.identity to target.identity
+                        replace(source, OUT, first, first)
+                    }
                     "missing" -> replace(source, OUT)
                     "unexpected" -> replace(idle, OUT, edge.identity to target.identity)
                 }
@@ -149,6 +155,33 @@ class YouTrackDbRelationshipMembershipTest {
             }
             observe { assertFailure(fixture, "Unexpected stored ID", HELPER) }
         }
+    }
+
+    @Test
+    fun helperCountsRepeatedTargetsForDistinctEdges() = withStore(parameters(MEMORY), create = true) {
+        val fixture = fixture(helper = true)
+        write { fixture.seed(this) }
+        write {
+            val source = vertex("Child", "source")
+            val target = vertex("Target", "target")
+            source.addEdge(target, EDGE).setProperty("marker", "second")
+            source.setProperty(HELPER, LinkBag(this).apply { repeat(2) { add(target.identity) } })
+        }
+        observe {
+            val source = row("Child", "source").identity.physical()
+            val target = row("Target", "target").identity.physical()
+            val first = row(EDGE, "edge").identity.physical()
+            val second = row(EDGE, "second").identity.physical()
+            assertNotEquals(first, second)
+            val actual = fixture.check.verify(this).members.getValue(source)
+            assertEquals(setOf(BagMember(first, target), BagMember(second, target)), actual.getValue(OUT).toSet())
+            assertEquals(listOf(BagMember(target, target), BagMember(target, target)), actual.getValue(HELPER))
+        }
+        write {
+            val target = row("Target", "target").identity
+            replace(row("Child", "source"), HELPER, target to target)
+        }
+        observe { assertFailure(fixture, "Missing stored members", HELPER) }
     }
 
     private fun DatabaseSessionEmbedded.assertFailure(fixture: Fixture, reason: String, field: String) {
