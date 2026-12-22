@@ -101,6 +101,12 @@ internal class YouTrackDbRelationshipEvidenceReader(
         val edges: List<EdgeFact>, val completedVertexExtents: Map<String, Set<Int>>, val vertices: List<VertexFact>
     )
 
+    data class BagMember(val primary: Physical, val secondary: Physical)
+
+    data class MembershipEvidence(
+        val inventory: Evidence, val members: Map<Physical, Map<String, List<BagMember>>>
+    )
+
     /** Installed class and property facts without opening record extents. */
     fun readSchema(session: DatabaseSessionEmbedded): SchemaFacts {
         check(session.activeTransaction.isActive) { "Relationship schema evidence requires an active transaction" }
@@ -112,7 +118,31 @@ internal class YouTrackDbRelationshipEvidenceReader(
         return SchemaFacts(facts, abstractClasses)
     }
 
-    fun read(session: DatabaseSessionEmbedded): Evidence {
+    fun read(session: DatabaseSessionEmbedded): Evidence = read(session, emptyMap(), null)
+
+    /** Read raw pairs for specified concrete classes and fields in the caller's fresh committed view. */
+    fun readMembers(session: DatabaseSessionEmbedded, fields: Map<String, Set<String>>): MembershipEvidence {
+        val tx = session.activeTransaction
+        check(tx.isActive && session.txSchemaState == null && tx.recordOperationsCount == 0 &&
+            tx.indexOperations.isEmpty() && !tx.isCallBackProcessingInProgress) {
+            "Stored relationship evidence requires a committed caller view"
+        }
+        val version = tx.mutationVersion
+        val members = mutableMapOf<Physical, MutableMap<String, List<BagMember>>>()
+        val inventory = read(session, fields) { row, name, pairs ->
+            members.getOrPut(row) { mutableMapOf() }[name] = pairs
+        }
+        check(session.activeTransaction === tx && tx.mutationVersion == version) {
+            "Caller transaction changed during relationship member read"
+        }
+        return MembershipEvidence(inventory, members)
+    }
+
+    private fun read(
+        session: DatabaseSessionEmbedded,
+        memberFields: Map<String, Set<String>>,
+        onMembers: ((Physical, String, List<BagMember>) -> Unit)?
+    ): Evidence {
         check(session.activeTransaction.isActive) { "Relationship evidence requires an active transaction" }
         rejectHooks(session)
         checkInterrupted()
@@ -144,6 +174,7 @@ internal class YouTrackDbRelationshipEvidenceReader(
             EdgeFact(owner, physical, endpoint("out"), endpoint("in"))
         }
         val vertices = scan<VertexEntityImpl, VertexFact>(session, vertexExtents) { vertex, owner, physical ->
+            val watched = memberFields[owner].orEmpty()
             val fields = buildMap {
                 // Raw inventory may materialize values. Do not recover from an unsafe decode.
                 for ((name, entry) in vertex.rawEntries) {
@@ -156,11 +187,19 @@ internal class YouTrackDbRelationshipEvidenceReader(
                         else -> Attribution.Unknown
                     }
                     val value = entry.value
-                    val state = when (value) {
-                        null -> ValueState.NULL
-                        is LinkBag -> collectionState(!value.iterator().hasNext())
-                        is Collection<*> -> collectionState(value.isEmpty())
-                        is Map<*, *> -> collectionState(value.isEmpty())
+                    val state = when {
+                        value == null -> ValueState.NULL
+                        onMembers != null && name in watched -> {
+                            check(value is LinkBag && (entry.type == null || entry.type == PropertyTypeInternal.LINKBAG)) {
+                                "Unreadable relationship bag [$owner.$name] on $physical"
+                            }
+                            val pairs = bagMembers(value, owner, name, physical)
+                            if (pairs.isNotEmpty()) onMembers(physical, name, pairs)
+                            collectionState(pairs.isEmpty())
+                        }
+                        value is LinkBag -> collectionState(!value.iterator().hasNext())
+                        value is Collection<*> -> collectionState(value.isEmpty())
+                        value is Map<*, *> -> collectionState(value.isEmpty())
                         else -> ValueState.VALUE
                     }
                     check(put(name, LiveField(attribution, entry.type, state)) == null) {
@@ -212,6 +251,24 @@ internal class YouTrackDbRelationshipEvidenceReader(
                     add(copy(row, owner, physical))
                 }
             }
+        }
+    }
+
+    private fun bagMembers(bag: LinkBag, owner: String, name: String, row: Physical): List<BagMember> {
+        val members = bag.iterator()
+        if (!members.hasNext()) return emptyList()
+        return buildList {
+            do {
+                checkInterrupted()
+                val member = members.next()
+                val primary = member.primaryRid()
+                val secondary = member.secondaryRid()
+                check(primary.isPersistent && secondary.isPersistent) {
+                    "Invalid stored relationship IDs [$owner.$name] on $row: $primary, $secondary"
+                }
+                val id = primary.copyId()
+                add(BagMember(id, if (primary == secondary) id else secondary.copyId()))
+            } while (members.hasNext())
         }
     }
 
