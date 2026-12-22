@@ -62,7 +62,7 @@ class HistoricalScriptEngineTest {
             handles = Handles(scan, scan.iterator(), fromFirst)
             assertEquals("", fromFirst.text(DISPLAY))
             assertFailsWith<IllegalArgumentException> { fromFirst.text(WRONG) }
-            for (name in listOf(LOCAL, HELPER, "unapproved")) {
+            for (name in listOf(HELPER, "unapproved")) {
                 assertFailsWith<IllegalArgumentException> { fromFirst.writeText(name, "unsafe") }
                 assertFailsWith<IllegalArgumentException> { fromFirst.writeText(name, null) }
             }
@@ -164,11 +164,13 @@ class HistoricalScriptEngineTest {
         assertEquals("  Ada  ", retained.text(NAME))
         val entries = mutableListOf<Int>()
         var caught: Throwable? = null
+        var identityFailure: Throwable? = null
         try {
             engine.run(tx, writes, listOf({
                 entries += 1
                 assertEquals("  Ada  ", retained.text(NAME))
                 caught = runCatching { retained.writeText(NAME, "foreign edit") }.exceptionOrNull()
+                identityFailure = runCatching { retained.writeText(LOCAL, null) }.exceptionOrNull()
             }, {
                 entries += 2
             }), ::unexpectedFailure)
@@ -176,6 +178,7 @@ class HistoricalScriptEngineTest {
             assertEquals(baseline, session.snapshot(),
                 "Caught: $caught. Native writes: $nativeWrites. Script entries: $entries.")
             assertIs<IllegalStateException>(caught)
+            assertIs<IllegalStateException>(identityFailure)
             assertEquals(0, nativeWrites)
             assertEquals(listOf(1, 2), entries)
             assertEquals("  Ada  ", retained.text(NAME))
@@ -211,6 +214,84 @@ class HistoricalScriptEngineTest {
         assertEquals(baseline.edit(1L) { put(NAME, "outer edit") }, session.snapshot())
         tx.abort()
         baseline
+    }
+
+    @Test
+    fun caughtLocalIdentitySetStopsRun() = rejectedIdentity(LOCAL, "unsafe")
+
+    @Test
+    fun caughtLocalIdentityRemovalStopsRun() = rejectedIdentity(LOCAL, null)
+
+    @Test
+    fun caughtLocalIdentityCaseVariantSetStopsRun() = rejectedIdentity(LOCAL.uppercase(), "unsafe")
+
+    @Test
+    fun caughtLocalIdentityCaseVariantRemovalStopsRun() = rejectedIdentity(LOCAL.uppercase(), null)
+
+    private fun rejectedIdentity(name: String, value: String?) {
+        var caught: Throwable? = null
+        var caughtStack: List<StackTraceElement>? = null
+        var accessFailures: Map<String, Throwable?>? = null
+        var laterScriptEntered = false
+        var failure: Throwable? = null
+        var nativeWrites = 0
+        val reports = mutableListOf<Int>()
+        val stagedName = " Ada "
+        trial { store, tx, session, baseline ->
+            val native = session.activeTransaction
+            val operation = checkNotNull(native.atomicOperation)
+            lateinit var handles: Handles
+            try {
+                val approved = writes + (BASE to (writes.getValue(BASE) + name))
+                failure = runCatching {
+                    HistoricalScriptEngine { nativeWrites++ }.run(tx, approved, listOf({
+                        val scan = rows(BASE, includeDescendants = false)
+                        val row = scan.single()
+                        handles = Handles(scan, scan.iterator(), row)
+                        row.writeText(NAME, stagedName)
+                    }, {
+                        caught = runCatching { handles.row.writeText(name, value) }.exceptionOrNull()
+                        caughtStack = caught?.stackTrace?.toList()
+                        accessFailures = mapOf<String, () -> Any?>(
+                            "row text" to { handles.row.text(NAME) },
+                            "row field presence" to { handles.row.has(NAME) },
+                            "row local identity" to { handles.row.localId },
+                            "scan count" to { handles.scan.count() },
+                            "scan iterator" to { handles.scan.iterator() },
+                            "saved iterator hasNext" to { handles.iterator.hasNext() },
+                            "saved iterator next" to { handles.iterator.next() },
+                            // A valid write of the same value preserves the expected raw data.
+                            "row write" to { handles.row.writeText(NAME, stagedName) },
+                        ).mapValues { (_, access) -> runCatching(access).exceptionOrNull() }
+                    }, {
+                        laterScriptEntered = true
+                    }), { reports += it })
+                }.exceptionOrNull()
+                assertSame(tx, store.getCurrentTransaction())
+                assertSame(session, tx.activeYtdbSession())
+                assertSame(native, session.activeTransaction)
+                assertTrue(native.isActive)
+                assertSame(operation, native.atomicOperation)
+                assertSame(operation, session.effectiveReadAtomicOperation)
+                assertTrue(operation.isActive)
+                assertEquals(baseline.edit(1L) { put(NAME, stagedName) }, session.snapshot())
+            } finally {
+                tx.abort()
+            }
+            baseline
+        }
+        val original = assertIs<IllegalArgumentException>(caught)
+        assertSame(original, failure,
+            "Access failures: $accessFailures. Later script entered: $laterScriptEntered. " +
+                "Returned normally: ${failure == null}. Reports: $reports. Native writes: $nativeWrites. " +
+                "Both raw comparisons passed.")
+        assertEquals(caughtStack, original.stackTrace.toList())
+        assertEquals(listOf(2), reports)
+        assertFalse(laterScriptEntered)
+        assertEquals(1, nativeWrites)
+        assertNotNull(accessFailures).forEach { (access, rejection) ->
+            assertEquals("Historical script run failed", assertIs<IllegalStateException>(rejection, access).message)
+        }
     }
 
     @Test
@@ -506,6 +587,7 @@ class HistoricalScriptEngineTest {
             assertNotSame(operation, replacement)
             assertSame(replacement, session.effectiveReadAtomicOperation)
             assertEquals(baseline, session.snapshot())
+            assertFailsWith<IllegalStateException> { handles.row.writeText(LOCAL, "expired edit") }
             val use = runCatching { handles.iterator.hasNext() }
             assertIs<IllegalStateException>(use.exceptionOrNull(), "Expired iterator returned $use")
             handles.assertInvalid()

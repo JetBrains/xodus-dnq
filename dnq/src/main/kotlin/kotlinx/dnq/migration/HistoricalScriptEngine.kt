@@ -174,6 +174,9 @@ internal class HistoricalScriptEngine(
                 checkActive()
                 check(executingRun.get() === this@Run) { "Only the executing run can write through this row" }
                 val type = checkNotNull(row.schemaClassName)
+                if (name.equals(LOCAL_ID, ignoreCase = true)) {
+                    throw invalidate(IllegalArgumentException("Not an approved application text field: $type.$name"))
+                }
                 require(writableFields[type]?.contains(name) == true && isApplicationName(name) &&
                     row.field(blobHashProperty(name)) == null && row.field(blobSizeProperty(name)) == null
                 ) { "Not an approved application text field: $type.$name" }
@@ -207,7 +210,7 @@ internal class HistoricalScriptEngine(
 
         private fun isApplicationName(name: String): Boolean {
             val lower = name.lowercase()
-            return textName.matches(name) && !name.equals(LOCAL_ID, ignoreCase = true) &&
+            return textName.matches(name) &&
                 !lower.startsWith("out_") && !lower.startsWith("in_") &&
                 IGNORED_SUFFIXES.none { lower.endsWith(it.lowercase()) }
         }
