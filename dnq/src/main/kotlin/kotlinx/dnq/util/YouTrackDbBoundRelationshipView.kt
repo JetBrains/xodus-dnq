@@ -51,6 +51,7 @@ internal class YouTrackDbBoundRelationshipView private constructor(
     private val selected = selections.associateBy({ it.slot }, { it.copy(requiredHelpers = it.requiredHelpers.toSet()) })
     private data class Context(val slot: LinkSlotId, val source: String, val target: String?)
     private val bindings = mutableMapOf<Context, Prepared>()
+    private val names = mutableMapOf<Pair<String, String>, LinkSlotId>()
     private val excludedHelpers = mutableMapOf<Pair<LinkSlotId, String>, MutableSet<String>>()
     private val endpoints: YouTrackDbRelationshipEndpoints
 
@@ -127,27 +128,46 @@ internal class YouTrackDbBoundRelationshipView private constructor(
         return bind(slot, context, target?.let(::type))
     }
 
-    fun targets(source: VertexEntityImpl, slot: LinkSlotId): List<RIDEntityId> {
-        val rows = outgoing(source, slot)
-        check(rows.isNotEmpty() || !binding(source, slot).outgoing.bounds!!.requiresLink) { "Missing required link $slot" }
-        return rows.map { id(it.target) }.sorted()
+    /** Selection alone grants no permission to read. Rebind the selected scope, including helpers. */
+    fun namedSlot(source: String, name: String): LinkSlotId {
+        endpoints.guard()
+        return names.getOrPut(source to name) {
+            when (val result = binder.bindByName(session, name, source)) {
+                is Prepared -> result.expected.use.end.slot
+                is Rejected -> error("${result.failure} [${result.context}]: ${result.reason}")
+            }
+        }
     }
 
-    /** Exact concrete source, not a polymorphic query. Check the entire incoming field before filtering. */
-    fun sources(target: VertexEntityImpl, slot: LinkSlotId, sourceClass: String): List<RIDEntityId> {
+    fun targets(source: VertexEntityImpl, slot: LinkSlotId): List<RIDEntityId> =
+        readOutgoing(source, slot).map { id(it.target) }.sorted()
+
+    fun readOutgoing(source: VertexEntityImpl, slot: LinkSlotId): List<BoundRelationshipEdge> {
+        val rows = outgoing(source, slot)
+        check(rows.isNotEmpty() || !binding(source, slot).outgoing.bounds!!.requiresLink) { "Missing required link $slot" }
+        return rows
+    }
+
+    /** Exact concrete source, not a polymorphic query. Preserve one result per edge. */
+    fun sources(target: VertexEntityImpl, slot: LinkSlotId, sourceClass: String): List<RIDEntityId> =
+        verifiedSources(target, slot, setOf(sourceClass)).also { it.sort() }
+
+    /** Verify each source context, including empty classes, but inspect the shared incoming bag once. */
+    fun verifiedSources(
+        target: VertexEntityImpl, slot: LinkSlotId, classes: Set<String>
+    ): MutableList<RIDEntityId> {
         val version = stamp()
-        val binding = bind(slot, sourceClass, type(target))
-        val rows = incoming(target, binding)
+        val targetType = type(target)
+        val verified = classes.associateWith { bind(slot, it, targetType) }
+        val rows = incoming(target, verified.values.first())
         val result = mutableListOf<RIDEntityId>()
         for (edge in rows) {
             val source = vertex(edge.source)
-            if (type(source) != sourceClass) continue
-            val outgoing = checkedOutgoing(source, binding)
-            for (row in outgoing) binding(source, slot, vertex(row.target))
+            val concrete = verified[type(source)] ?: continue
+            for (row in checkedOutgoing(source, concrete)) binding(source, slot, vertex(row.target))
             result.add(id(source))
         }
         requireCurrent(session, version)
-        result.sort()
         return result
     }
 
