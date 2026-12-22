@@ -699,20 +699,30 @@ class HistoricalScriptEngineTest {
         schema.getClass(BASE).getProperty(NAME).setMandatory(true).setNotNull(true)
         schema.getClass(BASE).getProperty(NOTE).setMandatory(true)
     }) { _, tx, session, baseline ->
+        val extra = session.seedRow(CHILD, 4L, "second", "unchanged").apply { setProperty(NOTE, "present") }
+        val both = baseline + (4L to Stored(extra.identity.toString(), CHILD, 82, mapOf(
+            LOCAL to 4L, NAME to "second", DISPLAY to "unchanged", NOTE to "present"
+        )))
+        assertEquals(both, session.snapshot())
         val engine = HistoricalScriptEngine(targets = mapOf(BASE to mapOf(
             NAME to ValueType(String::class), NOTE to ValueType(String::class)
         )))
         engine.run(tx, writes, emptyList(), ::unexpectedFailure)
+        var removed = -1L
         val failure = assertFailsWith<IllegalStateException> {
             engine.run(tx, writes, listOf({
-                val row = rows(CHILD).single()
+                // The first complete child must not satisfy the next child's mandatory fields.
+                val children = rows(CHILD, false).toList()
+                assertEquals(setOf(2L, 4L), children.map { it.localId }.toSet())
+                val row = children.last()
+                removed = row.localId
                 row.writeValues(NAME, Int::class, setOf(1))
                 assertTrue(row.removeMember(NAME, Int::class, 1))
                 assertFalse(row.has(NAME))
             }), ::unexpectedFailure)
         }
         assertContains(failure.message.orEmpty(), "Missing mandatory target: $CHILD.$NAME")
-        assertEquals(baseline.edit(2L) { remove(NAME) }, session.snapshot())
+        assertEquals(both.edit(removed) { remove(NAME) }, session.snapshot())
         tx.abort()
         baseline
     }
