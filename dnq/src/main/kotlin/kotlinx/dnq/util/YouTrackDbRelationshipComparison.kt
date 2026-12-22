@@ -53,6 +53,44 @@ internal enum class FieldOwnership { DECLARED, INHERITED, SHADOWED, UNDECLARED, 
 internal data class LinkFieldCheck(
     val requirement: ExpectedLinkStorage, val context: String, val property: Property?, val ownership: FieldOwnership
 )
+
+internal fun installedRelationshipField(
+    classes: Map<String, ClassFact>, req: ExpectedLinkStorage, context: String, lineage: Set<String>
+): LinkFieldCheck {
+    val cls = classes[context]
+    val prop = cls?.effective?.get(req.name)
+    val local = cls?.declared?.get(req.name)
+    val ownership = when {
+        cls == null || prop == null && local != null -> FieldOwnership.UNKNOWN
+        prop == null -> FieldOwnership.UNDECLARED
+        classes[prop.owner]?.declared?.get(req.name) != prop ||
+            prop.owner !in lineage || local != null && local != prop -> FieldOwnership.UNKNOWN
+        prop.owner == context && lineage.any {
+            it != context && classes[it]?.declared?.containsKey(req.name) == true
+        } -> FieldOwnership.SHADOWED
+        prop.owner == context -> FieldOwnership.DECLARED
+        else -> FieldOwnership.INHERITED
+    }
+    return LinkFieldCheck(req, context, prop, ownership)
+}
+
+internal val LinkStorageRole.propertyType: PropertyType
+    get() = if (kind == LinkStorageKind.LINK) PropertyType.LINK else PropertyType.LINKBAG
+
+internal inline fun compareLinkPropertyShape(
+    req: ExpectedLinkStorage, prop: Property, report: (LinkFinding, String?, String?) -> Unit
+) {
+    val type = req.role.propertyType
+    if (prop.type != type) report(LinkFinding.TYPE, type.name, prop.type.name)
+    if (prop.linkedType != null) report(LinkFinding.TYPE, "linked class", prop.linkedType.name)
+    if (prop.linkedClass == null || req.referent == null) report(LinkFinding.UNRESOLVED, req.referent, prop.linkedClass)
+    else if (prop.linkedClass != req.referent) report(LinkFinding.REFERENT, req.referent, prop.linkedClass)
+}
+
+internal val AssociationEndCardinality.requiresLink get() = this == _1 || this == _1_n
+internal val AssociationEndCardinality.minimumLinks get() = if (requiresLink) "1" else "0"
+internal val AssociationEndCardinality.maximumLinks get() = if (isMultiple) null else "1"
+
 internal data class RawLinkField(
     val requirement: ExpectedLinkStorage, val vertex: Physical, val field: LiveField?
 ) // null means absent on this row only
@@ -442,15 +480,14 @@ private class RelationshipChecks(private val stored: Evidence, private val close
                 }
                 val differences = disputed[owner].orEmpty()
                 if (differences.isNotEmpty() && owner in cleanWitnesses) unresolved(owner, name)
-                val required = contract.bounds == _1 || contract.bounds == _1_n
-                val max = if (contract.bounds.isMultiple) null else "1"
+                val required = contract.bounds.requiresLink
                 fun compare(finding: LinkFinding, expected: String?, observed: String?) {
                     if (finding !in differences && expected != observed) {
                         add(LinkDiagnostic(finding, owner, name, OUTGOING, expected, observed))
                     }
                 }
-                compare(LinkFinding.MINIMUM, if (required) "1" else "0", prop.min)
-                compare(LinkFinding.MAXIMUM, max, prop.max)
+                compare(LinkFinding.MINIMUM, contract.bounds.minimumLinks, prop.min)
+                compare(LinkFinding.MAXIMUM, contract.bounds.maximumLinks, prop.max)
                 compare(LinkFinding.MANDATORY, required.toString(), prop.mandatory.toString())
                 if (required) compare(LinkFinding.NOT_NULL, "true", prop.notNull.toString())
             }
@@ -528,21 +565,10 @@ private class RelationshipChecks(private val stored: Evidence, private val close
     }
 
     private fun field(req: ExpectedLinkStorage, context: String, covered: Boolean, checkRaw: Boolean) {
-        val cls = stored.classes[context]
-        val prop = cls?.effective?.get(req.name)
-        val local = cls?.declared?.get(req.name)
-        val ownership = when {
-            cls == null || prop == null && local != null -> FieldOwnership.UNKNOWN
-            prop == null -> FieldOwnership.UNDECLARED
-            stored.classes[prop.owner]?.declared?.get(req.name) != prop ||
-                prop.owner !in ancestry[context].orEmpty() || local != null && local != prop -> FieldOwnership.UNKNOWN
-            prop.owner == context && ancestry.getValue(context).any {
-                it != context && stored.classes[it]?.declared?.containsKey(req.name) == true
-            } -> FieldOwnership.SHADOWED
-            prop.owner == context -> FieldOwnership.DECLARED
-            else -> FieldOwnership.INHERITED
-        }
-        fields += LinkFieldCheck(req, context, prop, ownership)
+        val field = installedRelationshipField(stored.classes, req, context, ancestry[context].orEmpty())
+        val prop = field.property
+        val ownership = field.ownership
+        fields += field
         fun report(kind: LinkFinding, expected: String? = null, actual: String? = null) =
             note(kind, context, req.name, req.role, expected, actual)
         when (ownership) {
@@ -550,13 +576,7 @@ private class RelationshipChecks(private val stored: Evidence, private val close
             FieldOwnership.UNKNOWN -> report(LinkFinding.UNRESOLVED, req.owner, prop?.owner)
             else -> if (prop?.owner != req.owner) report(LinkFinding.OWNER, req.owner, prop?.owner)
         }
-        if (prop != null) {
-            val type = if (req.role.kind == LinkStorageKind.LINK) PropertyType.LINK else PropertyType.LINKBAG
-            if (prop.type != type) report(LinkFinding.TYPE, type.name, prop.type.name)
-            if (prop.linkedType != null) report(LinkFinding.TYPE, "linked class", prop.linkedType.name)
-            if (prop.linkedClass == null || req.referent == null) report(LinkFinding.UNRESOLVED, req.referent, prop.linkedClass)
-            else if (prop.linkedClass != req.referent) report(LinkFinding.REFERENT, req.referent, prop.linkedClass)
-        }
+        if (prop != null) compareLinkPropertyShape(req, prop, ::report)
         if (checkRaw) for (vertex in vertices[context].orEmpty()) {
             val found = vertex.fields[req.name]
             raw += RawLinkField(req, vertex.id, found)

@@ -23,6 +23,7 @@ import com.jetbrains.youtrackdb.internal.core.iterator.RecordIteratorCollection
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared.ABSTRACT_COLLECTION_ID
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.Schema
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
 import com.jetbrains.youtrackdb.internal.core.record.RecordAbstract
@@ -98,22 +99,21 @@ internal class YouTrackDbRelationshipEvidenceReader(
         val edges: List<EdgeFact>, val completedVertexExtents: Map<String, Set<Int>>, val vertices: List<VertexFact>
     )
 
+    /** Same installed facts as [read], without opening record extents. */
+    fun readSchema(session: DatabaseSessionEmbedded): Map<String, ClassFact> {
+        check(session.activeTransaction.isActive) { "Relationship schema evidence requires an active transaction" }
+        checkInterrupted()
+        return schemaFacts(schemaClasses(session.schema)).also { checkInterrupted() }
+    }
+
     fun read(session: DatabaseSessionEmbedded): Evidence {
         check(session.activeTransaction.isActive) { "Relationship evidence requires an active transaction" }
         rejectHooks(session)
         checkInterrupted()
 
         val schema = session.schema
-        val inventory = schema.classes
-        val classes = inventory.associateBy { it.name }
-        check(classes.size == inventory.size) { "Duplicate class in relationship schema inventory" }
-        val facts = classes.mapValues { (_, cls) ->
-            ClassFact(
-                cls.superClassesNames.toList(),
-                cls.declaredProperties.associate { it.name to it.copyFact() },
-                cls.propertiesMap.keys.associateWith { checkNotNull(cls.getProperty(it)).copyFact() }
-            )
-        }
+        val classes = schemaClasses(schema)
+        val facts = schemaFacts(classes)
         val owners = mutableSetOf<Int>()
         fun extents(isKind: (SchemaClass) -> Boolean) = classes.filterValues(isKind).mapValues { (name, cls) ->
             val ids = cls.collectionIds.filter { it != ABSTRACT_COLLECTION_ID }
@@ -166,6 +166,22 @@ internal class YouTrackDbRelationshipEvidenceReader(
         }
         checkInterrupted()
         return Evidence(facts, edgeExtents, edges, vertexExtents, vertices)
+    }
+
+    private fun schemaClasses(schema: Schema): Map<String, SchemaClass> {
+        val inventory = schema.classes
+        val classes = inventory.associateBy { it.name }
+        check(classes.size == inventory.size) { "Duplicate class in relationship schema inventory" }
+        return classes
+    }
+
+    private fun schemaFacts(classes: Map<String, SchemaClass>): Map<String, ClassFact> = classes.mapValues { (_, cls) ->
+        checkInterrupted()
+        ClassFact(
+            cls.superClassesNames.toList(),
+            cls.declaredProperties.associate { it.name to it.copyFact() },
+            cls.propertiesMap.keys.associateWith { checkNotNull(cls.getProperty(it)).copyFact() }
+        )
     }
 
     private inline fun <reified R : EntityImpl, F> scan(
