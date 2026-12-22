@@ -54,7 +54,7 @@ internal class YouTrackDbRelationshipQueries(private val view: YouTrackDbBoundRe
 
     fun reverse(
         target: VertexEntityImpl, slot: LinkSlotId, sourceClass: String = slot.host, polymorphic: Boolean = true
-    ) = union { add -> view.verifiedSources(target, slot, sources(sourceClass, polymorphic)).forEach(add) }
+    ): List<RIDEntityId> = view.verifiedSources(target, slot, sources(sourceClass, polymorphic)).also { it.sort() }
 
     fun reverse(
         target: VertexEntityImpl, name: String, sourceClass: String? = null, polymorphic: Boolean = true
@@ -62,20 +62,27 @@ internal class YouTrackDbRelationshipQueries(private val view: YouTrackDbBoundRe
 
     fun reverse(
         targets: Collection<VertexEntityImpl>, name: String, sourceClass: String? = null, polymorphic: Boolean = true
-    ) = union { add ->
-        if (targets.isEmpty()) return@union
-        if (sourceClass == null) {
+    ): List<RIDEntityId> {
+        if (sourceClass == null) return union { add ->
+            if (targets.isEmpty()) {
+                // Without a target type no captured contributor can be discarded based on the rows.
+                for ((slot, scope) in untypedScope(null, name)) view.requireSourceScope(slot, scope)
+            }
             for (target in targets) {
                 for ((slot, scope) in untypedScope(view.type(target), name)) {
                     view.verifiedSources(target, slot, scope).forEach(add)
                 }
             }
-        } else {
-            val scope = sources(sourceClass, polymorphic)
-            val slot = view.namedSlot(sourceClass, name)
-            for (concrete in scope) {
-                check(view.namedSlot(concrete, name) == slot) { "Ambiguous relationship [$sourceClass.$name] on [$concrete]" }
-            }
+        }
+        val scope = sources(sourceClass, polymorphic)
+        val slot = view.namedSlot(sourceClass, name)
+        for (concrete in scope) {
+            check(view.namedSlot(concrete, name) == slot) { "Ambiguous relationship [$sourceClass.$name] on [$concrete]" }
+        }
+        // One selected relationship and one target is a traversal, not a union of source identities.
+        if (targets.size == 1) return view.verifiedSources(targets.first(), slot, scope).also { it.sort() }
+        return union { add ->
+            if (targets.isEmpty()) view.requireSourceScope(slot, scope)
             for (target in targets) view.verifiedSources(target, slot, scope).forEach(add)
         }
     }
@@ -89,13 +96,15 @@ internal class YouTrackDbRelationshipQueries(private val view: YouTrackDbBoundRe
      * An untyped reverse traversal is a union, not one name resolution. A source may legitimately
      * contribute under both the inherited and overriding label. Retain each slot's own coverage.
      */
-    private fun untypedScope(target: String, name: String): Map<LinkSlotId, Set<String>> {
-        val type = checkNotNull(classes[target]) { "Unknown relationship target [$target]" }.type
+    private fun untypedScope(target: String?, name: String): Map<LinkSlotId, Set<String>> {
+        val type = target?.let { checkNotNull(classes[it]) { "Unknown relationship target [$it]" }.type }
         val result = linkedMapOf<LinkSlotId, Set<String>>()
         for ((slot, declaration) in byName[name].orEmpty()) {
             val opposite = declaration.oppositeType
-            check(opposite in classes) { "Unknown target [$opposite] for $slot" }
-            if (opposite == target || opposite in type.ancestors) result[slot] = sources(slot.host, true)
+            check(opposite in view.capturedTypes) { "Unknown target [$opposite] for $slot" }
+            if (type != null && opposite != target && opposite !in type.ancestors) continue
+            check(opposite in classes) { "No vertex context for [$opposite] at $slot" }
+            result[slot] = sources(slot.host, true)
         }
         check(result.isNotEmpty()) { "No captured reverse relationship [$name] to [$target]" }
         return result

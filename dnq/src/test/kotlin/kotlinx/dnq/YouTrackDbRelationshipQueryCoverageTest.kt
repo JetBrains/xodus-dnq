@@ -67,6 +67,53 @@ class YouTrackDbRelationshipQueryCoverageTest {
             assertFailsWith<IllegalStateException> { query.reverse(target, name, "Absent") }
             assertFailsWith<IllegalStateException> { query.reverse(target, name, "Other") }
             assertFailsWith<IllegalStateException> { query.reverse(target, "case/Shared", "Base") }
+            assertEquals(emptyList(), query.reverse(emptyList(), name, "Base"))
+            assertFailsWith<IllegalStateException> { query.reverse(emptyList(), name, "Absent") }
+            assertFailsWith<IllegalStateException> { query.reverse(emptyList(), "unknown") }
+            assertFailsWith<IllegalStateException> { query.reverse(emptyList(), name, "Other") }
+            assertFailsWith<IllegalStateException> { query.reverse(emptyList(), name) }
+        }
+    }
+
+    @Test fun aKnownUnrelatedNonVertexCannotMaskAnUnknownTargetOrRejectValidEdges() = store {
+        val selected = listOf(base)
+        candidateWrite {
+            candidateSetup(model(), selected)
+            candidateVertex("Base", 1, "source").addEdge(candidateVertex("Target", 4, "target"), baseEdge)
+        }
+        candidateRead {
+            val source = candidateRow("Base", "source")
+            val target = candidateRow("Target", "target")
+            val unrelated = model(otherTarget = "Foreign", foreignCategory = RegistrationCategory.NON_NATURAL)
+            assertCandidateGraph(unrelated, selected, CandidateEdge(baseEdge, source.identity, target.identity))
+            assertEquals(listOf(source.identity), queries(unrelated, selected).reverse(target, name).map { it.asOId() })
+            val unknown = queries(model(otherTarget = "Missing"), selected)
+            assertFailsWith<IllegalStateException> { unknown.reverse(target, name) }
+        }
+    }
+
+    @Test fun oneTraversalKeepsEachEdgeWhileAUnionReturnsDistinctSources() = store {
+        val capture = model()
+        val selected = listOf(base, other)
+        candidateWrite {
+            candidateSetup(capture, selected)
+            val source = candidateVertex("Child", 1, "source")
+            val target = candidateVertex("Target", 4, "target")
+            repeat(2) { source.addEdge(target, baseEdge) }
+        }
+        candidateRead {
+            val source = candidateRow("Child", "source")
+            val target = candidateRow("Target", "target")
+            val edge = CandidateEdge(baseEdge, source.identity, target.identity)
+            assertCandidateGraph(capture, selected, edge, edge)
+            val query = queries(capture, selected)
+            val twice = listOf(source.identity, source.identity)
+            assertEquals(twice, query.reverse(target, base.slot).map { it.asOId() })
+            assertEquals(twice, query.reverse(target, name, "Base").map { it.asOId() })
+            assertEquals(twice, query.reverse(target, base.slot, "Child", false).map { it.asOId() })
+            assertEquals(listOf(target.identity, target.identity), query.forward(source, listOf(name)).map { it.asOId() })
+            assertEquals(listOf(source.identity), query.reverse(target, name).map { it.asOId() })
+            assertEquals(listOf(source.identity), query.reverse(listOf(target, target), name, "Base").map { it.asOId() })
         }
     }
 
@@ -86,6 +133,7 @@ class YouTrackDbRelationshipQueryCoverageTest {
             assertFailsWith<IllegalStateException> { query.forward(source, name) }
             assertFailsWith<IllegalStateException> { query.hasLink(source, name) }
             assertFailsWith<IllegalStateException> { query.reverse(target, name, "Child") }
+            assertFailsWith<IllegalStateException> { query.reverse(emptyList(), name, "Base") }
             assertEquals(emptyList(), query.forward(source, base.slot))
             assertEquals(emptyList(), query.forward(source, child.slot))
         }
@@ -219,13 +267,16 @@ class YouTrackDbRelationshipQueryCoverageTest {
     private fun selection(owner: String) = RelationshipSchemaSelection(
         DeclarationPropertyId(owner, name), LinkSlotId(owner, name))
 
-    private fun model(childLink: Boolean = false): CompleteDeclarationCapture = candidateCapture(listOf(
+    private fun model(
+        childLink: Boolean = false, otherTarget: String = "Target", foreignCategory: RegistrationCategory = NATURAL
+    ): CompleteDeclarationCapture = candidateCapture(listOf(
         TypeDeclaration("Base", false, emptyList(), NATURAL, endpoints = listOf(endpoint("Base"))),
         TypeDeclaration("Child", false, listOf("Base"), NATURAL,
             endpoints = if (childLink) listOf(endpoint("Child")) else emptyList()),
-        TypeDeclaration("Other", false, emptyList(), NATURAL, endpoints = listOf(endpoint("Other"))),
+        TypeDeclaration("Other", false, emptyList(), NATURAL,
+            endpoints = listOf(endpoint("Other").copy(oppositeType = otherTarget))),
         TypeDeclaration("Target", false, emptyList(), NATURAL),
-        TypeDeclaration("Foreign", false, emptyList(), NATURAL)
+        TypeDeclaration("Foreign", false, emptyList(), foreignCategory)
     ))
 
     private fun endpoint(owner: String) = EndpointDeclaration(DeclarationPropertyId(owner, name), name,

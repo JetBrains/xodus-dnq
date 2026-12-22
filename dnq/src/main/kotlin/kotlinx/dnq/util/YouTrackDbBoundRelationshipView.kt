@@ -47,6 +47,7 @@ internal class YouTrackDbBoundRelationshipView private constructor(
     }
 
     val contexts = DeclarationSchemaContexts(capture)
+    val capturedTypes = capture.declarations.types.keys
     private val binder = YouTrackDbRelationshipOperationBinding(capture)
     private val selected = selections.associateBy({ it.slot }, { it.copy(requiredHelpers = it.requiredHelpers.toSet()) })
     private data class Context(val slot: LinkSlotId, val source: String, val target: String?)
@@ -151,6 +152,12 @@ internal class YouTrackDbBoundRelationshipView private constructor(
     /** Exact concrete source, not a polymorphic query. Preserve one result per edge. */
     fun sources(target: VertexEntityImpl, slot: LinkSlotId, sourceClass: String): List<RIDEntityId> =
         verifiedSources(target, slot, setOf(sourceClass)).also { it.sort() }
+
+    /** No target operand exists. Verify the selected declarations and installed scope, not membership. */
+    fun requireSourceScope(slot: LinkSlotId, classes: Set<String>) {
+        endpoints.guard()
+        for (source in classes) bind(slot, source, null)
+    }
 
     /** Verify each source context, including empty classes, but inspect the shared incoming bag once. */
     fun verifiedSources(
