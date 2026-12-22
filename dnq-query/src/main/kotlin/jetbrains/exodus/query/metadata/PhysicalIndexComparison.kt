@@ -170,7 +170,11 @@ internal class PhysicalIndexView(
     private fun collectionNames(owner: SchemaClass): Set<String?>? = lookups.coverage(session, owner)
         .takeIf { it.isNotEmpty() && null !in it && it.size == lookups.collectionIds(owner).size }
 
-    private inline fun compareCatalog(name: String, compare: (Index?) -> IndexDefinitionCheck): IndexDefinitionCheck {
+    private inline fun <Result> compareCatalog(
+        name: String,
+        rejected: (IndexDefinitionCheck) -> Result,
+        compare: (Index?) -> Result
+    ): Result {
         val listed = roster[name].orEmpty()
         val actual = manager.getIndex(session, name)
         // The schema existence check reads the committed catalog on this pin. Do not
@@ -178,13 +182,13 @@ internal class PhysicalIndexView(
         val exists = schema.indexExists(name)
         if (listed.size > 1 || listed.singleOrNull() !== actual || exists != (actual != null) ||
             manager.getIndex(name) !== actual || (actual != null && actual.name != name)
-        ) return unknown("Index roster, schema and exact lookup disagree")
+        ) return rejected(unknown("Index roster, schema and exact lookup disagree"))
         return compare(actual)
     }
 
     fun compareScalar(planned: PhysicalIndexDefinition): IndexDefinitionCheck = readEvidence({ it }) {
         val name = planned.name ?: return@readEvidence unknown("Unresolved index name")
-        compareCatalog(name) { actual -> compareScalar(planned, actual) }
+        compareCatalog(name, { it }) { actual -> compareScalar(planned, actual) }
     }
 
     private fun compareScalar(planned: PhysicalIndexDefinition, actual: Index?): IndexDefinitionCheck {
@@ -234,8 +238,19 @@ internal class PhysicalIndexView(
         return compareInstalled(actual, owner.name, collections, kind, expected)
     }
 
-    fun compareNative(planned: NativeIndexDefinition): IndexDefinitionCheck = readEvidence({ it }) {
-        compareCatalog(planned.name) { actual -> compareNative(planned, actual) }
+    fun compareNative(planned: NativeIndexDefinition): IndexDefinitionCheck =
+        withCompatibleNativeIndex(planned, { it }) { compatible }
+
+    /** Read from the exact handle validated in this view. Do not retain it outside the callback. */
+    fun <Result> withCompatibleNativeIndex(
+        planned: NativeIndexDefinition,
+        rejected: (IndexDefinitionCheck) -> Result,
+        read: (Index) -> Result
+    ): Result = readEvidence(rejected) {
+        compareCatalog(planned.name, rejected) { actual ->
+            val check = compareNative(planned, actual)
+            if (check.status == PhysicalIndexStatus.COMPATIBLE) read(checkNotNull(actual)) else rejected(check)
+        }
     }
 
     /** Verify the exact class scopes behind the collection coverage before asking for link proof. */
