@@ -1,0 +1,295 @@
+/**
+ * Copyright 2006 - 2026 JetBrains s.r.o.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package kotlinx.dnq.util
+
+import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+import jetbrains.exodus.query.metadata.IndexDefinitionCheck
+import jetbrains.exodus.query.metadata.ModelIndexDefinition
+import jetbrains.exodus.query.metadata.NativeIndexComponent
+import jetbrains.exodus.query.metadata.NativeIndexDefinition
+import jetbrains.exodus.query.metadata.NativeIndexScopeCheck
+import jetbrains.exodus.query.metadata.PhysicalIndexDefinition
+import jetbrains.exodus.query.metadata.PhysicalIndexStatus.INCOMPATIBLE
+import jetbrains.exodus.query.metadata.PhysicalIndexStatus.UNVERIFIABLE
+import jetbrains.exodus.query.metadata.PhysicalIndexView
+import jetbrains.exodus.query.metadata.inPhysicalIndexView
+import jetbrains.exodus.query.metadata.legacyIndexName
+import jetbrains.exodus.query.metadata.lowerPhysicalIndexPlan
+import java.util.Collections
+import java.util.concurrent.CancellationException
+
+internal data class NativeLinkBindingRequest(
+    val slot: LinkSlotId,
+    val sourceClasses: Set<String>
+)
+
+/**
+ * One outgoing LINKBAG verified for every checked class. The writer's selected field must
+ * match the effective installed property, and its target must match the installed edge's
+ * destination class. Expected fields alone cannot establish this result.
+ */
+internal data class VerifiedNativeLinkBinding(
+    val slot: LinkSlotId,
+    val checkedSourceClasses: Set<String>,
+    val declaringClass: String,
+    val propertyName: String,
+    val edgeClass: String,
+    val targetVertexClass: String
+)
+
+internal sealed interface NativeLinkBindingEvidence {
+    data class Complete(val bindings: Map<IndexFieldAddress, VerifiedNativeLinkBinding>) : NativeLinkBindingEvidence
+
+    data class Rejected(
+        val address: IndexFieldAddress,
+        val sourceClass: String?,
+        val kind: Kind,
+        val reason: String
+    ) : NativeLinkBindingEvidence {
+        enum class Kind { CONFLICT, UNVERIFIABLE }
+    }
+}
+
+/** Bound to the plan's capture; borrows the caller's fresh transaction without scanning records. */
+internal fun interface NativeLinkBindingReader {
+    fun readVerified(
+        session: DatabaseSessionEmbedded,
+        requests: Map<IndexFieldAddress, NativeLinkBindingRequest>
+    ): NativeLinkBindingEvidence
+}
+
+/** Definition evidence only, not a phase build plan or proof of its entries. */
+internal data class DeclarationIndexCheck(
+    val backing: ModelIndexDefinition,
+    val name: String?,
+    val check: IndexDefinitionCheck
+)
+
+/** Compare every backing in declaration-plan order without changing the caller's transaction. */
+internal fun DatabaseSessionEmbedded.compareDeclarationIndexDefinitions(
+    plan: DeclarationIndexPlan,
+    expectedLinks: NativeLinkIndexAdapter,
+    bindingReader: NativeLinkBindingReader,
+    separatelyManagedNames: Set<String>
+): List<DeclarationIndexCheck> {
+    check(isTxActive) { "Declaration index comparison requires an active caller transaction" }
+    // Leave link slots unresolved in the scalar lowerer; verified native fields never become its keys.
+    val modeled = try {
+        lowerPhysicalIndexPlan(plan.model)
+    } catch (e: IllegalArgumentException) {
+        val failure = unverifiable("Invalid declaration index plan: ${e.message}", e)
+        return plan.model.required.map { DeclarationIndexCheck(it, null, failure) }
+    }
+    if (modeled.isEmpty()) return emptyList()
+    return inPhysicalIndexView({ failure -> modeled.map { DeclarationIndexCheck(it.backing, it.name, failure) } }) { view ->
+        DeclarationIndexComparison(this, view, modeled).compare(plan, expectedLinks, bindingReader, separatelyManagedNames)
+    }
+}
+
+private class Candidate(val modeled: PhysicalIndexDefinition) {
+    val hasLinks = modeled.backing.fields.any { !it.field.isProperty }
+    var native: NativeIndexDefinition? = null
+    var failure: IndexDefinitionCheck? = null
+    val name: String? get() = native?.name ?: modeled.name
+}
+
+private data class RequiredBinding(
+    val index: Candidate,
+    val request: NativeLinkBindingRequest,
+    val expected: ExpectedNativeLinkField
+)
+
+private class DeclarationIndexComparison(
+    private val session: DatabaseSessionEmbedded,
+    private val view: PhysicalIndexView,
+    modeled: List<PhysicalIndexDefinition>
+) {
+    private val candidates = modeled.map(::Candidate)
+    private val tx = session.activeTransaction
+    private val mutationVersion = tx.mutationVersion
+
+    fun compare(
+        plan: DeclarationIndexPlan,
+        expectedLinks: NativeLinkIndexAdapter,
+        bindingReader: NativeLinkBindingReader,
+        reserved: Set<String>
+    ): List<DeclarationIndexCheck> {
+        if (candidates.any(Candidate::hasLinks)) prepareNative(plan, expectedLinks, bindingReader)
+        if (!sameView()) {
+            val failure = unverifiable("Native index evidence changed the caller transaction")
+            return candidates.map { DeclarationIndexCheck(it.modeled.backing, it.name, failure) }
+        }
+        checkNames(reserved)
+        return candidates.map { index ->
+            val check = index.failure ?: if (index.hasLinks) view.compareNative(checkNotNull(index.native))
+                else view.compareScalar(index.modeled)
+            DeclarationIndexCheck(index.modeled.backing, index.name, check)
+        }
+    }
+
+    private fun sameView(): Boolean = session.activeTransactionOrNull === tx && tx.mutationVersion == mutationVersion
+
+    private fun prepareNative(plan: DeclarationIndexPlan, expectedLinks: NativeLinkIndexAdapter, reader: NativeLinkBindingReader) {
+        val expected = try {
+            plan.planExpectedNativeIndexes(expectedLinks)
+        } catch (e: RuntimeException) {
+            if (e is CancellationException) throw e
+            blockNative(unverifiable("Cannot resolve expected native fields: ${e.message}", e))
+            return
+        }
+        if (!sameView()) return
+
+        val requests = collectRequests(plan, expected)
+        if (requests == null) {
+            blockNative(unverifiable("Cannot request complete native binding evidence for the plan"))
+            return
+        }
+        val evidence = try {
+            reader.readVerified(session, Collections.unmodifiableMap(requests.mapValues { it.value.request }))
+        } catch (e: RuntimeException) {
+            if (e is CancellationException) throw e
+            blockNative(unverifiable("Cannot read verified native bindings: ${e.message}", e))
+            return
+        }
+        if (!sameView()) return
+        when (evidence) {
+            is NativeLinkBindingEvidence.Rejected -> {
+                rejectBindings(requests, evidence)
+                return
+            }
+            is NativeLinkBindingEvidence.Complete -> verifyBindings(requests, evidence.bindings)?.let {
+                blockNative(it)
+                return
+            }
+        }
+        for ((position, index) in candidates.withIndex()) {
+            if (index.hasLinks && index.failure == null) lowerNative(index, expected[position].fields)
+        }
+    }
+
+    private fun collectRequests(
+        plan: DeclarationIndexPlan,
+        expected: List<ExpectedNativeIndexDefinition>
+    ): Map<IndexFieldAddress, RequiredBinding>? {
+        val needed = LinkedHashMap<IndexFieldAddress, RequiredBinding>()
+        for ((position, index) in candidates.withIndex()) {
+            if (!index.hasLinks) continue
+            val modeled = index.modeled
+            val backing = modeled.backing
+            val invalid = modeled.coverage.firstOrNull { it.request.fields != backing.fields || it.request.unique && !backing.unique }
+            if (invalid != null) {
+                index.failure = unverifiable("Unproved coverage for ${invalid.request.owner}")
+                return null
+            }
+            val requestOwners = modeled.coverage.mapTo(linkedSetOf()) { it.request.owner }
+            val classes = when (val scope = view.nativeSourceScope(backing.owner, requestOwners)) {
+                is NativeIndexScopeCheck.Resolved -> scope.sourceClasses
+                is NativeIndexScopeCheck.Rejected -> {
+                    index.failure = scope.check
+                    return null
+                }
+            }
+            for (request in modeled.coverage) for ((fieldPosition, field) in expected[position].fields.withIndex()) {
+                if (field !is ExpectedNativeIndexField.Link) continue
+                val address = request.linkAddress(fieldPosition)
+                val slot = plan.indexLinkSlots.getValue(address)
+                needed[address] = RequiredBinding(index, NativeLinkBindingRequest(slot, classes), field.binding)
+            }
+        }
+        return needed
+    }
+
+    private fun rejectBindings(requests: Map<IndexFieldAddress, RequiredBinding>, rejected: NativeLinkBindingEvidence.Rejected) {
+        val requested = requests[rejected.address]
+        if (requested == null || rejected.sourceClass != null && rejected.sourceClass !in requested.request.sourceClasses) {
+            blockNative(unverifiable("Binding reader rejected an unrequested occurrence or class at ${rejected.address}"))
+            return
+        }
+        val context = rejected.sourceClass?.let { " for $it" }.orEmpty()
+        val detail = "Native binding at ${rejected.address}$context: ${rejected.reason}"
+        requested.index.failure = if (rejected.kind == NativeLinkBindingEvidence.Rejected.Kind.CONFLICT)
+            incompatible(detail) else unverifiable(detail)
+        blockNative(unverifiable("Incomplete native binding evidence: $detail"))
+    }
+
+    private fun verifyBindings(
+        requests: Map<IndexFieldAddress, RequiredBinding>,
+        bindings: Map<IndexFieldAddress, VerifiedNativeLinkBinding>
+    ): IndexDefinitionCheck? {
+        val seen = HashSet<IndexFieldAddress>()
+        for ((address, actual) in bindings) {
+            val required = requests[address] ?: return unverifiable("Unrequested native binding at $address")
+            if (!seen.add(address)) return unverifiable("Duplicate native binding at $address")
+            if (actual.slot != required.request.slot) return unverifiable("Wrong registered slot in native binding at $address")
+            if (required.request.sourceClasses != actual.checkedSourceClasses) return unverifiable(
+                "Wrong checked source classes at $address: expected ${required.request.sourceClasses}, found ${actual.checkedSourceClasses}"
+            )
+            if (actual.declaringClass.isBlank() || actual.propertyName.isBlank() ||
+                actual.edgeClass.isBlank() || actual.targetVertexClass.isBlank()
+            ) return unverifiable("Incomplete installed field evidence at $address")
+        }
+        requests.keys.firstOrNull { it !in seen }?.let { return unverifiable("Missing native binding at $it") }
+        for ((address, actual) in bindings) {
+            val required = requests.getValue(address)
+            val expected = required.expected
+            if (actual.declaringClass != expected.declaringClass || actual.propertyName != expected.propertyName ||
+                actual.edgeClass != expected.edgeClass || actual.targetVertexClass != expected.targetVertexClass
+            ) required.index.failure = incompatible("Installed native binding at $address differs: expected $expected, found $actual")
+        }
+        return null
+    }
+
+    private fun lowerNative(index: Candidate, fields: List<ExpectedNativeIndexField>) {
+        val components = fields.map {
+            when (it) {
+                is ExpectedNativeIndexField.Scalar -> NativeIndexComponent.Scalar(it.field)
+                is ExpectedNativeIndexField.Link -> with(it.binding) {
+                    NativeIndexComponent.LinkBagByValue(declaringClass, propertyName, edgeClass)
+                }
+            }
+        }
+        val keys = components.map(NativeIndexComponent::property)
+        val backing = index.modeled.backing
+        if (keys.toSet().size != keys.size) {
+            index.failure = incompatible("Repeated physical index fields on ${backing.owner}: $keys")
+            return
+        }
+        index.native = NativeIndexDefinition(legacyIndexName(backing.owner, keys, backing.unique), backing.owner,
+            components, backing.unique, backing.includesNulls)
+    }
+
+    private fun blockNative(failure: IndexDefinitionCheck) {
+        for (index in candidates) if (index.hasLinks && index.failure == null) index.failure = failure
+    }
+
+    private fun checkNames(reserved: Set<String>) {
+        val named = HashMap<String, Candidate>()
+        for (index in candidates) {
+            val name = index.name ?: continue
+            val previous = named.putIfAbsent(name, index)
+            if (previous != null) {
+                val collision = incompatible("Conflicting planned index name '$name'")
+                previous.failure = collision
+                index.failure = collision
+            } else if (name in reserved) {
+                index.failure = incompatible("Planned index '$name' conflicts with a separately managed index name")
+            }
+        }
+    }
+}
+
+private fun unverifiable(detail: String, cause: RuntimeException? = null) = IndexDefinitionCheck(UNVERIFIABLE, detail, cause)
+private fun incompatible(detail: String) = IndexDefinitionCheck(INCOMPATIBLE, detail)

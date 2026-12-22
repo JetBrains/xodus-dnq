@@ -27,10 +27,12 @@ import com.jetbrains.youtrackdb.internal.core.index.Indexes
 import com.jetbrains.youtrackdb.internal.core.index.PropertyLinkBagSecondaryIndexDefinition
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaClassImpl
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared.ABSTRACT_COLLECTION_ID
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.Schema
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
+import java.util.Collections
 import java.util.concurrent.CancellationException
 
 /** Catalog and scope operations used by one comparison view. */
@@ -83,6 +85,11 @@ internal data class IndexDefinitionCheck(
     val cause: RuntimeException? = null
 )
 
+internal sealed interface NativeIndexScopeCheck {
+    data class Resolved(val sourceClasses: Set<String>) : NativeIndexScopeCheck
+    data class Rejected(val check: IndexDefinitionCheck) : NativeIndexScopeCheck
+}
+
 private val compatible = IndexDefinitionCheck(PhysicalIndexStatus.COMPATIBLE)
 private val confirmedMissing = IndexDefinitionCheck(PhysicalIndexStatus.CONFIRMED_MISSING)
 private fun unknown(detail: String, cause: RuntimeException? = null) =
@@ -112,32 +119,38 @@ internal fun DatabaseSessionEmbedded.compareNativeIndexDefinitions(
 ): List<IndexDefinitionCheck> =
     compareIndexCatalog(plan, reads, PhysicalIndexView::compareNative) { _, check -> check }
 
-private inline fun <Definition, Result> DatabaseSessionEmbedded.compareIndexCatalog(
+private fun <Definition, Result> DatabaseSessionEmbedded.compareIndexCatalog(
     plan: List<Definition>,
     reads: PhysicalIndexReads,
     compare: PhysicalIndexView.(Definition) -> IndexDefinitionCheck,
     result: (Definition, IndexDefinitionCheck) -> Result
 ): List<Result> {
+    if (plan.isEmpty()) {
+        check(isTxActive) { "Index comparison requires an active caller transaction" }
+        return emptyList()
+    }
+    return inPhysicalIndexView({ check -> plan.map { result(it, check) } }, reads) { view ->
+        plan.map { result(it, view.compare(it)) }
+    }
+}
+
+/** Borrow a single catalog view of the caller's transaction; do not retain the view. */
+internal fun <Result> DatabaseSessionEmbedded.inPhysicalIndexView(
+    unavailable: (IndexDefinitionCheck) -> Result,
+    reads: PhysicalIndexReads = LivePhysicalIndexReads,
+    compare: (PhysicalIndexView) -> Result
+): Result {
     check(isTxActive) { "Index comparison requires an active caller transaction" }
-    if (plan.isEmpty()) return emptyList()
     val view = try {
         PhysicalIndexView(this, reads)
     } catch (e: RuntimeException) {
         if (e is CancellationException) throw e
-        return plan.map { result(it, unknown("Cannot read index roster", e)) }
+        return unavailable(unknown("Cannot read index roster", e))
     }
-    return plan.map { planned ->
-        val check = try {
-            view.compare(planned)
-        } catch (e: RuntimeException) {
-            if (e is CancellationException) throw e
-            unknown("Cannot read index evidence", e)
-        }
-        result(planned, check)
-    }
+    return compare(view)
 }
 
-private class PhysicalIndexView(
+internal class PhysicalIndexView(
     private val session: DatabaseSessionEmbedded,
     private val reads: PhysicalIndexReads
 ) {
@@ -169,9 +182,9 @@ private class PhysicalIndexView(
         return compare(actual)
     }
 
-    fun compareScalar(planned: PhysicalIndexDefinition): IndexDefinitionCheck {
-        val name = planned.name ?: return unknown("Unresolved index name")
-        return compareCatalog(name) { actual -> compareScalar(planned, actual) }
+    fun compareScalar(planned: PhysicalIndexDefinition): IndexDefinitionCheck = readEvidence({ it }) {
+        val name = planned.name ?: return@readEvidence unknown("Unresolved index name")
+        compareCatalog(name) { actual -> compareScalar(planned, actual) }
     }
 
     private fun compareScalar(planned: PhysicalIndexDefinition, actual: Index?): IndexDefinitionCheck {
@@ -221,8 +234,27 @@ private class PhysicalIndexView(
         return compareInstalled(actual, owner.name, collections, kind, expected)
     }
 
-    fun compareNative(planned: NativeIndexDefinition): IndexDefinitionCheck =
+    fun compareNative(planned: NativeIndexDefinition): IndexDefinitionCheck = readEvidence({ it }) {
         compareCatalog(planned.name) { actual -> compareNative(planned, actual) }
+    }
+
+    /** Verify the exact class scopes behind the collection coverage before asking for link proof. */
+    fun nativeSourceScope(ownerName: String, requestOwners: Set<String>): NativeIndexScopeCheck =
+        readEvidence({ NativeIndexScopeCheck.Rejected(it) }) {
+            val owner = owner(ownerName)
+                ?: return@readEvidence NativeIndexScopeCheck.Rejected(unknown("No exact schema class for $ownerName"))
+            val classes = if (collectionNames(owner) == null) null else scopeFor(owner).sourceClasses
+            if (classes == null) return@readEvidence NativeIndexScopeCheck.Rejected(
+                unknown("Unresolved native source scope for $ownerName")
+            )
+            for (requester in requestOwners) {
+                if (requester in classes) continue
+                val check = if (owner(requester) == null) unknown("No exact schema class for $requester")
+                else conflict("Index owner $ownerName does not cover $requester")
+                return@readEvidence NativeIndexScopeCheck.Rejected(check)
+            }
+            NativeIndexScopeCheck.Resolved(classes)
+        }
 
     private fun compareNative(planned: NativeIndexDefinition, actual: Index?): IndexDefinitionCheck {
         val keys = planned.components.map(NativeIndexComponent::property)
@@ -234,8 +266,7 @@ private class PhysicalIndexView(
         val owner = owner(planned.owner) ?: return unknown("No exact schema class for ${planned.owner}")
         if (!owner.isVertexType) return conflict("Native index owner ${owner.name} is not a vertex class")
         val collections = collectionNames(owner) ?: return unknown("Unresolved collection coverage for ${owner.name}")
-        val scopes = nativeScopes ?: HashMap<String, NativeScope>().also { nativeScopes = it }
-        val scope = scopes.getOrPut(owner.name) { NativeScope(owner) }
+        val scope = scopeFor(owner)
         for (component in planned.components) {
             val check = scope.checkBinding(component)
             if (check.status != PhysicalIndexStatus.COMPATIBLE) return check
@@ -257,9 +288,32 @@ private class PhysicalIndexView(
         return compareInstalled(actual, owner.name, collections, kind, expected, specifications)
     }
 
+    private fun scopeFor(owner: SchemaClass): NativeScope {
+        val scopes = nativeScopes ?: HashMap<String, NativeScope>().also { nativeScopes = it }
+        return scopes.getOrPut(owner.name) { NativeScope(owner) }
+    }
+
     private inner class NativeScope(private val owner: SchemaClass) {
         private val subclasses = owner.allSubclasses
         private val checkedBindings = HashMap<NativeIndexComponent, IndexDefinitionCheck>()
+        val sourceClasses: Set<String>? by lazy(LazyThreadSafetyMode.NONE) { resolveSourceClasses() }
+
+        private fun resolveSourceClasses(): Set<String>? {
+            val classes = linkedSetOf<String>()
+            val collections = HashSet<Int>()
+            fun include(source: SchemaClass): Boolean {
+                if (!source.isVertexType || !classes.add(source.name)) return false
+                var hasCollection = false
+                for (id in source.collectionIds) {
+                    if (id == ABSTRACT_COLLECTION_ID) continue
+                    if (schema.getClassByCollectionId(id)?.name != source.name || !collections.add(id)) return false
+                    hasCollection = true
+                }
+                return source.isAbstract || hasCollection
+            }
+            if (!include(owner) || subclasses.any { !include(it) } || collections != lookups.scope(owner)) return null
+            return Collections.unmodifiableSet(classes)
+        }
 
         fun checkBinding(component: NativeIndexComponent): IndexDefinitionCheck =
             checkedBindings.getOrPut(component) {
@@ -280,6 +334,16 @@ private class PhysicalIndexView(
                     field.linkedClass?.takeIf { it.isEdgeType }?.name == component.edgeClass
         }
         return if (matches) null else conflict("Effective field ${scope.name}.$key differs from the planned binding")
+    }
+
+    private inline fun <Result> readEvidence(
+        unavailable: (IndexDefinitionCheck) -> Result,
+        read: () -> Result
+    ): Result = try {
+        read()
+    } catch (e: RuntimeException) {
+        if (e is CancellationException) throw e
+        unavailable(unknown("Cannot read index evidence", e))
     }
 
     private fun compareInstalled(

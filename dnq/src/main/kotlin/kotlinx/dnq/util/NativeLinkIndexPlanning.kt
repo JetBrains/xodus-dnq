@@ -140,7 +140,7 @@ internal fun DeclarationIndexPlan.planExpectedNativeIndexes(
     }
 }
 
-private fun ModelIndexCoverage.linkAddress(position: Int): IndexFieldAddress {
+internal fun ModelIndexCoverage.linkAddress(position: Int): IndexFieldAddress {
     val indexPosition = declaredIndexPosition
     require(indexPosition != null && indexPosition >= 0) {
         "Missing declaration ordinal for link field $position on ${request.owner}"
