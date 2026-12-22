@@ -217,6 +217,11 @@ class DeclarationIndexPhaseTest {
             assertFailsWith<IllegalStateException> { phase.build(this, prep, emptySet()) }
             assertFalse("mutation" in rows())
             proof.mutate = false
+            proof.changeSchema = true
+            val changed = assertFailsWith<IllegalStateException> { phase.build(this, prep, emptySet()) }
+            assertContains(changed.message.orEmpty(), "unmodified committed view")
+            proof.changeSchema = false
+            withTx { assertNull(schema.getClass("Empty").getProperty("pending")) }
             assertTrue(all.none { schema.indexExists(it) })
             proof.failAfterCreate = true
             val error = assertFailsWith<IllegalStateException> { phase.build(this, prep, emptySet()) }
@@ -326,6 +331,7 @@ class DeclarationIndexPhaseTest {
         var omitEmpty = false
         var omitOccurrence = false
         var mutate = false
+        var changeSchema = false
         var failAfterCreate = false
         private var view: Any? = null
 
@@ -354,6 +360,7 @@ class DeclarationIndexPhaseTest {
             : CheckedIndexMembership {
             check(view === session.activeTransaction)
             if (failAfterCreate && session.schema.indexExists(solo)) error("unavailable after create")
+            val origin = CommittedIndexView(session)
             val inventory = YouTrackDbRelationshipEvidenceReader().read(session)
             val sources = inventory.vertices.groupBy { it.concrete }
             val edges = inventory.edges.groupBy { (it.source as Reference).id to it.concrete }
@@ -385,8 +392,9 @@ class DeclarationIndexPhaseTest {
                 }
             }
             if (mutate) session.activeTransaction.newVertex("Target").setProperty("marker", "mutation")
+            if (changeSchema) session.schema.getClass("Empty").createProperty("pending", STRING)
             val checked = if (omitOccurrence) requests - IndexFieldAddress("Sub", 3, 1) else requests
-            return CheckedIndexMembership(checked, VerifiedIndexMembership(session, bags))
+            return CheckedIndexMembership(checked, VerifiedIndexMembership(origin, bags))
         }
     }
 

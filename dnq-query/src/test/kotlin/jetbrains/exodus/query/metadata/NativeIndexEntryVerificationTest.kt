@@ -80,8 +80,9 @@ class NativeIndexEntryVerificationTest {
             val plan = listOf(solo, mixed, both).map {
                 IndexEntrySource(it.name, classes, it.components, it.includesNulls, installed = true)
             } + IndexEntrySource("scalar", classes, listOf(code), includesNulls = true, installed = true)
+            val origin = CommittedIndexView(this)
             val bags = checkedBags(ids)
-            val entries = readIndexSources(plan, VerifiedIndexMembership(this, bags))
+            val entries = readIndexSources(plan, VerifiedIndexMembership(origin, bags))
             for ((definition, expected) in expectations(ids)) assertEquals(expected, entries.getValue(definition.name))
             assertEquals(mapOf("source" to 7, "leaf" to 8, "absent" to 9, "null" to 10, "empty" to 11)
                 .mapTo(hashSetOf()) { (marker, value) -> NativeIndexEntry(byteArrayOf(value.toByte()), ids.getValue(marker)) },
@@ -94,11 +95,11 @@ class NativeIndexEntryVerificationTest {
                 bags + (field to (sources - ids.getValue("absent"))),
                 bags + (field to (sources + (ids.getValue("sibling") to VerifiedIndexBag(VerifiedIndexBag.State.ABSENT))))
             )) {
-                assertFailsWith<IllegalStateException> { readIndexSources(plan, VerifiedIndexMembership(this, incomplete)) }
+                assertFailsWith<IllegalStateException> { readIndexSources(plan, VerifiedIndexMembership(origin, incomplete)) }
             }
         }
         lateinit var stale: VerifiedIndexMembership
-        readCommitted { stale = VerifiedIndexMembership(this, checkedBags(recordIds())) }
+        readCommitted { stale = VerifiedIndexMembership(CommittedIndexView(this), checkedBags(recordIds())) }
         readCommitted { assertFailsWith<IllegalStateException> { readIndexSources(emptyList(), stale) } }
     }
 
@@ -113,13 +114,14 @@ class NativeIndexEntryVerificationTest {
                 STRING, CaseInsensitiveCollate::class.java.name, optional = true, options = emptyMap()
             ))
             val scalar = IndexEntrySource("label", classes, listOf(label), includesNulls = false, installed = true)
+            val origin = CommittedIndexView(this)
             val bags = checkedBags(ids)
-            val membership = VerifiedIndexMembership(this, bags)
+            val membership = VerifiedIndexMembership(origin, bags)
             assertEquals(emptyMap(), readIndexSources(listOf(pending), membership))
             val entries = readIndexSources(listOf(scalar, pending), membership)
             assertEquals(setOf("label"), entries.keys)
             assertEquals(setOf(NativeIndexEntry("case", ids.getValue("source"))), entries.getValue("label"))
-            val incomplete = VerifiedIndexMembership(this, bags - IndexBagField("Leaf", rel))
+            val incomplete = VerifiedIndexMembership(origin, bags - IndexBagField("Leaf", rel))
             assertFailsWith<IllegalStateException> { readIndexSources(listOf(pending), incomplete) }
             assertFailsWith<IllegalStateException> { readIndexSources(listOf(scalar, pending), incomplete) }
         }
@@ -230,6 +232,27 @@ class NativeIndexEntryVerificationTest {
             assertEquals(PhysicalIndexStatus.INCOMPATIBLE, assertIs<DefinitionRejected>(checks[1]).check.status)
             assertEquals(PhysicalIndexStatus.INCOMPATIBLE, assertIs<DefinitionRejected>(checks[2]).check.status)
             assertEquals(Verified, checks[3])
+        }
+    }
+
+    @Test
+    fun rejectsPendingSchemaEvenWhenTheCommittedIndexContentsStillMatch() = fixture {
+        val tx = begin()
+        try {
+            val origin = CommittedIndexView(this)
+            val ids = recordIds()
+            val bags = checkedBags(ids)
+            schema.getClass("Leaf").createProperty("pending", STRING)
+            assertNotNull(txSchemaState)
+            assertFailsWith<IllegalStateException> { readIndexSources(emptyList(), VerifiedIndexMembership(origin, bags)) }
+            assertFailsWith<IllegalStateException> { verifyNativeIndexEntries(expectations(ids)) }
+            assertSame(tx, activeTransaction)
+        } finally {
+            tx.rollback()
+        }
+        readCommitted {
+            assertEquals(null, schema.getClass("Leaf").getProperty("pending"))
+            assertEquals(listOf(Verified, Verified, Verified), verifyNativeIndexEntries(expectations(recordIds())))
         }
     }
 

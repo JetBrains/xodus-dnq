@@ -19,6 +19,7 @@ import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import jetbrains.exodus.database.exceptions.UniqueIndexViolationException
 import jetbrains.exodus.query.metadata.BoundIndexPhase
 import jetbrains.exodus.query.metadata.BoundPhaseIndex
+import jetbrains.exodus.query.metadata.CommittedIndexView
 import jetbrains.exodus.query.metadata.IndexDefinitionCheck
 import jetbrains.exodus.query.metadata.ModelIndexDefinition
 import jetbrains.exodus.query.metadata.NativeIndexComponent
@@ -196,7 +197,7 @@ private class DeclarationIndexComparison(
                     }
                 }
             }
-            if (requests.isEmpty()) VerifiedIndexMembership(session, emptyMap())
+            if (requests.isEmpty()) VerifiedIndexMembership(CommittedIndexView(session), emptyMap())
             else {
                 val proof = reader.readMembership(session, requests)
                 check(proof.checked == requests) { "Incomplete or different membership coverage for ${requests.keys}" }

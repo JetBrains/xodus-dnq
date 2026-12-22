@@ -272,7 +272,7 @@ class PhysicalIndexBuildTest {
         val name = deferredIndexes.single()
         val manager = s.sharedContext.indexManager
         fun build() = s.buildVerifiedIndexPhase(deferredIndexes, emptySet(), {
-            BoundIndexPhase(plan.map { BoundPhaseIndex(it, null) }) { VerifiedIndexMembership(s, emptyMap()) }
+            BoundIndexPhase(plan.map { BoundPhaseIndex(it, null) }) { VerifiedIndexMembership(CommittedIndexView(s), emptyMap()) }
         }) { _, failure -> failure }
 
         // Fail the pre-drop read of the failed registration, not preflight or the populated fill.

@@ -37,18 +37,30 @@ internal class VerifiedIndexBag(val state: State, val targetsByEdge: Map<RID, RI
     }
 }
 
-/** Contains every requested class/field, even on empty classes, and every source, even without edges. */
-internal class VerifiedIndexMembership(
-    session: DatabaseSessionEmbedded,
-    private val bags: Map<IndexBagField, Map<RID, VerifiedIndexBag>>
-) {
+/** Capture before reading evidence. Pending schema DDL need not stage a record or index write. */
+internal class CommittedIndexView(session: DatabaseSessionEmbedded) {
     private val tx = session.activeTransaction
     private val version = tx.mutationVersion
 
-    fun inView(session: DatabaseSessionEmbedded): Map<IndexBagField, Map<RID, VerifiedIndexBag>> {
+    init {
+        requireCurrent(session)
+    }
+
+    fun requireCurrent(session: DatabaseSessionEmbedded) {
         check(session.activeTransactionOrNull === tx && tx.mutationVersion == version &&
-            tx.recordOperationsCount == 0 && tx.indexOperations.isEmpty() && session.effectiveReadAtomicOperation === tx.atomicOperation
-        ) { "Stale or uncommitted index membership evidence" }
+            session.txSchemaState == null && tx.recordOperationsCount == 0 && tx.indexOperations.isEmpty() &&
+            session.hooks.isEmpty() && session.effectiveReadAtomicOperation === tx.atomicOperation
+        ) { "Index evidence requires the same unmodified committed view without hooks" }
+    }
+}
+
+/** Contains every requested class/field, even on empty classes, and every source, even without edges. */
+internal class VerifiedIndexMembership(
+    private val origin: CommittedIndexView,
+    private val bags: Map<IndexBagField, Map<RID, VerifiedIndexBag>>
+) {
+    fun inView(session: DatabaseSessionEmbedded): Map<IndexBagField, Map<RID, VerifiedIndexBag>> {
+        origin.requireCurrent(session)
         return bags
     }
 }

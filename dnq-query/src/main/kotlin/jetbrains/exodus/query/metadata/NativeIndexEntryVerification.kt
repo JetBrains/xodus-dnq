@@ -75,10 +75,7 @@ internal fun DatabaseSessionEmbedded.verifyNativeIndexEntries(
     plan: List<ExpectedNativeIndexEntries>
 ): List<NativeIndexEntryCheck> {
     check(isTxActive) { "Index entry verification requires an active caller transaction" }
-    val tx = activeTransaction
-    check(tx.recordOperationsCount == 0 && tx.indexOperations.isEmpty()) {
-        "Index entry verification requires a committed view without pending writes"
-    }
+    val origin = CommittedIndexView(this)
     if (plan.isEmpty()) return emptyList()
     val names = HashSet<String>(plan.size)
     for ((definition) in plan) require(names.add(definition.name)) {
@@ -93,7 +90,7 @@ internal fun DatabaseSessionEmbedded.verifyNativeIndexEntries(
                 compareEntries(index, HashSet(entries))
             }
         }
-    }
+    }.also { origin.requireCurrent(this) }
 }
 
 /** Consume a private expectation set; never copy the phase's entire source inventory a second time. */

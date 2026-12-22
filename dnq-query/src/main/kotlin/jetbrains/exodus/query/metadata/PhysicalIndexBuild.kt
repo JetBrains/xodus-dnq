@@ -126,17 +126,10 @@ internal fun DatabaseSessionEmbedded.buildVerifiedIndexPhase(
     require(selected.none { it in requiredInstalled }) { "Cannot select an earlier required index" }
     val due = selected + requiredInstalled
     fun inspect(mayCreate: Set<String>): List<BoundPhaseIndex> = withTx {
-        val tx = activeTransaction
-        val version = tx.mutationVersion
-        fun checkView() {
-            check(activeTransactionOrNull === tx && tx.mutationVersion == version && hooks.isEmpty() &&
-                tx.recordOperationsCount == 0 && tx.indexOperations.isEmpty() && effectiveReadAtomicOperation === tx.atomicOperation
-            ) { "Index evidence requires the same unmodified committed view without hooks" }
-        }
-        checkView()
+        val origin = CommittedIndexView(this)
         inPhysicalIndexView({ throw it.rejection("catalog") }) { view ->
             val phase = resolve(view)
-            checkView()
+            origin.requireCurrent(this)
             val names = HashSet<String>()
             val missing = mutableListOf<BoundPhaseIndex>()
             val sources = mutableListOf<IndexEntrySource>()
@@ -163,7 +156,7 @@ internal fun DatabaseSessionEmbedded.buildVerifiedIndexPhase(
             }
             require(names.containsAll(due)) { "Unknown index phase names: ${due - names}" }
             val membership = phase.readMembership(due)
-            checkView()
+            origin.requireCurrent(this)
             for ((name, entries) in readIndexSources(sources, membership)) {
                 when (val check = view.compareEntries(name, entries)) {
                     NativeIndexEntryCheck.Verified -> Unit
@@ -172,7 +165,7 @@ internal fun DatabaseSessionEmbedded.buildVerifiedIndexPhase(
                     is NativeIndexEntryCheck.Different -> error("Incomplete or unexpected index entries for '$name': $check")
                 }
             }
-            checkView()
+            origin.requireCurrent(this)
             missing
         }
     }
