@@ -111,11 +111,26 @@ internal class YouTrackDbRelationshipEvidenceReader(
     fun readSchema(session: DatabaseSessionEmbedded): SchemaFacts {
         check(session.activeTransaction.isActive) { "Relationship schema evidence requires an active transaction" }
         checkInterrupted()
-        val classes = schemaClasses(session.schema)
-        val facts = schemaFacts(classes)
-        val abstractClasses = buildSet { for ((name, cls) in classes) if (cls.isAbstract) add(name) }
-        checkInterrupted()
-        return SchemaFacts(facts, abstractClasses)
+        return schemaSnapshot(schemaClasses(session.schema))
+    }
+
+    /** Read only requested fields on exact classes and their ancestors, plus the edge's declaration roster. */
+    fun readSchemaFields(session: DatabaseSessionEmbedded, fields: Map<String, Set<String>>, edge: String): SchemaFacts {
+        check(session.activeTransaction.isActive) { "Relationship schema evidence requires an active transaction" }
+        val schema = session.schema
+        val classes = linkedMapOf<String, SchemaClass>()
+        val requested = mutableMapOf<String, MutableSet<String>>()
+        fun include(name: String, names: Set<String>) {
+            checkInterrupted()
+            val cls = classes[name] ?: schema.getClass(name)?.takeIf { it.name == name }?.also { classes[name] = it }
+                ?: return
+            val visited = requested[name]
+            if (visited == null) requested[name] = names.toMutableSet()
+            else if (!visited.addAll(names)) return
+            for (base in cls.superClassesNames) include(base, names)
+        }
+        for ((name, names) in fields) include(name, names)
+        return schemaSnapshot(classes, requested, edge)
     }
 
     fun read(session: DatabaseSessionEmbedded): Evidence = read(session, emptyMap(), null)
@@ -220,12 +235,34 @@ internal class YouTrackDbRelationshipEvidenceReader(
         return classes
     }
 
-    private fun schemaFacts(classes: Map<String, SchemaClass>): Map<String, ClassFact> = classes.mapValues { (_, cls) ->
+    private fun schemaSnapshot(
+        classes: Map<String, SchemaClass>, fields: Map<String, Set<String>>? = null, edge: String? = null
+    ): SchemaFacts {
+        val facts = schemaFacts(classes, fields, edge)
+        val abstractClasses = buildSet { for ((name, cls) in classes) if (cls.isAbstract) add(name) }
         checkInterrupted()
+        return SchemaFacts(facts, abstractClasses)
+    }
+
+    private fun schemaFacts(
+        classes: Map<String, SchemaClass>, fields: Map<String, Set<String>>? = null, edge: String? = null
+    ): Map<String, ClassFact> = classes.mapValues { (name, cls) ->
+        checkInterrupted()
+        val wanted = fields?.getValue(name)
         ClassFact(
             cls.superClassesNames.toList(),
-            cls.declaredProperties.associate { it.name to it.copyFact() },
-            cls.propertiesMap.keys.associateWith { checkNotNull(cls.getProperty(it)).copyFact() }
+            buildMap {
+                for (prop in cls.declaredProperties) {
+                    if (wanted == null || name == edge || prop.name in wanted) put(prop.name, prop.copyFact())
+                }
+            },
+            if (wanted == null) cls.propertiesMap.keys.associateWith { checkNotNull(cls.getProperty(it)).copyFact() }
+            else buildMap {
+                for (field in wanted) {
+                    val prop = cls.getProperty(field)
+                    if (prop?.name == field) put(field, prop.copyFact())
+                }
+            }
         )
     }
 
