@@ -1,0 +1,74 @@
+/**
+ * Copyright 2006 - 2026 JetBrains s.r.o.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package kotlinx.dnq.util
+
+import jetbrains.exodus.query.metadata.DeclarationPropertyId
+import kotlinx.dnq.util.LinkProjectionStatus.RESOLVED
+import kotlinx.dnq.util.LinkProjectionStatus.UNRESOLVED
+
+/** Expected storage only; this grants no installed ownership, compatibility or content evidence. */
+internal class ExpectedRelationshipBinding(
+    val label: String,
+    val use: ExpectedLinkUse,
+    val edge: ExpectedLinkEdge,
+    val indexFields: Map<IndexFieldAddress, ExpectedLinkIndexField>
+)
+
+/** Inactive view over the existing projection. Callers must already know the declaration and slot. */
+internal class ExpectedRelationshipMapping(capture: CompleteDeclarationCapture) {
+    private val projection = capture.expectedRelationshipTarget()
+    val indexFields: Map<IndexFieldAddress, ExpectedLinkIndexField> get() = projection.indexFields
+
+    private val uses = buildMap<LinkSlotId, ExpectedLinkUse> {
+        // The projection checks all visits sharing a label; retain them in the binding's edge.
+        for (edge in projection.edges.values) {
+            for (use in edge.uses) putIfAbsent(use.end.slot, use)
+        }
+        for (use in projection.unlabeledUses) putIfAbsent(use.end.slot, use)
+    }
+
+    private val bindings = buildMap<LinkSlotId, ExpectedRelationshipBinding> {
+        val fieldsBySlot = mutableMapOf<LinkSlotId, MutableMap<IndexFieldAddress, ExpectedLinkIndexField>>()
+        for ((address, field) in indexFields) {
+            val slot = field.link ?: continue
+            fieldsBySlot.getOrPut(slot) { linkedMapOf() }[address] = field
+        }
+        for ((slot, use) in uses) {
+            val label = use.label ?: continue
+            val edge = projection.edges.getValue(label)
+            if (edge.status == RESOLVED) {
+                put(slot, ExpectedRelationshipBinding(label, use, edge, fieldsBySlot[slot].orEmpty()))
+            }
+        }
+    }
+
+    fun select(declaration: DeclarationPropertyId, slot: LinkSlotId): ExpectedRelationshipBinding {
+        val use = requireNotNull(uses[slot]) {
+            if (projection.missingOpposites.any { it.slot == slot }) {
+                "UNRESOLVED expected relationship $declaration at $slot: missing opposite"
+            } else {
+                "Missing expected relationship $declaration at $slot"
+            }
+        }
+        require(use.end.declaration.property == declaration) {
+            "Relationship $declaration does not match ${use.end.declaration.property} at $slot"
+        }
+        return requireNotNull(bindings[slot]) {
+            val status = use.label?.let { projection.edges.getValue(it).status } ?: UNRESOLVED
+            "$status expected relationship $declaration at $slot"
+        }
+    }
+}
