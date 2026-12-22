@@ -411,6 +411,291 @@ class HistoricalScriptEngineTest {
     }
 
     @Test
+    fun callerCommitsResolvedTemporaryValues() = temporaryValues(commit = true)
+
+    @Test
+    fun callerRollsBackResolvedTemporaryValues() = temporaryValues(commit = false)
+
+    private fun temporaryValues(commit: Boolean) = trial(ordinary = true) { store, tx, session, baseline ->
+        val native = session.activeTransaction
+        val operation = native.atomicOperation
+        val entries = mutableListOf<Int>()
+        val fields = mutableMapOf(
+            NAME to ValueType(String::class), NOTE to ValueType(String::class), "newText" to ValueType(String::class),
+            "number" to ValueType(Int::class), "numbers" to ValueType(Int::class, set = true),
+            "freeText" to ValueType(String::class),
+        )
+        val targets = mutableMapOf(BASE to fields)
+        val writable = mapOf(BASE to setOf(NAME), CHILD to (fields.keys + "_dnqTemp_name"))
+        val staged = baseline.edit(1L) { put("_dnqTemp_name", 17) }.edit(2L) {
+            putAll(mapOf("_dnqTemp_name" to 18L, "_dnqTemp_note" to false, "_dnqTemp_number" to "007",
+                "_dnqTemp_numbers" to setOf("a", "b"), "_dnqTemp_newText" to setOf(7), "freeText" to 12L))
+        }
+        val changed = staged.edit(2L) {
+            put("_dnqTemp_numbers", setOf("b", "c"))
+            put("_dnqTemp_number", setOf(4L))
+            put("_dnqTemp_newText", 8)
+        }
+        val expected = baseline.edit(1L) { put(NAME, "17") }.edit(2L) {
+            putAll(mapOf(NAME to "18", "numbers" to setOf(9), "freeText" to "12"))
+            remove(NOTE)
+            remove("number")
+        }
+        lateinit var retained: Row
+        lateinit var prior: Row
+        lateinit var snapshot: Set<String>
+        HistoricalScriptEngine().run(tx, emptyMap(), listOf({ prior = rows(CHILD).single() }), ::unexpectedFailure)
+        HistoricalScriptEngine(targets = targets).run(tx, writable, listOf({
+            entries += 1
+            targets.clear()
+            fields.clear()
+            rows(BASE, false).single().writeValue(NAME, Int::class, 17)
+            retained = rows(CHILD).single()
+            retained.writeValue(NAME, Int::class, 18)
+            retained.writeValue(NAME, Long::class, 18L)
+            retained.writeValue(NOTE, Boolean::class, false)
+            retained.writeText("number", "007")
+            val input = mutableSetOf("a", "b")
+            retained.writeValues("numbers", String::class, input)
+            input.clear()
+            retained.writeValues("newText", Int::class, setOf(7))
+            retained.writeValue("freeText", Long::class, 12L)
+            assertExact(staged, session.snapshot())
+        }, {
+            entries += 2
+            val row = rows(CHILD).single()
+            assertEquals(17, rows(BASE, false).single().value(NAME, Int::class))
+            for (handle in listOf(row, retained, prior)) {
+                assertEquals(18L, handle.value(NAME, Long::class))
+                assertFailsWith<IllegalArgumentException> { handle.text(NAME) }
+                assertEquals("007", handle.text("number"))
+                assertEquals(false, handle.value(NOTE, Boolean::class))
+                assertTrue(handle.has("newText"))
+                assertEquals(setOf(7), handle.values("newText", Int::class))
+                assertFalse(handle.has("_dnqTemp_name"))
+                assertNull(handle.value("_dnqTemp_name", Long::class))
+                assertEquals(emptySet(), handle.values("_dnqTemp_numbers", String::class))
+            }
+            assertFailsWith<IllegalArgumentException> { row.writeValue("_dnqTemp_name", Long::class, null) }
+            assertFailsWith<IllegalArgumentException> { row.values("numbers", Int::class) }
+            assertFailsWith<IllegalArgumentException> { row.addMember("numbers", Int::class, 7) }
+            assertFailsWith<IllegalArgumentException> { row.writeValue(NAME, Int::class, 18L) }
+            snapshot = row.values("numbers", String::class)
+            assertFalse(row.addMember("numbers", String::class, "b"))
+            assertTrue(row.addMember("numbers", String::class, "c"))
+            assertTrue(retained.removeMember("numbers", String::class, "a"))
+            assertFalse(row.removeMember("numbers", String::class, "a"))
+            row.writeValues("number", Long::class, setOf(4L))
+            row.writeValue("newText", Int::class, 8)
+            assertExact(changed, session.snapshot())
+        }, {
+            entries += 3
+            val row = rows(CHILD).single()
+            assertEquals(setOf("a", "b"), snapshot)
+            assertEquals(setOf("b", "c"), retained.values("numbers", String::class))
+            assertEquals(setOf(4L), row.values("number", Long::class))
+            assertEquals(8, row.value("newText", Int::class))
+            assertEquals(12L, row.value("freeText", Long::class))
+            rows(BASE, false).single().writeText(NAME, "17")
+            row.writeText(NAME, "18")
+            row.writeText(NOTE, null)
+            row.writeValues("numbers", Int::class, setOf(9))
+            row.writeValues("number", Long::class, emptySet<Long>())
+            row.writeText("newText", null)
+            row.writeText("freeText", "12")
+            assertExact(expected, session.snapshot())
+        }, {
+            entries += 4
+            assertEquals("18", retained.text(NAME))
+            assertEquals(setOf(9), retained.values("numbers", Int::class))
+            for (field in listOf("number", NOTE, "newText")) {
+                assertFalse(retained.has(field))
+                assertNull(retained.text(field))
+            }
+        }), ::unexpectedFailure)
+        assertEquals(listOf(1, 2, 3, 4), entries)
+        assertSame(tx, store.getCurrentTransaction())
+        assertSame(native, session.activeTransaction)
+        assertSame(operation, native.atomicOperation)
+        assertExact(expected, session.snapshot())
+        if (commit) tx.commit() else tx.abort()
+        store.inReplacement {
+            assertFailsWith<IllegalStateException> { retained.text(NAME) }
+            assertEquals(setOf("a", "b"), snapshot)
+        }
+        if (commit) expected else baseline
+    }
+
+    @Test
+    fun unresolvedTemporaryValueCannotFallBackToValidOrdinaryText() = trial { store, tx, session, baseline ->
+        val native = session.activeTransaction
+        val reports = mutableListOf<Int>()
+        lateinit var row: Row
+        val failure = assertFailsWith<IllegalStateException> {
+            HistoricalScriptEngine(targets = textTargets).run(tx, writes, listOf({
+                row = rows(CHILD).single()
+                row.writeValue(NAME, Int::class, 15)
+            }, {
+                assertEquals(15, rows(CHILD).single().value(NAME, Int::class))
+            }), { reports += it })
+        }
+        assertContains(failure.message.orEmpty(), "Unresolved temporary value")
+        assertTrue(reports.isEmpty())
+        assertFailsWith<IllegalStateException> { row.text(NAME) }
+        assertSame(tx, store.getCurrentTransaction())
+        assertSame(native, session.activeTransaction)
+        assertEquals(baseline.edit(2L) { put("_dnqTemp_name", 15) }, session.snapshot())
+        tx.abort()
+        baseline
+    }
+
+    @Test
+    fun caughtFailureBetweenReplacementAndRetirementInvalidatesRun() = trial { store, tx, session, baseline ->
+        val original = IllegalStateException("before temporary field removal")
+        val stack = original.stackTrace.toList()
+        val native = session.activeTransaction
+        val operation = native.atomicOperation
+        val reports = mutableListOf<Int>()
+        val entries = mutableListOf<Int>()
+        val rejections = mutableListOf<Throwable?>()
+        var edits = 0
+        val engine = HistoricalScriptEngine(targets = textTargets) { if (++edits == 2) throw original }
+        val propagated = assertFailsWith<IllegalStateException> {
+            engine.run(tx, writes, listOf({
+                entries += 1
+                rows(CHILD).single().writeValue(NAME, Int::class, 15)
+            }, {
+                entries += 2
+                val row = rows(CHILD).single()
+                rejections += runCatching { row.writeText(NAME, "15") }.exceptionOrNull()
+                rejections += runCatching { row.text(NAME) }.exceptionOrNull()
+                rejections += runCatching { row.writeText(DISPLAY, "fallback") }.exceptionOrNull()
+            }, { entries += 3 }), { reports += it; error("reporter failed") })
+        }
+        assertSame(original, propagated)
+        assertEquals(stack, propagated.stackTrace.toList())
+        assertSame(original, rejections[0])
+        assertIs<IllegalStateException>(rejections[1])
+        assertIs<IllegalStateException>(rejections[2])
+        assertEquals(listOf(1, 2), entries)
+        assertEquals(listOf(2), reports)
+        assertEquals(2, edits)
+        assertSame(tx, store.getCurrentTransaction())
+        assertSame(native, session.activeTransaction)
+        assertSame(operation, native.atomicOperation)
+        assertEquals(baseline.edit(2L) { putAll(mapOf(NAME to "15", "_dnqTemp_name" to 15)) }, session.snapshot())
+        tx.abort()
+        baseline
+    }
+
+    @Test
+    fun inheritedPermanentChangeFailsBeforeScriptsAndOccupiedSlotsAreNotOurs() = trial { _, tx, session, baseline ->
+        var entered = false
+        var edits = 0
+        val script: HistoricalScriptEngine.Scope.() -> Unit = {
+            entered = true
+            rows(CHILD).single().writeText(DISPLAY, "unexpected")
+        }
+        val targets = mapOf(CHILD to mapOf(WRONG to ValueType(String::class)))
+        val failure = assertFailsWith<IllegalArgumentException> {
+            HistoricalScriptEngine(targets = targets) { edits++ }.run(tx, writes, listOf(script), ::unexpectedFailure)
+        }
+        for (detail in listOf("$CHILD.$WRONG", "INTEGER", "STRING", "Unsupported permanent type change")) {
+            assertContains(failure.message.orEmpty(), detail)
+        }
+        assertEquals(baseline, session.snapshot())
+        session.child().setProperty("_DNQTEMP_NAME", null)
+        val occupied = baseline.edit(2L) { put("_DNQTEMP_NAME", null) }
+        assertFailsWith<IllegalStateException> {
+            HistoricalScriptEngine(targets = textTargets) { edits++ }.run(tx, writes, listOf(script), ::unexpectedFailure)
+        }
+        assertFalse(entered)
+        assertEquals(0, edits)
+        assertEquals(occupied, session.snapshot())
+        tx.abort()
+        baseline
+    }
+
+    @Test
+    fun unknownScopeCannotStageAndUndeclaredUntouchedValuesBlockCompletion() = trial { _, tx, session, baseline ->
+        val native = session.child()
+        native.setProperty("freeText", 42)
+        val expected = baseline.edit(2L) { put("freeText", 42) }
+        val fields = mutableMapOf("freeText" to ValueType(String::class))
+        val engine = HistoricalScriptEngine(targets = mapOf(BASE to fields))
+        var entered = false
+        val failure = assertFailsWith<IllegalStateException> {
+            engine.run(tx, writes, listOf({
+                entered = true
+                fields.clear()
+                val row = rows(BASE, false).single()
+                assertFailsWith<IllegalArgumentException> { row.writeValue(NAME, Long::class, 5L) }
+            }), ::unexpectedFailure)
+        }
+        assertTrue(entered)
+        assertContains(failure.message.orEmpty(), "$CHILD.freeText")
+        assertFailsWith<IllegalStateException> { engine.run(tx, writes, emptyList(), ::unexpectedFailure) }
+        assertEquals(expected, session.snapshot())
+        tx.abort()
+        baseline
+    }
+
+    @Test
+    fun unownedPhysicalResidueBlocksCompletion() = trial { _, tx, session, baseline ->
+        val failure = assertFailsWith<IllegalStateException> {
+            HistoricalScriptEngine(targets = textTargets).run(tx, writes, listOf({
+                session.child().setProperty("_dnqTemp_name", "unowned")
+            }), ::unexpectedFailure)
+        }
+        assertContains(failure.message.orEmpty(), "Occupied temporary storage")
+        assertEquals(baseline.edit(2L) { put("_dnqTemp_name", "unowned") }, session.snapshot())
+        tx.abort()
+        baseline
+    }
+
+    @Test
+    fun declaredSlotAndUnsupportedConstraintsRejectBeforeAnyEdit() = trial(prepare = {
+        val base = schema.getClass(BASE)
+        base.createProperty("_dnqTemp_name", PropertyType.STRING)
+        schema.getClass(CONTROL).getProperty(NAME).setReadonly(true)
+    }) { _, tx, session, baseline ->
+        var entered = false
+        for (type in listOf(CHILD, CONTROL)) {
+            val engine = HistoricalScriptEngine(targets = mapOf(type to mapOf(NAME to ValueType(String::class))))
+            val failure = assertFailsWith<IllegalArgumentException> {
+                engine.run(tx, writes, listOf({ entered = true }), ::unexpectedFailure)
+            }
+            assertContains(failure.message.orEmpty(), if (type == CHILD) "Declared temporary" else "Unsupported constraints")
+        }
+        assertFalse(entered)
+        assertEquals(baseline, session.snapshot())
+        tx.abort()
+        baseline
+    }
+
+    @Test
+    fun clearingTemporariesCannotConcealMissingMandatoryData() = trial(prepare = {
+        schema.getClass(BASE).getProperty(NAME).setMandatory(true).setNotNull(true)
+    }) { _, tx, session, baseline ->
+        val failure = assertFailsWith<IllegalStateException> {
+            HistoricalScriptEngine(targets = textTargets).run(tx, writes, listOf({
+                val row = rows(CHILD).single()
+                row.writeValues(NAME, Int::class, setOf(1))
+                assertTrue(row.removeMember(NAME, Int::class, 1))
+                assertFalse(row.has(NAME))
+            }), ::unexpectedFailure)
+        }
+        assertContains(failure.message.orEmpty(), "Missing mandatory target")
+        assertEquals(baseline.edit(2L) { remove(NAME) }, session.snapshot())
+        tx.abort()
+        baseline
+    }
+
+    private fun DatabaseSessionEmbedded.child(): EntityImpl = activeTransaction.query("select from $CHILD").use {
+        it.vertexStream().findFirst().orElseThrow() as EntityImpl
+    }
+
+    @Test
     fun callerCommitsDirectMembershipEdits() = directMembershipEdits(commit = true)
 
     @Test
@@ -1003,6 +1288,7 @@ class HistoricalScriptEngineTest {
     private fun trial(
         reopenMessage: () -> String? = { null },
         ordinary: Boolean = false,
+        prepare: (DatabaseSessionEmbedded.() -> Unit)? = null,
         work: (YTDBPersistentEntityStore, YTDBStoreTransactionImpl, DatabaseSessionEmbedded, Map<Long, Stored>) ->
             Map<Long, Stored>,
     ) {
@@ -1012,7 +1298,10 @@ class HistoricalScriptEngineTest {
         val writer = YouTrackDBFactory.createEmbedded(params) as YouTrackDBImpl
         val expected = writer.use { manager ->
             manager.create(DB, DatabaseType.DISK, params.youTrackDBConfig, USER, PASSWORD, "admin")
-            manager.open(DB, USER, PASSWORD).use { it.seed(ordinary) }
+            manager.open(DB, USER, PASSWORD).use { session ->
+                session.seed(ordinary)
+                if (prepare != null) session.withTx { it.prepare() }
+            }
             val provider = YTDBDatabaseProviderImpl(params, manager)
             try {
                 YTDBPersistentEntityStore(provider, DB, YTDBSchemaBuddyImpl(provider, autoInitialize = false)).use { store ->
@@ -1178,6 +1467,7 @@ class HistoricalScriptEngineTest {
         private const val WRONG = "wrong"
         private const val HELPER = "_protected_string_blob_hash"
         private val writes = mapOf(BASE to setOf(NAME, DISPLAY, NOTE, LOCAL, WRONG, HELPER), CHILD to setOf(NAME, DISPLAY))
+        private val textTargets = mapOf(BASE to mapOf(NAME to ValueType(String::class)))
 
         private val scalarTypes = mapOf(
             "flag" to PropertyType.BOOLEAN, "word" to PropertyType.STRING,
