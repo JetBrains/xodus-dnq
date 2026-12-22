@@ -64,6 +64,8 @@ internal class HistoricalScriptEngine(
         val localId: Long
         fun has(name: String): Boolean
         fun text(name: String): String?
+        /** Missing or null input permanently fails the executing run, even if the script catches the error. */
+        fun requireText(name: String): String
         fun writeText(name: String, value: String?)
         fun <T : Any> value(name: String, type: KClass<T>): T?
         fun writeValue(name: String, type: KClass<*>, value: Any?)
@@ -317,6 +319,11 @@ internal class HistoricalScriptEngine(
 
             override fun has(name: String) = read { logical(name) != null }
             override fun text(name: String): String? = value(name, String::class)
+
+            override fun requireText(name: String): String {
+                check(executingRun.get() === this@Run) { "Only the executing run can require input through this row" }
+                return text(name) ?: throw invalidate(IllegalStateException("Missing required text: ${row.schemaClassName}.$name"))
+            }
 
             override fun writeText(name: String, value: String?) = writeValue(name, String::class, value)
 

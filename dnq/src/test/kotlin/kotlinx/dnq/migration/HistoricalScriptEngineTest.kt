@@ -79,22 +79,24 @@ class HistoricalScriptEngineTest {
             assertFalse(fromFirst.has(NOTE))
         }, {
             entries += 2
-            assertEquals("Ada", fromFirst.text(NAME))
+            assertEquals("Ada", fromFirst.requireText(NAME))
             val scan = rows(BASE)
             val matches = scan.toList()
             assertEquals(listOf(1L, 2L), matches.map { it.localId }.sorted())
             assertEquals(matches.size, scan.count())
             val current = matches.associateBy { it.localId }
             assertEquals(setOf(1L, 2L), current.keys)
-            assertEquals("Ada", current.getValue(1L).text(NAME))
+            val baseName = current.getValue(1L).requireText(NAME)
+            assertEquals("Ada", baseName)
             val child = current.getValue(2L)
-            assertEquals("", child.text(NAME))
+            val childName = child.requireText(NAME)
+            assertEquals("", childName)
             assertTrue(child.has(NOTE))
             assertNull(child.text(NOTE))
             assertFalse(current.getValue(1L).has(NOTE))
-            fromFirst.writeText(DISPLAY, current.getValue(1L).text(NAME))
+            fromFirst.writeText(DISPLAY, baseName)
             assertEquals("Ada", current.getValue(1L).text(DISPLAY))
-            child.writeText(DISPLAY, child.text(NAME))
+            child.writeText(DISPLAY, childName)
         }), ::unexpectedFailure)
 
         val expected = baseline.edit(1L) {
@@ -112,6 +114,88 @@ class HistoricalScriptEngineTest {
                 engine.run(tx, writes, listOf({ fail("A replaced transaction ran a script") }), ::unexpectedFailure)
             }
         }
+        expected
+    }
+
+    @Test
+    fun caughtMissingRequiredTextStopsRunWithoutSetter() = requiredTextFailure(explicitNull = false)
+
+    @Test
+    fun caughtNullRequiredTextStopsDependentCopy() = requiredTextFailure(explicitNull = true)
+
+    private fun requiredTextFailure(explicitNull: Boolean) = trial { store, tx, session, baseline ->
+        val native = session.activeTransaction
+        val operation = native.atomicOperation
+        if (explicitNull) session.child().setProperty(NAME, null) else session.child().removeProperty<Any?>(NAME)
+        val input = baseline.edit(2L) { if (explicitNull) put(NAME, null) else remove(NAME) }
+        assertEquals(input, session.snapshot())
+        val pending = input.edit(1L) { put(DISPLAY, "pending") }
+        val reports = mutableListOf<Int>()
+        val entered = mutableListOf<Int>()
+        var caught: Throwable? = null
+        var stack: List<StackTraceElement>? = null
+        var rejected: Map<String, Throwable?>? = null
+        var edits = 0
+        val failure = assertFailsWith<IllegalStateException> {
+            HistoricalScriptEngine { edits++ }.run(tx, writes, listOf({
+                entered += 1
+                val child = rows(CHILD).single()
+                assertEquals(explicitNull, child.has(NAME))
+                assertNull(child.text(NAME))
+                rows(BASE, false).single().writeText(DISPLAY, "pending")
+            }, {
+                entered += 2
+                val scan = rows(CHILD)
+                val child = scan.single()
+                val handles = Handles(scan, scan.iterator(), child)
+                caught = runCatching {
+                    val source = child.requireText(NAME)
+                    if (explicitNull) child.writeText(DISPLAY, source)
+                }.exceptionOrNull()
+                stack = caught?.stackTrace?.toList()
+                val probes = handles.accesses() + ("fallback" to { child.writeText(DISPLAY, "fallback") })
+                rejected = probes.mapValues { (_, probe) -> runCatching(probe).exceptionOrNull() }
+            }, { entered += 3 }), { reports += it; error("reporter failed") })
+        }
+        assertSame(caught, failure)
+        assertContains(failure.message.orEmpty(), "Missing required text: $CHILD.$NAME")
+        assertEquals(stack, failure.stackTrace.toList())
+        assertNotNull(rejected).forEach { (name, error) -> assertIs<IllegalStateException>(error, name) }
+        assertEquals(listOf(1, 2), entered)
+        assertEquals(listOf(2), reports)
+        assertEquals(1, edits)
+        tx.requireActiveWritableTransaction()
+        assertSame(tx, store.getCurrentTransaction())
+        assertSame(native, session.activeTransaction)
+        assertSame(operation, native.atomicOperation)
+        assertSame(operation, session.effectiveReadAtomicOperation)
+        assertEquals(pending, session.snapshot())
+        tx.abort()
+        baseline
+    }
+
+    @Test
+    fun requiredTextUsesLatestLogicalValueOnlyInOwningRun() = trial(ordinary = true) { _, tx, session, baseline ->
+        val engine = HistoricalScriptEngine(targets = mapOf(CHILD to mapOf("number" to ValueType(Int::class))))
+        val fields = mapOf(CHILD to setOf("number", DISPLAY))
+        lateinit var foreign: Row
+        lateinit var current: Row
+        engine.run(tx, fields, listOf({ foreign = rows(CHILD).single() }), ::unexpectedFailure)
+        assertFailsWith<IllegalStateException> { foreign.requireText(NAME) }
+        engine.run(tx, fields, listOf({
+            assertFailsWith<IllegalStateException> { foreign.requireText(NOTE) }
+            current = rows(CHILD).single()
+            assertFailsWith<IllegalArgumentException> { current.requireText("number") }
+            current.writeText("number", "007")
+        }, {
+            val row = rows(CHILD).single()
+            row.writeText(DISPLAY, current.requireText("number"))
+            row.writeValue("number", Int::class, 7)
+        }), ::unexpectedFailure)
+        assertFailsWith<IllegalStateException> { current.requireText(NAME) }
+        val expected = baseline.edit(2L) { put(DISPLAY, "007") }
+        assertExact(expected, session.snapshot())
+        tx.commit()
         expected
     }
 
@@ -1304,6 +1388,7 @@ class HistoricalScriptEngineTest {
             "row.localId" to { row.localId },
             "row.has" to { row.has(NAME) },
             "row.text" to { row.text(NAME) },
+            "row.requireText" to { row.requireText(NAME) },
             "row.writeText" to { row.writeText(NAME, "stale") },
         )
 
