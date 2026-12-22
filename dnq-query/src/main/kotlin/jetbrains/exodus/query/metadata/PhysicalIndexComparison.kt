@@ -414,7 +414,7 @@ private fun IndexDefinition.hasNativeComponents(components: List<NativeIndexComp
         }
 }
 
-private fun SchemaProperty.matchesScalar(key: String, desired: ModelIndexField): Boolean {
+internal fun SchemaProperty.matchesScalar(key: String, desired: ModelIndexField): Boolean {
     val required = desired.optional == false
     return name == key && ownerClass.name == desired.declaration?.owner && type == desired.keyType &&
         isMandatory == required && isNotNull == required && collate?.javaClass?.name == desired.comparison

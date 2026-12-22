@@ -16,15 +16,18 @@
 package jetbrains.exodus.query.metadata
 
 import com.jetbrains.youtrackdb.api.DatabaseType
+import com.jetbrains.youtrackdb.internal.core.collate.CaseInsensitiveCollate
 import com.jetbrains.youtrackdb.internal.core.collate.DefaultCollate
 import com.jetbrains.youtrackdb.internal.core.config.YouTrackDBConfig
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBInternal
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag
+import com.jetbrains.youtrackdb.internal.core.id.RecordId
 import com.jetbrains.youtrackdb.internal.core.index.CompositeKey
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.BINARY
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINKBAG
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.STRING
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import jetbrains.exodus.query.metadata.NativeIndexEntryCheck.DefinitionRejected
@@ -66,6 +69,90 @@ class NativeIndexEntryVerificationTest {
             assertSame(tx, activeTransaction)
             assertEquals(ids, recordIds())
             assertEquals(indexIds, plan.map { installed(it.definition.name).indexId })
+        }
+    }
+
+    @Test
+    fun derivesOrderedKeysFromCoveredSourcesAndCheckedMembershipOnly() = fixture {
+        readCommitted {
+            val ids = recordIds()
+            val classes = setOf("Source", "Leaf")
+            val plan = listOf(solo, mixed, both).map {
+                IndexEntrySource(it.name, classes, it.components, it.includesNulls, installed = true)
+            } + IndexEntrySource("scalar", classes, listOf(code), includesNulls = true, installed = true)
+            val bags = checkedBags(ids)
+            val entries = readIndexSources(plan, VerifiedIndexMembership(this, bags))
+            for ((definition, expected) in expectations(ids)) assertEquals(expected, entries.getValue(definition.name))
+            assertEquals(mapOf("source" to 7, "leaf" to 8, "absent" to 9, "null" to 10, "empty" to 11)
+                .mapTo(hashSetOf()) { (marker, value) -> NativeIndexEntry(byteArrayOf(value.toByte()), ids.getValue(marker)) },
+                entries.getValue("scalar"))
+
+            val field = IndexBagField("Source", rel)
+            val sources = bags.getValue(field)
+            for (incomplete in listOf(
+                bags - IndexBagField("Leaf", other),
+                bags + (field to (sources - ids.getValue("absent"))),
+                bags + (field to (sources + (ids.getValue("sibling") to VerifiedIndexBag(VerifiedIndexBag.State.ABSENT))))
+            )) {
+                assertFailsWith<IllegalStateException> { readIndexSources(plan, VerifiedIndexMembership(this, incomplete)) }
+            }
+        }
+        lateinit var stale: VerifiedIndexMembership
+        readCommitted { stale = VerifiedIndexMembership(this, checkedBags(recordIds())) }
+        readCommitted { assertFailsWith<IllegalStateException> { readIndexSources(emptyList(), stale) } }
+    }
+
+    @Test
+    fun checksPendingMembershipWithoutDerivingPendingKeysAlongsideAnInstalledScalar() = fixture {
+        readCommitted {
+            val ids = recordIds()
+            val classes = setOf("Source", "Leaf")
+            val pending = IndexEntrySource("pending", classes, listOf(rel, other), includesNulls = true, installed = false)
+            val label = NativeIndexComponent.Scalar(ModelIndexField(
+                IndexFieldDeclaration("label", true), DeclarationPropertyId("Parent", "label"),
+                STRING, CaseInsensitiveCollate::class.java.name, optional = true, options = emptyMap()
+            ))
+            val scalar = IndexEntrySource("label", classes, listOf(label), includesNulls = false, installed = true)
+            val bags = checkedBags(ids)
+            val membership = VerifiedIndexMembership(this, bags)
+            assertEquals(emptyMap(), readIndexSources(listOf(pending), membership))
+            val entries = readIndexSources(listOf(scalar, pending), membership)
+            assertEquals(setOf("label"), entries.keys)
+            assertEquals(setOf(NativeIndexEntry("case", ids.getValue("source"))), entries.getValue("label"))
+            val incomplete = VerifiedIndexMembership(this, bags - IndexBagField("Leaf", rel))
+            assertFailsWith<IllegalStateException> { readIndexSources(listOf(pending), incomplete) }
+            assertFailsWith<IllegalStateException> { readIndexSources(listOf(scalar, pending), incomplete) }
+        }
+    }
+
+    private fun DatabaseSessionEmbedded.checkedBags(ids: Map<String, RID>): Map<IndexBagField, Map<RID, VerifiedIndexBag>> {
+        val inventory = YouTrackDbRelationshipEvidenceReader().read(this)
+        val byPhysical = ids.values.associateBy { YouTrackDbRelationshipEvidenceReader.Physical(it.collectionId, it.collectionPosition) }
+        val bySource = inventory.edges.groupBy { (it.source as YouTrackDbRelationshipEvidenceReader.Endpoint.Reference).id }
+        return buildMap {
+            for (owner in listOf("Source", "Leaf")) for (link in listOf(rel, other)) {
+                val rows = inventory.vertices.filter { it.concrete == owner }
+                put(IndexBagField(owner, link), rows.associate { source ->
+                    val targets = bySource[source.id].orEmpty().filter { it.concrete == link.edgeClass }.associate {
+                        val edge: RID = RecordId(it.id.collection, it.id.position)
+                        edge to byPhysical.getValue((it.target as YouTrackDbRelationshipEvidenceReader.Endpoint.Reference).id)
+                    }
+                    val rid = byPhysical.getValue(source.id)
+                    val row = activeTransaction.loadVertex(rid) as EntityImpl
+                    val bag = row.rawEntries.singleOrNull { it.key == link.property && it.value.exists() }?.value?.value
+                    val pairs = (bag as LinkBag?)?.iterator()?.asSequence()?.map { it.primaryRid() to it.secondaryRid() }
+                        ?.toList().orEmpty()
+                    check(pairs.size == targets.size && pairs.toMap() == targets) { "Incorrect stored pair on $rid" }
+                    val state = when (source.fields[link.property]?.state) {
+                        null -> VerifiedIndexBag.State.ABSENT
+                        YouTrackDbRelationshipEvidenceReader.ValueState.NULL -> VerifiedIndexBag.State.NULL
+                        YouTrackDbRelationshipEvidenceReader.ValueState.EMPTY -> VerifiedIndexBag.State.EMPTY
+                        YouTrackDbRelationshipEvidenceReader.ValueState.POPULATED -> VerifiedIndexBag.State.POPULATED
+                        else -> error("Invalid bag at ${source.id}")
+                    }
+                    rid to VerifiedIndexBag(state, targets)
+                })
+            }
         }
     }
 
@@ -206,6 +293,7 @@ class NativeIndexEntryVerificationTest {
         val relClass = schema.createEdgeClass("Rel")
         val otherClass = schema.createEdgeClass("Other")
         parent.createProperty("code", BINARY)
+        parent.createProperty("label", STRING).setCollate("ci")
         parent.createProperty("out_Rel", LINKBAG, relClass)
         parent.createProperty("out_Other", LINKBAG, otherClass)
 
@@ -217,6 +305,7 @@ class NativeIndexEntryVerificationTest {
         val a = row("Target", "a")
         val b = row("Target", "b")
         val owner = row("Source", "source", 7)
+        owner.setProperty("label", "CaSe")
         repeat(2) { owner.addEdge(b, "Rel") }
         owner.addEdge(a, "Other")
         owner.addEdge(b, "Other")
