@@ -280,5 +280,5 @@ class ExpectedRelationshipMappingTest {
     private fun capture(vararg types: TypeDeclaration) = CompleteDeclarationCapture(
         ModelDeclarations(types.associateBy { it.name }), types.flatMap { type -> type.endpoints.map {
             LinkSlotId(type.name, it.property.kotlinName) to LinkProvenance(NATURAL, emptyList(), type.name)
-        } }.toMap(), emptyList(), emptyList(), emptyMap())
+        } }.toMap(), emptyList(), emptyList(), emptyMap(), inheritedScalarIndexes = emptyMap(), indexKeys = emptyMap())
 }

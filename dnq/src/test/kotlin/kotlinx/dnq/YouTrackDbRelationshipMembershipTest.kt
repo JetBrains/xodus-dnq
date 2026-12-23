@@ -215,7 +215,7 @@ class YouTrackDbRelationshipMembershipTest {
         )
         val capture = CompleteDeclarationCapture(ModelDeclarations(types.associateBy { it.name }),
             mapOf(slot to LinkProvenance(NATURAL, emptyList(), "Source")), emptyList(), emptyList(), emptyMap(),
-            indexLinkSlots = mapOf(helperAddress to slot))
+            inheritedScalarIndexes = emptyMap(), indexKeys = emptyMap(), indexLinkSlots = mapOf(helperAddress to slot))
         val selections = listOf(RelationshipSchemaSelection(property, slot, if (helper) setOf(helperAddress) else emptySet()))
         val setup = YouTrackDbRelationshipSchemaPreparation(capture, selections)
         return Fixture(YouTrackDbRelationshipMembership(capture, selections)) { session ->

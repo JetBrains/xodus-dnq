@@ -90,4 +90,5 @@ internal fun candidateCapture(
     types: List<TypeDeclaration>, addresses: Map<IndexFieldAddress, LinkSlotId> = emptyMap()
 ) = CompleteDeclarationCapture(ModelDeclarations(types.associateBy { it.name }), types.flatMap { type ->
     type.endpoints.map { LinkSlotId(type.name, it.property.kotlinName) to LinkProvenance(NATURAL, emptyList(), type.name) }
-}.toMap(), emptyList(), emptyList(), emptyMap(), addresses)
+}.toMap(), emptyList(), emptyList(), emptyMap(),
+    inheritedScalarIndexes = emptyMap(), indexKeys = emptyMap(), indexLinkSlots = addresses)

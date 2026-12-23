@@ -209,10 +209,11 @@ class YouTrackDbRelationshipSchemaPreparationTest {
         )
         return CompleteDeclarationCapture(ModelDeclarations(types.associateBy { it.name }), types.flatMap { type ->
             type.endpoints.map { LinkSlotId(type.name, it.property.kotlinName) to LinkProvenance(NATURAL, emptyList(), type.name) }
-        }.toMap(), emptyList(), emptyList(), emptyMap(), indexLinkSlots = buildMap {
-            if (indexed) put(baseIndex, base.slot)
-            if (shared) put(childIndex, child.slot)
-        })
+        }.toMap(), emptyList(), emptyList(), emptyMap(),
+            inheritedScalarIndexes = emptyMap(), indexKeys = emptyMap(), indexLinkSlots = buildMap {
+                if (indexed) put(baseIndex, base.slot)
+                if (shared) put(childIndex, child.slot)
+            })
     }
 
     private fun endpoint(owner: String, name: String, stored: String, bounds: AssociationEndCardinality) =

@@ -197,7 +197,8 @@ class YouTrackDbRelationshipOperationBindingTest {
                 val slot = LinkSlotId(type.name, it.property.kotlinName)
                 slot to LinkProvenance(NATURAL, emptyList(), origins[slot] ?: type.name)
             }
-        }.toMap(), emptyList(), emptyList(), emptyMap(), addresses)
+        }.toMap(), emptyList(), emptyList(), emptyMap(),
+            inheritedScalarIndexes = emptyMap(), indexKeys = emptyMap(), indexLinkSlots = addresses)
 
     private fun vertex(name: String, ancestors: List<String> = emptyList(), ends: List<EndpointDeclaration> = emptyList()) =
         TypeDeclaration(name, false, ancestors, NATURAL, endpoints = ends)
