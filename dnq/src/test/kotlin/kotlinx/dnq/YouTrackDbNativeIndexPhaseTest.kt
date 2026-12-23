@@ -25,6 +25,7 @@ import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag
 import com.jetbrains.youtrackdb.internal.core.index.CompositeKey
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.*
+import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import jetbrains.exodus.database.exceptions.UniqueIndexViolationException
 import jetbrains.exodus.query.metadata.*
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
@@ -128,8 +129,21 @@ class YouTrackDbNativeIndexPhaseTest {
         index.getNullKeyRids(this@entries, true).use { rows -> for (id in rows) assertNull(put(null, id)) }
     }
 
+    private enum class InitialBag { ABSENT, NULL, EMPTY }
+    private enum class Order { SCOPE_FIRST, LINK_FIRST }
+
+    private fun EntityImpl.assertBag(state: InitialBag) {
+        val live = rawEntries.filter { it.key == out && it.value.exists() }
+        when (state) {
+            InitialBag.ABSENT -> assertTrue(live.isEmpty())
+            InitialBag.NULL -> assertNull(live.single().value.value)
+            InitialBag.EMPTY -> assertFalse(assertIs<LinkBag>(live.single().value.value).iterator().hasNext())
+        }
+    }
+
     private fun YouTrackDBImpl.checkRows(
-        model: CompleteDeclarationCapture, target: String?, scope: String = "two", explicitNull: Boolean = false
+        model: CompleteDeclarationCapture, target: String?, scope: String = "two", initial: InitialBag = InitialBag.ABSENT,
+        order: Order? = Order.SCOPE_FIRST, soloDue: Boolean = true
     ): RID? = candidateRead {
         val source = candidateRow("Leaf", "source")
         val missing = candidateRow("Sub", "missing")
@@ -137,27 +151,38 @@ class YouTrackDbNativeIndexPhaseTest {
         val sibling = CandidateEdge(label, candidateRow("Sibling", "sibling").identity, candidateRow("Target", "new").identity)
         if (destination == null) assertCandidateGraph(model, selections, sibling)
         else assertCandidateGraph(model, selections, sibling, CandidateEdge(label, source.identity, destination))
-        val live = missing.rawEntries.filter { it.key == out && it.value.exists() }
-        if (explicitNull) assertNull(live.single().value.value) else assertTrue(live.isEmpty())
+        missing.assertBag(initial)
         val bag = assertIs<LinkBag>(source.rawEntries.single { it.key == out && it.value.exists() }.value.value)
         val edge = if (destination == null) {
             assertFalse(bag.iterator().hasNext())
             null
         } else bag.iterator().asSequence().single().also { assertEquals(destination, it.secondaryRid()) }.primaryRid()
         assertEquals(mapOf<Any?, RID>(1 to missing.identity, 2 to source.identity), entries(scalar))
-        val keys = model.indexKeys.getValue("Sub")
-        if (listOf("back") in keys) {
-            val expected = mutableMapOf<Any?, RID>(null to missing.identity)
+        val targets = listOf("old", "new").map { candidateRow("Target", it).identity }
+        fun point(name: String, key: Any, owner: RID?) {
+            assertEquals(listOfNotNull(owner), installed(name).getRids(this, key).use { it.toList() }, "$name [$key]")
+        }
+        if (soloDue) {
+            val expected = mutableMapOf<Any?, RID>()
+            if (initial != InitialBag.EMPTY) expected[null] = missing.identity
             if (destination != null) expected[destination] = source.identity
             assertEquals(expected, entries(solo))
+            for (id in targets) point(solo, id, source.identity.takeIf { id == destination })
         }
-        val tuple = keys.singleOrNull { it.size == 2 }
-        if (tuple != null) {
-            val scalarFirst = tuple.first() == "zScope"
-            fun key(code: String, id: RID?) = if (scalarFirst) CompositeKey(code, id) else CompositeKey(id, code)
-            val fields = listOf("zScope collate ci", "$out by value")
-            assertEquals(if (scalarFirst) fields else fields.reversed(), installed(mixed).definition.fieldsToIndex)
+        if (order != null) {
+            fun key(code: String, id: RID?) = when (order) {
+                Order.SCOPE_FIRST -> CompositeKey(code, id)
+                Order.LINK_FIRST -> CompositeKey(id, code)
+            }
+            val fields = when (order) {
+                Order.SCOPE_FIRST -> listOf("zScope collate ci", "$out by value")
+                Order.LINK_FIRST -> listOf("$out by value", "zScope collate ci")
+            }
+            assertEquals(fields, installed(mixed).definition.fieldsToIndex)
             assertEquals(mapOf<Any?, RID>(key("one", null) to missing.identity, key(scope, destination) to source.identity), entries(mixed))
+            point(mixed, key("one", null), missing.identity)
+            point(mixed, key("two", null), source.identity.takeIf { destination == null })
+            for (id in targets) point(mixed, key(scope, id), source.identity.takeIf { id == destination })
         }
         edge
     }
@@ -200,32 +225,75 @@ class YouTrackDbNativeIndexPhaseTest {
         }
     }
 
-    @Test fun scalarFirstLastClearConflictsOnCollatedScope() = checkTuple(scalarFirst = true)
-    @Test fun linkFirstLastClearConflictsOnCollatedScope() = checkTuple(scalarFirst = false)
+    @Test fun scalarFirstLastClearConflictsOnCollatedScope() = checkTuple(Order.SCOPE_FIRST, InitialBag.NULL)
+    @Test fun linkFirstLastClearConflictsOnCollatedScope() = checkTuple(Order.LINK_FIRST, InitialBag.NULL)
+    @Test fun scalarFirstClearConflictsWithUntouchedSource() = checkTuple(Order.SCOPE_FIRST, InitialBag.ABSENT)
+    @Test fun linkFirstClearConflictsWithUntouchedSource() = checkTuple(Order.LINK_FIRST, InitialBag.ABSENT)
+    @Test fun scalarFirstClearConflictsWithPreviouslyClearedSource() = checkTuple(Order.SCOPE_FIRST, InitialBag.EMPTY)
+    @Test fun linkFirstClearConflictsWithPreviouslyClearedSource() = checkTuple(Order.LINK_FIRST, InitialBag.EMPTY)
 
-    private fun checkTuple(scalarFirst: Boolean) {
+    private fun checkTuple(order: Order, initial: InitialBag) {
         val store = RelationshipCandidateStore(folder.newFolder(), DISK)
-        val fields = listOf("zScope", "back")
-        val model = capture(if (scalarFirst) fields else fields.reversed())
+        val fields = if (order == Order.SCOPE_FIRST) listOf("zScope", "back") else listOf("back", "zScope")
+        val soloDue = initial == InitialBag.EMPTY
+        val model = if (soloDue) capture(listOf("back"), fields) else capture(fields)
         val indexes = model.nativeIndexPhases(false, emptySet())
-        val due = setOf(scalar, mixed)
-        store.open {
-            seed(model, scope = "ONE", explicitNull = true)
+        val due = if (soloDue) all else setOf(scalar, mixed)
+        val before = store.open {
+            seed(model, scope = "ONE", explicitNull = initial == InitialBag.NULL)
+            if (initial == InitialBag.EMPTY) {
+                candidateWrite { edit(model, "missing", "new") }
+                candidateWrite { assertEquals(1, edit(model, "missing", null).removals.size) }
+            }
+            candidateRead { candidateRow("Sub", "missing").assertBag(initial) }
             phase { indexes.build(this, due, emptySet()) }
-            val edge = assertNotNull(checkRows(model, "old", "one", true))
-            val failure = assertFailsWith<RecordDuplicatedException> { candidateWrite { edit(model, "source", null) } }
-            assertEquals(mixed, failure.indexName)
+            val edge = assertNotNull(checkRows(model, "old", "one", initial, order, soloDue))
+            phase {
+                val tx = begin()
+                try {
+                    assertEquals(edge, edit(model, "source", null).removals.single().rid)
+                    val failure = assertFailsWith<RecordDuplicatedException> { tx.commit() }
+                    assertEquals(mixed, failure.indexName)
+                } finally {
+                    activeTransactionOrNull?.rollback()
+                }
+            }
             phase { indexes.verify(this, due) }
-            assertEquals(edge, checkRows(model, "old", "one", true))
-            candidateWrite { candidateRow("Leaf", "source").setProperty("zScope", "Two") }
-            candidateWrite { edit(model, "source", null) }
-            phase { indexes.verify(this, due) }
-            checkRows(model, null, explicitNull = true)
+            assertEquals(edge, checkRows(model, "old", "one", initial, order, soloDue))
+            edge
         }
         store.open(create = false) {
             phase { indexes.verify(this, due) }
-            checkRows(model, null, explicitNull = true)
+            assertEquals(before, checkRows(model, "old", "one", initial, order, soloDue))
+            candidateWrite { candidateRow("Leaf", "source").setProperty("zScope", "Two") }
+            candidateWrite { assertEquals(before, edit(model, "source", null).removals.single().rid) }
+            phase { indexes.verify(this, due) }
+            checkRows(model, null, "two", initial, order, soloDue)
         }
+        store.open(create = false) {
+            phase { indexes.verify(this, due) }
+            checkRows(model, null, "two", initial, order, soloDue)
+        }
+    }
+
+    private fun YouTrackDBImpl.duplicateEdges(): Pair<RID, Map<RID, RID>> = candidateRead {
+        val target = candidateRow("Target", "old")
+        val incoming = target.bag("in_$label")!!.iterator().asSequence().map { it.primaryRid() to it.secondaryRid() }.toList()
+        val byEdge = buildMap<RID, RID> {
+            for ((type, marker) in listOf("Sub" to "missing", "Leaf" to "source")) {
+                val source = candidateRow(type, marker)
+                val pair = source.bag(out)!!.iterator().asSequence().single()
+                assertEquals(target.identity, pair.secondaryRid())
+                val edge = activeTransaction.loadEdge(pair.primaryRid()) as EntityImpl
+                fun endpoint(name: String) = edge.rawEntries.single { it.key == name && it.value.exists() }.value.value
+                assertEquals(source.identity, endpoint("out"))
+                assertEquals(target.identity, endpoint("in"))
+                assertNull(put(pair.primaryRid(), source.identity))
+            }
+        }
+        assertEquals(2, incoming.size)
+        assertEquals(byEdge, incoming.toMap())
+        target.identity to byEdge
     }
 
     @Test fun duplicateFillUsesLogicalSlotAndFreshRetrySeesExplicitNull() {
@@ -233,10 +301,11 @@ class YouTrackDbNativeIndexPhaseTest {
         val model = capture(listOf("back"))
         val indexes = model.nativeIndexPhases(false, emptySet())
         val prep = setOf(scalar)
-        store.open {
+        val before = store.open {
             seed(model)
             phase { indexes.build(this, prep, emptySet()) }
             candidateWrite { edit(model, "missing", "old") }
+            val edges = duplicateEdges()
             phase {
                 val error = assertFailsWith<UniqueIndexViolationException> { indexes.build(this, setOf(solo), prep) }
                 assertEquals("Sub", error.type)
@@ -244,16 +313,19 @@ class YouTrackDbNativeIndexPhaseTest {
                 assertEquals(solo, assertIs<RecordDuplicatedException>(error.cause).indexName)
                 assertFalse(schema.indexExists(solo))
             }
+            assertEquals(edges, duplicateEdges())
+            edges
         }
         store.open(create = false) {
+            assertEquals(before, duplicateEdges())
             candidateWrite { edit(model, "missing", null) }
             candidateWrite { candidateRow("Sub", "missing").setPropertyInternal(out, null) }
             phase { indexes.build(this, setOf(solo), prep) }
-            checkRows(model, "old", explicitNull = true)
+            checkRows(model, "old", initial = InitialBag.NULL, order = null)
         }
         store.open(create = false) {
             phase { indexes.verify(this, setOf(scalar, solo)) }
-            checkRows(model, "old", explicitNull = true)
+            checkRows(model, "old", initial = InitialBag.NULL, order = null)
         }
     }
 
