@@ -1,0 +1,601 @@
+/**
+ * Copyright 2006 - 2026 JetBrains s.r.o.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package kotlinx.dnq.migration
+
+import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
+import com.jetbrains.youtrackdb.internal.core.iterator.RecordIteratorCollection
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaClassInternal
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
+import com.jetbrains.youtrackdb.internal.core.query.collection.embedded.EmbeddedSet
+import com.jetbrains.youtrackdb.internal.core.record.impl.EntityEntry
+import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
+import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransaction.TXSTATUS
+import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransactionImpl
+import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_CUSTOM_PROPERTY_NAME
+import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.IGNORED_SUFFIXES
+import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME as LOCAL_ID
+import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.blobHashProperty
+import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.blobSizeProperty
+import kotlin.reflect.KClass
+
+/**
+ * Runs trusted scripts with exclusive use of the caller's writable DNQ application transaction.
+ * The application user must have full access to the native schema and rows.
+ * The caller supplies approved fields by concrete class and exact types for undeclared fields.
+ * Bounded targets cover a class and its descendants. They require complete evidence and unchanged
+ * relevant schema from preflight through caller commit; they do not represent a production schema.
+ */
+internal class HistoricalScriptEngine(
+    undeclaredFields: Map<String, Map<String, ValueType>> = emptyMap(),
+    targets: Map<String, Map<String, ValueType>> = emptyMap(),
+    private val creation: HistoricalCreation? = null,
+    // Tests can fail after a native edit without giving scripts access to native rows.
+    private val afterNativeWrite: () -> Unit = {},
+) {
+    data class ValueType(val scalar: KClass<*>, val set: Boolean = false)
+
+    private val undeclaredFields = undeclaredFields.mapValues { it.value.toMap() }
+    private val targets = targets.mapValues { it.value.toMap() }
+
+    interface Scope {
+        fun rows(type: String, includeDescendants: Boolean = true): Scan
+        fun create(type: String): Row
+    }
+
+    interface Scan : Iterable<Row> {
+        fun count(): Int
+    }
+
+    interface Row {
+        val localId: Long
+        fun has(name: String): Boolean
+        fun text(name: String): String?
+        /** Missing or null input permanently fails the executing run, even if the script catches the error. */
+        fun requireText(name: String): String
+        fun writeText(name: String, value: String?)
+        fun <T : Any> value(name: String, type: KClass<T>): T?
+        fun writeValue(name: String, type: KClass<*>, value: Any?)
+        fun <T : Any> values(name: String, type: KClass<T>): Set<T>
+        fun writeValues(name: String, type: KClass<*>, values: Set<*>?)
+        fun clearValues(name: String, type: KClass<*>) = writeValues(name, type, null)
+        fun addMember(name: String, type: KClass<*>, value: Any): Boolean
+        fun removeMember(name: String, type: KClass<*>, value: Any): Boolean
+    }
+
+    fun run(
+        transaction: YTDBStoreTransactionImpl,
+        writableFields: Map<String, Set<String>>,
+        scripts: List<Scope.() -> Unit>,
+        reportFailure: (position: Int) -> Unit,
+    ) {
+        if (scripts.isEmpty() && targets.isEmpty()) return
+        check(executingRun.get() == null) { "Historical script runs cannot overlap on one thread" }
+        transaction.requireActiveWritableTransaction()
+        check(transaction.getStore().getCurrentTransaction() === transaction) { "Not the caller's current transaction" }
+        val run = Run(transaction, writableFields.mapValues { it.value.toSet() }, undeclaredFields, creation, afterNativeWrite)
+        executingRun.set(run)
+        try {
+            run.preflight(targets)
+            scripts.forEachIndexed { index, script ->
+                try {
+                    run.checkActive()
+                    script(run)
+                    run.checkActive()
+                } catch (failure: Throwable) {
+                    val original = run.invalidate(failure)
+                    try {
+                        reportFailure(index + 1)
+                    } finally {
+                        throw original
+                    }
+                }
+            }
+            run.complete()
+        } catch (failure: Throwable) {
+            // A preflight or completion error is not a failure of an individual script.
+            throw run.invalidate(failure)
+        } finally {
+            executingRun.remove()
+        }
+    }
+
+    private class Run(
+        private val transaction: YTDBStoreTransactionImpl,
+        private val writableFields: Map<String, Set<String>>,
+        private val undeclaredFields: Map<String, Map<String, ValueType>>,
+        creation: HistoricalCreation?,
+        private val afterNativeWrite: () -> Unit,
+    ) : Scope {
+        private val session = transaction.activeYtdbSession()
+        private val allocation = creation?.Allocation(session, ::checkActive)
+        private val native = session.activeTransaction
+        private val id = native.id
+        private val operation = checkNotNull(native.atomicOperation) { "No writable native transaction" }
+        private val thread = Thread.currentThread()
+        private var failure: Throwable? = null
+        private val targets = mutableMapOf<String, MutableMap<String, ValueType>>()
+        // Only ownership and shape are in memory. The actual values live on the native records.
+        private val pending = mutableMapOf<RID, MutableMap<String, ValueType>>()
+
+        fun invalidate(cause: Throwable): Throwable = failure ?: cause.also { failure = it }
+
+        fun checkActive() {
+            check(failure == null) { "Historical script run failed" }
+            val inactiveMessage = "Historical script transaction is no longer active"
+            check(Thread.currentThread() === thread) { inactiveMessage }
+            val reason = when {
+                session.isClosed ||
+                    session.activeTransactionOrNull !== native || native.id != id || native.status != TXSTATUS.BEGUN ||
+                    native.atomicOperation !== operation || session.effectiveReadAtomicOperation !== operation ||
+                    transaction.getStore().getCurrentTransaction() !== transaction -> inactiveMessage
+                // Session retrieval requires an active transaction.
+                transaction.isFinished -> "The transaction is finished"
+                transaction.activeYtdbSession() !== session -> inactiveMessage
+                else -> null
+            }
+            if (reason != null) {
+                val mismatch = IllegalStateException(reason)
+                throw if (executingRun.get() === this) invalidate(mismatch) else mismatch
+            }
+            check(session.hooks.isEmpty()) { "Native record hooks can change historical rows" }
+        }
+
+        private inline fun <T> read(operation: () -> T): T {
+            checkActive()
+            return operation()
+        }
+
+        override fun rows(type: String, includeDescendants: Boolean): Scan = read {
+            object : Scan {
+                override fun count() = pass(type, includeDescendants).size
+                override fun iterator(): Iterator<Row> {
+                    val rows = pass(type, includeDescendants).iterator()
+                    return object : Iterator<Row> {
+                        override fun hasNext() = read { rows.hasNext() }
+                        override fun next() = read { rows.next() }
+                    }
+                }
+            }
+        }
+
+        override fun create(type: String): Row {
+            checkActive()
+            check(executingRun.get() === this) { "Only the executing run can create historical rows" }
+            try {
+                val allocator = checkNotNull(allocation) { "No creation evidence: $type" }
+                val row = allocator.create(type, ::inspectIdentities, afterNativeWrite)
+                checkActive()
+                return NativeRow(row)
+            } catch (failure: Throwable) {
+                throw invalidate(failure)
+            }
+        }
+
+        private fun inspectIdentities(cls: SchemaClass, high: Long) {
+            val seen = mutableSetOf<Long>()
+            visit(cls, includeDescendants = false) { row ->
+                val id = row.field(LOCAL_ID)?.value
+                check(row.schemaClassName == cls.name && id is Long && id in 0..high && seen.add(id)) {
+                    "Invalid stored identity or unsafe counter: ${cls.name}.$LOCAL_ID"
+                }
+            }
+        }
+
+        private fun pass(type: String, includeDescendants: Boolean): List<Row> = buildList {
+            checkActive()
+            val cls = session.schema.getClass(type) ?: return@buildList
+            visit(cls, includeDescendants) { add(NativeRow(it)) }
+        }
+
+        private inline fun visit(cls: SchemaClass, includeDescendants: Boolean, action: (EntityImpl) -> Unit) {
+            val type = cls.name
+            val classId = cls.getCustom(CLASS_ID_CUSTOM_PROPERTY_NAME)?.toIntOrNull()
+            check(cls is SchemaClassInternal && cls.isVertexType && classId != null && classId >= 0) {
+                "Not a historical DNQ vertex class: $type"
+            }
+            check(cls.isAbstract || cls.collectionIds.any { it != SchemaShared.ABSTRACT_COLLECTION_ID }) {
+                "No collections for $type"
+            }
+            val ids = if (includeDescendants) cls.polymorphicCollectionIds else cls.collectionIds
+            for (id in ids) {
+                if (id == SchemaShared.ABSTRACT_COLLECTION_ID) continue
+                RecordIteratorCollection<EntityImpl>(session, id, true).use { cursor ->
+                    while (cursor.hasNext()) action(cursor.next())
+                }
+            }
+        }
+
+        fun preflight(requested: Map<String, Map<String, ValueType>>) {
+            checkActive()
+            for ((type, fields) in requested) {
+                val root = storedClass(type)
+                require(root.name == type) { "Ambiguous target class: $type" }
+                for (cls in sequenceOf(root) + root.allSubclasses.asSequence()) {
+                    val effective = targets.getOrPut(cls.name) { mutableMapOf() }
+                    for ((name, shape) in fields) {
+                        val previous = effective.put(name, shape)
+                        require(previous == null || previous == shape) { "Conflicting targets: ${cls.name}.$name" }
+                    }
+                }
+            }
+            validateTargets(final = false)
+        }
+
+        fun complete() {
+            checkActive()
+            check(pending.isEmpty()) { "Unresolved temporary value: ${pending.values.first().keys.first()}" }
+            validateTargets(final = true)
+            checkActive()
+        }
+
+        private fun validateTargets(final: Boolean) {
+            for ((type, fields) in targets) {
+                val cls = storedClass(type)
+                val names = sortedMapOf<String, String>(String.CASE_INSENSITIVE_ORDER)
+                val mandatory = mutableMapOf<String, Boolean>()
+                val notNull = mutableSetOf<String>()
+                val declared = mutableSetOf<String>()
+                for ((name, shape) in fields) {
+                    require(isApplicationName(name) && !name.equals(LOCAL_ID, true) && names.put(name, name) == null) {
+                        "Invalid target: $type.$name"
+                    }
+                    scalarType(shape.scalar)
+                    names[blobHashProperty(name)] = name
+                    names[blobSizeProperty(name)] = name
+                }
+                for (owner in sequenceOf(cls) + cls.allSuperClasses.asSequence()) {
+                    for (property in owner.declaredProperties) {
+                        val key = property.name
+                        require(!reserved(key)) { "Declared temporary storage: $type.$key" }
+                        val name = names[key] ?: continue
+                        val shape = fields.getValue(name)
+                        val nativeType = scalarType(shape.scalar)
+                        require(property.matches(name, nativeType, shape.set)) {
+                            "Unsupported permanent type change: $type.$name from ${property.type} to " +
+                                if (shape.set) "EMBEDDEDSET<$nativeType>" else "$nativeType"
+                        }
+                        require(!property.isReadonly && property.min == null && property.max == null &&
+                            property.regexp == null && property.defaultValue == null) {
+                            "Unsupported constraints: $type.$name"
+                        }
+                        declared += name
+                        if (final && property.isMandatory) mandatory[name] = false
+                        if (property.isNotNull) notNull += name
+                    }
+                    for (index in (owner as SchemaClassInternal).classIndexesInternal) {
+                        require(index.definition.fieldsToIndex.all { applicationName.matches(it) && it !in names }) {
+                            "Unsupported index in target scope: ${index.name}"
+                        }
+                    }
+                }
+                visit(cls, includeDescendants = false) { row ->
+                    check(row.schemaClassName == type) { "Unexpected collection member: $type" }
+                    for ((key, entry) in row.rawEntries) {
+                        if (!entry.exists()) continue
+                        check(!reserved(key)) { "Occupied temporary storage: $type.$key" }
+                        val name = names[key] ?: continue
+                        require(key == name) { "Protected or ambiguous storage: $type.$key" }
+                        if (mandatory.isNotEmpty()) mandatory.replace(name, true)
+                        val value = entry.value
+                        if (value == null) {
+                            check(!final || name !in notNull) { "Null target: $type.$name" }
+                        } else {
+                            val shape = fields.getValue(name)
+                            if (final || name in declared) checkStored("$type.$name", shape, entry)
+                            else requireOrdinary("$type.$name", value)
+                            if (final && name !in declared && value is EmbeddedSet<*> && value.isEmpty()) {
+                                check(undeclaredFields[type]?.get(name) == shape) {
+                                    "Unproven empty set type: $type.$name"
+                                }
+                            }
+                        }
+                    }
+                    // Reuse the flags for the next row instead of scanning its entries once per required name.
+                    for (field in mandatory) {
+                        check(field.value) { "Missing mandatory target: $type.${field.key}" }
+                        field.setValue(false)
+                    }
+                }
+            }
+        }
+
+        private fun storedClass(type: String): SchemaClass =
+            checkNotNull(session.schema.getClass(type)) { "Unknown historical class: $type" }
+
+        private fun SchemaProperty.matches(name: String, nativeType: PropertyType, set: Boolean): Boolean =
+            this.name == name && if (set) {
+                type == PropertyType.EMBEDDEDSET && linkedType == nativeType && linkedClass == null
+            } else type == nativeType
+
+        private inner class NativeRow(private val row: EntityImpl) : Row {
+            override val localId: Long get() = read {
+                row.field(LOCAL_ID)?.value as? Long ?: error("No stored DNQ local identity")
+            }
+
+            private fun logical(name: String): EntityEntry? {
+                if (reserved(name)) return null
+                // A reference retained from a successful run can still read in this transaction.
+                val owner = executingRun.get()?.takeIf { it.transaction === transaction } ?: this@Run
+                check(owner.failure == null) { "Historical script run failed" }
+                val shape = owner.pending[row.identity]?.get(name)
+                val slot = TEMP + name
+                if (shape == null) {
+                    check(!row.rawContainsProperty(slot) || row.field(slot) == null) { "Unowned temporary value: $name" }
+                    return row.field(name)
+                }
+                val entry = row.field(slot)
+                check(entry?.value != null) { "Missing temporary value: $name" }
+                return entry
+            }
+
+            override fun has(name: String) = read { logical(name) != null }
+            override fun text(name: String): String? = value(name, String::class)
+
+            override fun requireText(name: String): String {
+                check(executingRun.get() === this@Run) { "Only the executing run can require input through this row" }
+                return text(name) ?: throw invalidate(IllegalStateException("Missing required text: ${row.schemaClassName}.$name"))
+            }
+
+            override fun writeText(name: String, value: String?) = writeValue(name, String::class, value)
+
+            override fun <T : Any> value(name: String, type: KClass<T>): T? = read {
+                scalarType(type)
+                checkedValue(name, type, logical(name)?.value)
+            }
+
+            override fun <T : Any> values(name: String, type: KClass<T>): Set<T> = read {
+                val nativeType = scalarType(type)
+                val stored = logical(name)?.value
+                val values = snapshot(name, type, stored)
+                if (stored != null && values.isEmpty()) {
+                    val storedType = checkNotNull(row.schemaClassName)
+                    val cls = storedClass(storedType)
+                    val declarations = declarations(cls, name)
+                    val compatible = if (declarations.isNotEmpty()) {
+                        declarations.all { it.matches(name, nativeType, set = true) }
+                    } else {
+                        val supplied = undeclaredFields[storedType]?.get(name)?.takeIf { it.set }
+                        supplied == null || supplied.scalar == type
+                    }
+                    require(compatible) {
+                        "No compatible storage type: ${cls.name}.$name"
+                    }
+                }
+                values
+            }
+
+            override fun writeValue(name: String, type: KClass<*>, value: Any?) {
+                requireWritable(name)
+                val shape = ValueType(type)
+                val slot = destination(name, shape)
+                val next = writableValue(name, type, value) ?: return clear(name)
+                change(name, slot, shape, next) { row.setProperty(slot, next, scalarType(type)) }
+            }
+
+            override fun writeValues(name: String, type: KClass<*>, values: Set<*>?) {
+                requireWritable(name)
+                val shape = ValueType(type, set = true)
+                val next = values.orEmpty().mapTo(linkedSetOf()) { requireNotNull(writableValue(name, type, it)) }
+                // Iterating a caller-supplied set can itself run script code.
+                checkActive()
+                val slot = destination(name, shape)
+                if (next.isEmpty()) return clear(name)
+                change(name, slot, shape, next) { row.newEmbeddedSet<Any>(slot, scalarType(type)).addAll(next) }
+            }
+
+            private fun clear(name: String) = mutate {
+                if (row.field(name) != null) remove(name)
+                retire(name)
+            }
+
+            private fun retire(name: String) {
+                val fields = pending[row.identity] ?: return
+                if (fields.remove(name) == null) return
+                remove(TEMP + name)
+                if (fields.isEmpty()) pending.remove(row.identity)
+            }
+
+            private fun remove(slot: String) {
+                row.removeProperty<Any?>(slot)
+                afterNativeWrite()
+                checkActive()
+                check(row.field(slot) == null) { "Native removal failed: ${row.schemaClassName}.$slot" }
+            }
+
+            override fun addMember(name: String, type: KClass<*>, value: Any): Boolean =
+                editMember(name, type, value, add = true)
+
+            override fun removeMember(name: String, type: KClass<*>, value: Any): Boolean =
+                editMember(name, type, value, add = false)
+
+            private fun editMember(name: String, type: KClass<*>, value: Any, add: Boolean): Boolean {
+                requireWritable(name)
+                val shape = ValueType(type, set = true)
+                val slot = destination(name, shape)
+                val item = checkNotNull(writableValue(name, type, value))
+                val current = values(name, type)
+                if ((item in current) == add) return false
+                if (!add && current.size == 1 && slot != name) {
+                    clear(name)
+                    return true
+                }
+                val next = if (add) current + item else current - item
+                change(name, slot, shape, next) {
+                    val stored = row.getEmbeddedSet<Any>(slot)
+                    if (add) (stored ?: row.newEmbeddedSet(slot, scalarType(type))).add(item)
+                    else checkNotNull(stored).remove(item)
+                }
+                return true
+            }
+
+            private fun <T : Any> snapshot(name: String, type: KClass<T>, stored: Any?): Set<T> {
+                if (stored == null) return emptySet()
+                require(stored is EmbeddedSet<*>) { "Not a stored scalar set: $name" }
+                return stored.mapTo(linkedSetOf()) { member(name, type, it) }
+            }
+
+            private fun requireWritable(name: String) {
+                checkActive()
+                check(executingRun.get() === this@Run) { "Only the executing run can write through this row" }
+                val type = checkNotNull(row.schemaClassName)
+                val unapproved = "Not an approved application field: $type.$name"
+                if (name.equals(LOCAL_ID, ignoreCase = true)) {
+                    throw invalidate(IllegalArgumentException(unapproved))
+                }
+                require(writableFields[type]?.contains(name) == true && isApplicationName(name) &&
+                    row.field(blobHashProperty(name)) == null && row.field(blobSizeProperty(name)) == null
+                ) { unapproved }
+            }
+
+            private fun destination(name: String, shape: ValueType): String {
+                val type = checkNotNull(row.schemaClassName)
+                val nativeType = scalarType(shape.scalar)
+                val cls = storedClass(type)
+                val declarations = declarations(cls, name)
+                val target = targets[type]?.get(name)
+                val ordinary = row.field(name)?.value
+                if (target == null) {
+                    val compatible = if (declarations.isEmpty()) {
+                        !cls.isStrictMode && undeclaredFields[type]?.get(name) == shape
+                    } else declarations.all { it.matches(name, nativeType, shape.set) }
+                    require(compatible) { "No compatible storage type: $type.$name" }
+                    if (shape.set && ordinary != null) {
+                        require(ordinary is EmbeddedSet<*>) { "Not a stored scalar set: $name" }
+                        ordinary.forEach { member(name, shape.scalar, it) }
+                    } else checkedValue(name, shape.scalar, ordinary)
+                    return name
+                }
+
+                logical(name)
+                if (declarations.isEmpty()) {
+                    require(!cls.isStrictMode) { "Strict class: $type" }
+                    if (ordinary != null) requireOrdinary(name, ordinary)
+                    return name
+                }
+                require(declarations.all { it.matches(name, scalarType(target.scalar), target.set) }) {
+                    "Changed storage type: $type.$name"
+                }
+                if (target == shape) return name
+                val slot = TEMP + name
+                require(!cls.isStrictMode && declarations(cls, slot).isEmpty()) { "Unsafe temporary field: $type.$name" }
+                return slot
+            }
+
+            private fun declarations(cls: SchemaClass, name: String): List<SchemaProperty> =
+                (sequenceOf(cls) + cls.allSuperClasses.asSequence())
+                    .flatMap { it.declaredProperties.asSequence() }
+                    .filter { it.name.equals(name, ignoreCase = true) }
+                    .toList()
+
+            private inline fun change(name: String, slot: String, shape: ValueType, expected: Any, edit: () -> Unit) =
+                mutate {
+                    edit()
+                    if (slot != name) pending.getOrPut(row.identity) { mutableMapOf() }[name] = shape
+                    afterNativeWrite()
+                    checkActive()
+                    val entry = checkNotNull(row.field(slot))
+                    checkStored(name, shape, entry)
+                    check(entry.value == expected) {
+                        "Native write did not store the requested value: ${row.schemaClassName}.$name"
+                    }
+                    if (slot == name) retire(name)
+                }
+
+            private inline fun mutate(edit: () -> Unit) {
+                checkActive()
+                try {
+                    edit()
+                } catch (failure: Throwable) {
+                    throw invalidate(failure)
+                }
+            }
+        }
+    }
+
+    companion object {
+        private val executingRun = ThreadLocal<Run>()
+        private const val TEMP = "_dnqTemp_"
+
+        private fun reserved(name: String) =
+            name.startsWith(TEMP, true) || name.startsWith("_$TEMP", true)
+
+        private fun checkStored(name: String, shape: ValueType, entry: EntityEntry) {
+            val value = entry.value
+            val kind = if (shape.set) PropertyType.EMBEDDEDSET else scalarType(shape.scalar)
+            check(entry.type?.publicPropertyType == kind) { "Wrong stored type: $name, expected $kind" }
+            if (shape.set) {
+                check(value is EmbeddedSet<*> && value.all { it?.javaClass == shape.scalar.javaObjectType }) {
+                    "Wrong stored set type: $name"
+                }
+            } else check(value?.javaClass == shape.scalar.javaObjectType) { "Wrong stored scalar type: $name" }
+        }
+
+        private fun requireOrdinary(name: String, value: Any) {
+            if (value is EmbeddedSet<*>) {
+                if (value.isEmpty()) return
+                val first = requireNotNull(value.first()) { "Null scalar set member: $name" }
+                scalarType(first::class)
+                require(value.all { it?.javaClass == first.javaClass }) { "Mixed scalar set: $name" }
+            } else scalarType(value::class)
+        }
+
+        private val applicationName = Regex("[A-Za-z][A-Za-z0-9_]*")
+        private val scalarTypes = mapOf(
+            Boolean::class to PropertyType.BOOLEAN, String::class to PropertyType.STRING,
+            Byte::class to PropertyType.BYTE, Short::class to PropertyType.SHORT, Int::class to PropertyType.INTEGER,
+            Long::class to PropertyType.LONG, Float::class to PropertyType.FLOAT, Double::class to PropertyType.DOUBLE,
+        )
+
+        private fun scalarType(type: KClass<*>): PropertyType =
+            requireNotNull(scalarTypes[type]) { "Unsupported ordinary scalar type: $type" }
+
+        private fun <T : Any> checkedValue(name: String, type: KClass<T>, value: Any?): T? {
+            if (value == null) return null
+            require(value.javaClass == type.javaObjectType) { "Wrong scalar type: $name" }
+            return type.javaObjectType.cast(value)
+        }
+
+        private fun <T : Any> writableValue(name: String, type: KClass<T>, value: Any?): T? {
+            val exact = checkedValue(name, type, value)
+            require(when (exact) {
+                is String -> Charsets.UTF_8.newEncoder().canEncode(exact)
+                is Float -> exact.toRawBits() == exact.toBits()
+                is Double -> exact.toRawBits() == exact.toBits()
+                else -> true
+            }) { "Value cannot be stored exactly: $name" }
+            return exact
+        }
+
+        private fun <T : Any> member(name: String, type: KClass<T>, value: Any?): T =
+            requireNotNull(checkedValue(name, type, value)) { "Null scalar set member: $name" }
+
+        private fun isApplicationName(name: String): Boolean {
+            val lower = name.lowercase()
+            return applicationName.matches(name) &&
+                !lower.startsWith("out_") && !lower.startsWith("in_") &&
+                IGNORED_SUFFIXES.none { lower.endsWith(it.lowercase()) }
+        }
+
+        private fun EntityImpl.field(name: String): EntityEntry? {
+            if (name !in getPropertyNamesInternal(true, false)) return null
+            return rawEntries.firstOrNull { it.key == name && it.value.exists() }?.value
+                ?: error("Raw entry missing for present field: $name")
+        }
+    }
+}
