@@ -28,6 +28,7 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyTyp
 import jetbrains.exodus.database.exceptions.UniqueIndexViolationException
 import jetbrains.exodus.query.metadata.*
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
+import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_n
 import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.*
 import jetbrains.exodus.query.metadata.PropertyType.PRIMITIVE
@@ -253,6 +254,110 @@ class YouTrackDbNativeIndexPhaseTest {
         store.open(create = false) {
             phase { indexes.verify(this, setOf(scalar, solo)) }
             checkRows(model, "old", explicitNull = true)
+        }
+    }
+
+    @Test fun twoWriterSlotsPreserveOrderedProductsAndRequireIntactPreparationContentsAfterReopen() {
+        val store = RelationshipCandidateStore(folder.newFolder(), DISK)
+        val left = LinkSlotId("S", "left")
+        val right = LinkSlotId("S", "right")
+        fun endpoint(slot: LinkSlotId, name: String) = EndpointDeclaration(DeclarationPropertyId("S", slot.key), name, name,
+            "Target", null, null, _0_n, DirectedAssociationEnd, CLEAR, FAIL, NATURAL)
+        val west = endpoint(left, "west")
+        val east = endpoint(right, "east")
+        val links = listOf(RelationshipSchemaSelection(west.property, left), RelationshipSchemaSelection(east.property, right))
+        val first = IndexFieldDeclaration("west", false)
+        val types = listOf(
+            TypeDeclaration("S", false, emptyList(), NATURAL, endpoints = listOf(west, east),
+                scalars = listOf(ScalarDeclaration(DeclarationPropertyId("S", "zScope"), "zScope", PRIMITIVE, "String",
+                    null, IndexingIntent.DEFAULT, DeclarationRequirement.OPTIONAL))),
+            TypeDeclaration("Sub", false, listOf("S"), NATURAL, indexes = listOf(
+                IndexDeclaration("Sub", listOf(first)),
+                IndexDeclaration("Sub", listOf(first, IndexFieldDeclaration("zScope", true), IndexFieldDeclaration("east", false))))),
+            TypeDeclaration("Leaf", false, listOf("S", "Sub"), NATURAL),
+            TypeDeclaration("Target", false, emptyList(), NATURAL)
+        )
+        val model = candidateCapture(types, mapOf(IndexFieldAddress("Sub", 0, 0) to left,
+            IndexFieldAddress("Sub", 1, 0) to left, IndexFieldAddress("Sub", 1, 2) to right)).copy(
+            scalarInstallers = mapOf(ScalarSlotId("S", "zScope") to null),
+            inheritedScalarIndexes = types.associate { it.name to emptyList() },
+            indexKeys = types.associate { it.name to if (it.name == "Sub")
+                listOf(listOf("left"), listOf("left", "zScope", "right")) else emptyList() })
+        val indexes = model.nativeIndexPhases(false, emptySet())
+        val prep = "Sub_out_S__west_link_unique"
+        val product = "Sub_out_S__east_link_out_S__west_link_zScope_unique"
+        val due = setOf(prep, product)
+        fun DatabaseSessionEmbedded.change(side: LinkSlotId, marker: String, remove: Boolean = false): RelationshipEditReceipt {
+            val view = YouTrackDbBoundRelationshipView.prepare(this, model, links, model.indexLinkSlots.keys)
+            val source = candidateRow("Leaf", "source")
+            val target = candidateRow("Target", marker)
+            val plan = if (remove) YouTrackDbRelationshipEditPlan.remove(view, source, side, target)
+                else YouTrackDbRelationshipEditPlan.add(view, source, side, target)
+            return YouTrackDbRelationshipWriter(this).apply(plan)
+        }
+        fun DatabaseSessionEmbedded.prove(repeated: Boolean, damaged: Boolean = false) {
+            val source = candidateRow("Leaf", "source").identity
+            val missing = candidateRow("Sub", "missing").identity
+            val (a, b, c, d, e) = listOf("a", "b", "c", "d", "e").map { candidateRow("Target", it).identity }
+            val graph = mutableListOf(CandidateEdge("S__west_link", source, b), CandidateEdge("S__west_link", source, e),
+                CandidateEdge("S__east_link", source, c), CandidateEdge("S__east_link", source, d))
+            if (repeated) repeat(2) { graph += CandidateEdge("S__west_link", source, a) }
+            assertCandidateGraph(model, links, *graph.toTypedArray())
+            assertEquals(listOf("out_S__west_link by value", "zScope collate ci", "out_S__east_link by value"),
+                installed(product).definition.fieldsToIndex)
+            val keys = mutableMapOf<Any?, RID>(null to missing, b to if (damaged) missing else source, e to source)
+            val tuples = mutableMapOf<Any?, RID>(CompositeKey(null, "missing", null) to missing,
+                CompositeKey(b, "mixed", c) to source, CompositeKey(b, "mixed", d) to source,
+                CompositeKey(e, "mixed", c) to source, CompositeKey(e, "mixed", d) to source)
+            if (repeated) {
+                keys[a] = source
+                tuples[CompositeKey(a, "mixed", c)] = source
+                tuples[CompositeKey(a, "mixed", d)] = source
+            }
+            assertEquals(keys, entries(prep))
+            assertEquals(tuples, entries(product))
+        }
+        store.open {
+            candidateWrite {
+                candidateSetup(model, links)
+                schema.getClass("S").createProperty("zScope", STRING).setCollate("ci")
+            }
+            candidateWrite {
+                val source = candidateVertex("Leaf", 1, "source").apply { setProperty("zScope", "Before") }
+                candidateVertex("Sub", 2, "missing").setProperty("zScope", "Missing")
+                val a = candidateVertex("Target", 1, "a")
+                for ((i, name) in listOf("b", "c", "d", "e").withIndex()) candidateVertex("Target", 2L + i, name)
+                // A pre-existing graph can contain two distinct edges to a target; add() forbids creating the second.
+                repeat(2) { source.addEdge(a, "S__west_link") }
+            }
+            candidateWrite { change(left, "b"); change(right, "c"); change(right, "d") }
+            phase { indexes.build(this, setOf(prep), emptySet()) }
+            candidateWrite { change(left, "e"); candidateRow("Leaf", "source").setProperty("zScope", "MiXeD") }
+            phase { indexes.build(this, setOf(product), setOf(prep)) }
+            candidateRead { prove(repeated = true) }
+            for (commit in listOf(false, true)) {
+                candidateWrite(commit) { assertEquals(2, change(left, "a", remove = true).removals.map { it.rid }.toSet().size) }
+                phase { indexes.verify(this, due) }
+                candidateRead { prove(repeated = !commit) }
+            }
+        }
+        store.open(create = false) {
+            phase { indexes.verify(this, due) }
+            candidateRead { prove(repeated = false) }
+            candidateWrite {
+                val index = installed(prep)
+                val b = candidateRow("Target", "b").identity
+                index.remove(activeTransaction, b, candidateRow("Leaf", "source").identity)
+                index.put(activeTransaction, b, candidateRow("Sub", "missing").identity)
+            }
+        }
+        store.open(create = false) {
+            phase {
+                val failure = assertFailsWith<IllegalStateException> { indexes.build(this, setOf(product), setOf(prep)) }
+                assertContains(failure.message.orEmpty(), prep)
+                assertContains(failure.message.orEmpty(), "missingCount=1, unexpectedCount=1")
+            }
+            candidateRead { prove(repeated = false, damaged = true) }
         }
     }
 
