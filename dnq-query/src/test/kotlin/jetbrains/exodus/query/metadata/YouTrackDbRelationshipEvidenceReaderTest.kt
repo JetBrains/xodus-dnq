@@ -38,6 +38,7 @@ import io.mockk.mockk
 import jetbrains.exodus.entitystore.youtrackdb.testutil.InMemoryYouTrackDB
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.Attribution.Declared
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.Attribution.Undeclared
+import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.BagMember
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.Cursor
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.EdgeFact
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.Endpoint.Reference
@@ -52,6 +53,7 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import java.util.concurrent.CancellationException
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -255,6 +257,86 @@ class YouTrackDbRelationshipEvidenceReaderTest {
             evidence.assertRoster(edgeExtents, setOf(expected.second))
             assertEquals((vertexExtents.values + edgeExtents.values).flatten().sorted(), opened.ids.sorted())
             assertEquals(setOf(BASE_HELPER, CHILD_HELPER), evidence.classes.getValue(CHILD).effective.keys)
+        }
+    }
+
+    @Test
+    fun rawPairsKeepTheStoredTargetSeparateFromTheEdgeEndpoint() {
+        createClasses()
+        transaction {
+            val source = node("source")
+            val target = node("target")
+            val other = node("other")
+            val edge = source.connect(target, "pair")
+            (source as EntityImpl).setPropertyInternal(OUT, LinkBag(this).apply { add(edge.identity, other.identity) })
+            source.setProperty(BASE_HELPER, LinkBag(this).apply { add(target.identity) })
+            (node("null") as EntityImpl).setPropertyInternal(OUT, null)
+            (node("empty") as EntityImpl).setPropertyInternal(OUT, LinkBag(this))
+        }
+        transaction(readOnly = true) {
+            val roster = nativeVertices(setOf("source", "target", "other", "null", "empty"))
+            val edge = nativeGraph(mapOf("pair" to ("source" to "target"))).getValue("pair")
+            val source = edge.source.evidenceId()
+            val target = edge.target.evidenceId()
+            val stored = YouTrackDbRelationshipEvidenceReader().readMembers(this, mapOf(NODE to setOf(OUT, BASE_HELPER)))
+            assertEquals(mapOf(source to mapOf(
+                OUT to listOf(BagMember(edge.edge.evidenceId(), roster.getValue("other").physical().evidenceId())),
+                BASE_HELPER to listOf(BagMember(target, target))
+            )), stored.members)
+            assertEquals(listOf(edge.edgeFact()), stored.inventory.edges)
+            val facts = stored.inventory.vertices.associateBy { it.id }
+            fun state(label: String) = facts.getValue(roster.getValue(label).physical().evidenceId()).fields[OUT]?.state
+            assertEquals(listOf(null, ValueState.NULL, ValueState.EMPTY, ValueState.POPULATED),
+                listOf(state("other"), state("null"), state("empty"), state("source")))
+        }
+    }
+
+    @Test
+    fun memberReadRejectsPendingChangesToAnExistingSource() {
+        createClasses()
+        loneSeed()
+        transaction(commit = false) {
+            nativeVertices(setOf("source", "target")).getValue("source").setPropertyInternal(OUT, LinkBag(this))
+            val failure = assertFailsWith<IllegalStateException> {
+                YouTrackDbRelationshipEvidenceReader().readMembers(this, mapOf(NODE to setOf(OUT)))
+            }
+            assertContains(failure.message.orEmpty(), "committed caller view")
+        }
+    }
+
+    @Test
+    fun memberReadDoesNotInterpretALinkListAsAnEmptyBag() {
+        createClasses()
+        loneSeed()
+        transaction {
+            val source = nativeVertices(setOf("source", "target")).getValue("source")
+            val edge = source.members(OUT).single().native()
+            source.setPropertyInternal(OUT, EntityLinkListImpl(source, listOf(edge)))
+        }
+        transaction(readOnly = true) {
+            val failure = assertFailsWith<IllegalStateException> {
+                YouTrackDbRelationshipEvidenceReader().readMembers(this, mapOf(NODE to setOf(OUT)))
+            }
+            assertContains(failure.message.orEmpty(), "Unreadable relationship bag [Node.out_Rel]")
+        }
+    }
+
+    @Test
+    fun interruptedMemberReadDoesNotReturnPartialEvidence() {
+        createClasses()
+        val seed = loneSeed()
+        transaction(readOnly = true) {
+            val reader = YouTrackDbRelationshipEvidenceReader { session, extent ->
+                val cursor = YouTrackDbRelationshipEvidenceReader.openNativeExtent(session, extent)
+                if (extent != seed.source.collection) cursor else object : Cursor by cursor {
+                    override fun next(): RecordAbstract = cursor.next().also { Thread.currentThread().interrupt() }
+                }
+            }
+            try {
+                assertFailsWith<InterruptedException> { reader.readMembers(this, mapOf(NODE to setOf(OUT))) }
+            } finally {
+                Thread.interrupted()
+            }
         }
     }
 
