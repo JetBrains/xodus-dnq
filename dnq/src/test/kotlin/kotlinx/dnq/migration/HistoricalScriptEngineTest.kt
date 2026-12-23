@@ -42,7 +42,7 @@ import kotlin.test.*
 
 class HistoricalScriptEngineTest {
     @Rule @JvmField
-    val disk = TemporaryFolder.builder().parentFolder(fixtureRoot().toFile()).assureDeletion().build()
+    val disk = historicalDisk()
 
     @Test
     fun orderedScriptsCommitExactText() = trial { store, tx, session, baseline ->
@@ -1412,54 +1412,29 @@ class HistoricalScriptEngineTest {
         prepare: (DatabaseSessionEmbedded.() -> Unit)? = null,
         work: (YTDBPersistentEntityStore, YTDBStoreTransactionImpl, DatabaseSessionEmbedded, Map<Long, Stored>) ->
             Map<Long, Stored>,
-    ) {
-        val params = YTDBDatabaseParams.builder().withDatabasePath(disk.newFolder().path)
-            .withDatabaseName(DB).withDatabaseType(DatabaseType.DISK).withAppUser(USER, PASSWORD)
-            .withCloseDatabaseInDbProvider(false).withCallFsync(true).build()
-        val writer = YouTrackDBFactory.createEmbedded(params) as YouTrackDBImpl
-        val expected = writer.use { manager ->
-            manager.create(DB, DatabaseType.DISK, params.youTrackDBConfig, USER, PASSWORD, "admin")
-            manager.open(DB, USER, PASSWORD).use { session ->
-                session.seed(ordinary)
-                if (prepare != null) session.withTx { it.prepare() }
-            }
-            val provider = YTDBDatabaseProviderImpl(params, manager)
-            try {
-                YTDBPersistentEntityStore(provider, DB, YTDBSchemaBuddyImpl(provider, autoInitialize = false)).use { store ->
-                    val tx = store.beginTransaction() as YTDBStoreTransactionImpl
-                    val session = tx.activeYtdbSession()
-                    val baseline = session.snapshot()
-                    assertEquals(mapOf(1L to (BASE to 81), 2L to (CHILD to 82), 3L to (CONTROL to 83)),
-                        baseline.mapValues { (_, row) -> row.type to row.classId })
-                    assertEquals(mapOf(
-                        1L to mapOf(LOCAL to 1L, NAME to "  Ada  ", DISPLAY to "", NOTE to "old",
-                            WRONG to 8, HELPER to "protected", "unapproved" to "preserved"),
-                        2L to mapOf(LOCAL to 2L, NAME to "  ", DISPLAY to "child", NOTE to null),
-                        3L to mapOf(LOCAL to 3L, NAME to "  Control  ", DISPLAY to "control"),
-                    ).mapValues { (id, fields) ->
-                        if (ordinary && id == 2L) fields + ordinaryStart + nativeBlobs(baseline.getValue(id).fields) else fields
-                    }, baseline.mapValues { it.value.fields })
-                    if (ordinary) assertFieldTypes(ordinaryStart, baseline.getValue(2L).fields)
-                    work(store, tx, session, baseline)
-                }
-            } finally {
-                provider.close()
-            }
-        }
-        assertFalse(writer.isOpen())
-        (YouTrackDBFactory.createEmbedded(params) as YouTrackDBImpl).use { fresh ->
-            assertNotSame(writer, fresh)
-            fresh.open(DB, USER, PASSWORD).use { session ->
-                session.beginReadOnly()
-                try {
-                    val stored = session.snapshot()
-                    assertEquals(expected, stored, reopenMessage())
-                    if (ordinary) assertExact(expected, stored)
-                } finally {
-                    session.activeTransaction.rollback()
-                }
-            }
-        }
+    ) = disk.withHistoricalStore(seed = {
+        seed(ordinary)
+        if (prepare != null) withTx { it.prepare() }
+    }, work = { store ->
+        val tx = store.beginTransaction() as YTDBStoreTransactionImpl
+        val session = tx.activeYtdbSession()
+        val baseline = session.snapshot()
+        assertEquals(mapOf(1L to (BASE to 81), 2L to (CHILD to 82), 3L to (CONTROL to 83)),
+            baseline.mapValues { (_, row) -> row.type to row.classId })
+        assertEquals(mapOf(
+            1L to mapOf(LOCAL to 1L, NAME to "  Ada  ", DISPLAY to "", NOTE to "old",
+                WRONG to 8, HELPER to "protected", "unapproved" to "preserved"),
+            2L to mapOf(LOCAL to 2L, NAME to "  ", DISPLAY to "child", NOTE to null),
+            3L to mapOf(LOCAL to 3L, NAME to "  Control  ", DISPLAY to "control"),
+        ).mapValues { (id, fields) ->
+            if (ordinary && id == 2L) fields + ordinaryStart + nativeBlobs(baseline.getValue(id).fields) else fields
+        }, baseline.mapValues { it.value.fields })
+        if (ordinary) assertFieldTypes(ordinaryStart, baseline.getValue(2L).fields)
+        work(store, tx, session, baseline)
+    }) { expected ->
+        val stored = snapshot()
+        assertEquals(expected, stored, reopenMessage())
+        if (ordinary) assertExact(expected, stored)
     }
 
     private fun DatabaseSessionEmbedded.seed(ordinary: Boolean) = withTx { s ->
@@ -1575,9 +1550,6 @@ class HistoricalScriptEngineTest {
     }
 
     companion object {
-        private const val DB = "historical"
-        private const val USER = "admin"
-        private const val PASSWORD = "historical-proof-test-only"
         private const val BASE = "HistoricalProofBase"
         private const val CHILD = "HistoricalProofChild"
         private const val CONTROL = "HistoricalProofControl"
@@ -1620,13 +1592,50 @@ class HistoricalScriptEngineTest {
 
         private fun unexpectedFailure(position: Int): Nothing = fail("Unexpected failed script: $position")
 
-        private fun fixtureRoot(): Path {
-            val checkout = generateSequence(Path.of("").toRealPath()) { it.parent }
-                .first { Files.isRegularFile(it.resolve("settings.gradle")) }
-            val root = Path.of(System.getProperty("dnq.preparation.fixtureRoot") ?: System.getProperty("java.io.tmpdir"))
-                .toRealPath()
-            require(Files.isDirectory(root) && !root.startsWith(checkout)) { "Disk fixture root must be outside the checkout" }
-            return root
+    }
+}
+
+internal fun historicalDisk(): TemporaryFolder {
+    val checkout = generateSequence(Path.of("").toRealPath()) { it.parent }
+        .first { Files.isRegularFile(it.resolve("settings.gradle")) }
+    val root = Path.of(System.getProperty("dnq.preparation.fixtureRoot") ?: System.getProperty("java.io.tmpdir"))
+        .toRealPath()
+    require(Files.isDirectory(root) && !root.startsWith(checkout)) { "Disk fixture root must be outside the checkout" }
+    return TemporaryFolder.builder().parentFolder(root.toFile()).assureDeletion().build()
+}
+
+internal fun <R> TemporaryFolder.withHistoricalStore(
+    seed: DatabaseSessionEmbedded.() -> Unit,
+    work: (YTDBPersistentEntityStore) -> R,
+    reopen: DatabaseSessionEmbedded.(R) -> Unit,
+) {
+    val db = "historical"
+    val user = "admin"
+    val password = "historical-proof-test-only"
+    val params = YTDBDatabaseParams.builder().withDatabasePath(newFolder().path)
+        .withDatabaseName(db).withDatabaseType(DatabaseType.DISK).withAppUser(user, password)
+        .withCloseDatabaseInDbProvider(false).withCallFsync(true).build()
+    val writer = YouTrackDBFactory.createEmbedded(params) as YouTrackDBImpl
+    val expected = writer.use { manager ->
+        manager.create(db, DatabaseType.DISK, params.youTrackDBConfig, user, password, "admin")
+        manager.open(db, user, password).use(seed)
+        val provider = YTDBDatabaseProviderImpl(params, manager)
+        try {
+            YTDBPersistentEntityStore(provider, db, YTDBSchemaBuddyImpl(provider, autoInitialize = false)).use(work)
+        } finally {
+            provider.close()
+        }
+    }
+    assertFalse(writer.isOpen())
+    (YouTrackDBFactory.createEmbedded(params) as YouTrackDBImpl).use { fresh ->
+        assertNotSame(writer, fresh)
+        fresh.open(db, user, password).use { session ->
+            session.beginReadOnly()
+            try {
+                session.reopen(expected)
+            } finally {
+                session.activeTransaction.rollback()
+            }
         }
     }
 }

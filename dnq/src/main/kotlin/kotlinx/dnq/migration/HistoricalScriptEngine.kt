@@ -44,6 +44,7 @@ import kotlin.reflect.KClass
 internal class HistoricalScriptEngine(
     undeclaredFields: Map<String, Map<String, ValueType>> = emptyMap(),
     targets: Map<String, Map<String, ValueType>> = emptyMap(),
+    private val creation: HistoricalCreation? = null,
     // Tests can fail after a native edit without giving scripts access to native rows.
     private val afterNativeWrite: () -> Unit = {},
 ) {
@@ -54,6 +55,7 @@ internal class HistoricalScriptEngine(
 
     interface Scope {
         fun rows(type: String, includeDescendants: Boolean = true): Scan
+        fun create(type: String): Row
     }
 
     interface Scan : Iterable<Row> {
@@ -86,7 +88,7 @@ internal class HistoricalScriptEngine(
         check(executingRun.get() == null) { "Historical script runs cannot overlap on one thread" }
         transaction.requireActiveWritableTransaction()
         check(transaction.getStore().getCurrentTransaction() === transaction) { "Not the caller's current transaction" }
-        val run = Run(transaction, writableFields.mapValues { it.value.toSet() }, undeclaredFields, afterNativeWrite)
+        val run = Run(transaction, writableFields.mapValues { it.value.toSet() }, undeclaredFields, creation, afterNativeWrite)
         executingRun.set(run)
         try {
             run.preflight(targets)
@@ -117,9 +119,11 @@ internal class HistoricalScriptEngine(
         private val transaction: YTDBStoreTransactionImpl,
         private val writableFields: Map<String, Set<String>>,
         private val undeclaredFields: Map<String, Map<String, ValueType>>,
+        creation: HistoricalCreation?,
         private val afterNativeWrite: () -> Unit,
     ) : Scope {
         private val session = transaction.activeYtdbSession()
+        private val allocation = creation?.Allocation(session, ::checkActive)
         private val native = session.activeTransaction
         private val id = native.id
         private val operation = checkNotNull(native.atomicOperation) { "No writable native transaction" }
@@ -166,6 +170,29 @@ internal class HistoricalScriptEngine(
                         override fun hasNext() = read { rows.hasNext() }
                         override fun next() = read { rows.next() }
                     }
+                }
+            }
+        }
+
+        override fun create(type: String): Row {
+            checkActive()
+            check(executingRun.get() === this) { "Only the executing run can create historical rows" }
+            try {
+                val allocator = checkNotNull(allocation) { "No creation evidence: $type" }
+                val row = allocator.create(type, ::inspectIdentities, afterNativeWrite)
+                checkActive()
+                return NativeRow(row)
+            } catch (failure: Throwable) {
+                throw invalidate(failure)
+            }
+        }
+
+        private fun inspectIdentities(cls: SchemaClass, high: Long) {
+            val seen = mutableSetOf<Long>()
+            visit(cls, includeDescendants = false) { row ->
+                val id = row.field(LOCAL_ID)?.value
+                check(row.schemaClassName == cls.name && id is Long && id in 0..high && seen.add(id)) {
+                    "Invalid stored identity or unsafe counter: ${cls.name}.$LOCAL_ID"
                 }
             }
         }
