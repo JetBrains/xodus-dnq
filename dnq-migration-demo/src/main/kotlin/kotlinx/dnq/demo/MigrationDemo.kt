@@ -57,7 +57,8 @@ internal enum class DemoPhase(val title: String) {
 }
 
 private enum class Scenario {
-    SCALAR, ISSUE_PROJECT, REVIEWER, WATCHERS, LEAP, REVIEWER_LEAP, ROUTING_LEAP, DIRECTED_WATCHERS, APPROVAL, REQUIRED_OWNER, FOLDER
+    SCALAR, ISSUE_PROJECT, REVIEWER, WATCHERS, LEAP, REVIEWER_LEAP, ROUTING_LEAP, DIRECTED_WATCHERS,
+    APPROVAL, REQUIRED_OWNER, FOLDER, INDEPENDENT_LINKS
 }
 
 fun main(args: Array<String>) {
@@ -88,6 +89,7 @@ fun main(args: Array<String>) {
         "approval" -> Scenario.APPROVAL
         "required-owner" -> Scenario.REQUIRED_OWNER
         "folder" -> Scenario.FOLDER
+        "independent-links" -> Scenario.INDEPENDENT_LINKS
         else -> Scenario.SCALAR
     }
     val isLeap = scenario == Scenario.LEAP || scenario == Scenario.REVIEWER_LEAP || scenario == Scenario.ROUTING_LEAP
@@ -110,15 +112,17 @@ fun main(args: Array<String>) {
     }
     val phaseIndex = if (scenario == Scenario.SCALAR) 0 else 1
     val hasV3 = isLeap || scenario == Scenario.DIRECTED_WATCHERS || scenario == Scenario.WATCHERS
-    val usage = "Usage: dnq-migration-demo [issue-project|reviewer|watchers|leap|reviewer-leap|routing-leap|directed-watchers|approval|required-owner|folder] <phase> <directory>"
+    val usage = "Usage: dnq-migration-demo [issue-project|reviewer|watchers|leap|reviewer-leap|routing-leap|directed-watchers|approval|required-owner|folder|independent-links] <phase> <directory>"
     require(args.size == phaseIndex + 2) { usage }
     val phase = when (args[phaseIndex]) {
         "v1" -> DemoPhase.CREATE
         "v2" -> DemoPhase.MIGRATE
         "v3" -> if (hasV3) DemoPhase.LATEST else throw IllegalArgumentException(usage)
         "repeat" -> DemoPhase.REPEAT
-        "fail" -> if (scenario == Scenario.ISSUE_PROJECT || scenario == Scenario.APPROVAL || scenario == Scenario.FOLDER || hasV3) DemoPhase.FAIL
-            else throw IllegalArgumentException(usage)
+        "fail" -> when (scenario) {
+            Scenario.ISSUE_PROJECT, Scenario.APPROVAL, Scenario.FOLDER, Scenario.INDEPENDENT_LINKS -> DemoPhase.FAIL
+            else -> if (hasV3) DemoPhase.FAIL else throw IllegalArgumentException(usage)
+        }
         else -> throw IllegalArgumentException(usage)
     }
     val base = demoDirectory(args[phaseIndex + 1])
@@ -135,6 +139,7 @@ fun main(args: Array<String>) {
             Scenario.APPROVAL -> runOneToOneApprovalDemo(base, phase)
             Scenario.REQUIRED_OWNER -> runRequiredOwnerDemo(base, phase)
             Scenario.FOLDER -> runParentChildDemo(base, phase)
+            Scenario.INDEPENDENT_LINKS -> runIndependentLinksDemo(base, phase)
             Scenario.SCALAR -> if (phase == DemoPhase.CREATE) createV1(base)
             else launchV2(base, repeat = phase == DemoPhase.REPEAT)
         }

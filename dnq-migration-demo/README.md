@@ -47,6 +47,20 @@ reviews=$(mktemp -d)
 
 `v2` reassigns `ISSUE-42` from Kai to Sam and a later migration script reads the new assignment. The launcher checks the unchanged assignments and an issue that intentionally has no reviewer. `repeat` verifies that neither script runs again.
 
+## Independent reviewer and project links
+
+Use a fresh directory. Both versions declare `Issue.reviewer` and `Issue.project` as independent optional directed links. The migration scripts are granted only `reviewer`.
+
+```sh
+links=$(mktemp -d)
+"$demo" independent-links v1 "$links"
+"$demo" independent-links fail "$links"
+"$demo" independent-links v2 "$links"
+"$demo" independent-links repeat "$links"
+```
+
+The failed launch observes the reviewer move and then rolls it back. V2 moves `ISSUE-42` from Kai to Sam and leaves all project assignments untouched, including unassigned issues. The launcher checks both relationships through ordinary DNQ reads. On restart neither script runs again.
+
 ## Many-to-many watcher membership changes
 
 Use a fresh dedicated directory. Both `Issue.watchers` and `Watcher.watchedIssues` are collections.
