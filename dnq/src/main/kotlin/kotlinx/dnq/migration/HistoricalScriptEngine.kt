@@ -83,7 +83,7 @@ internal class HistoricalScriptEngine(
         transaction.requireActiveWritableTransaction()
         check(transaction.getStore().getCurrentTransaction() === transaction) { "Not the caller's current transaction" }
         run(transaction.activeYtdbSession(), writableFields, scripts, reportFailure, transaction,
-            managedFields = emptyMap(), relationship = null) { script -> script(this) }
+            managedFields = emptyMap(), relationship = null, historicalLink = null) { script -> script(this) }
     }
 
     fun run(
@@ -92,8 +92,9 @@ internal class HistoricalScriptEngine(
         scripts: List<MigrationScript>,
         managedFields: Map<String, Set<String>>,
         relationship: ExistingRelationshipMove.Installed?,
+        historicalLink: MigrationHistoricalDirectedLink?,
         reportFailure: (position: Int) -> Unit,
-    ) = run(session, writableFields, scripts, reportFailure, null, managedFields, relationship) { script ->
+    ) = run(session, writableFields, scripts, reportFailure, null, managedFields, relationship, historicalLink) { script ->
         execute(script)
     }
 
@@ -105,12 +106,13 @@ internal class HistoricalScriptEngine(
         owner: YTDBStoreTransactionImpl?,
         managedFields: Map<String, Set<String>>,
         relationship: ExistingRelationshipMove.Installed?,
+        historicalLink: MigrationHistoricalDirectedLink?,
         invoke: Run.(S) -> Unit,
     ): ExistingRelationshipMove.Outcome? {
         if (scripts.isEmpty() && targets.isEmpty()) return null
         check(executingRun.get() == null) { "Historical script runs cannot overlap on one thread" }
         val run = Run(session, owner, writableFields.mapValues { it.value.toSet() }, undeclaredFields,
-            creation, afterNativeWrite, managedFields, relationship)
+            creation, afterNativeWrite, managedFields, relationship, historicalLink)
         executingRun.set(run)
         try {
             run.preflight(targets)
@@ -147,6 +149,7 @@ internal class HistoricalScriptEngine(
         private val afterNativeWrite: () -> Unit,
         private val managedFields: Map<String, Set<String>>,
         private val relationship: ExistingRelationshipMove.Installed?,
+        private val historicalLink: MigrationHistoricalDirectedLink?,
     ) : Scope {
         private val allocation = creation?.Allocation(session, ::checkActive)
         private var relationshipOperations: ExistingRelationshipMove.Operations? = null
@@ -373,12 +376,22 @@ internal class HistoricalScriptEngine(
                 linkedRow(vertex(), name)?.let(::NativeRow)
             }
 
+            override fun linkedRow(link: MigrationHistoricalDirectedLink): Row? = related(link) {
+                linkedRow(vertex(), link.name)?.let(::NativeRow)
+            }
+
             override fun linkedRows(name: String): List<Row> = related {
                 linkedRows(vertex(), name).map(::NativeRow)
             }
 
             override fun moveExistingLink(name: String, target: MigrationRow) = related {
                 moveExistingLink(vertex(), name, targetVertex(target))
+            }
+
+            override fun moveExistingLink(link: MigrationHistoricalDirectedLink, target: MigrationRow) = related(link) {
+                val destination = targetVertex(target)
+                require(destination.schemaClassName == link.target) { "Wrong target type for ${link.owner}.${link.name}" }
+                moveExistingLink(vertex(), link.name, destination)
             }
 
             override fun addExistingLink(name: String, target: MigrationRow) = related {
@@ -396,10 +409,20 @@ internal class HistoricalScriptEngine(
 
             private fun vertex() = checkNotNull(row as? VertexEntityImpl) { "Relationship endpoint is not a vertex" }
 
-            private inline fun <T> related(operation: ExistingRelationshipMove.Operations.() -> T): T {
+            private inline fun <T> related(
+                claim: MigrationHistoricalDirectedLink? = null,
+                operation: ExistingRelationshipMove.Operations.() -> T,
+            ): T {
                 check(executingRun.get() === run) { "Only the executing run can access historical relationships" }
                 try {
                     checkActive()
+                    if (claim == null) {
+                        require(historicalLink == null) { "Use the declared descriptor for historical relationship access" }
+                    } else {
+                        require(claim == activeScript?.historicalLink && row.schemaClassName == claim.owner) {
+                            "Not a declared historical relationship for this script and row: ${claim.owner}.${claim.name}"
+                        }
+                    }
                     return relationshipOperations().operation().also { checkActive() }
                 } catch (failure: Throwable) {
                     throw invalidate(failure)

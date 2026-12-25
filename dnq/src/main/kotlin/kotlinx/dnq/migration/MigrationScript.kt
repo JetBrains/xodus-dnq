@@ -22,9 +22,17 @@ class MigrationScript(
     val id: String,
     internal val produces: MigrationIntermediateScalar<*>? = null,
     internal val consumes: MigrationIntermediateScalar<*>? = null,
+    internal val historicalLink: MigrationHistoricalDirectedLink? = null,
     internal val body: MigrationRows.() -> Unit,
 ) {
-    constructor(id: String, body: MigrationRows.() -> Unit) : this(id, null, null, body)
+    constructor(id: String, body: MigrationRows.() -> Unit) : this(id, null, null, null, body)
+
+    constructor(
+        id: String,
+        produces: MigrationIntermediateScalar<*>?,
+        consumes: MigrationIntermediateScalar<*>?,
+        body: MigrationRows.() -> Unit,
+    ) : this(id, produces, consumes, null, body)
 }
 
 interface MigrationRows {
@@ -52,11 +60,17 @@ interface MigrationRow {
     /** Reads the bound optional-one end by its stored name in the current script attempt. */
     fun linkedRow(name: String): MigrationRow?
 
+    /** Reads the exact historical singleton declared by the executing script. */
+    fun linkedRow(link: MigrationHistoricalDirectedLink): MigrationRow?
+
     /** Reads the bound to-many end by its stored name; order is unspecified. */
     fun linkedRows(name: String): List<MigrationRow>
 
     /** Moves an already attached row; both row handles must come from this script attempt. */
     fun moveExistingLink(name: String, target: MigrationRow)
+
+    /** Moves an existing assignment on the exact historical singleton declared by this script. */
+    fun moveExistingLink(link: MigrationHistoricalDirectedLink, target: MigrationRow)
 
     /** Adds a member to a bound existing directed to-many end; both handles must come from this attempt. */
     fun addExistingLink(name: String, target: MigrationRow)
