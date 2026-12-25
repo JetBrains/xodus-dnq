@@ -88,6 +88,26 @@ Continue with the completed optional backfill directory above. The first V3 laun
 
 The required startup checks the existing assignments before tightening the stored constraint. Reopening V3 reads all projects through the required delegate.
 
+## Skip V2: go directly to a required project link
+
+Both stores begin at V1 with no project link and a matching project code for every issue. The direct V3 launch backfills the link and makes it required in the same writer transaction. The stepped route commits V2's optional backfill first, then tightens it in V3.
+
+```sh
+direct=$(mktemp -d)
+stepped=$(mktemp -d)
+"$demo" required-project-leap v1 "$direct"
+"$demo" required-project-leap v1 "$stepped"
+"$demo" required-project-leap fail "$direct"
+"$demo" required-project-leap v2 "$stepped"
+"$demo" required-project-leap v3 "$direct"
+"$demo" required-project-leap v3 "$stepped"
+"$demo" required-project-leap repeat "$direct"
+"$demo" required-project-leap repeat "$stepped"
+"$demo" required-project-leap compare "$direct" "$stepped"
+```
+
+The failed direct attempt leaves only compatible empty optional preparation and no completed scripts. Both success routes enforce exactly one project per issue without changing row identities. Restart runs neither script.
+
 ## Many-to-many watcher membership changes
 
 Use a fresh dedicated directory. Both `Issue.watchers` and `Watcher.watchedIssues` are collections.
