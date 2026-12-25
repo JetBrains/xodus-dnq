@@ -765,6 +765,72 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun reassignsAnExistingRequiredOwnerWithoutWeakeningStoredConstraints() = isolated {
+        install(OwnedIssue, Owner)
+        val before = mapOf("moving" to "left", "untouched" to "right")
+        val after = before + ("moving" to "right")
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                val left = Owner.new { name = "left" }
+                val right = Owner.new { name = "right" }
+                val moving = OwnedIssue.new { name = "moving"; owner = left }
+                val untouched = OwnedIssue.new { name = "untouched"; owner = right }
+                assertEquals(before, listOf(moving, untouched).associate { it.name to it.owner.name })
+            }
+        }
+
+        fun assertOwners(store: TransientEntityStoreImpl, expected: Map<String, String>) = store.transactional {
+            assertEquals(expected, OwnedIssue.all().toList().associate { it.name to it.owner.name })
+        }
+        start(OPEN_EXISTING) { assertOwners(it, before) }
+
+        val executions = mutableListOf<String>()
+        val injected = IllegalStateException("fail after observing the new required owner")
+        var failAfterObserving = true
+        val move = MigrationScript("move-owner") {
+            executions += "move-owner"
+            val issue = rows("Issue").single { it.requireText("name") == "moving" }
+            val owner = rows("Owner").single { it.requireText("name") == "right" }
+            issue.moveExistingLink("owner", owner)
+        }
+        val observe = MigrationScript("observe-owner") {
+            executions += "observe-owner"
+            assertEquals(after, rows("Issue").associate {
+                it.requireText("name") to it.linkedRow("owner")?.requireText("name")
+            })
+            if (failAfterObserving) throw injected
+        }
+        val catalog = listOf(move, observe)
+        val scripts = ScalarMigrationScripts(catalog)
+        fun checkPersisted(pending: List<String>) = readDisk { session ->
+            val ownerBag = assertNotNull(session.schema.getClass("Issue").getProperty("out_owner_link"))
+            assertEquals("1", ownerBag.min)
+            assertEquals("1", ownerBag.max)
+            assertTrue(ownerBag.isMandatory)
+            assertTrue(ownerBag.isNotNull)
+            val state = scripts.readState(session)
+            assertEquals(pending, state.pendingIds)
+            assertNull(state.relationshipReceipt)
+        }
+
+        val attempt = listOf("move-owner", "observe-owner")
+        checkPersisted(attempt)
+        val failed = rejectStart(OPEN_EXISTING, catalog)
+        assertTrue(generateSequence(failed) { it.cause }.any { it === injected }, "The later script must see the real move")
+        assertEquals(attempt, executions)
+        checkPersisted(attempt)
+        start(OPEN_EXISTING) { assertOwners(it, before) }
+
+        failAfterObserving = false
+        start(OPEN_EXISTING, catalog) { assertOwners(it, after) }
+        assertEquals(attempt + attempt, executions)
+        start(OPEN_EXISTING, catalog) { assertOwners(it, after) }
+        assertUnpublished()
+        checkPersisted(emptyList())
+        assertEquals(attempt + attempt, executions, "Reopen must not replay the committed move or observer")
+    }
+
+    @Test
     fun reopensACommittedMoveBeforeReadinessWasClearedWithoutReplayingIt() = isolated {
         seedRelationship()
         var executions = 0
@@ -835,8 +901,9 @@ class ScalarMigrationStartupTest {
     fun refusesARequiredLinkBeforeCreatingStorage() = isolated {
         install(RequiredProject, RequiredIssue)
         val failure = rejectStart(CREATE_ONLY)
-        assertTrue(failure is IllegalArgumentException && failure.message.orEmpty().contains("optional singleton"),
-            "Expected relationship cardinality refusal, got $failure")
+        val message = failure.message.orEmpty()
+        assertTrue(failure is IllegalArgumentException && "singleton" in message && "optional-many" in message,
+            "Expected reciprocal-required cardinality refusal, got $failure")
         assertFalse(Files.exists(base.resolve(NAME)))
     }
 
@@ -1003,6 +1070,17 @@ class ScalarMigrationStartupTest {
         companion object : XdNaturalEntityType<Approver>()
         var name by xdRequiredStringProp()
         var issue: ApprovalIssue? by xdLink0_1(ApprovalIssue::approver)
+    }
+
+    class OwnedIssue(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<OwnedIssue>("Issue")
+        var name by xdRequiredStringProp()
+        var owner: Owner by xdLink1(Owner)
+    }
+
+    class Owner(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<Owner>()
+        var name by xdRequiredStringProp()
     }
 
     class RequiredProject(entity: Entity) : XdEntity(entity) {
