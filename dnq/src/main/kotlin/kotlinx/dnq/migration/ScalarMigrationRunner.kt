@@ -80,6 +80,8 @@ internal class ScalarMigrationRunner(
     private val footprint = required?.footprint ?: independent?.footprint
         ?: relationship?.let { RelationshipFootprint(it.edgeLabels, it.vertexFields) }
     private val retainedIntermediates = scripts.retainedIntermediates()
+    private val compoundLocal = if (mode == DiskStartupMode.OPEN_EXISTING &&
+        scripts.historicalLink == null && retainedIntermediates.isEmpty()) independent else null
     private val operationLocal = if ((mode == DiskStartupMode.OPEN_EXISTING && nativeIndex == null ||
             preparesIndexAfterScripts) && scripts.historicalLink == null && retainedIntermediates.isEmpty()) {
         ExistingRelationshipMove.selectOperationLocal(runtimeDeclarations)
@@ -141,6 +143,10 @@ internal class ScalarMigrationRunner(
         }
         if (required != null) {
             commitRequiredRelationship(target)?.let { finishRelationshipReadiness(target, it) }
+            return
+        }
+        if (compoundLocal != null) {
+            commitIndependentWrites(target)?.let { finishRelationshipReadiness(target, it) }
             return
         }
         val (installed, outcome, recheckRelationship) = if (target.exclusivelyCreated) {
@@ -350,6 +356,37 @@ internal class ScalarMigrationRunner(
         }
         clearReceipt(target, readiness.receipt)
         verifyReadinessHistory(target)
+    }
+
+    /** Completes the owned compound write, leaving its receipt for committed readiness. */
+    internal fun commitIndependentWrites(target: DiskMigrationTarget): RelationshipReadiness? {
+        val plan = checkNotNull(compoundLocal)
+        val (state, installed, scalars) = target.inTransaction(writable = false) { session ->
+            val state = readHistory(target, session)
+            val receipt = state.relationshipReceipt
+            check(receipt == null || state.pendingIds.isEmpty()) {
+                "${target.description}: two-link readiness requires the completed catalog"
+            }
+            val installed = if (receipt == null) plan.acquireOriginal(session) else {
+                check(plan.isOperationLocalReceipt(receipt)) {
+                    "${target.description}: two-link readiness requires a compound receipt"
+                }
+                plan.verifyOperationLocalReceipt(session, receipt)
+                null
+            }
+            // Both stock edge backings are part of the native proof.
+            verifyRuntimeBackings(session, null)
+            val scalars = ScalarSchemaMigration.preflight(
+                runtimeDeclarations, session, plan.footprint, state.intermediates, requireUnchanged = true,
+            )
+            Triple(state, installed, scalars)
+        }
+        state.relationshipReceipt?.let { return RelationshipReadiness(it) }
+        if (state.pendingIds.isEmpty()) return null
+        val outcome = target.inTransaction(writable = true) { session ->
+            scripts.runPending(session, scalars.writableFields, operationLocalLink = checkNotNull(installed))
+        }
+        return outcome?.let { RelationshipReadiness(it.evidence, it::verifyPersisted) }
     }
 
     private sealed interface RequiredStartup {

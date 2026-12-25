@@ -2246,6 +2246,101 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun movesTwoOperationLocalLinksAtomicallyAndRecoversTheirCompoundReceipt() = isolated {
+        val reviewer = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
+        val project = MigrationHistoricalDirectedLink("Issue", "project", "Project")
+        val before = mapOf("moving" to ("left" to "current"), "untouched" to ("right" to "other"))
+        val after = before + ("moving" to ("right" to "other"))
+        val trial = "pair"
+        val cold = "pair-cold"
+        val attempt = listOf("locally-move-reviewer", "locally-move-project", "observe-both-moves")
+        install(DualLinkIssue, Reviewer, IssueProject)
+        fun identities() = Triple(
+            DualLinkIssue.all().toList().associate { it.name to it.xdId },
+            Reviewer.all().toList().associate { it.name to it.xdId },
+            IssueProject.all().toList().associate { it.name to it.xdId },
+        )
+        val originalIds = listOf(trial, cold).associateWith { database ->
+            start(CREATE_ONLY, databaseName = database) { store ->
+                store.transactional {
+                    val left = Reviewer.new { name = "left" }
+                    val right = Reviewer.new { name = "right" }
+                    val current = IssueProject.new { name = "current" }
+                    val other = IssueProject.new { name = "other" }
+                    DualLinkIssue.new { name = "moving"; this.reviewer = left; this.project = current }
+                    DualLinkIssue.new { name = "untouched"; this.reviewer = right; this.project = other }
+                    identities()
+                }
+            }
+        }
+
+        val abort = IllegalStateException("after observing both operation-local moves")
+        var fail = true
+        val executions = mutableListOf<String>()
+        val catalog = listOf(
+            MigrationScript(attempt[0]) {
+                executions += attempt[0]
+                val issue = rows("Issue").single { it.requireText("name") == "moving" }
+                val next = rows("Reviewer").single { it.requireText("name") == "right" }
+                issue.setLink(reviewer, next)
+            },
+            MigrationScript(attempt[1]) {
+                executions += attempt[1]
+                val issue = rows("Issue").single { it.requireText("name") == "moving" }
+                val next = rows("Project").single { it.requireText("name") == "other" }
+                issue.setLink(project, next)
+            },
+            MigrationScript(attempt[2]) {
+                executions += attempt[2]
+                val actual = rows("Issue").associate {
+                    it.requireText("name") to (it.linkedRow(reviewer)?.requireText("name") to
+                        it.linkedRow(project)?.requireText("name"))
+                }
+                assertEquals(after, actual)
+                if (fail) throw abort
+            },
+        )
+        val scripts = ScalarMigrationScripts(catalog)
+        fun assertOrdinary(database: String, store: TransientEntityStoreImpl, moved: Boolean) = store.transactional {
+            val actual = DualLinkIssue.all().toList().associate { it.name to (it.reviewer?.name to it.project?.name) }
+            assertEquals(if (moved) after else before, actual)
+            assertEquals(originalIds.getValue(database), identities())
+        }
+
+        assertSame(abort, rejectStart(OPEN_EXISTING, catalog, trial))
+        assertEquals(attempt, executions)
+        readDisk(trial) { session ->
+            val state = scripts.readState(session)
+            assertEquals(attempt, state.pendingIds)
+            assertNull(state.relationshipReceipt)
+        }
+        start(OPEN_EXISTING, databaseName = trial) { assertOrdinary(trial, it, moved = false) }
+
+        fail = false
+        start(OPEN_EXISTING, catalog, trial) { assertOrdinary(trial, it, moved = true) }
+        val runner = ScalarMigrationRunner(XdModel.captureMigrationDeclarations(), scripts, OPEN_EXISTING)
+        val receipt = withDiskMigrationTarget(base, cold, USER, PASSWORD, OPEN_EXISTING, assurances) {
+            assertNotNull(runner.commitIndependentWrites(it)).receipt
+        }
+        readDisk(cold) { session ->
+            val state = scripts.readState(session)
+            assertEquals(emptyList(), state.pendingIds)
+            assertEquals(receipt, state.relationshipReceipt)
+        }
+        assertEquals(attempt + attempt + attempt, executions)
+        for (database in listOf(trial, cold)) {
+            repeat(2) { start(OPEN_EXISTING, catalog, database) { assertOrdinary(database, it, moved = true) } }
+            readDisk(database) { session ->
+                val state = scripts.readState(session)
+                assertEquals(emptyList(), state.pendingIds)
+                assertNull(state.relationshipReceipt)
+            }
+        }
+        assertEquals(attempt + attempt + attempt, executions)
+        assertUnpublished()
+    }
+
+    @Test
     fun verifiesBothDeclaredLinksButGrantsOnlyReviewerDuringMigration() = isolated {
         install(DualLinkIssue, Reviewer, IssueProject)
         val before = mapOf("moving" to ("left" to "current"), "untouched" to ("right" to "other"))
