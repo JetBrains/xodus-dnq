@@ -1316,6 +1316,112 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun makesTheBackfilledProjectRequiredOnlyAfterEveryIssueHasAProject() = isolated {
+        val link = MigrationHistoricalDirectedLink("Issue", "project", "Project")
+        val backfilled = mapOf("alpha" to "a", "beta" to "b", "unmatched" to null)
+        val required = backfilled + ("unmatched" to "repair")
+        val executions = mutableListOf<String>()
+        val catalog = listOf(
+            MigrationScript.addOptionalDirectedLink("backfill-project", link) {
+                executions += "backfill"
+                val projects = rows("Project").groupBy { it.requireText("code") }
+                val edits = rows("Issue").mapNotNull { issue ->
+                    val code = issue.requireText("projectCode")
+                    val matches = projects[code].orEmpty()
+                    check(matches.size <= 1) { "Ambiguous project code: $code" }
+                    matches.singleOrNull()?.let { issue to it }
+                }
+                assignPreparedLink(link, edits)
+            },
+            MigrationScript("observe-project", historicalLink = link) {
+                executions += "observe"
+                val assignments = rows("Issue").associate {
+                    it.requireText("name") to it.linkedRow(link)?.requireText("code")
+                }
+                assertEquals(backfilled, assignments)
+            },
+        )
+
+        install(ProjectCodeIssueV1, CodedProject)
+        val originalIds = start(CREATE_ONLY) { store ->
+            store.transactional {
+                val projects = listOf("a", "b", "repair").associateWith { code -> CodedProject.new { this.code = code }.xdId }
+                val issues = mapOf("alpha" to "a", "beta" to "b", "unmatched" to "missing").mapValues { (label, code) ->
+                    ProjectCodeIssueV1.new { name = label; projectCode = code }.xdId
+                }
+                issues to projects
+            }
+        }
+
+        install(ProjectCodeIssueV3, CodedProject)
+        val leap = rejectStart(OPEN_EXISTING, catalog)
+        assertTrue(leap.message.orEmpty().contains("completed"), "$leap")
+        assertTrue(executions.isEmpty())
+        readDisk { session ->
+            val state = ScalarMigrationScripts(catalog).readState(session)
+            assertEquals(listOf("backfill-project", "observe-project"), state.pendingIds)
+            assertNull(state.relationshipReceipt)
+            assertNull(session.schema.getClass("project_link"))
+            assertNull(session.schema.getClass("Issue").getProperty("out_project_link"))
+        }
+
+        fun assertOptionalRows() = start(OPEN_EXISTING, catalog) { store ->
+            store.transactional {
+                val issues = ProjectCodeIssueV2.all().toList()
+                assertEquals(backfilled, issues.associate { it.name to it.project?.code })
+                assertEquals(originalIds.first, issues.associate { it.name to it.xdId })
+                assertEquals(originalIds.second, CodedProject.all().toList().associate { it.code to it.xdId })
+            }
+        }
+        fun assertBounds(required: Boolean) = readDisk { session ->
+            val state = ScalarMigrationScripts(catalog).readState(session)
+            assertTrue(state.pendingIds.isEmpty())
+            assertNull(state.relationshipReceipt)
+            val bag = session.schema.getClass("Issue").getProperty("out_project_link")
+            assertEquals(if (required) "1" else "0", bag.min)
+            assertEquals("1", bag.max)
+            assertEquals(required, bag.isMandatory)
+            assertEquals(required, bag.isNotNull)
+        }
+
+        install(ProjectCodeIssueV2, CodedProject)
+        assertOptionalRows()
+        assertEquals(listOf("backfill", "observe"), executions)
+        assertBounds(required = false)
+
+        install(ProjectCodeIssueV3, CodedProject)
+        val missing = rejectStart(OPEN_EXISTING, catalog)
+        assertTrue(missing.message.orEmpty().contains("Missing required relationship on [Issue.out_project_link]"), "$missing")
+        assertBounds(required = false)
+        assertEquals(listOf("backfill", "observe"), executions)
+
+        install(ProjectCodeIssueV2, CodedProject)
+        assertOptionalRows()
+        start(OPEN_EXISTING, catalog) { store ->
+            store.transactional {
+                ProjectCodeIssueV2.all().toList().single { it.name == "unmatched" }.project =
+                    CodedProject.all().toList().single { it.code == "repair" }
+            }
+        }
+        assertBounds(required = false)
+
+        install(ProjectCodeIssueV3, CodedProject)
+        repeat(2) {
+            start(OPEN_EXISTING, catalog) { store ->
+                store.transactional {
+                    val issues = ProjectCodeIssueV3.all().toList()
+                    assertEquals(required, issues.associate { it.name to it.project.code })
+                    assertEquals(originalIds.first, issues.associate { it.name to it.xdId })
+                    assertEquals(originalIds.second, CodedProject.all().toList().associate { it.code to it.xdId })
+                }
+            }
+            assertBounds(required = true)
+            assertEquals(listOf("backfill", "observe"), executions)
+        }
+        assertUnpublished()
+    }
+
+    @Test
     fun addsAProjectLinkWithAtomicBatchRetryAndNoReplay() = isolated {
         val link = MigrationHistoricalDirectedLink("Issue", "project", "Project")
         val preparedEdge = "project_link"
@@ -1827,6 +1933,13 @@ class ScalarMigrationStartupTest {
         var name by xdRequiredStringProp()
         var projectCode by xdRequiredStringProp()
         var project: CodedProject? by xdLink0_1(CodedProject)
+    }
+
+    class ProjectCodeIssueV3(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<ProjectCodeIssueV3>("Issue")
+        var name by xdRequiredStringProp()
+        var projectCode by xdRequiredStringProp()
+        var project: CodedProject by xdLink1(CodedProject)
     }
 
     class CodedProject(entity: Entity) : XdEntity(entity) {

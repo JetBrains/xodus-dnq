@@ -47,25 +47,34 @@ internal class ScalarMigrationRunner(
     private val nativeIndex = FreshNativeLinkIndex.select(capture)
     val runtimeDeclarations = nativeIndex?.let { capture.withoutNativeIndex(it.linkAddress) } ?: capture
     private val entityNames = runtimeDeclarations.declarations.types.keys
-    private val addition = scripts.optionalDirectedLinkPreparation?.let { link ->
+    private val required = scripts.optionalDirectedLinkPreparation?.let { link ->
         require(nativeIndex == null) { "Relationship addition does not support a native application index" }
-        ExistingRelationshipMove.selectPreparedDirected(runtimeDeclarations, link.owner, link.name, link.target)
+        ExistingRelationshipMove.selectRequiredDirectedTightening(runtimeDeclarations, link.owner, link.name, link.target)
     }
-    private val independent = if (addition == null) {
+    private val addition = if (required == null) scripts.optionalDirectedLinkPreparation?.let { link ->
+        ExistingRelationshipMove.selectPreparedDirected(runtimeDeclarations, link.owner, link.name, link.target)
+    } else null
+    private val independent = if (required == null && addition == null) {
         ExistingRelationshipMove.selectIndependentDirected(runtimeDeclarations, scripts.historicalLink)
     } else null
-    private val relationship = addition ?: if (independent == null) {
+    private val relationship = addition ?: if (required == null && independent == null) {
         scripts.historicalLink?.let { link ->
             require(nativeIndex == null) { "Historical relationships are not supported with the native application index" }
             ExistingRelationshipMove.selectHistoricalDirected(runtimeDeclarations, link.owner, link.name, link.target)
         } ?: ExistingRelationshipMove.select(runtimeDeclarations, layout = DNQ_RUNTIME)
     } else null
-    private val footprint = independent?.footprint ?: relationship?.let { RelationshipFootprint(it.edgeLabels, it.vertexFields) }
+    private val footprint = required?.footprint ?: independent?.footprint
+        ?: relationship?.let { RelationshipFootprint(it.edgeLabels, it.vertexFields) }
     private val retainedIntermediates = scripts.retainedIntermediates()
 
     init {
         require(independent == null || nativeIndex == null) { "Two-link startup does not support a native application index" }
-        require(addition == null || retainedIntermediates.isEmpty()) { "Relationship addition does not support scalar intermediates" }
+        require(required == null || mode == DiskStartupMode.OPEN_EXISTING) {
+            "Required relationship tightening requires an existing store with the completed backfill"
+        }
+        require((required == null && addition == null) || retainedIntermediates.isEmpty()) {
+            "Prepared relationships do not support scalar intermediates"
+        }
         ScalarSchemaMigration.validateTarget(runtimeDeclarations, footprint, retainedIntermediates)
     }
 
@@ -91,6 +100,10 @@ internal class ScalarMigrationRunner(
     )
 
     fun prepareForRuntime(target: DiskMigrationTarget) {
+        if (required != null) {
+            tightenRequiredRelationship(target, required)
+            return
+        }
         val (installed, outcome, recheckRelationship) = if (target.exclusivelyCreated) {
             Prepared(initialize(target), recheckRelationship = addition == null && independent == null && relationship?.historicalOnly != true)
         } else upgrade(target)
@@ -128,6 +141,30 @@ internal class ScalarMigrationRunner(
                 }
             }
         }
+    }
+
+    private fun tightenRequiredRelationship(
+        target: DiskMigrationTarget,
+        plan: ExistingRelationshipMove.RequiredDirectedTightening,
+    ) {
+        val coverage = target.inTransaction(writable = false) { session ->
+            val state = readHistory(target, session)
+            check(state.pendingIds.isEmpty()) {
+                "${target.description}: required relationship tightening requires the completed optional backfill catalog"
+            }
+            check(state.relationshipReceipt == null) {
+                "${target.description}: required relationship tightening refuses an outstanding relationship receipt"
+            }
+            val staged = plan.acquireOriginal(session)
+            // The native plan proves both the relationship footprint and its stock built-in edge index.
+            verifyRuntimeBackings(session, null)
+            ScalarSchemaMigration.preflight(
+                runtimeDeclarations, session, plan.footprint, state.intermediates, requireUnchanged = true,
+            )
+            staged
+        } ?: return
+        target.inTransaction(writable = true, operation = coverage::tighten)
+        target.inTransaction(writable = false) { session -> plan.verifyRequired(session) }
     }
 
     /** Call only after prepareForRuntime proved the exact installed native definition. */
