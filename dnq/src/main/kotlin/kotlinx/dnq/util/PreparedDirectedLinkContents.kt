@@ -41,8 +41,8 @@ internal class PreparedDirectedLinkContents(
         }
     }
 
-    fun read(view: YouTrackDbBoundRelationshipView): Map<Physical, Physical> = buildMap {
-        verify(view, required = false) { edge -> put(edge.source.physical(), edge.target.physical()) }
+    fun read(view: YouTrackDbBoundRelationshipView, required: Boolean = false): Map<Physical, Physical> = buildMap {
+        verify(view, required) { edge -> put(edge.source.physical(), edge.target.physical()) }
     }
 
     fun requireCoverage(view: YouTrackDbBoundRelationshipView) = verify(view, required = true) {}

@@ -38,6 +38,8 @@ import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.CLEAR
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.FAIL
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
 import kotlinx.dnq.migration.MigrationHistoricalDirectedLink
+import kotlinx.dnq.migration.MigrationScript
+import kotlinx.dnq.migration.ScalarMigrationScripts
 import kotlinx.dnq.migration.historicalDisk
 import kotlinx.dnq.query.XdMutableQuery
 import kotlinx.dnq.util.CHILD_TO_PARENT_FIELD
@@ -1273,6 +1275,125 @@ class ExistingRelationshipMoveDiskTest {
                 val operations = required.open(this)
                 assertSame(load(ids[3]), operations.linkedRow(load(ids[0]), "project"))
                 assertSame(load(ids[4]), operations.linkedRow(load(ids[2]), "project"))
+            }
+        }
+    }
+
+    @Test
+    fun directPreparedBackfillFinalizesRequiredLayoutAndReceiptInTheSameDiskWriter() = withPreparationHierarchy {
+        XdModel.registerNodes(RequiredProjectIssue, Project)
+        val transition = assertNotNull(ExistingRelationshipMove.selectRequiredDirectedTightening(
+            XdModel.captureMigrationDeclarations(), "Issue", "project", "Project",
+        ))
+        val scripts = ScalarMigrationScripts(listOf(MigrationScript("batch") { error("Native control does not run scripts") }))
+        val params = params()
+        val ids = open(params, create = true) {
+            val init = begin()
+            schema.createVertexClass("Issue")
+            schema.createVertexClass("Project")
+            ScalarMigrationScripts(emptyList()).initializeNewDatabase(this)
+            init.commit()
+
+            val seed = begin()
+            val rows = List(5) { index ->
+                (newVertex(if (index < 3) "Issue" else "Project") as VertexEntityImpl).apply {
+                    setProperty("marker", index)
+                }
+            }
+            seed.commit()
+            rows.map { it.identity.key() }
+        }
+
+        fun DatabaseSessionEmbedded.memberships() = snapshotDirected(ids, "project_link")
+        fun DatabaseSessionEmbedded.bounds() = schema.getClass("Issue").getProperty("out_project_link").let {
+            listOf(it.min, it.max, it.isMandatory, it.isNotNull)
+        }
+        val optionalBounds = listOf("0", "1", false, false)
+        val requiredBounds = listOf("1", "1", true, true)
+        val targets = listOf(3, 3, 4)
+        fun assertAssigned(bags: List<Map<Physical, Physical>>) {
+            val edges = targets.mapIndexed { source, target -> bags[source].getValue(ids[target]) }
+            assertEquals(3, edges.toSet().size)
+            assertEquals(listOf(mapOf(ids[3] to edges[0]), mapOf(ids[3] to edges[1]), mapOf(ids[4] to edges[2]),
+                mapOf(ids[0] to edges[0], ids[1] to edges[1]), mapOf(ids[2] to edges[2])), bags)
+        }
+
+        open(params) {
+            read { assertNull(transition.acquirePreparedOrAbsent(this)) }
+            val prep = begin()
+            transition.prepareAbsentLink(this)
+            schema.getClass("project_link").createIndex("project_link_in_out_unique", INDEX_TYPE.UNIQUE, "in", "out")
+            prep.commit()
+        }
+
+        fun DatabaseSessionEmbedded.assertOptionalAndPending() {
+            assertEquals(optionalBounds, bounds())
+            assertTrue(memberships().all { it.isEmpty() })
+            val history = scripts.readState(this)
+            assertEquals(listOf("batch"), history.pendingIds)
+            assertNull(history.relationshipReceipt)
+            assertNotNull(transition.acquirePreparedOrAbsent(this))
+        }
+
+        open(params) {
+            val installed = read { assertNotNull(transition.acquirePreparedOrAbsent(this)) }
+            val incomplete = begin()
+            val operations = installed.open(this)
+            assertContains(assertFailsWith<IllegalStateException> {
+                operations.assignPreparedLink("project", listOf(load(ids[0]) to load(ids[3])))
+            }.message.orEmpty(), "Missing required relationship on [Issue.out_project_link]")
+            assertNull(operations.outcome)
+            assertEquals(optionalBounds, bounds())
+            incomplete.rollback()
+            read { assertOptionalAndPending() }
+        }
+
+        fun attempt(commit: Boolean): Pair<ExistingRelationshipMove.Outcome, String> = open(params) {
+            val installed = read { assertNotNull(transition.acquirePreparedOrAbsent(this)) }
+            val tx = begin()
+            val history = tx.query("select from ${ScalarMigrationScripts.HISTORY_CLASS}").use {
+                it.next().asEntity() as EntityImpl
+            }
+            val operations = installed.open(this)
+            operations.assignPreparedLink("project", targets.mapIndexed { source, target ->
+                load(ids[source]) to load(ids[target])
+            })
+            assertEquals(optionalBounds, bounds())
+            val observer = installed.open(this)
+            assertSame(load(ids[4]), observer.linkedRow(load(ids[2]), "project"))
+            val pending = assertNotNull(operations.outcome)
+            val finalized = transition.finalizePrepared(this, pending)
+            assertSame(tx, activeTransaction)
+            assertEquals(requiredBounds, bounds())
+            assertAssigned(memberships())
+
+            // Exercise the same native receipt and completion writes the runner does after finalization.
+            history.setProperty("pendingRelationshipReceipt", finalized.evidence)
+            checkNotNull(history.getEmbeddedSet<Any?>("completedIds")).add("batch")
+            if (commit) tx.commit() else tx.rollback()
+            finalized to pending.evidence
+        }
+
+        val (aborted, _) = attempt(commit = false)
+        open(params) {
+            read {
+                assertOptionalAndPending()
+                assertFailsWith<IllegalStateException> { transition.verifyFinalizedReceipt(this, aborted.evidence) }
+            }
+        }
+
+        val (committed, oldReceipt) = attempt(commit = true)
+        open(params) {
+            read {
+                assertNull(transition.acquireOriginal(this))
+                assertEquals(requiredBounds, bounds())
+                assertAssigned(memberships())
+                val history = scripts.readState(this)
+                assertEquals(emptyList(), history.pendingIds)
+                assertEquals(committed.evidence, history.relationshipReceipt)
+                transition.verifyFinalizedReceipt(this, assertNotNull(history.relationshipReceipt))
+                committed.verifyPersisted(this)
+                assertFailsWith<IllegalArgumentException> { transition.verifyFinalizedReceipt(this, oldReceipt) }
             }
         }
     }

@@ -62,6 +62,7 @@ internal class ExistingRelationshipMove private constructor(
     private val layout: RelationshipLabelLayout,
     private val exactStockDirected: Boolean = false,
     private val preparedContract: Boolean = false,
+    private val directRequiredPreparation: Boolean = false,
 ) {
     val historicalOnly: Boolean get() = mapping.historicalIntent != null
     private val directions = listOfNotNull(primary, reciprocal)
@@ -110,6 +111,7 @@ internal class ExistingRelationshipMove private constructor(
         const val MAX_RECEIPT_LENGTH = 256
         private val edgeKeys = listOf(Edge.DIRECTION_IN, Edge.DIRECTION_OUT)
         private const val PREPARED_ASSIGNMENTS_RECEIPT = "1-prepared-assignments"
+        private const val FINALIZED_REQUIRED_RECEIPT = "1-finalized-required-assignments"
 
         /** The optional predecessor is an expected storage contract, not a second current declaration. */
         fun selectRequiredDirectedTightening(
@@ -314,7 +316,34 @@ internal class ExistingRelationshipMove private constructor(
     ) {
         private val outgoing = required.bags.single { it.role == OUTGOING }
         private val contents = optional.directedContents()
+        private val prepared by lazy {
+            ExistingRelationshipMove(optional.capture, optional.primary, null, optional.mapping, optional.layout,
+                exactStockDirected = true, preparedContract = true, directRequiredPreparation = true)
+        }
         val footprint = RelationshipFootprint(required.edgeLabels, required.vertexFields)
+
+        /** The direct attempt starts from the same exact, empty optional backing as ordinary backfill. */
+        fun prepareAbsentLink(session: DatabaseSessionEmbedded) = prepared.prepareAbsentLink(session)
+
+        fun acquirePreparedOrAbsent(session: DatabaseSessionEmbedded): Installed? = prepared.acquirePreparedOrAbsent(session)
+
+        /** After scripts and before the runner writes the receipt or completion IDs, still in its writer. */
+        fun finalizePrepared(session: DatabaseSessionEmbedded, outcome: Outcome?): Outcome {
+            val proof = checkNotNull(outcome?.pendingRequired) { "Missing pending required assignment coverage" }
+            val receipt = proof.seal(session, prepared, outgoing)
+            return required.Outcome(receipt, ::verifyFinalizedReceipt)
+        }
+
+        /** Check observed final metadata and every physical membership in the fresh committed view. */
+        fun verifyFinalizedReceipt(session: DatabaseSessionEmbedded, evidence: String) {
+            require(evidence.length <= MAX_RECEIPT_LENGTH) { "Oversized required transition receipt" }
+            val parts = evidence.split(':')
+            require(parts.size == 3 && parts[0] == FINALIZED_REQUIRED_RECEIPT &&
+                parts[2].matches(Regex("[0-9a-f]{64}"))) { "Invalid required transition receipt" }
+            val installed = verifyRequired(session)
+            installed.verifyRequiredBindingWitness(parts[1])
+            installed.open(session).verifyRequiredMembershipWitness(contents, parts[2])
+        }
 
         /** Null is exact required metadata; a non-null proof covers every current source under launcher custody. */
         fun acquireOriginal(session: DatabaseSessionEmbedded): OptionalCoverage? {
@@ -346,10 +375,28 @@ internal class ExistingRelationshipMove private constructor(
             check(session.storage === storage && !consumed) { "Wrong target or spent relationship coverage" }
             original.verifyPersisted(session)
             consumed = true
-            val property = session.schema.getClass(outgoing.owner).getProperty(outgoing.name)
-            property.setMin("1")
-            property.setMandatory(true)
-            property.setNotNull(true)
+            tightenOutgoing(session, outgoing)
+        }
+    }
+
+    /** Short-lived owned-writer evidence; the finalized receipt retains no transaction handles. */
+    internal class PendingRequiredAssignments internal constructor(
+        private val owner: ExistingRelationshipMove,
+        private val installed: Installed,
+        private val view: YouTrackDbBoundRelationshipView,
+        private val coveredStamp: Long,
+        private val membershipWitness: String,
+    ) {
+        private var consumed = false
+
+        fun seal(session: DatabaseSessionEmbedded, expected: ExistingRelationshipMove, outgoing: ExpectedLinkStorage): String {
+            check(owner === expected && !consumed) { "Wrong or spent pending required assignment proof" }
+            view.requireCurrent(session, coveredStamp)
+            installed.verifyCurrent(session)
+            val requiredWitness = installed.expectedRequiredBindingWitness(outgoing)
+            consumed = true
+            tightenOutgoing(session, outgoing)
+            return "$FINALIZED_REQUIRED_RECEIPT:$requiredWitness:$membershipWitness"
         }
     }
 
@@ -404,7 +451,7 @@ internal class ExistingRelationshipMove private constructor(
     }
 
     private data class BindingFacts(val schema: SchemaFacts, val collections: Map<String, Set<Int>>) {
-        fun digest() = witness {
+        fun digest(tightened: ExpectedLinkStorage? = null) = witness {
             for ((owner, ids) in collections.toSortedMap()) {
                 writeUTF(owner)
                 writeInt(ids.size)
@@ -416,8 +463,9 @@ internal class ExistingRelationshipMove private constructor(
                 writeBoolean(name in schema.abstractClasses)
                 writeInt(cls.bases.size)
                 for (base in cls.bases.sorted()) writeUTF(base)
-                properties(cls.declared)
-                properties(cls.effective)
+                val field = tightened?.takeIf { it.owner == name }?.name
+                properties(cls.declared, field)
+                properties(cls.effective, field)
             }
         }
     }
@@ -660,8 +708,15 @@ internal class ExistingRelationshipMove private constructor(
             check(preparedContract && preparedPending) { "Prepared assignment requires original empty evidence" }
         }
 
-        internal fun assignmentEvidence(assignments: Map<Physical, Physical>): String =
-            "$PREPARED_ASSIGNMENTS_RECEIPT:${original.digest()}:${assignmentWitness(assignments)}"
+        internal fun assignmentEvidence(membershipWitness: String): String =
+            "$PREPARED_ASSIGNMENTS_RECEIPT:${original.digest()}:$membershipWitness"
+
+        /** Projection of the three allowed flags from independently checked optional facts, not an installed observation. */
+        internal fun expectedRequiredBindingWitness(outgoing: ExpectedLinkStorage): String = original.digest(outgoing)
+
+        internal fun verifyRequiredBindingWitness(expected: String) {
+            check(original.digest() == expected) { "Finalized receipt does not match the installed required binding" }
+        }
 
         fun verifyPersisted(session: DatabaseSessionEmbedded) {
             requireCommitted(session)
@@ -759,9 +814,16 @@ internal class ExistingRelationshipMove private constructor(
         }
     }
 
-    /** Bounded detached proof; persistence and clearing are the runner's responsibility. */
-    inner class Outcome internal constructor(private val installed: Installed, val evidence: String) {
-        fun verifyPersisted(session: DatabaseSessionEmbedded) = installed.verifyPersistedOutcome(session, evidence)
+    /** Bounded receipt; a direct batch also carries an owned-writer proof until finalization. */
+    inner class Outcome internal constructor(
+        val evidence: String,
+        private val verify: (DatabaseSessionEmbedded, String) -> Unit,
+        internal val pendingRequired: PendingRequiredAssignments? = null,
+    ) {
+        internal constructor(installed: Installed, evidence: String, pendingRequired: PendingRequiredAssignments? = null) :
+            this(evidence, installed::verifyPersistedOutcome, pendingRequired)
+
+        fun verifyPersisted(session: DatabaseSessionEmbedded) = verify(session, evidence)
     }
 
     inner class Operations internal constructor(private val session: DatabaseSessionEmbedded, private val installed: Installed) {
@@ -785,6 +847,10 @@ internal class ExistingRelationshipMove private constructor(
             check(assignmentWitness(contents.read(view)) == expected) { "Persisted prepared membership differs" }
         }
 
+        internal fun verifyRequiredMembershipWitness(contents: PreparedDirectedLinkContents, expected: String) {
+            check(assignmentWitness(contents.read(view, required = true)) == expected) { "Finalized required membership differs" }
+        }
+
         /** One caller-owned batch, including an explicit checked empty batch. */
         fun assignPreparedLink(name: String, assignments: List<Pair<VertexEntityImpl, VertexEntityImpl>>) {
             installed.requirePreparedPending()
@@ -794,12 +860,17 @@ internal class ExistingRelationshipMove private constructor(
             requireEmptyPreparedLink()
             val plan = YouTrackDbRelationshipEditPlan.assignVacantDirected(view, primary.use.end.slot, assignments)
             assignedPreparedLink = true
-            if (plan.additions.isEmpty()) return
+            if (plan.additions.isEmpty() && !directRequiredPreparation) return
             val expected = plan.additions.associate { it.source.identity.key() to it.target.identity.key() }
-            YouTrackDbRelationshipWriter(session).apply(plan)
-            val actual = checkNotNull(preparedContents).read(view)
+            if (plan.additions.isNotEmpty()) YouTrackDbRelationshipWriter(session).apply(plan)
+            val actual = checkNotNull(preparedContents).read(view, required = directRequiredPreparation)
             check(actual == expected) { "Pending prepared membership differs from the assignment batch" }
-            outcome = Outcome(installed, installed.assignmentEvidence(actual))
+            check(actual.isNotEmpty()) { "Direct required transition requires existing source assignments" }
+            val membershipWitness = assignmentWitness(actual)
+            val pending = if (directRequiredPreparation) {
+                PendingRequiredAssignments(this@ExistingRelationshipMove, installed, view, view.stamp(), membershipWitness)
+            } else null
+            outcome = Outcome(installed, installed.assignmentEvidence(membershipWitness), pending)
         }
 
         private fun opposite(binding: ExpectedRelationshipBinding) = if (binding === primary) reciprocal else primary
@@ -1088,6 +1159,23 @@ internal class ExistingRelationshipMove private constructor(
     }
 }
 
+private fun tightenOutgoing(session: DatabaseSessionEmbedded, outgoing: ExpectedLinkStorage) {
+    val tx = session.activeTransaction
+    val atomic = checkNotNull(tx.atomicOperation) { "Required relationship tightening needs an owned writable transaction" }
+    fun requireCustody() {
+        check(session.isActiveOnCurrentThread && session.activeTransactionOrNull === tx && tx.isActive &&
+            tx.atomicOperation === atomic && session.effectiveReadAtomicOperation === atomic &&
+            !tx.isCallBackProcessingInProgress) { "Required relationship tightening lost the caller transaction" }
+    }
+    val property = session.schema.getClass(outgoing.owner).getProperty(outgoing.name)
+    property.setMin("1")
+    requireCustody()
+    property.setMandatory(true)
+    requireCustody()
+    property.setNotNull(true)
+    requireCustody()
+}
+
 private fun assignmentWitness(assignments: Map<Physical, Physical>) = witness {
     // All edges are new. Their RIDs are checked against both bags but are allocated at commit.
     writeInt(assignments.size)
@@ -1110,7 +1198,7 @@ private fun DataOutputStream.physical(id: Physical) {
     writeLong(id.position)
 }
 
-private fun DataOutputStream.properties(properties: Map<String, Property>) {
+private fun DataOutputStream.properties(properties: Map<String, Property>, tightened: String?) {
     fun nullable(value: String?) {
         writeBoolean(value != null)
         if (value != null) writeUTF(value)
@@ -1122,9 +1210,10 @@ private fun DataOutputStream.properties(properties: Map<String, Property>) {
         writeUTF(field.type.name)
         nullable(field.linkedType?.name)
         nullable(field.linkedClass)
-        nullable(field.min)
+        val required = name == tightened
+        nullable(if (required) "1" else field.min)
         nullable(field.max)
-        writeBoolean(field.mandatory)
-        writeBoolean(field.notNull)
+        writeBoolean(required || field.mandatory)
+        writeBoolean(required || field.notNull)
     }
 }
