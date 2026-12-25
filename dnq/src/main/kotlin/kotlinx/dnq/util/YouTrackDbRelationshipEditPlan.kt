@@ -18,6 +18,7 @@ package kotlinx.dnq.util
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
+import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
 import jetbrains.exodus.query.metadata.AssociationEndType.ChildEnd
 import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
 import jetbrains.exodus.query.metadata.AssociationEndType.ParentEnd
@@ -56,6 +57,30 @@ internal class YouTrackDbRelationshipEditPlan private constructor(
 
         fun set(view: YouTrackDbBoundRelationshipView, source: VertexEntityImpl, slot: LinkSlotId, target: VertexEntityImpl?) =
             Planner(view).plan(source, slot, target, Action.SET)
+
+        /** Additive SET only; no row changes until every prepared assignment has been accepted. */
+        fun assignVacantDirected(
+            view: YouTrackDbBoundRelationshipView, slot: LinkSlotId,
+            assignments: List<Pair<VertexEntityImpl, VertexEntityImpl>>,
+        ): YouTrackDbRelationshipEditPlan {
+            val version = view.stamp()
+            val sources = hashSetOf<RID>()
+            val targets = hashSetOf<RID>()
+            val additions = assignments.map { (source, target) ->
+                val binding = view.binding(source, slot, target)
+                val end = binding.expected.use.end.declaration
+                require(end.endType == DirectedAssociationEnd && end.cardinality == _0_1 &&
+                    binding.requiredHelpers.isEmpty()) { "Expected a prepared optional directed end at $slot" }
+                require(source.identity.isPersistent && target.identity.isPersistent && sources.add(source.identity)) {
+                    "Duplicate or unpersisted prepared assignment source ${source.identity}"
+                }
+                check(view.outgoing(source, slot).isEmpty()) { "Prepared assignment source is occupied: ${source.identity}" }
+                if (targets.add(target.identity)) view.checkIncoming(target, binding)
+                PlannedRelationship(source, target, binding)
+            }
+            view.requireCurrent(view.session, version)
+            return YouTrackDbRelationshipEditPlan(view, version, emptyList(), additions, emptyList())
+        }
 
         fun remove(view: YouTrackDbBoundRelationshipView, source: VertexEntityImpl, slot: LinkSlotId, target: VertexEntityImpl) =
             Planner(view).plan(source, slot, target, Action.REMOVE)

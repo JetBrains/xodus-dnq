@@ -91,6 +91,8 @@ internal class YouTrackDbBoundRelationshipView private constructor(
 
     fun stamp() = endpoints.stamp()
 
+    fun visitScopeEdges(label: String, visit: (Edge) -> Unit) = endpoints.visitScopeEdges(label, visit)
+
     fun requireCurrent(session: DatabaseSessionEmbedded, stamp: Long) {
         check(session === this.session && stamp == stamp()) { "Stale relationship plan" }
     }

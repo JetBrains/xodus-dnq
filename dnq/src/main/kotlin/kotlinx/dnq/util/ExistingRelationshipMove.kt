@@ -60,6 +60,7 @@ internal class ExistingRelationshipMove private constructor(
     private val mapping: ExpectedRelationshipMapping,
     private val layout: RelationshipLabelLayout,
     private val exactStockDirected: Boolean = false,
+    private val preparedContract: Boolean = false,
 ) {
     val historicalOnly: Boolean get() = mapping.historicalIntent != null
     private val directions = listOfNotNull(primary, reciprocal)
@@ -98,10 +99,28 @@ internal class ExistingRelationshipMove private constructor(
         }
     }
     private val classes = fields.keys
+    private val preparedContents = if (preparedContract) PreparedDirectedLinkContents(
+        primary.label, bags.single { it.role == OUTGOING }, bags.single { it.role == INCOMING }, ::stockField,
+    ) else null
 
     companion object {
         const val MAX_RECEIPT_LENGTH = 256
         private val edgeKeys = listOf(Edge.DIRECTION_IN, Edge.DIRECTION_OUT)
+        private const val PREPARED_ASSIGNMENTS_RECEIPT = "1-prepared-assignments"
+
+        fun selectPreparedDirected(
+            capture: CompleteDeclarationCapture, owner: String, name: String, target: String,
+        ): ExistingRelationshipMove {
+            val layout = RelationshipLabelLayout.DNQ_RUNTIME
+            val current = requireNotNull(select(capture, layout)) { "Missing current declaration for prepared link" }
+            val end = current.primary.use.end.declaration
+            require(!owner.equals(target, ignoreCase = true) && current.matchesHistoricalLink(owner, name, target) &&
+                end.databaseNameOverride == null && end.property.kotlinName == name) {
+                "Preparation requires the exact current stock optional directed singleton"
+            }
+            return ExistingRelationshipMove(capture, current.primary, null, current.mapping, layout,
+                exactStockDirected = true, preparedContract = true).also { it.requireUncontestedStockDeclarations() }
+        }
 
         fun selectHistoricalDirected(
             capture: CompleteDeclarationCapture, owner: String, name: String, target: String,
@@ -510,6 +529,29 @@ internal class ExistingRelationshipMove private constructor(
         YouTrackDbRelationshipSchemaPreparation(capture, selections, mapping).prepareNewStore(session)
     }
 
+    /** The runner owns the schema transaction, including creation of the stock edge index before commit. */
+    fun prepareAbsentLink(session: DatabaseSessionEmbedded) {
+        val contents = checkNotNull(preparedContents) { "Link creation requires explicit preparation intent" }
+        requireCommitted(session)
+        requireCallerView(session)
+        verifyStockDirectedFootprint(session, present = false)
+        contents.requireAbsent(session)
+        prepareNewStore(session)
+    }
+
+    /** In the original committed pending view, prove no layout or a fully installed, empty layout. */
+    fun acquirePreparedOrAbsent(session: DatabaseSessionEmbedded): Installed? {
+        val contents = checkNotNull(preparedContents) { "Expected an explicit prepared link selection" }
+        requireCommitted(session)
+        requireCallerView(session)
+        if (session.schema.getClass(primary.label) == null) {
+            verifyStockDirectedFootprint(session, present = false)
+            contents.requireAbsent(session)
+            return null
+        }
+        return Installed(session, preparedPending = true).also { it.open(session).requireEmptyPreparedLink() }
+    }
+
     /** The runner owns launcher exclusion and calls this before any preparation or script. */
     fun acquireOriginal(session: DatabaseSessionEmbedded): Installed = Installed(session)
 
@@ -523,14 +565,24 @@ internal class ExistingRelationshipMove private constructor(
         return null
     }
 
-    inner class Installed internal constructor(session: DatabaseSessionEmbedded) {
+    inner class Installed internal constructor(session: DatabaseSessionEmbedded, private val preparedPending: Boolean = false) {
         private val original = run {
             requireCommitted(session)
             observe(session)
         }
 
         fun matchesHistoricalLink(owner: String, name: String, target: String): Boolean =
-            exactStockDirected && this@ExistingRelationshipMove.matchesHistoricalLink(owner, name, target)
+            exactStockDirected && !preparedContract && this@ExistingRelationshipMove.matchesHistoricalLink(owner, name, target)
+
+        fun matchesPreparedLink(owner: String, name: String, target: String): Boolean =
+            preparedContract && this@ExistingRelationshipMove.matchesHistoricalLink(owner, name, target)
+
+        internal fun requirePreparedPending() {
+            check(preparedContract && preparedPending) { "Prepared assignment requires original empty evidence" }
+        }
+
+        internal fun assignmentEvidence(assignments: Map<Physical, Physical>): String =
+            "$PREPARED_ASSIGNMENTS_RECEIPT:${original.digest()}:${assignmentWitness(assignments)}"
 
         fun verifyPersisted(session: DatabaseSessionEmbedded) {
             requireCommitted(session)
@@ -552,6 +604,13 @@ internal class ExistingRelationshipMove private constructor(
             requireCommitted(session)
             require(evidence.length <= MAX_RECEIPT_LENGTH) { "Oversized existing relationship receipt" }
             val parts = evidence.split(':')
+            if (preparedContract) {
+                require(parts.size == 3 && parts[0] == PREPARED_ASSIGNMENTS_RECEIPT &&
+                    parts[2].matches(Regex("[0-9a-f]{64}"))) { "Invalid prepared assignments receipt" }
+                check(parts[1] == original.digest()) { "Prepared receipt does not match the installed binding" }
+                open(session).verifyPreparedAssignments(parts[2])
+                return
+            }
             val expectedSize = when {
                 collectionOnly -> 7
                 replacementOnly -> 11
@@ -633,6 +692,34 @@ internal class ExistingRelationshipMove private constructor(
         }
         var outcome: Outcome? = null
             private set
+        private var assignedPreparedLink = false
+
+        internal fun requireEmptyPreparedLink() {
+            val contents = checkNotNull(preparedContents)
+            check(contents.read(view).isEmpty()) { "Prepared relationship must be initially empty" }
+        }
+
+        internal fun verifyPreparedAssignments(expected: String) {
+            val contents = checkNotNull(preparedContents)
+            check(assignmentWitness(contents.read(view)) == expected) { "Persisted prepared membership differs" }
+        }
+
+        /** One caller-owned batch, including an explicit checked empty batch. */
+        fun assignPreparedLink(name: String, assignments: List<Pair<VertexEntityImpl, VertexEntityImpl>>) {
+            installed.requirePreparedPending()
+            require(name == primary.use.end.declaration.databaseName) { "Wrong prepared link [$name]" }
+            check(!assignedPreparedLink && outcome == null) { "Only one prepared assignment batch is supported" }
+            requireCommitted(session)
+            requireEmptyPreparedLink()
+            val plan = YouTrackDbRelationshipEditPlan.assignVacantDirected(view, primary.use.end.slot, assignments)
+            assignedPreparedLink = true
+            if (plan.additions.isEmpty()) return
+            val expected = plan.additions.associate { it.source.identity.key() to it.target.identity.key() }
+            YouTrackDbRelationshipWriter(session).apply(plan)
+            val actual = checkNotNull(preparedContents).read(view)
+            check(actual == expected) { "Pending prepared membership differs from the assignment batch" }
+            outcome = Outcome(installed, installed.assignmentEvidence(actual))
+        }
 
         private fun opposite(binding: ExpectedRelationshipBinding) = if (binding === primary) reciprocal else primary
 
@@ -878,6 +965,7 @@ internal class ExistingRelationshipMove private constructor(
 
         /** If native application or readback fails, the caller must abort its transaction. */
         fun moveExistingLink(source: VertexEntityImpl, name: String, destination: VertexEntityImpl) {
+            require(!preparedContract) { "Prepared links accept only the checked assignment batch" }
             check(outcome == null) { "Only one existing relationship move is supported" }
             val direction = namedEnd(source, name, singletonCardinality)
             require(view.type(destination) == direction.use.target) { "Wrong destination type for [$name]" }
@@ -916,6 +1004,15 @@ internal class ExistingRelationshipMove private constructor(
             val membership = Move(from, old, to).digest(listOf(sourceAfter, formerAfter, destinationAfter), ownership)
             outcome = Outcome(installed, installed.evidence(membership, from, old, to))
         }
+    }
+}
+
+private fun assignmentWitness(assignments: Map<Physical, Physical>) = witness {
+    // All edges are new. Their RIDs are checked against both bags but are allocated at commit.
+    writeInt(assignments.size)
+    for (source in assignments.keys.sortedWith(compareBy(Physical::collection, Physical::position))) {
+        physical(source)
+        physical(assignments.getValue(source))
     }
 }
 

@@ -1039,6 +1039,139 @@ class ExistingRelationshipMoveDiskTest {
         }
     }
 
+    class BackfillIssue(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<BackfillIssue>("Issue", storeContainer = PreparationNoStore)
+        var project by xdLink0_1(Project)
+    }
+
+    @Test
+    fun newlyPreparedDirectedProjectBackfillsAtomicallyOnDisk() = withPreparationHierarchy {
+        XdModel.registerNodes(BackfillIssue, Project)
+        val declared = XdModel.captureMigrationDeclarations()
+        val selected = ExistingRelationshipMove.selectPreparedDirected(declared, "Issue", "project", "Project")
+        val params = params()
+        val ids = open(params, create = true) {
+            val init = begin()
+            schema.createVertexClass("Issue")
+            schema.createVertexClass("Project")
+            init.commit()
+
+            val tx = begin()
+            val rows = List(5) { index ->
+                (newVertex(if (index < 3) "Issue" else "Project") as VertexEntityImpl).apply {
+                    setProperty("marker", index)
+                }
+            }
+            tx.commit()
+            rows.map { it.identity.key() }
+        }
+
+        fun DatabaseSessionEmbedded.memberships(): List<Map<Physical, Physical>> = ids.mapIndexed { index, id ->
+            val vertex = load(id)
+            assertEquals(index, vertex.getProperty<Int>("marker"))
+            val field = if (index < 3) "out_project_link" else "in_project_link"
+            vertex.bag(field)?.iterator()?.asSequence()?.associate {
+                it.secondaryRid().key() to it.primaryRid().key()
+            }.orEmpty()
+        }
+
+        fun assertAssigned(members: List<Map<Physical, Physical>>) {
+            val project = ids[3]
+            val first = members[0].getValue(project)
+            val second = members[1].getValue(project)
+            assertNotEquals(first, second)
+            assertEquals(listOf(mapOf(project to first), mapOf(project to second), emptyMap(),
+                mapOf(ids[0] to first, ids[1] to second), emptyMap()), members)
+        }
+
+        open(params) {
+            read { assertNull(selected.acquirePreparedOrAbsent(this)) }
+            val occupied = begin()
+            load(ids[2]).setProperty("project_targetEntityId", "old undeclared helper")
+            occupied.commit()
+            read { assertFailsWith<IllegalStateException> { selected.acquirePreparedOrAbsent(this) } }
+            val cleanup = begin()
+            load(ids[2]).removeProperty<String>("project_targetEntityId")
+            cleanup.commit()
+
+            val preparation = begin()
+            selected.prepareAbsentLink(this)
+            schema.getClass("project_link").createIndex("project_link_in_out_unique", INDEX_TYPE.UNIQUE, "in", "out")
+            preparation.commit()
+        }
+
+        val witness = open(params) {
+            val installed = read {
+                assertNotNull(selected.acquirePreparedOrAbsent(this)).also {
+                    assertTrue(it.matchesPreparedLink("Issue", "project", "Project"))
+                    assertFalse(it.matchesHistoricalLink("Issue", "project", "Project"))
+                }
+            }
+            val empty = begin()
+            val noop = installed.open(this)
+            noop.assignPreparedLink("project", emptyList())
+            assertNull(noop.outcome)
+            assertFailsWith<IllegalStateException> { noop.assignPreparedLink("project", emptyList()) }
+            assertEquals(0, empty.recordOperationsCount)
+            empty.rollback()
+
+            val dirty = begin()
+            load(ids[2]).setProperty("marker", -1)
+            assertFailsWith<IllegalStateException> { installed.open(this).assignPreparedLink("project", emptyList()) }
+            dirty.rollback()
+
+            fun attempt(commit: Boolean): String {
+                val tx = begin()
+                val operations = installed.open(this)
+                val first = load(ids[0])
+                val second = load(ids[1])
+                val project = load(ids[3])
+                assertFailsWith<IllegalArgumentException> {
+                    operations.assignPreparedLink("project", listOf(first to project, first to load(ids[4])))
+                }
+                assertEquals(0, tx.recordOperationsCount)
+                operations.assignPreparedLink("project", listOf(first to project, second to project))
+                assertSame(tx, activeTransaction)
+                val observer = installed.open(this)
+                assertSame(project, observer.linkedRow(first, "project"))
+                assertSame(project, observer.linkedRow(second, "project"))
+                assertNull(observer.linkedRow(load(ids[2]), "project"))
+                assertAssigned(memberships())
+                val outcome = assertNotNull(operations.outcome)
+                if (commit) tx.commit() else tx.rollback()
+                return outcome.evidence
+            }
+
+            val aborted = attempt(commit = false)
+            read {
+                assertTrue(memberships().all { it.isEmpty() })
+                assertNotNull(selected.acquirePreparedOrAbsent(this))
+                assertFailsWith<IllegalStateException> { selected.acquireOriginal(this).verifyPersistedOutcome(this, aborted) }
+            }
+            attempt(commit = true).also { assertEquals(aborted, it) }
+        }
+
+        open(params) {
+            read {
+                val committed = selected.acquireOriginal(this)
+                committed.verifyPersistedOutcome(this, witness)
+                assertAssigned(memberships())
+                assertFailsWith<IllegalStateException> { selected.acquirePreparedOrAbsent(this) }
+            }
+            val extra = begin()
+            load(ids[2]).addEdge(load(ids[4]), "project_link")
+            extra.commit()
+        }
+
+        open(params) {
+            read {
+                val committed = selected.acquireOriginal(this)
+                val failure = assertFailsWith<IllegalStateException> { committed.verifyPersistedOutcome(this, witness) }
+                assertContains(failure.message.orEmpty(), "Persisted prepared membership differs")
+            }
+        }
+    }
+
     @Test
     fun untypedInstalledEndpointIsRefusedInOriginalCommittedRead() {
         val params = params()

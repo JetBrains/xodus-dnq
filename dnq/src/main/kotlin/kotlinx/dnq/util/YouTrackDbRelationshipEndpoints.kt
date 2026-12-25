@@ -126,6 +126,16 @@ internal class YouTrackDbRelationshipEndpoints(
         }
     }
 
+    /** Complete selected extent in the same live view as the endpoint buckets. */
+    fun visitScopeEdges(label: String, visit: (Edge) -> Unit) {
+        val version = stamp()
+        for (edges in base.getValue(label).outgoing.values) {
+            for (edge in edges) if (tx.getRecordEntry(edge.rid) == null) visit(edge)
+        }
+        for (edges in pending[label]?.outgoing?.values.orEmpty()) edges.forEach(visit)
+        check(stamp() == version) { "Caller changed while reading relationship extent [$label]" }
+    }
+
     fun read(row: RecordAbstract, label: String): Edge {
         check(row is EdgeEntityImpl && row.getImmutableSchemaClass(session)?.name == label &&
             owners[row.identity.collectionId] == label) { "Wrong edge class for ${row.identity}: expected [$label]" }
