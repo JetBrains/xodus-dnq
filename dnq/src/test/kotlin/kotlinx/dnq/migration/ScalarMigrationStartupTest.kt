@@ -17,6 +17,7 @@ package kotlinx.dnq.migration
 
 import com.jetbrains.teamsys.dnq.database.TransientEntityStoreImpl
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import jetbrains.exodus.entitystore.Entity
 import kotlinx.dnq.XdEntity
 import kotlinx.dnq.XdModel
@@ -29,9 +30,11 @@ import kotlinx.dnq.store.container.StaticStoreContainer
 import kotlinx.dnq.util.ExistingRelationshipMove
 import kotlinx.dnq.util.RelationshipLabelLayout.DNQ_RUNTIME
 import kotlinx.dnq.util.captureMigrationDeclarations
+import kotlinx.dnq.xdChildren0_N
 import kotlinx.dnq.xdLink0_1
 import kotlinx.dnq.xdLink0_N
 import kotlinx.dnq.xdLink1
+import kotlinx.dnq.xdParent
 import kotlinx.dnq.xdRequiredStringProp
 import kotlinx.dnq.xdStringProp
 import org.junit.Rule
@@ -831,6 +834,91 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun movesAnExistingDocumentBetweenFoldersAndPreservesParentRoles() = isolated {
+        install(Folder, Document)
+        val before = mapOf("moving" to "left", "stay-left" to "left", "stay-right" to "right", "independent" to "separate")
+        val after = before + ("moving" to "right")
+        fun childrenByFolder(owners: Map<String, String>) =
+            owners.entries.groupBy({ it.value }, { it.key }).mapValues { it.value.toSet() }
+
+        val initialIds = start(CREATE_ONLY) { store ->
+            store.transactional {
+                val folders = before.values.distinct().associateWith { id -> Folder.new { name = id } }
+                val documents = before.mapValues { (id, parent) ->
+                    Document.new { name = id; folder = folders.getValue(parent) }
+                }
+                assertEquals(before, documents.mapValues { it.value.folder.name })
+                documents.mapValues { it.value.xdId } to folders.mapValues { it.value.xdId }
+            }
+        }
+
+        fun assertOwnership(store: TransientEntityStoreImpl, expected: Map<String, String>) = store.transactional {
+            val documents = Document.all().toList()
+            val folders = Folder.all().toList()
+            assertEquals(expected, documents.associate { it.name to it.folder.name })
+            assertEquals(childrenByFolder(expected), folders.associate { it.name to it.documents.toList().map { doc -> doc.name }.toSet() })
+            assertEquals(initialIds, documents.associate { it.name to it.xdId } to folders.associate { it.name to it.xdId })
+        }
+        fun checkRawRoles(session: DatabaseSessionEmbedded): Map<String, String> =
+            session.activeTransaction.query("select from Document").use { rows ->
+                rows.entityStream().iterator().asSequence().associate { entity ->
+                    val document = entity as EntityImpl
+                    val roles = document.rawEntries.filter { it.key in AGGREGATION_ROLES && it.value.exists() }
+                        .associate { it.key to it.value.value }
+                    assertEquals(AGGREGATION_ROLES, roles)
+                    assertNotNull(document.getProperty<String>("name")) to document.identity.toString()
+                }
+            }
+
+        start(OPEN_EXISTING) { assertOwnership(it, before) }
+        val originalRecords = readDisk(block = ::checkRawRoles)
+        assertEquals(before.keys, originalRecords.keys)
+
+        val executions = mutableListOf<String>()
+        val injected = IllegalStateException("fail after observing the new folder and both child lists")
+        var failAfterObserving = true
+        val move = MigrationScript("move-document") {
+            executions += "move-document"
+            val document = rows("Document").single { it.requireText("name") == "moving" }
+            val folder = rows("Folder").single { it.requireText("name") == "right" }
+            document.moveExistingLink("folder", folder)
+        }
+        val observe = MigrationScript("observe-folder-move") {
+            executions += "observe-folder-move"
+            assertEquals(after, rows("Document").associate {
+                it.requireText("name") to it.linkedRow("folder")?.requireText("name")
+            })
+            assertEquals(childrenByFolder(after), rows("Folder").associate { folder ->
+                folder.requireText("name") to folder.linkedRows("documents").map { it.requireText("name") }.toSet()
+            })
+            if (failAfterObserving) throw injected
+        }
+        val catalog = listOf(move, observe)
+        val scripts = ScalarMigrationScripts(catalog)
+        val attempt = listOf("move-document", "observe-folder-move")
+        fun checkPersisted(pending: List<String>) = readDisk { session ->
+            assertEquals(originalRecords, checkRawRoles(session))
+            val state = scripts.readState(session)
+            assertEquals(pending, state.pendingIds)
+            assertNull(state.relationshipReceipt)
+        }
+
+        val failed = rejectStart(OPEN_EXISTING, catalog)
+        assertTrue(generateSequence(failed) { it.cause }.any { it === injected }, "The observer must see the real pending folder move")
+        assertEquals(attempt, executions)
+        checkPersisted(attempt)
+        start(OPEN_EXISTING) { assertOwnership(it, before) }
+
+        failAfterObserving = false
+        start(OPEN_EXISTING, catalog) { assertOwnership(it, after) }
+        assertEquals(attempt + attempt, executions)
+        start(OPEN_EXISTING, catalog) { assertOwnership(it, after) }
+        assertUnpublished()
+        checkPersisted(emptyList())
+        assertEquals(attempt + attempt, executions, "Reopen must not replay the committed folder move or observer")
+    }
+
+    @Test
     fun reopensACommittedMoveBeforeReadinessWasClearedWithoutReplayingIt() = isolated {
         seedRelationship()
         var executions = 0
@@ -938,7 +1026,7 @@ class ScalarMigrationStartupTest {
         return failure
     }
 
-    private fun readDisk(databaseName: String = NAME, block: (DatabaseSessionEmbedded) -> Unit) =
+    private fun <T> readDisk(databaseName: String = NAME, block: (DatabaseSessionEmbedded) -> T): T =
         withDiskMigrationTarget(base, databaseName, USER, PASSWORD, OPEN_EXISTING, assurances) { target ->
             target.withSession { session -> session.read { block(session) } }
         }
@@ -1083,6 +1171,18 @@ class ScalarMigrationStartupTest {
         var name by xdRequiredStringProp()
     }
 
+    class Folder(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<Folder>()
+        var name by xdRequiredStringProp()
+        val documents: XdMutableQuery<Document> by xdChildren0_N(Document::folder)
+    }
+
+    class Document(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<Document>()
+        var name by xdRequiredStringProp()
+        var folder: Folder by xdParent(Folder::documents)
+    }
+
     class RequiredProject(entity: Entity) : XdEntity(entity) {
         companion object : XdNaturalEntityType<RequiredProject>("Project")
         val issues: XdMutableQuery<RequiredIssue> by xdLink0_N(RequiredIssue::project)
@@ -1097,5 +1197,9 @@ class ScalarMigrationStartupTest {
         const val NAME = "people"
         const val USER = "admin"
         const val PASSWORD = "password"
+        val AGGREGATION_ROLES = mapOf(
+            "__PARENT_TO_CHILD_LINK_NAME__" to "documents",
+            "__CHILD_TO_PARENT_LINK_NAME__" to "folder",
+        )
     }
 }
