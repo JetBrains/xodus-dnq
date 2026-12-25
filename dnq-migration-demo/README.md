@@ -61,6 +61,20 @@ links=$(mktemp -d)
 
 The failed launch observes the reviewer move and then rolls it back. V2 moves `ISSUE-42` from Kai to Sam and leaves all project assignments untouched, including unassigned issues. The launcher checks both relationships through ordinary DNQ reads. On restart neither script runs again.
 
+## Add an optional project link to existing issues
+
+Use a fresh directory. V1 contains Issues with `projectCode` and Projects with `code`, but no relationship. V2 installs optional `Issue.project` and links the existing rows by exact code.
+
+```sh
+backfill=$(mktemp -d)
+"$demo" project-backfill v1 "$backfill"
+"$demo" project-backfill fail "$backfill"
+"$demo" project-backfill v2 "$backfill"
+"$demo" project-backfill repeat "$backfill"
+```
+
+The failed launch observes the pending assignments and then rolls them back. Retry links two issues to `core` and one to `web`, and leaves the unknown code unassigned. It refuses to guess if an issue's code matches more than one project. All original rows keep their identities and neither script runs on restart.
+
 ## Many-to-many watcher membership changes
 
 Use a fresh dedicated directory. Both `Issue.watchers` and `Watcher.watchedIssues` are collections.

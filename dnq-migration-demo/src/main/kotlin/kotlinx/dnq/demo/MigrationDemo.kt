@@ -58,7 +58,7 @@ internal enum class DemoPhase(val title: String) {
 
 private enum class Scenario {
     SCALAR, ISSUE_PROJECT, REVIEWER, WATCHERS, LEAP, REVIEWER_LEAP, ROUTING_LEAP, DIRECTED_WATCHERS,
-    APPROVAL, REQUIRED_OWNER, FOLDER, INDEPENDENT_LINKS
+    APPROVAL, REQUIRED_OWNER, FOLDER, INDEPENDENT_LINKS, PROJECT_BACKFILL
 }
 
 fun main(args: Array<String>) {
@@ -90,6 +90,7 @@ fun main(args: Array<String>) {
         "required-owner" -> Scenario.REQUIRED_OWNER
         "folder" -> Scenario.FOLDER
         "independent-links" -> Scenario.INDEPENDENT_LINKS
+        "project-backfill" -> Scenario.PROJECT_BACKFILL
         else -> Scenario.SCALAR
     }
     val isLeap = scenario == Scenario.LEAP || scenario == Scenario.REVIEWER_LEAP || scenario == Scenario.ROUTING_LEAP
@@ -112,7 +113,7 @@ fun main(args: Array<String>) {
     }
     val phaseIndex = if (scenario == Scenario.SCALAR) 0 else 1
     val hasV3 = isLeap || scenario == Scenario.DIRECTED_WATCHERS || scenario == Scenario.WATCHERS
-    val usage = "Usage: dnq-migration-demo [issue-project|reviewer|watchers|leap|reviewer-leap|routing-leap|directed-watchers|approval|required-owner|folder|independent-links] <phase> <directory>"
+    val usage = "Usage: dnq-migration-demo [issue-project|reviewer|watchers|leap|reviewer-leap|routing-leap|directed-watchers|approval|required-owner|folder|independent-links|project-backfill] <phase> <directory>"
     require(args.size == phaseIndex + 2) { usage }
     val phase = when (args[phaseIndex]) {
         "v1" -> DemoPhase.CREATE
@@ -120,7 +121,7 @@ fun main(args: Array<String>) {
         "v3" -> if (hasV3) DemoPhase.LATEST else throw IllegalArgumentException(usage)
         "repeat" -> DemoPhase.REPEAT
         "fail" -> when (scenario) {
-            Scenario.ISSUE_PROJECT, Scenario.APPROVAL, Scenario.FOLDER, Scenario.INDEPENDENT_LINKS -> DemoPhase.FAIL
+            Scenario.ISSUE_PROJECT, Scenario.APPROVAL, Scenario.FOLDER, Scenario.INDEPENDENT_LINKS, Scenario.PROJECT_BACKFILL -> DemoPhase.FAIL
             else -> if (hasV3) DemoPhase.FAIL else throw IllegalArgumentException(usage)
         }
         else -> throw IllegalArgumentException(usage)
@@ -140,6 +141,7 @@ fun main(args: Array<String>) {
             Scenario.REQUIRED_OWNER -> runRequiredOwnerDemo(base, phase)
             Scenario.FOLDER -> runParentChildDemo(base, phase)
             Scenario.INDEPENDENT_LINKS -> runIndependentLinksDemo(base, phase)
+            Scenario.PROJECT_BACKFILL -> runProjectBackfillDemo(base, phase)
             Scenario.SCALAR -> if (phase == DemoPhase.CREATE) createV1(base)
             else launchV2(base, repeat = phase == DemoPhase.REPEAT)
         }
