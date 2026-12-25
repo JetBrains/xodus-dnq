@@ -1316,6 +1316,111 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun addsAProjectLinkWithAtomicBatchRetryAndNoReplay() = isolated {
+        val link = MigrationHistoricalDirectedLink("Issue", "project", "Project")
+        val preparedEdge = "project_link"
+        val retry = "retry"
+        val ambiguous = "ambiguous"
+        val assignments = mapOf("alpha" to "a", "beta" to "b", "unmatched" to null)
+        install(ProjectCodeIssueV1, CodedProject)
+        val ids = listOf(retry, ambiguous).associateWith { database ->
+            start(CREATE_ONLY, databaseName = database) { store ->
+                store.transactional {
+                    CodedProject.new { code = "a" }
+                    CodedProject.new { code = "b" }
+                    if (database == ambiguous) CodedProject.new { code = "b" }
+                    ProjectCodeIssueV1.new { name = "alpha"; projectCode = "a" }
+                    ProjectCodeIssueV1.new { name = "beta"; projectCode = "b" }
+                    ProjectCodeIssueV1.new { name = "unmatched"; projectCode = "missing" }
+                    ProjectCodeIssueV1.all().toList().associate { it.name to it.xdId } to
+                        CodedProject.all().toList().groupBy({ it.code }, { it.xdId }).mapValues { it.value.toSet() }
+                }
+            }
+        }
+        install(ProjectCodeIssueV2, CodedProject)
+        var historicalRan = false
+        val ordinary = MigrationScript("historical-project-only", historicalLink = link) { historicalRan = true }
+        rejectStart(OPEN_EXISTING, listOf(ordinary), retry)
+        assertFalse(historicalRan)
+        readDisk(retry) { session ->
+            assertNull(session.schema.getClass(preparedEdge))
+            assertNull(session.schema.getClass("Issue").getProperty("out_$preparedEdge"))
+            assertNull(session.schema.getClass("Project").getProperty("in_$preparedEdge"))
+        }
+
+        val aborted = IllegalStateException("injected abort after project assignment batch")
+        var abortAfterBatch = false
+        var attemptedBatches = 0
+        var executions = 0
+        val script = MigrationScript.addOptionalDirectedLink("populate-project", link) {
+            executions++
+            val projects = rows("Project").groupBy { it.requireText("code") }
+            val edits = rows("Issue").sortedBy { it.requireText("name") }.mapNotNull { issue ->
+                val code = issue.requireText("projectCode")
+                val matches = projects[code].orEmpty()
+                check(matches.size <= 1) { "Ambiguous project code: $code" }
+                matches.singleOrNull()?.let { issue to it }
+            }
+            attemptedBatches++
+            assignPreparedLink(link, edits)
+            if (abortAfterBatch) throw aborted
+        }
+        val catalog = listOf(script)
+
+        fun assertPreparedButUnassigned(database: String) = readDisk(database) { session ->
+            val state = ScalarMigrationScripts(catalog).readState(session)
+            assertEquals(listOf("populate-project"), state.pendingIds)
+            assertNull(state.relationshipReceipt)
+            assertEquals(preparedEdge, session.schema.getClass("Issue").getProperty("out_$preparedEdge").linkedClass?.name)
+            assertEquals(preparedEdge, session.schema.getClass("Project").getProperty("in_$preparedEdge").linkedClass?.name)
+            assertTrue(session.schema.indexExists("${preparedEdge}_in_out_unique"))
+            val tx = session.activeTransaction
+            tx.query("select from $preparedEdge").use { assertFalse(it.entityStream().iterator().hasNext()) }
+            tx.query("select from Issue").use { rows ->
+                rows.entityStream().iterator().asSequence().forEach { issue ->
+                    val bag = (issue as EntityImpl).rawEntries
+                        .singleOrNull { it.key == "out_$preparedEdge" && it.value.exists() }?.value?.value as? LinkBag
+                    assertTrue(bag == null || !bag.iterator().hasNext())
+                }
+            }
+        }
+        val duplicate = rejectStart(OPEN_EXISTING, catalog, ambiguous)
+        assertEquals("Ambiguous project code: b", duplicate.message)
+        assertEquals(1, executions)
+        assertEquals(0, attemptedBatches)
+        assertPreparedButUnassigned(ambiguous)
+
+        abortAfterBatch = true
+        assertSame(aborted, rejectStart(OPEN_EXISTING, catalog, retry))
+        assertEquals(2, executions)
+        assertEquals(1, attemptedBatches)
+        assertPreparedButUnassigned(retry)
+
+        fun assertLinked() = start(OPEN_EXISTING, catalog, retry) { store ->
+            store.transactional {
+                val issues = ProjectCodeIssueV2.all().toList()
+                assertEquals(assignments, issues.associate { it.name to it.project?.code })
+                val (issueIds, projectIds) = ids.getValue(retry)
+                assertEquals(issueIds, issues.associate { it.name to it.xdId })
+                assertEquals(projectIds, CodedProject.all().toList().groupBy({ it.code }, { it.xdId }).mapValues { it.value.toSet() })
+            }
+        }
+        abortAfterBatch = false
+        assertLinked()
+        assertEquals(3, executions)
+        assertEquals(2, attemptedBatches)
+        readDisk(retry) { session ->
+            val state = ScalarMigrationScripts(catalog).readState(session)
+            assertTrue(state.pendingIds.isEmpty())
+            assertNull(state.relationshipReceipt)
+        }
+        assertLinked()
+        assertEquals(3, executions)
+        assertEquals(2, attemptedBatches)
+        assertUnpublished()
+    }
+
+    @Test
     fun verifiesBothDeclaredLinksButGrantsOnlyReviewerDuringMigration() = isolated {
         install(DualLinkIssue, Reviewer, IssueProject)
         val before = mapOf("moving" to ("left" to "current"), "untouched" to ("right" to "other"))
@@ -1709,6 +1814,24 @@ class ScalarMigrationStartupTest {
         companion object : XdNaturalEntityType<RoutedHistoricalIssueV3>("Issue")
         var name by xdRequiredStringProp()
         var routingLabel by xdRequiredStringProp()
+    }
+
+    class ProjectCodeIssueV1(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<ProjectCodeIssueV1>("Issue")
+        var name by xdRequiredStringProp()
+        var projectCode by xdRequiredStringProp()
+    }
+
+    class ProjectCodeIssueV2(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<ProjectCodeIssueV2>("Issue")
+        var name by xdRequiredStringProp()
+        var projectCode by xdRequiredStringProp()
+        var project: CodedProject? by xdLink0_1(CodedProject)
+    }
+
+    class CodedProject(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<CodedProject>("Project")
+        var code by xdRequiredStringProp()
     }
 
     class DualLinkIssue(entity: Entity) : XdEntity(entity) {

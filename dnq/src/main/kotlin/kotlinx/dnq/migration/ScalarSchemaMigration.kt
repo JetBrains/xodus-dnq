@@ -140,10 +140,15 @@ internal class ScalarSchemaMigration private constructor(
             session: DatabaseSessionEmbedded,
             relationship: RelationshipFootprint? = null,
             historical: List<IntermediateScalarPlan> = emptyList(),
+            storedRelationship: RelationshipFootprint? = relationship,
+            requireUnchanged: Boolean = false,
         ): ScalarSchemaMigration {
             session.checkCleanView()
             val desired = projectHistorical(projectTarget(target, relationship), historical)
-            val original = compare(session, desired, relationship)
+            val original = compare(session, desired, storedRelationship)
+            check(!requireUnchanged || original.changes.isEmpty()) {
+                "Relationship addition requires unchanged scalar declarations"
+            }
             val added = original.changes.filterValues { it.original == null }
             val inspect = buildMap {
                 for ((slot, change) in added) put(slot, change.type)
@@ -176,7 +181,7 @@ internal class ScalarSchemaMigration private constructor(
                     })
                 }
             }
-            return ScalarSchemaMigration(desired, relationship, original, writable)
+            return ScalarSchemaMigration(desired, storedRelationship, original, writable)
         }
 
         private const val HISTORY_CLASS = "DnqMigrationHistory"

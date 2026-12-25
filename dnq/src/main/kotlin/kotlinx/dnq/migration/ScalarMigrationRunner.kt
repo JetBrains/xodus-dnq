@@ -47,8 +47,14 @@ internal class ScalarMigrationRunner(
     private val nativeIndex = FreshNativeLinkIndex.select(capture)
     val runtimeDeclarations = nativeIndex?.let { capture.withoutNativeIndex(it.linkAddress) } ?: capture
     private val entityNames = runtimeDeclarations.declarations.types.keys
-    private val independent = ExistingRelationshipMove.selectIndependentDirected(runtimeDeclarations, scripts.historicalLink)
-    private val relationship = if (independent == null) {
+    private val addition = scripts.optionalDirectedLinkPreparation?.let { link ->
+        require(nativeIndex == null) { "Relationship addition does not support a native application index" }
+        ExistingRelationshipMove.selectPreparedDirected(runtimeDeclarations, link.owner, link.name, link.target)
+    }
+    private val independent = if (addition == null) {
+        ExistingRelationshipMove.selectIndependentDirected(runtimeDeclarations, scripts.historicalLink)
+    } else null
+    private val relationship = addition ?: if (independent == null) {
         scripts.historicalLink?.let { link ->
             require(nativeIndex == null) { "Historical relationships are not supported with the native application index" }
             ExistingRelationshipMove.selectHistoricalDirected(runtimeDeclarations, link.owner, link.name, link.target)
@@ -59,6 +65,7 @@ internal class ScalarMigrationRunner(
 
     init {
         require(independent == null || nativeIndex == null) { "Two-link startup does not support a native application index" }
+        require(addition == null || retainedIntermediates.isEmpty()) { "Relationship addition does not support scalar intermediates" }
         ScalarSchemaMigration.validateTarget(runtimeDeclarations, footprint, retainedIntermediates)
     }
 
@@ -85,7 +92,7 @@ internal class ScalarMigrationRunner(
 
     fun prepareForRuntime(target: DiskMigrationTarget) {
         val (installed, outcome, recheckRelationship) = if (target.exclusivelyCreated) {
-            Prepared(initialize(target), recheckRelationship = independent == null && relationship?.historicalOnly != true)
+            Prepared(initialize(target), recheckRelationship = addition == null && independent == null && relationship?.historicalOnly != true)
         } else upgrade(target)
 
         // Even after a no-op preflight, readiness is from a newly opened, committed view.
@@ -134,14 +141,16 @@ internal class ScalarMigrationRunner(
     }
 
     private fun upgrade(target: DiskMigrationTarget): Prepared {
-        val (state, installed) = target.inTransaction(writable = false) { session ->
+        val (state, original) = target.inTransaction(writable = false) { session ->
             // No legacy adoption and no recovery from an unmarked physical create.
             val state = readHistory(target, session)
             check(nativeIndex == null || state.pendingIds.isEmpty() && state.relationshipReceipt == null) {
                 "${target.description}: native-index startup does not support pending migration work"
             }
-            val relations = acquireOriginalRelationships(session)
-            check(!state.historicalLinkPending || relations?.operation != null) {
+            val relations = if (state.optionalDirectedLinkPreparationPending) {
+                acquirePreparedRelationship(session)
+            } else acquireOriginalRelationships(session)
+            check(!state.historicalLinkPending || state.optionalDirectedLinkPreparationPending || relations?.operation != null) {
                 "${target.description}: pending scripts require installed historical link ${scripts.historicalLink?.name}"
             }
             state.relationshipReceipt?.let { verifyReceipt(target, session, relations?.operation, it) }
@@ -156,6 +165,15 @@ internal class ScalarMigrationRunner(
         }
         state.relationshipReceipt?.let { clearReceipt(target, it) }
 
+        val installed = if (state.optionalDirectedLinkPreparationPending && original.relationships == null) {
+            prepareRelationship(target)
+            target.inTransaction(writable = false) { session ->
+                val prepared = checkNotNull(acquirePreparedRelationship(session)) {
+                    "${target.description}: new relationship preparation did not persist"
+                }
+                acquireInstalled(session, prepared, state.intermediates)
+            }
+        } else original
         val scalars = installed.scalars
         val needsAttempt = state.pendingIds.isNotEmpty() || scalars.needsFinalization
         if (scalars.needsPreparation) {
@@ -173,6 +191,17 @@ internal class ScalarMigrationRunner(
         val recheck = independent == null && scripts.historicalLink == null || scalars.needsPreparation || needsAttempt ||
             state.relationshipReceipt != null
         return Prepared(installed, outcome, recheckRelationship = recheck)
+    }
+
+    private fun acquirePreparedRelationship(session: DatabaseSessionEmbedded): Relationships? =
+        checkNotNull(addition).acquirePreparedOrAbsent(session)?.let { Relationships(checkNotNull(footprint), it) }
+
+    private fun prepareRelationship(target: DiskMigrationTarget) {
+        target.inTransaction(writable = true) { session ->
+            val selection = checkNotNull(addition)
+            selection.prepareAbsentLink(session)
+            session.applyIndices(edgeIndices(selection.edgeLabels))
+        }
     }
 
     private fun acquireOriginalRelationships(session: DatabaseSessionEmbedded): Relationships? {
@@ -194,7 +223,12 @@ internal class ScalarMigrationRunner(
         verifyRuntimeBackings(session, installed?.footprint)
         nativeIndex?.verifyInstalled(session)
         // A catalog claim is not permission to ignore an arbitrary edge or BAG declaration.
-        return Installed(ScalarSchemaMigration.preflight(runtimeDeclarations, session, installed?.footprint, historical), installed)
+        val proved = installed?.footprint
+        val scalars = ScalarSchemaMigration.preflight(
+            runtimeDeclarations, session, if (addition != null) footprint else proved, historical,
+            storedRelationship = proved, requireUnchanged = addition != null,
+        )
+        return Installed(scalars, installed)
     }
 
     private fun readHistory(target: DiskMigrationTarget, session: DatabaseSessionEmbedded): ScalarMigrationScripts.HistoryState =
@@ -240,10 +274,7 @@ internal class ScalarMigrationRunner(
         }
         target.inTransaction(writable = true) { session ->
             val edgeLabels = independent?.footprint?.edgeLabels ?: modeledRelationship?.edgeLabels.orEmpty()
-            val edgeIndices = edgeLabels.associateWith { label ->
-                setOf(DeferredIndex(label, EDGE_KEYS, unique = true))
-            }
-            session.applyIndices(indices + edgeIndices)
+            session.applyIndices(indices + edgeIndices(edgeLabels))
         }
         nativeIndex?.let { target.withSession(it::buildNew) }
         val initial = target.inTransaction(writable = false) { session ->
@@ -257,6 +288,10 @@ internal class ScalarMigrationRunner(
         // Do not mark origin until committed V1 schema and runtime backings are verified.
         target.inTransaction(writable = true, operation = scripts::initializeNewDatabase)
         return initial
+    }
+
+    private fun edgeIndices(labels: Set<String>) = labels.associateWith { label ->
+        setOf(DeferredIndex(label, EDGE_KEYS, unique = true))
     }
 
     private fun verifyRuntimeBackings(session: DatabaseSessionEmbedded, installed: RelationshipFootprint?) {
