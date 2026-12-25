@@ -147,6 +147,27 @@ stepped=$(mktemp -d)
 
 `fail` deliberately aborts the V3 script after it changes data. The direct path keeps both scripts pending; the stepped path preserves the already committed V2 data and completion. On retry the direct path runs both scripts, while the stepped path runs only V3. Each launch checks that the original row identities are retained. `compare` checks the same persisted values, constraints, and completed IDs across the two stores.
 
+## Skip V2: read a historical reviewer link
+
+V2 moves `ISSUE-42` from Kai to Sam. V3 no longer declares `Issue.reviewer`, but its migration reads the retained link to populate required `Issue.reviewerName`. The old relationship remains on disk.
+
+```sh
+direct=$(mktemp -d)
+stepped=$(mktemp -d)
+"$demo" reviewer-leap v1 "$direct"
+"$demo" reviewer-leap v1 "$stepped"
+"$demo" reviewer-leap v2 "$stepped"
+"$demo" reviewer-leap fail "$direct"
+"$demo" reviewer-leap fail "$stepped"
+"$demo" reviewer-leap v3 "$direct"
+"$demo" reviewer-leap v3 "$stepped"
+"$demo" reviewer-leap repeat "$direct"
+"$demo" reviewer-leap repeat "$stepped"
+"$demo" reviewer-leap compare "$direct" "$stepped"
+```
+
+The failed direct attempt leaves Kai assigned and both scripts pending. The failed stepped attempt keeps V2's committed reassignment to Sam. Retrying both paths produces the same reviewer names, retained links and completed IDs; restarting runs neither script.
+
 ## Fresh BY VALUE reviewer index
 
 Use a fresh directory. This scenario starts with one native unique index over `(reviewer BY VALUE, scope)` and does not create a legacy reviewer helper.
