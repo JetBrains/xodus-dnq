@@ -292,6 +292,92 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun removesAnExistingWatcherThenRollsBackRecoversAndRestarts() = isolated {
+        install(WatchedIssue, Watcher)
+        val before = mapOf("target" to setOf("remove", "keep"), "other" to setOf("remove", "keep")) to
+            mapOf("remove" to setOf("target", "other"), "keep" to setOf("target", "other"))
+        val after = mapOf("target" to setOf("keep"), "other" to setOf("remove", "keep")) to
+            mapOf("remove" to setOf("other"), "keep" to setOf("target", "other"))
+
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                val remove = Watcher.new { name = "remove" }
+                val keep = Watcher.new { name = "keep" }
+                val issues = listOf("target", "other").map { id ->
+                    WatchedIssue.new {
+                        name = id
+                        watchers.add(remove)
+                        watchers.add(keep)
+                    }
+                }
+                assertEquals(before.first, issues.associate { it.name to it.watchers.toList().map { row -> row.name }.toSet() })
+                assertEquals(before.second, listOf(remove, keep).associate {
+                    it.name to it.watchedIssues.toList().map { row -> row.name }.toSet()
+                })
+            }
+        }
+
+        fun assertMembership(store: TransientEntityStoreImpl, removed: Boolean) = store.transactional {
+            val watchers = WatchedIssue.all().toList().associate {
+                it.name to it.watchers.toList().map { watcher -> watcher.name }.toSet()
+            }
+            val watchedIssues = Watcher.all().toList().associate {
+                it.name to it.watchedIssues.toList().map { issue -> issue.name }.toSet()
+            }
+            assertEquals(if (removed) after else before, watchers to watchedIssues)
+        }
+        start(OPEN_EXISTING) { assertMembership(it, removed = false) }
+
+        var removeRuns = 0
+        var observeRuns = 0
+        var failAfterObserving = true
+        val injected = IllegalStateException("fail after observing the removed watch")
+        val remove = MigrationScript("remove-watch") {
+            removeRuns++
+            val issue = rows("Issue").single { it.requireText("name") == "target" }
+            val watcher = rows("Watcher").single { it.requireText("name") == "remove" }
+            issue.removeExistingLink("watchers", watcher)
+        }
+        val observe = MigrationScript("observe-watch-removal") {
+            observeRuns++
+            val watchers = rows("Issue").associate { issue ->
+                issue.requireText("name") to issue.linkedRows("watchers").map { it.requireText("name") }.toSet()
+            }
+            val watchedIssues = rows("Watcher").associate { watcher ->
+                watcher.requireText("name") to watcher.linkedRows("watchedIssues").map { it.requireText("name") }.toSet()
+            }
+            assertEquals(after, watchers to watchedIssues)
+            if (failAfterObserving) throw injected
+        }
+        val catalog = listOf(remove, observe)
+        val scripts = ScalarMigrationScripts(catalog)
+        val failed = rejectStart(OPEN_EXISTING, catalog)
+        assertTrue(generateSequence(failed) { it.cause }.any { it === injected }, "The observer must read the real pending removal")
+        assertEquals(1, removeRuns)
+        assertEquals(1, observeRuns)
+        readDisk { session ->
+            val state = scripts.readState(session)
+            assertEquals(listOf("remove-watch", "observe-watch-removal"), state.pendingIds)
+            assertNull(state.relationshipReceipt)
+        }
+        start(OPEN_EXISTING) { assertMembership(it, removed = false) }
+
+        failAfterObserving = false
+        start(OPEN_EXISTING, catalog) { assertMembership(it, removed = true) }
+        readDisk { session ->
+            val state = scripts.readState(session)
+            assertEquals(emptyList(), state.pendingIds)
+            assertNull(state.relationshipReceipt)
+        }
+        assertEquals(2, removeRuns)
+        assertEquals(2, observeRuns)
+        start(OPEN_EXISTING, catalog) { assertMembership(it, removed = true) }
+        assertUnpublished()
+        assertEquals(2, removeRuns, "Reopen must not repeat a successful watch removal")
+        assertEquals(2, observeRuns, "Reopen must not repeat a successful removal observer")
+    }
+
+    @Test
     fun reopensACommittedMoveBeforeReadinessWasClearedWithoutReplayingIt() = isolated {
         seedRelationship()
         var executions = 0
@@ -362,7 +448,8 @@ class ScalarMigrationStartupTest {
     fun refusesARequiredLinkBeforeCreatingStorage() = isolated {
         install(RequiredProject, RequiredIssue)
         val failure = rejectStart(CREATE_ONLY)
-        assertEquals("Expected exactly one optional singleton end", failure.message)
+        assertTrue(failure is IllegalArgumentException && failure.message.orEmpty().contains("optional singleton"),
+            "Expected relationship cardinality refusal, got $failure")
         assertFalse(Files.exists(base.resolve(NAME)))
     }
 
@@ -484,6 +571,18 @@ class ScalarMigrationStartupTest {
         companion object : XdNaturalEntityType<ReviewIssue>()
         var name by xdRequiredStringProp()
         var reviewer: Reviewer? by xdLink0_1(Reviewer)
+    }
+
+    class WatchedIssue(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<WatchedIssue>("Issue")
+        var name by xdRequiredStringProp()
+        val watchers: XdMutableQuery<Watcher> by xdLink0_N(Watcher::watchedIssues)
+    }
+
+    class Watcher(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<Watcher>()
+        var name by xdRequiredStringProp()
+        val watchedIssues: XdMutableQuery<WatchedIssue> by xdLink0_N(WatchedIssue::watchers)
     }
 
     class RequiredProject(entity: Entity) : XdEntity(entity) {
