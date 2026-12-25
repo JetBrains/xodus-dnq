@@ -121,6 +121,8 @@ class ExistingRelationshipMoveDiskTest {
                 assertSame(oldProject, operations.linkedRow(issue, "project"))
                 assertFailsWith<IllegalArgumentException> { operations.moveExistingLink(unassigned, "project", newProject) }
                 assertFailsWith<IllegalArgumentException> { operations.moveExistingLink(issue, "project", oldProject) }
+                assertFailsWith<IllegalArgumentException> { operations.addExistingLink(newProject, "issues", issue) }
+                assertFailsWith<IllegalArgumentException> { operations.removeExistingLink(oldProject, "issues", issue) }
                 assertEquals(0, tx.recordOperationsCount)
                 assertEquals(original, snapshot())
 
@@ -394,7 +396,7 @@ class ExistingRelationshipMoveDiskTest {
     }
 
     @Test
-    fun removesOnlyOneReciprocalMembershipOnDiskWithRuntimeLabels() {
+    fun removesThenAddsReciprocalMembershipsOnDiskWithRuntimeLabels() {
         val watchers = DeclarationPropertyId("Issue", "watchers")
         val watchedIssues = DeclarationPropertyId("Watcher", "watchedIssues")
         val types = listOf(
@@ -481,15 +483,80 @@ class ExistingRelationshipMoveDiskTest {
             after to committed
         }
 
+        val rebound = assertNotNull(ExistingRelationshipMove.select(candidateCapture(types.reversed()), DNQ_RUNTIME))
+        fun assertAdded(actual: List<Bags>) {
+            val from = ids[1]
+            val to = ids[3]
+            val forward = actual[1].outgoing.getValue(to)
+            val reverse = actual[1].incoming.getValue(to)
+            assertNotEquals(forward, reverse)
+            val wanted = expected.toMutableList()
+            wanted[1] = Bags(expected[1].outgoing + (to to forward), expected[1].incoming + (to to reverse))
+            wanted[3] = Bags(expected[3].outgoing + (from to reverse), expected[3].incoming + (from to forward))
+            assertEquals(wanted, actual)
+        }
+
+        val additionWitness = open(params) {
+            val installed = read {
+                rebound.acquireOriginal(this).also {
+                    it.verifyPersistedOutcome(this, witness)
+                    assertEquals(expected, memberships())
+                    val operations = it.open(this)
+                    assertEquals(listOf(load(ids[3])), operations.linkedRows(load(ids[0]), "watchers"))
+                    assertEquals(listOf(load(ids[1])), operations.linkedRows(load(ids[2]), "watchedIssues"))
+                }
+            }
+
+            val fault = begin()
+            val reverse = expected[2].outgoing.getValue(ids[1])
+            fault.loadEdge(RecordId(reverse.collection, reverse.position)).delete()
+            val asymmetric = installed.open(this)
+            assertFailsWith<IllegalArgumentException> {
+                asymmetric.addExistingLink(load(ids[1]), "watchers", load(ids[2]))
+            }
+            assertNull(asymmetric.outcome)
+            fault.rollback()
+
+            fun attempt(commit: Boolean): String {
+                val tx = begin()
+                val (issue, otherIssue, watcher, otherWatcher) = ids.map { load(it) }
+                val operations = installed.open(this)
+                operations.addExistingLink(otherIssue, "watchers", watcher)
+                assertNull(operations.outcome)
+                assertFailsWith<IllegalArgumentException> { operations.addExistingLink(issue, "watchers", otherIssue) }
+                assertEquals(0, tx.recordOperationsCount)
+                assertEquals(expected, memberships())
+
+                if (commit) operations.addExistingLink(otherWatcher, "watchedIssues", otherIssue)
+                else operations.addExistingLink(otherIssue, "watchers", otherWatcher)
+                assertSame(tx, activeTransaction)
+                val later = installed.open(this)
+                assertEquals(setOf(watcher, otherWatcher), later.linkedRows(otherIssue, "watchers").toSet())
+                assertEquals(setOf(issue, otherIssue), later.linkedRows(otherWatcher, "watchedIssues").toSet())
+                assertAdded(memberships())
+                val outcome = assertNotNull(operations.outcome)
+                operations.addExistingLink(otherIssue, "watchers", otherWatcher)
+                assertSame(outcome, operations.outcome)
+                assertFailsWith<IllegalStateException> { operations.addExistingLink(issue, "watchers", watcher) }
+                if (commit) tx.commit() else tx.rollback()
+                return outcome.evidence
+            }
+            val aborted = attempt(commit = false)
+            read {
+                assertEquals(expected, memberships())
+                assertFailsWith<IllegalStateException> { installed.verifyPersistedOutcome(this, aborted) }
+            }
+            attempt(commit = true).also { assertEquals(aborted, it) }
+        }
+
         open(params) {
             read {
-                val rebound = assertNotNull(ExistingRelationshipMove.select(candidateCapture(types.reversed()), DNQ_RUNTIME))
                 val installed = rebound.acquireOriginal(this)
-                installed.verifyPersistedOutcome(this, witness)
-                assertEquals(expected, memberships())
+                installed.verifyPersistedOutcome(this, additionWitness)
                 val operations = installed.open(this)
-                assertEquals(listOf(load(ids[3])), operations.linkedRows(load(ids[0]), "watchers"))
-                assertEquals(listOf(load(ids[1])), operations.linkedRows(load(ids[2]), "watchedIssues"))
+                assertEquals(setOf(load(ids[2]), load(ids[3])), operations.linkedRows(load(ids[1]), "watchers").toSet())
+                assertEquals(setOf(load(ids[0]), load(ids[1])), operations.linkedRows(load(ids[3]), "watchedIssues").toSet())
+                assertAdded(memberships())
             }
         }
     }

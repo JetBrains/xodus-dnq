@@ -58,6 +58,7 @@ internal class ExistingRelationshipMove private constructor(
         reciprocal == null -> "1-directed"
         else -> "1"
     }
+    private val additionReceiptKind = if (directedCollection) "1-directed-add" else "1-reciprocal-add"
     private val storage = directions.flatMap { it.edge.storage }
     private val bags = storage.filter { it.role == OUTGOING || it.role == INCOMING }
     val vertexFields: Map<String, Set<String>> = bags.groupBy({ it.owner }, { it.name }).mapValues { it.value.toSet() }
@@ -71,7 +72,6 @@ internal class ExistingRelationshipMove private constructor(
 
     companion object {
         const val MAX_RECEIPT_LENGTH = 256
-        private const val DIRECTED_ADDITION_RECEIPT = "1-directed-add"
 
         fun select(
             capture: CompleteDeclarationCapture,
@@ -175,7 +175,7 @@ internal class ExistingRelationshipMove private constructor(
         fun digest(sourceMembers: Members, targetMembers: Members, added: Boolean = false) = witness {
             physical(source)
             physical(target)
-            // Only a new edge's two bag entries need their RID normalized at commit.
+            // Normalize only the entries for newly allocated edges between these two endpoints.
             sourceMembers.writeWitness(this, target.takeIf { added })
             targetMembers.writeWitness(this, source.takeIf { added })
         }
@@ -266,7 +266,7 @@ internal class ExistingRelationshipMove private constructor(
         }
 
         internal fun evidence(membership: String, vararg affected: Physical, added: Boolean = false): String = buildString {
-            append(if (added) DIRECTED_ADDITION_RECEIPT else receiptKind)
+            append(if (added) additionReceiptKind else receiptKind)
             for (id in affected) append(':').append(id.collection).append(':').append(id.position)
             append(':').append(original.digest()).append(':').append(membership)
         }
@@ -277,7 +277,7 @@ internal class ExistingRelationshipMove private constructor(
             val parts = evidence.split(':')
             require(parts.size == if (collectionOnly) 7 else 9) { "Invalid existing relationship receipt size" }
             val membership = parts.last()
-            val added = directedCollection && parts[0] == DIRECTED_ADDITION_RECEIPT
+            val added = collectionOnly && parts[0] == additionReceiptKind
             require((parts[0] == receiptKind || added) && membership.matches(Regex("[0-9a-f]{64}"))) {
                 "Invalid existing relationship receipt"
             }
@@ -438,98 +438,73 @@ internal class ExistingRelationshipMove private constructor(
         internal fun verifyPersistedMembershipEdit(source: Physical, target: Physical, expected: String, added: Boolean) {
             val sourceMembers = members(load(source), primary)
             val targetMembers = targetMembers(load(target))
-            val edge = sourceMembers.outgoing[target]
-            check((edge != null) == added && targetMembers.incoming[source] == edge &&
+            val forward = sourceMembers.outgoing[target]
+            val back = sourceMembers.incoming[target]
+            check((forward != null) == added && (back != null) == (added && reciprocal != null) &&
+                targetMembers.incoming[source] == forward && targetMembers.outgoing[source] == back &&
                 MembershipEdit(source, target).digest(sourceMembers, targetMembers, added) == expected) {
                 "Persisted edited membership differs"
             }
         }
 
-        /** A checked add on the declared directed collection; an existing coherent member is a no-op. */
-        fun addExistingLink(source: VertexEntityImpl, name: String, target: VertexEntityImpl) {
-            require(directedCollection) { "Addition requires a declared directed optional-many end" }
-            editDirectedCollection(source, name, target, added = true)
-        }
+        /** A checked add on the declared collection; an existing coherent member is a no-op. */
+        fun addExistingLink(source: VertexEntityImpl, name: String, target: VertexEntityImpl) =
+            editCollection(source, name, target, added = true)
 
-        private fun editDirectedCollection(source: VertexEntityImpl, name: String, target: VertexEntityImpl, added: Boolean) {
-            requireEnd(source, name, primary)
-            require(view.type(target) == primary.use.target) { "Wrong target type for [$name]" }
-            val from = source.identity.key()
-            val to = target.identity.key()
-            val beforeSource = members(source, primary)
-            val beforeTarget = targetMembers(target)
-            val prior = beforeSource.outgoing[to]
-            check(beforeTarget.incoming[from] == prior) { "Unproved directed membership at [$name]" }
-            if (added && prior != null) return
-            require(added || prior != null) { "No existing membership at [$name] for ${target.identity}" }
-            check(outcome == null) { "Only one existing relationship edit is supported" }
-            val survivingSource = if (added) beforeSource else beforeSource.without(to)
-            val survivingTarget = if (added) beforeTarget else beforeTarget.without(from)
-            check(from.position >= 0 && to.position >= 0 && survivingSource.stable(includePeers = true) &&
-                survivingTarget.stable(includePeers = true)) {
-                "Edit requires persistent endpoints and unaffected members"
-            }
+        /** Remove one existing member; the caller aborts on a failed native application or readback. */
+        fun removeExistingLink(source: VertexEntityImpl, name: String, target: VertexEntityImpl) =
+            editCollection(source, name, target, added = false)
 
-            val slot = primary.use.end.slot
-            val plan = if (added) YouTrackDbRelationshipEditPlan.add(view, source, slot, target)
-                else YouTrackDbRelationshipEditPlan.remove(view, source, slot, target)
-            check(plan.parentChanges.isEmpty() && if (added) {
-                val edge = plan.additions.singleOrNull()
-                plan.removals.isEmpty() && edge != null && edge.source === source && edge.target === target
-            } else {
-                val edge = plan.removals.singleOrNull()
-                plan.additions.isEmpty() && edge != null && edge.rid.key() == prior
-            }) { "Unexpected directed collection edit plan" }
-
-            val receipt = YouTrackDbRelationshipWriter(session).apply(plan)
-            val edge = if (added) receipt.additions.single().rid.key() else null
-            val afterSource = survivingSource.with(to, edge, null)
-            val afterTarget = survivingTarget.with(from, null, edge)
-            check(members(source, primary) == afterSource && targetMembers(target) == afterTarget) {
-                "Unexpected native directed collection membership"
-            }
-            val membership = MembershipEdit(from, to).digest(afterSource, afterTarget, added)
-            outcome = Outcome(installed, installed.evidence(membership, from, to, added = added))
-        }
-
-        /** Remove just this existing membership; the caller aborts on a failed native application or readback. */
-        fun removeExistingLink(source: VertexEntityImpl, name: String, target: VertexEntityImpl) {
-            require(collectionOnly) { "Removal requires a declared optional-many end" }
-            if (directedCollection) {
-                editDirectedCollection(source, name, target, added = false)
-                return
-            }
-            check(outcome == null) { "Only one existing relationship edit is supported" }
+        private fun editCollection(source: VertexEntityImpl, name: String, target: VertexEntityImpl, added: Boolean) {
+            require(collectionOnly) { "Membership edits require an optional-many relationship without a singleton end" }
             val direction = collectionEnd(source, name)
-            val opposite = checkNotNull(opposite(direction))
+            val opposite = opposite(direction)
             require(view.type(target) == direction.use.target) { "Wrong target type for [$name]" }
             val from = source.identity.key()
             val to = target.identity.key()
-            val sourceBefore = members(source, direction)
-            val forward = requireNotNull(sourceBefore.outgoing[to]) { "No existing membership at [$name] for ${target.identity}" }
-            val back = sourceBefore.incoming.getValue(to)
-            val targetBefore = members(target, opposite)
-            check(forward != back && targetBefore.outgoing[from] == back && targetBefore.incoming[from] == forward) {
-                "Unproved reciprocal membership at [$name]"
+            fun readTarget() = if (opposite == null) targetMembers(target) else members(target, opposite)
+            val beforeSource = members(source, direction)
+            val beforeTarget = readTarget()
+            val forward = beforeSource.outgoing[to]
+            val back = beforeSource.incoming[to]
+            check(beforeTarget.incoming[from] == forward && beforeTarget.outgoing[from] == back &&
+                (opposite == null || (forward == null) == (back == null) && (forward == null || forward != back))) {
+                "Unproved membership at [$name]"
             }
-            val sourceAfter = sourceBefore.without(to)
-            val targetAfter = targetBefore.without(from)
-            check(from.position >= 0 && to.position >= 0 && sourceAfter.stable() && targetAfter.stable()) {
-                "Removal requires persistent endpoints and unaffected edge identities"
-            }
-            val plan = YouTrackDbRelationshipEditPlan.remove(view, source, direction.use.end.slot, target)
-            check(plan.parentChanges.isEmpty() && plan.additions.isEmpty() && plan.removals.size == 2 &&
-                plan.removals.map { it.rid.key() }.toSet() == setOf(forward, back)) { "Unexpected membership removal plan" }
+            if (added && forward != null) return
+            require(added || forward != null) { "No existing membership at [$name] for ${target.identity}" }
+            check(outcome == null) { "Only one existing relationship edit is supported" }
+            val survivingSource = if (added) beforeSource else beforeSource.without(to)
+            val survivingTarget = if (added) beforeTarget else beforeTarget.without(from)
+            val includePeers = added || directedCollection
+            check(from.position >= 0 && to.position >= 0 && survivingSource.stable(includePeers) &&
+                survivingTarget.stable(includePeers)) { "Edit requires persistent endpoints and unaffected members" }
 
-            YouTrackDbRelationshipWriter(session).apply(plan)
-            check(members(source, direction) == sourceAfter && members(target, opposite) == targetAfter) {
-                "Unexpected native removal membership"
+            val slot = direction.use.end.slot
+            val plan = if (added) YouTrackDbRelationshipEditPlan.add(view, source, slot, target)
+                else YouTrackDbRelationshipEditPlan.remove(view, source, slot, target)
+            check(plan.parentChanges.isEmpty() && if (added) {
+                plan.removals.isEmpty() && plan.additions.size == directions.size &&
+                    plan.additions.any { it.source === source && it.target === target } &&
+                    (opposite == null || plan.additions.any { it.source === target && it.target === source })
+            } else {
+                plan.additions.isEmpty() && plan.removals.size == directions.size &&
+                    plan.removals.mapTo(hashSetOf()) { it.rid.key() } == setOfNotNull(forward, back)
+            }) { "Unexpected collection edit plan" }
+
+            val receipt = YouTrackDbRelationshipWriter(session).apply(plan)
+            val addedForward = if (added) receipt.additions.single { it.source === source }.rid.key() else null
+            val addedBack = if (added && opposite != null) receipt.additions.single { it.source === target }.rid.key() else null
+            val afterSource = survivingSource.with(to, addedForward, addedBack)
+            val afterTarget = survivingTarget.with(from, addedBack, addedForward)
+            check(members(source, direction) == afterSource && readTarget() == afterTarget) {
+                "Unexpected native collection membership"
             }
-            // Canonical endpoint order is independent of which script-visible end initiated removal.
-            val removal = if (direction === primary) MembershipEdit(from, to) else MembershipEdit(to, from)
-            val membership = if (direction === primary) removal.digest(sourceAfter, targetAfter)
-                else removal.digest(targetAfter, sourceAfter)
-            outcome = Outcome(installed, installed.evidence(membership, removal.source, removal.target))
+            // Canonical endpoint order is independent of which declared end initiated the edit.
+            val edit = if (direction === primary) MembershipEdit(from, to) else MembershipEdit(to, from)
+            val membership = if (direction === primary) edit.digest(afterSource, afterTarget, added)
+                else edit.digest(afterTarget, afterSource, added)
+            outcome = Outcome(installed, installed.evidence(membership, edit.source, edit.target, added = added))
         }
 
         /** If native application or readback fails, the caller must abort its transaction. */
