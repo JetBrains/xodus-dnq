@@ -96,6 +96,17 @@ object GremlinQueryCollector {
         enabledForTests = true
     }
 
+    /** Enables collection for a synchronous diagnostic block, then restores the previous switch. */
+    @Synchronized
+    fun <T> withCollection(action: () -> T): T {
+        val previous = setEnabledForTests(true)
+        try {
+            return action()
+        } finally {
+            setEnabledForTests(previous)
+        }
+    }
+
     /** Changes only the test switch and returns its previous value. */
     internal fun setEnabledForTests(enabled: Boolean): Boolean {
         val previous = enabledForTests

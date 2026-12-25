@@ -30,6 +30,7 @@ import jetbrains.exodus.entitystore.util.unsupported
 import jetbrains.exodus.entitystore.youtrackdb.DirectReads
 import jetbrains.exodus.entitystore.youtrackdb.YTDBEntityId
 import jetbrains.exodus.entitystore.youtrackdb.YTDBEntityStore
+import jetbrains.exodus.entitystore.youtrackdb.YTDBPersistentEntityStore
 import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransaction
 import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransactionImpl
 import jetbrains.exodus.entitystore.youtrackdb.resolveTypeName
@@ -241,6 +242,14 @@ class YTDBEntityIterableImpl private constructor(
                 (transaction as? YTDBStoreTransactionImpl)?.let {
                     if (DirectReads.canReadDirectly()) ChildrenLinkRead.read(it, query) else null
                 } ?: iterator(traversal(false, transaction))
+            }.asEntityIterator()
+        }
+        val nativeLookup = (oStore as? YTDBPersistentEntityStore)?.nativeLinkIndexLookup
+            ?.match(query, linkTargets)
+        if (nativeLookup != null) {
+            return FirstPullVertices(oStore) { transaction ->
+                (transaction as? YTDBStoreTransactionImpl)?.let { nativeLookup.read(it) }
+                    ?: iterator(traversal(false, transaction))
             }.asEntityIterator()
         }
         // Match the whole query before consulting the transaction or diagnostics.
