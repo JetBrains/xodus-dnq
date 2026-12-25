@@ -85,6 +85,20 @@ subscriptions=$(mktemp -d)
 
 V2 adds Cam to `ISSUE-42`. The optional `fail` launch removes Ada, lets a later script see the removal, and deliberately aborts. The launcher checks that V2's membership and script history survived. V3 then removes Ada successfully while preserving the other watchers. The repeat launch proves zero executions.
 
+## One-to-one approval reassignment
+
+Use a fresh directory. Both `Issue.approver` and `Approver.issue` are optional single links.
+
+```sh
+approvals=$(mktemp -d)
+"$demo" approval v1 "$approvals"
+"$demo" approval fail "$approvals"
+"$demo" approval v2 "$approvals"
+"$demo" approval repeat "$approvals"
+```
+
+V2 gives `ISSUE-42` to Bea, who already approves `ISSUE-99`. Ada loses her old assignment to `ISSUE-42`, `ISSUE-99` becomes unassigned, and Cam's approval is untouched. The optional `fail` launch verifies that the two original pairs are restored before retry.
+
 ## Skip V2: direct versus stepped scalar upgrade
 
 V2 adds and populates an optional `normalizedName`. V3's Kotlin model no longer declares that field, but its script needs it to populate required `displayName`. Both routes keep the intermediate field as historical data; neither erases it.

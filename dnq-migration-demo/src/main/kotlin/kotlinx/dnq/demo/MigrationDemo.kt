@@ -56,7 +56,7 @@ internal enum class DemoPhase(val title: String) {
     CREATE("V1"), FAIL("rollback"), MIGRATE("V2"), LATEST("V3"), REPEAT("V2 repeat")
 }
 
-private enum class Scenario { SCALAR, ISSUE_PROJECT, REVIEWER, WATCHERS, LEAP, DIRECTED_WATCHERS }
+private enum class Scenario { SCALAR, ISSUE_PROJECT, REVIEWER, WATCHERS, LEAP, DIRECTED_WATCHERS, APPROVAL }
 
 fun main(args: Array<String>) {
     val scenario = when (args.firstOrNull()) {
@@ -65,6 +65,7 @@ fun main(args: Array<String>) {
         "watchers" -> Scenario.WATCHERS
         "leap" -> Scenario.LEAP
         "directed-watchers" -> Scenario.DIRECTED_WATCHERS
+        "approval" -> Scenario.APPROVAL
         else -> Scenario.SCALAR
     }
     if (scenario == Scenario.LEAP && args.getOrNull(1) == "compare") {
@@ -77,14 +78,14 @@ fun main(args: Array<String>) {
     }
     val phaseIndex = if (scenario == Scenario.SCALAR) 0 else 1
     val hasV3 = scenario == Scenario.LEAP || scenario == Scenario.DIRECTED_WATCHERS || scenario == Scenario.WATCHERS
-    val usage = "Usage: dnq-migration-demo [issue-project|reviewer|watchers|leap|directed-watchers] <phase> <directory>"
+    val usage = "Usage: dnq-migration-demo [issue-project|reviewer|watchers|leap|directed-watchers|approval] <phase> <directory>"
     require(args.size == phaseIndex + 2) { usage }
     val phase = when (args[phaseIndex]) {
         "v1" -> DemoPhase.CREATE
         "v2" -> DemoPhase.MIGRATE
         "v3" -> if (hasV3) DemoPhase.LATEST else throw IllegalArgumentException(usage)
         "repeat" -> DemoPhase.REPEAT
-        "fail" -> if (scenario == Scenario.ISSUE_PROJECT || hasV3) DemoPhase.FAIL
+        "fail" -> if (scenario == Scenario.ISSUE_PROJECT || scenario == Scenario.APPROVAL || hasV3) DemoPhase.FAIL
             else throw IllegalArgumentException(usage)
         else -> throw IllegalArgumentException(usage)
     }
@@ -97,6 +98,7 @@ fun main(args: Array<String>) {
             Scenario.WATCHERS -> runWatchersDemo(base, phase)
             Scenario.LEAP -> runSkippedScalarDemo(base, phase)
             Scenario.DIRECTED_WATCHERS -> runDirectedWatchersDemo(base, phase)
+            Scenario.APPROVAL -> runOneToOneApprovalDemo(base, phase)
             Scenario.SCALAR -> if (phase == DemoPhase.CREATE) createV1(base)
             else launchV2(base, repeat = phase == DemoPhase.REPEAT)
         }
