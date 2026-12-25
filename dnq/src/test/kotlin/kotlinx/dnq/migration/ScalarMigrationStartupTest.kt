@@ -39,7 +39,9 @@ import kotlinx.dnq.query.eq
 import kotlinx.dnq.query.filter
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.store.container.StaticStoreContainer
+import kotlinx.dnq.util.CHILD_TO_PARENT_FIELD
 import kotlinx.dnq.util.ExistingRelationshipMove
+import kotlinx.dnq.util.PARENT_TO_CHILD_FIELD
 import kotlinx.dnq.util.RelationshipLabelLayout.DNQ_RUNTIME
 import kotlinx.dnq.util.captureMigrationDeclarations
 import kotlinx.dnq.xdChildren0_N
@@ -1465,6 +1467,158 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun directlyBackfillsRequiredProjectsAndRecoversCommittedReadinessWithoutReplay() = isolated {
+        val link = MigrationHistoricalDirectedLink("Issue", "project", "Project")
+        val expected = mapOf("alpha" to "a", "beta" to "b", "gamma" to "a")
+        val backfillId = "direct-backfill-project"
+        val observerId = "direct-observe-project"
+        val attempt = listOf(backfillId, observerId)
+        val abort = IllegalStateException("after required-project batch")
+        fun catalog(executions: MutableList<String>, fail: () -> Boolean = { false }) = listOf(
+            MigrationScript.addOptionalDirectedLink(backfillId, link) {
+                executions += backfillId
+                val projects = rows("Project").groupBy { it.requireText("code") }
+                assignPreparedLink(link, rows("Issue").mapNotNull { issue ->
+                    val code = issue.requireText("projectCode")
+                    val matches = projects[code].orEmpty()
+                    check(matches.size <= 1) { "Ambiguous project code: $code" }
+                    matches.singleOrNull()?.let { issue to it }
+                })
+            },
+            MigrationScript(observerId, historicalLink = link) {
+                executions += observerId
+                assertEquals(expected, rows("Issue").associate {
+                    it.requireText("name") to it.linkedRow(link)?.requireText("code")
+                })
+                if (fail()) throw abort
+            },
+        )
+
+        val direct = "direct"
+        val stepped = "stepped"
+        val interrupted = "interrupted"
+        install(ProjectCodeIssueV1, CodedProject)
+        val ids = listOf(direct, stepped, interrupted).associateWith { database ->
+            start(CREATE_ONLY, databaseName = database) { store ->
+                store.transactional {
+                    val projects = listOf("a", "b").associateWith { code -> CodedProject.new { this.code = code }.xdId }
+                    val issues = expected.mapValues { (label, code) ->
+                        ProjectCodeIssueV1.new { name = label; projectCode = code }.xdId
+                    }
+                    issues to projects
+                }
+            }
+        }
+
+        val steppedRuns = mutableListOf<String>()
+        var failStepped = true
+        val steppedCatalog = catalog(steppedRuns) { failStepped }
+        val steppedScripts = ScalarMigrationScripts(steppedCatalog)
+        install(ProjectCodeIssueV2, CodedProject)
+        assertSame(abort, rejectStart(OPEN_EXISTING, steppedCatalog, stepped))
+        failStepped = false
+        val optional = ExistingRelationshipMove.selectPreparedDirected(
+            XdModel.captureMigrationDeclarations(), link.owner, link.name, link.target,
+        )
+        val oldReceipt = withDiskMigrationTarget(base, stepped, USER, PASSWORD, OPEN_EXISTING, assurances) { target ->
+            val installed = target.withSession { session -> session.read { assertNotNull(optional.acquirePreparedOrAbsent(session)) } }
+            target.withSession { session ->
+                val tx = session.begin()
+                val receipt = assertNotNull(steppedScripts.runPending(session, emptyMap(), installed)).evidence
+                tx.commit()
+                receipt
+            }
+        }
+        install(ProjectCodeIssueV3, CodedProject)
+        rejectStart(OPEN_EXISTING, steppedCatalog, stepped)
+        readDisk(stepped) { session ->
+            val state = steppedScripts.readState(session)
+            assertTrue(state.pendingIds.isEmpty())
+            assertEquals(oldReceipt, state.relationshipReceipt)
+            assertEquals("0", session.schema.getClass("Issue").getProperty("out_project_link").min)
+        }
+        install(ProjectCodeIssueV2, CodedProject)
+        start(OPEN_EXISTING, steppedCatalog, stepped) { store ->
+            store.transactional {
+                assertEquals(expected, ProjectCodeIssueV2.all().toList().associate { it.name to it.project?.code })
+            }
+        }
+
+        val directRuns = mutableListOf<String>()
+        var fail = true
+        val directCatalog = catalog(directRuns) { fail }
+        install(ProjectCodeIssueV3, CodedProject)
+        assertSame(abort, rejectStart(OPEN_EXISTING, directCatalog, direct))
+        assertEquals(attempt, directRuns)
+        readDisk(direct) { session ->
+            val state = ScalarMigrationScripts(directCatalog).readState(session)
+            assertEquals(attempt, state.pendingIds)
+            assertNull(state.relationshipReceipt)
+            val bag = session.schema.getClass("Issue").getProperty("out_project_link")
+            assertEquals("0", bag.min)
+            assertFalse(bag.isMandatory || bag.isNotNull)
+            session.activeTransaction.query("select from project_link").use {
+                assertFalse(it.entityStream().iterator().hasNext())
+            }
+        }
+        fail = false
+
+        val interruptedRuns = mutableListOf<String>()
+        val interruptedCatalog = catalog(interruptedRuns)
+        val scripts = ScalarMigrationScripts(interruptedCatalog)
+        val runner = ScalarMigrationRunner(XdModel.captureMigrationDeclarations(), scripts, OPEN_EXISTING)
+        // Commit using the production write path, deliberately omit readiness and receipt clearing.
+        val finalized = withDiskMigrationTarget(base, interrupted, USER, PASSWORD, OPEN_EXISTING, assurances) {
+            assertNotNull(runner.commitRequiredRelationship(it)).receipt
+        }
+        assertFalse(finalized.substringBefore(':') == oldReceipt.substringBefore(':'))
+        readDisk(interrupted) { session ->
+            val state = scripts.readState(session)
+            assertTrue(state.pendingIds.isEmpty())
+            assertEquals(finalized, state.relationshipReceipt)
+            val bag = session.schema.getClass("Issue").getProperty("out_project_link")
+            assertEquals("1", bag.min)
+            assertTrue(bag.isMandatory && bag.isNotNull)
+        }
+
+        val catalogs = mapOf(direct to directCatalog, stepped to steppedCatalog, interrupted to interruptedCatalog)
+        for ((database, scriptsForDatabase) in catalogs) {
+            repeat(2) {
+                start(OPEN_EXISTING, scriptsForDatabase, database) { store ->
+                    store.transactional {
+                        val issues = ProjectCodeIssueV3.all().toList()
+                        assertEquals(expected, issues.associate { it.name to it.project.code })
+                        val (issuesByName, projectsByCode) = ids.getValue(database)
+                        assertEquals(issuesByName, issues.associate { it.name to it.xdId })
+                        assertEquals(projectsByCode, CodedProject.all().toList().associate { it.code to it.xdId })
+                    }
+                }
+            }
+            readDisk(database) { session ->
+                val state = ScalarMigrationScripts(scriptsForDatabase).readState(session)
+                assertTrue(state.pendingIds.isEmpty())
+                assertNull(state.relationshipReceipt)
+                val bag = session.schema.getClass("Issue").getProperty("out_project_link")
+                assertEquals("1", bag.min)
+                assertEquals("1", bag.max)
+                assertTrue(bag.isMandatory && bag.isNotNull)
+                for (vertex in listOf("Issue", "Project")) {
+                    session.activeTransaction.query("select from $vertex").use { rows ->
+                        rows.entityStream().iterator().asSequence().forEach { row ->
+                            assertTrue((row as EntityImpl).rawEntries.none { it.value.exists() &&
+                                (it.key == PARENT_TO_CHILD_FIELD || it.key == CHILD_TO_PARENT_FIELD) })
+                        }
+                    }
+                }
+            }
+        }
+        assertEquals(attempt + attempt, directRuns)
+        assertEquals(attempt + attempt, steppedRuns)
+        assertEquals(attempt, interruptedRuns)
+        assertUnpublished()
+    }
+
+    @Test
     fun makesTheBackfilledProjectRequiredOnlyAfterEveryIssueHasAProject() = isolated {
         val link = MigrationHistoricalDirectedLink("Issue", "project", "Project")
         val backfilled = mapOf("alpha" to "a", "beta" to "b", "unmatched" to null)
@@ -1504,14 +1658,20 @@ class ScalarMigrationStartupTest {
 
         install(ProjectCodeIssueV3, CodedProject)
         val leap = rejectStart(OPEN_EXISTING, catalog)
-        assertTrue(leap.message.orEmpty().contains("completed"), "$leap")
-        assertTrue(executions.isEmpty())
+        assertTrue(leap.message.orEmpty().contains("Missing required relationship on [Issue.out_project_link]"), "$leap")
+        val failedDirect = listOf("backfill")
+        val completedStaged = failedDirect + listOf("backfill", "observe")
+        assertEquals(failedDirect, executions)
         readDisk { session ->
             val state = ScalarMigrationScripts(catalog).readState(session)
             assertEquals(listOf("backfill-project", "observe-project"), state.pendingIds)
             assertNull(state.relationshipReceipt)
-            assertNull(session.schema.getClass("project_link"))
-            assertNull(session.schema.getClass("Issue").getProperty("out_project_link"))
+            val bag = session.schema.getClass("Issue").getProperty("out_project_link")
+            assertEquals("0", bag.min)
+            assertFalse(bag.isMandatory || bag.isNotNull)
+            session.activeTransaction.query("select from project_link").use {
+                assertFalse(it.entityStream().iterator().hasNext())
+            }
         }
 
         fun assertOptionalRows() = start(OPEN_EXISTING, catalog) { store ->
@@ -1535,14 +1695,14 @@ class ScalarMigrationStartupTest {
 
         install(ProjectCodeIssueV2, CodedProject)
         assertOptionalRows()
-        assertEquals(listOf("backfill", "observe"), executions)
+        assertEquals(completedStaged, executions)
         assertBounds(required = false)
 
         install(ProjectCodeIssueV3, CodedProject)
         val missing = rejectStart(OPEN_EXISTING, catalog)
         assertTrue(missing.message.orEmpty().contains("Missing required relationship on [Issue.out_project_link]"), "$missing")
         assertBounds(required = false)
-        assertEquals(listOf("backfill", "observe"), executions)
+        assertEquals(completedStaged, executions)
 
         install(ProjectCodeIssueV2, CodedProject)
         assertOptionalRows()
@@ -1565,7 +1725,7 @@ class ScalarMigrationStartupTest {
                 }
             }
             assertBounds(required = true)
-            assertEquals(listOf("backfill", "observe"), executions)
+            assertEquals(completedStaged, executions)
         }
         assertUnpublished()
     }

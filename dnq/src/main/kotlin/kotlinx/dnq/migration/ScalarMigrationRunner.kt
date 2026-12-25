@@ -113,7 +113,18 @@ internal class ScalarMigrationRunner(
             return
         }
         if (required != null) {
-            tightenRequiredRelationship(target, required)
+            val readiness = commitRequiredRelationship(target)
+            if (readiness != null) {
+                if (!readiness.verified) target.inTransaction(writable = false) { session ->
+                    val state = readHistory(target, session)
+                    check(state.pendingIds.isEmpty() && state.relationshipReceipt == readiness.receipt) {
+                        "${target.description}: direct required relationship completion did not persist"
+                    }
+                    required.verifyFinalizedReceipt(session, readiness.receipt)
+                }
+                clearReceipt(target, readiness.receipt)
+                verifyReadinessHistory(target)
+            }
             return
         }
         val (installed, outcome, recheckRelationship) = if (target.exclusivelyCreated) {
@@ -146,11 +157,15 @@ internal class ScalarMigrationRunner(
         }
         if (receipt != null) {
             clearReceipt(target, receipt)
-            target.inTransaction(writable = false) { session ->
-                val state = readHistory(target, session)
-                check(state.pendingIds.isEmpty() && state.relationshipReceipt == null) {
-                    "${target.description}: migration readiness did not persist"
-                }
+            verifyReadinessHistory(target)
+        }
+    }
+
+    private fun verifyReadinessHistory(target: DiskMigrationTarget) {
+        target.inTransaction(writable = false) { session ->
+            val state = readHistory(target, session)
+            check(state.pendingIds.isEmpty() && state.relationshipReceipt == null) {
+                "${target.description}: migration readiness did not persist"
             }
         }
     }
@@ -180,28 +195,73 @@ internal class ScalarMigrationRunner(
         target.withSession(index::buildPopulated)
     }
 
-    private fun tightenRequiredRelationship(
-        target: DiskMigrationTarget,
-        plan: ExistingRelationshipMove.RequiredDirectedTightening,
-    ) {
-        val coverage = target.inTransaction(writable = false) { session ->
+    private sealed interface RequiredStartup {
+        class Direct(val installed: ExistingRelationshipMove.Installed?) : RequiredStartup
+        class Staged(val coverage: ExistingRelationshipMove.OptionalCoverage?) : RequiredStartup
+        class Committed(val receipt: String) : RequiredStartup
+    }
+
+    internal class RequiredReadiness(val receipt: String, val verified: Boolean)
+
+    /** Runs the owned write kernel, leaving any direct-transition receipt for readiness. */
+    internal fun commitRequiredRelationship(target: DiskMigrationTarget): RequiredReadiness? {
+        val plan = checkNotNull(required)
+        val startup = target.inTransaction(writable = false) { session ->
             val state = readHistory(target, session)
-            check(state.pendingIds.isEmpty()) {
-                "${target.description}: required relationship tightening requires the completed optional backfill catalog"
+            val receipt = state.relationshipReceipt
+            val action = when {
+                state.pendingIds.isNotEmpty() -> {
+                    check(state.pendingIds == scripts.directRequiredBackfillIds &&
+                        state.optionalDirectedLinkPreparationPending && receipt == null) {
+                        "${target.description}: direct required relationship needs the whole pending backfill catalog and no receipt"
+                    }
+                    RequiredStartup.Direct(plan.acquirePreparedOrAbsent(session))
+                }
+                receipt != null -> {
+                    check(scripts.directRequiredBackfillIds != null) {
+                        "${target.description}: required relationship refuses an outstanding relationship receipt"
+                    }
+                    plan.verifyFinalizedReceipt(session, receipt)
+                    RequiredStartup.Committed(receipt)
+                }
+                else -> RequiredStartup.Staged(plan.acquireOriginal(session))
             }
-            check(state.relationshipReceipt == null) {
-                "${target.description}: required relationship tightening refuses an outstanding relationship receipt"
-            }
-            val staged = plan.acquireOriginal(session)
-            // The native plan proves both the relationship footprint and its stock built-in edge index.
+            // The native plan proves the footprint and built-in edge index if present.
             verifyRuntimeBackings(session, null)
+            val stored = if (action is RequiredStartup.Direct && action.installed == null) null else plan.footprint
             ScalarSchemaMigration.preflight(
-                runtimeDeclarations, session, plan.footprint, state.intermediates, requireUnchanged = true,
+                runtimeDeclarations, session, plan.footprint, state.intermediates,
+                storedRelationship = stored, requireUnchanged = true,
             )
-            staged
-        } ?: return
-        target.inTransaction(writable = true, operation = coverage::tighten)
-        target.inTransaction(writable = false) { session -> plan.verifyRequired(session) }
+            action
+        }
+        return when (startup) {
+            is RequiredStartup.Direct -> {
+                val installed = startup.installed ?: run {
+                    prepareRelationship(target, plan.footprint.edgeLabels, plan::prepareAbsentLink)
+                    target.inTransaction(writable = false) { session ->
+                        checkNotNull(plan.acquirePreparedOrAbsent(session)) {
+                            "${target.description}: required relationship preparation did not persist"
+                        }
+                    }
+                }
+                val receipt = target.inTransaction(writable = true) { session ->
+                    checkNotNull(scripts.runPending(
+                        session, emptyMap(), relationship = installed,
+                        finalizeOutcome = { plan.finalizePrepared(session, it) },
+                    )) { "${target.description}: required relationship backfill did not produce final evidence" }.evidence
+                }
+                RequiredReadiness(receipt, verified = false)
+            }
+            is RequiredStartup.Staged -> {
+                startup.coverage?.let { coverage ->
+                    target.inTransaction(writable = true, operation = coverage::tighten)
+                    target.inTransaction(writable = false) { session -> plan.verifyRequired(session) }
+                }
+                null
+            }
+            is RequiredStartup.Committed -> RequiredReadiness(startup.receipt, verified = true)
+        }
     }
 
     /** Call only after prepareForRuntime proved the exact installed native definition. */
@@ -240,7 +300,8 @@ internal class ScalarMigrationRunner(
         state.relationshipReceipt?.let { clearReceipt(target, it) }
 
         val installed = if (state.optionalDirectedLinkPreparationPending && original.relationships == null) {
-            prepareRelationship(target)
+            val selection = checkNotNull(addition)
+            prepareRelationship(target, selection.edgeLabels, selection::prepareAbsentLink)
             target.inTransaction(writable = false) { session ->
                 val prepared = checkNotNull(acquirePreparedRelationship(session)) {
                     "${target.description}: new relationship preparation did not persist"
@@ -270,11 +331,12 @@ internal class ScalarMigrationRunner(
     private fun acquirePreparedRelationship(session: DatabaseSessionEmbedded): Relationships? =
         checkNotNull(addition).acquirePreparedOrAbsent(session)?.let { Relationships(checkNotNull(footprint), it) }
 
-    private fun prepareRelationship(target: DiskMigrationTarget) {
+    private fun prepareRelationship(
+        target: DiskMigrationTarget, labels: Set<String>, prepare: (DatabaseSessionEmbedded) -> Unit,
+    ) {
         target.inTransaction(writable = true) { session ->
-            val selection = checkNotNull(addition)
-            selection.prepareAbsentLink(session)
-            session.applyIndices(edgeIndices(selection.edgeLabels))
+            prepare(session)
+            session.applyIndices(edgeIndices(labels))
         }
     }
 

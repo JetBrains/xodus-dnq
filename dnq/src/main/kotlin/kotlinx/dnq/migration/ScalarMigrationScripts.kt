@@ -82,6 +82,13 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
             .mapValues { it.value.toSet() }
     }
 
+    /** The direct transition reuses one optional backfill followed by its typed observer. */
+    val directRequiredBackfillIds: List<String>? get() =
+        catalog.takeIf {
+            it.size == 2 && it[0].preparesOptionalDirectedLink && it[1].historicalLink == optionalDirectedLinkPreparation &&
+                intermediates.isEmpty()
+        }?.map { it.id }
+
     fun retainedIntermediates(): List<IntermediateScalarPlan> =
         intermediates.map { IntermediateScalarPlan(it.field, IntermediateScalarNeed.RETAIN) }
 
@@ -145,6 +152,7 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
         writableFields: Map<String, Set<String>>,
         relationship: ExistingRelationshipMove.Installed? = null,
         reportFailure: (String) -> Unit = {},
+        finalizeOutcome: ((ExistingRelationshipMove.Outcome?) -> ExistingRelationshipMove.Outcome)? = null,
     ): ExistingRelationshipMove.Outcome? {
         val record = session.readHistory(writable = true)
         check(record.relationshipReceipt() == null) { "An existing relationship receipt must be verified before running migrations" }
@@ -159,12 +167,13 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
             else matchesPrepared || relationship?.matchesHistoricalLink(claim.owner, claim.name, claim.target) == true
             check(matches) { "No exact binding for ${claim.owner}.${claim.name} -> ${claim.target}" }
         }
-        val outcome = HistoricalScriptEngine().run(
+        val scriptOutcome = HistoricalScriptEngine().run(
             session, writableFields, pending, managedFields, relationship, claim,
             preparedLinkScope = optionalDirectedLinkPreparation != null,
         ) {
             reportFailure(pending[it - 1].id)
         }
+        val outcome = if (finalizeOutcome == null) scriptOutcome else finalizeOutcome(scriptOutcome)
         if (outcome != null) record.setProperty(RELATIONSHIP_RECEIPT, requireReceipt(outcome.evidence))
         for (script in pending) completed.add(script.id)
         return outcome
