@@ -225,6 +225,73 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun movesAnExistingDirectedReviewerThenRollsBackRecoversAndRestarts() = isolated {
+        install(ReviewIssue, Reviewer)
+        val before = mapOf("move" to "left", "untouched" to "right", "unassigned" to null)
+        val after = before + ("move" to "right")
+
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                val left = Reviewer.new { name = "left" }
+                val right = Reviewer.new { name = "right" }
+                val moving = ReviewIssue.new { name = "move"; reviewer = left }
+                val untouched = ReviewIssue.new { name = "untouched"; reviewer = right }
+                val unassigned = ReviewIssue.new { name = "unassigned" }
+                assertEquals(before, listOf(moving, untouched, unassigned).associate { it.name to it.reviewer?.name })
+            }
+        }
+
+        fun assertReviewers(store: TransientEntityStoreImpl, expected: Map<String, String?>) = store.transactional {
+            assertEquals(expected, ReviewIssue.all().toList().associate { it.name to it.reviewer?.name })
+        }
+        start(OPEN_EXISTING) { assertReviewers(it, before) }
+
+        var moveRuns = 0
+        var observeRuns = 0
+        var failAfterObserving = true
+        val injected = IllegalStateException("fail after observing the new reviewer")
+        val move = MigrationScript("move-reviewer") {
+            moveRuns++
+            val moving = rows("ReviewIssue").single { it.requireText("name") == "move" }
+            val right = rows("Reviewer").single { it.requireText("name") == "right" }
+            moving.moveExistingLink("reviewer", right)
+        }
+        val observe = MigrationScript("observe-reviewer") {
+            observeRuns++
+            assertEquals(after, rows("ReviewIssue").associate { issue ->
+                issue.requireText("name") to issue.linkedRow("reviewer")?.requireText("name")
+            })
+            if (failAfterObserving) throw injected
+        }
+        val catalog = listOf(move, observe)
+        val scripts = ScalarMigrationScripts(catalog)
+        val failed = rejectStart(OPEN_EXISTING, catalog)
+        assertTrue(generateSequence(failed) { it.cause }.any { it === injected }, "The observer must read the real pending move")
+        assertEquals(1, moveRuns)
+        assertEquals(1, observeRuns)
+        readDisk { session ->
+            val state = scripts.readState(session)
+            assertEquals(listOf("move-reviewer", "observe-reviewer"), state.pendingIds)
+            assertNull(state.relationshipReceipt)
+        }
+        start(OPEN_EXISTING) { assertReviewers(it, before) }
+
+        failAfterObserving = false
+        start(OPEN_EXISTING, catalog) { assertReviewers(it, after) }
+        readDisk { session ->
+            val state = scripts.readState(session)
+            assertEquals(emptyList(), state.pendingIds)
+            assertNull(state.relationshipReceipt)
+        }
+        assertEquals(2, moveRuns)
+        assertEquals(2, observeRuns)
+        start(OPEN_EXISTING, catalog) { assertReviewers(it, after) }
+        assertUnpublished()
+        assertEquals(2, moveRuns, "Reopen must not run a successful reviewer move again")
+        assertEquals(2, observeRuns, "Reopen must not run a successful observer again")
+    }
+
+    @Test
     fun reopensACommittedMoveBeforeReadinessWasClearedWithoutReplayingIt() = isolated {
         seedRelationship()
         var executions = 0
@@ -406,6 +473,17 @@ class ScalarMigrationStartupTest {
         companion object : XdNaturalEntityType<Issue>()
         var name by xdRequiredStringProp()
         var project: Project? by xdLink0_1(Project::issues)
+    }
+
+    class Reviewer(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<Reviewer>()
+        var name by xdRequiredStringProp()
+    }
+
+    class ReviewIssue(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<ReviewIssue>()
+        var name by xdRequiredStringProp()
+        var reviewer: Reviewer? by xdLink0_1(Reviewer)
     }
 
     class RequiredProject(entity: Entity) : XdEntity(entity) {
