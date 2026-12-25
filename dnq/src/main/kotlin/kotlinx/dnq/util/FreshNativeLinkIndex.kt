@@ -27,6 +27,7 @@ import jetbrains.exodus.query.metadata.PhysicalIndexStatus.CONFIRMED_MISSING
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
 import jetbrains.exodus.query.metadata.legacyIndexName
 import jetbrains.exodus.query.metadata.rejection
+import jetbrains.exodus.query.metadata.requireAbsentPhysicalIndexCatalogName
 
 /** Opt-in intent. Its identity is only eligible for runtime use after [verifyInstalled] succeeds. */
 internal class FreshNativeLinkIndex private constructor(
@@ -58,6 +59,10 @@ internal class FreshNativeLinkIndex private constructor(
         if (result.check.status != COMPATIBLE) throw result.check.rejection(indexName)
         verifyIdentity(result)
     }
+
+    /** Only for an independently proved absent link. The typed BAG cannot yet be compared. */
+    fun requireCatalogMissingBeforeLinkPreparation(session: DatabaseSessionEmbedded) =
+        session.requireAbsentPhysicalIndexCatalogName(indexName)
 
     /** Cleanup may not execute against an installed or unproved destination backing. */
     fun requireMissingBeforeScripts(session: DatabaseSessionEmbedded) {

@@ -34,7 +34,9 @@ import jetbrains.exodus.entitystore.youtrackdb.testutil.InMemoryYouTrackDB
 import jetbrains.exodus.query.metadata.PhysicalIndexStatus.*
 import org.junit.Rule
 import org.junit.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -325,6 +327,46 @@ class PhysicalIndexComparisonTest {
                     assertSame(failures.getValue(assertNotNull(result.planned.keys.single())), result.cause)
                 }
                 assertEquals(normal, compare().map { it.status })
+            } finally {
+                tx.rollback()
+            }
+        }
+    }
+
+    @Test
+    fun catalogAbsenceWithoutBagRejectsOccupiedAliasAndUncertainName() {
+        db.withSession { it.seed(ignoreNulls = false) }
+        db.withSession { s ->
+            s.beginReadOnly()
+            val tx = s.activeTransaction
+            try {
+                val catalog = s.catalog()
+                val version = tx.mutationVersion
+                val planned = "Parent_out_reviewer_link_seq_unique"
+                s.requireAbsentPhysicalIndexCatalogName(planned)
+
+                fun refuse(name: String, diagnostic: String, reads: PhysicalIndexReads? = null): IllegalStateException {
+                    val error = assertFailsWith<IllegalStateException> {
+                        if (reads == null) s.requireAbsentPhysicalIndexCatalogName(name)
+                        else s.requireAbsentPhysicalIndexCatalogName(name, reads)
+                    }
+                    assertContains(error.message.orEmpty(), "Index '$name': $diagnostic")
+                    return error
+                }
+                refuse("Parent_tag", "INCOMPATIBLE. Planned index catalog name is occupied")
+                refuse("Parent_spare", "INCOMPATIBLE. Planned index catalog name conflicts with alias 'Parent_Spare'")
+                val incomplete = object : PhysicalIndexReads {
+                    override fun roster(manager: IndexManagerAbstract, session: DatabaseSessionEmbedded): Collection<Index> =
+                        super.roster(manager, session).filterNot { it.name == "Parent_tag" }
+                }
+                refuse("Parent_tag", "UNVERIFIABLE. Index roster, schema and exact lookup disagree", incomplete)
+                val cause = IllegalStateException("Roster unavailable")
+                assertSame(cause, refuse(planned, "UNVERIFIABLE. Cannot read index roster",
+                    ObservedReads(afterRosterEntry = { throw cause })).cause)
+
+                assertSame(tx, s.activeTransaction)
+                assertEquals(version, tx.mutationVersion)
+                assertEquals(catalog, s.catalog())
             } finally {
                 tx.rollback()
             }

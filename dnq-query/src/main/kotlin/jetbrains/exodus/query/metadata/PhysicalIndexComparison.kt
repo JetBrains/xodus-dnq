@@ -141,6 +141,19 @@ private fun <Definition, Result> DatabaseSessionEmbedded.compareIndexCatalog(
     }
 }
 
+/**
+ * Require only an unused catalog name, before the fields of the planned index exist.
+ * This is not a definition comparison or permission to build.
+ */
+internal fun DatabaseSessionEmbedded.requireAbsentPhysicalIndexCatalogName(
+    name: String,
+    reads: PhysicalIndexReads = LivePhysicalIndexReads,
+) {
+    val origin = CommittedIndexView(this)
+    inPhysicalIndexView({ throw it.rejection(name) }, reads) { it.requireAbsentCatalogName(name) }
+    origin.requireCurrent(this)
+}
+
 /** Borrow a single catalog view of the caller's transaction; do not retain the view. */
 internal fun <Result> DatabaseSessionEmbedded.inPhysicalIndexView(
     unavailable: (IndexDefinitionCheck) -> Result,
@@ -191,6 +204,17 @@ internal class PhysicalIndexView(
             manager.getIndex(name) !== actual || (actual != null && actual.name != name)
         ) return rejected(unknown("Index roster, schema and exact lookup disagree"))
         return compare(actual)
+    }
+
+    fun requireAbsentCatalogName(name: String) {
+        val failure = readEvidence<IndexDefinitionCheck?>({ it }) {
+            val alias = roster.keys.firstOrNull { it != name && it.equals(name, ignoreCase = true) }
+            if (alias != null) return@readEvidence conflict("Planned index catalog name conflicts with alias '$alias'")
+            compareCatalog(name, { it }) { index ->
+                if (index == null) null else conflict("Planned index catalog name is occupied")
+            }
+        }
+        if (failure != null) throw failure.rejection(name)
     }
 
     /** Only after compatible comparison in this view. Recheck that the same roster handle is still installed. */
