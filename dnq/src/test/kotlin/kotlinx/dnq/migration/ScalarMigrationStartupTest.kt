@@ -518,6 +518,91 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun addsAReciprocalWatcherAfterACommittedRemovalThenRollsBackAndRetries() = isolated {
+        install(WatchedIssue, Watcher)
+        val before = setOf("target" to "remove", "target" to "keep", "other" to "remove",
+            "other" to "add", "other" to "untouched")
+        val afterRemoval = before - ("target" to "remove")
+        val afterAddition = afterRemoval + ("target" to "add")
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                val issues = before.map { it.first }.distinct().associateWith { id -> WatchedIssue.new { name = id } }
+                val watchers = before.map { it.second }.distinct().associateWith { id -> Watcher.new { name = id } }
+                for ((issue, watcher) in before) issues.getValue(issue).watchers.add(watchers.getValue(watcher))
+            }
+        }
+
+        fun assertMembership(store: TransientEntityStoreImpl, expected: Set<Pair<String, String>>) = store.transactional {
+            val watchers = WatchedIssue.all().toList().flatMap { issue ->
+                issue.watchers.toList().map { issue.name to it.name }
+            }.toSet()
+            val watchedIssues = Watcher.all().toList().flatMap { watcher ->
+                watcher.watchedIssues.toList().map { it.name to watcher.name }
+            }.toSet()
+            assertEquals(expected, watchers)
+            assertEquals(expected, watchedIssues)
+        }
+        start(OPEN_EXISTING) { assertMembership(it, before) }
+
+        val executions = mutableListOf<String>()
+        val remove = MigrationScript("remove-watch") {
+            executions += "remove-watch"
+            val issue = rows("Issue").single { it.requireText("name") == "target" }
+            val watcher = rows("Watcher").single { it.requireText("name") == "remove" }
+            issue.removeExistingLink("watchers", watcher)
+        }
+        val v2 = listOf(remove)
+        start(OPEN_EXISTING, v2) { assertMembership(it, afterRemoval) }
+        assertEquals(listOf("remove-watch"), executions)
+
+        val add = MigrationScript("add-watch") {
+            executions += "add-watch"
+            val issue = rows("Issue").single { it.requireText("name") == "target" }
+            val watcher = rows("Watcher").single { it.requireText("name") == "add" }
+            issue.addExistingLink("watchers", watcher)
+        }
+        val injected = IllegalStateException("fail after observing the added reciprocal watch")
+        var failAfterObserving = true
+        val observe = MigrationScript("observe-watch-add") {
+            executions += "observe-watch-add"
+            val watchers = rows("Issue").flatMap { issue ->
+                issue.linkedRows("watchers").map { issue.requireText("name") to it.requireText("name") }
+            }.toSet()
+            val watchedIssues = rows("Watcher").flatMap { watcher ->
+                watcher.linkedRows("watchedIssues").map { it.requireText("name") to watcher.requireText("name") }
+            }.toSet()
+            assertEquals(afterAddition, watchers)
+            assertEquals(afterAddition, watchedIssues)
+            if (failAfterObserving) throw injected
+        }
+        val v3 = v2 + listOf(add, observe)
+        val scripts = ScalarMigrationScripts(v3)
+        val failed = rejectStart(OPEN_EXISTING, v3)
+        assertTrue(generateSequence(failed) { it.cause }.any { it === injected }, "The observer must see both pending ends")
+        val failedRuns = listOf("remove-watch", "add-watch", "observe-watch-add")
+        assertEquals(failedRuns, executions)
+        readDisk { session ->
+            val state = scripts.readState(session)
+            assertEquals(listOf("add-watch", "observe-watch-add"), state.pendingIds)
+            assertNull(state.relationshipReceipt)
+        }
+        start(OPEN_EXISTING, v2) { assertMembership(it, afterRemoval) }
+
+        failAfterObserving = false
+        start(OPEN_EXISTING, v3) { assertMembership(it, afterAddition) }
+        readDisk { session ->
+            val state = scripts.readState(session)
+            assertEquals(emptyList(), state.pendingIds)
+            assertNull(state.relationshipReceipt)
+        }
+        val completedRuns = failedRuns + listOf("add-watch", "observe-watch-add")
+        assertEquals(completedRuns, executions)
+        start(OPEN_EXISTING, v3) { assertMembership(it, afterAddition) }
+        assertUnpublished()
+        assertEquals(completedRuns, executions, "Reopen must not replay the removal, addition or observer")
+    }
+
+    @Test
     fun addsThenRemovesDifferentMembersOfADirectedCollectionAcrossReopens() = isolated {
         install(DirectedWatchIssue, DirectedWatcher)
         val before = mapOf("target" to setOf("remove", "keep"), "other" to setOf("untouched"))
