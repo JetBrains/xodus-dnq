@@ -47,7 +47,7 @@ reviews=$(mktemp -d)
 
 `v2` reassigns `ISSUE-42` from Kai to Sam and a later migration script reads the new assignment. The launcher checks the unchanged assignments and an issue that intentionally has no reviewer. `repeat` verifies that neither script runs again.
 
-## Many-to-many watcher membership removal
+## Many-to-many watcher membership changes
 
 Use a fresh dedicated directory. Both `Issue.watchers` and `Watcher.watchedIssues` are collections.
 
@@ -59,6 +59,16 @@ memberships=$(mktemp -d)
 ```
 
 `v2` removes Ada from `ISSUE-42`. Bea still watches `ISSUE-42`, and Ada still watches `ISSUE-99` alongside Cam. A second script and the application verify both named ends and the retained memberships. `repeat` verifies that neither script runs again.
+
+Continue the same database to V3 to add Cam to `ISSUE-42` without removing Cam's existing watch on `ISSUE-99`:
+
+```sh
+"$demo" watchers fail "$memberships"
+"$demo" watchers v3 "$memberships"
+"$demo" watchers repeat "$memberships"
+```
+
+The optional `fail` launch rolls back the V3 addition and verifies V2's committed removal stays intact. The V3 scripts verify the added membership from both ends.
 
 ## One-way watcher collection: addition and removal
 

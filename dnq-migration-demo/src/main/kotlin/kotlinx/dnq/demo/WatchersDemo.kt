@@ -15,6 +15,7 @@
  */
 package kotlinx.dnq.demo
 
+import com.jetbrains.teamsys.dnq.database.TransientEntityStoreImpl
 import jetbrains.exodus.entitystore.Entity
 import kotlinx.dnq.XdEntity
 import kotlinx.dnq.XdModel
@@ -35,43 +36,74 @@ private const val ISSUE = "ISSUE-42"
 private const val WATCHER = "Ada"
 private const val REMOVE = "remove-watcher-from-issue-42"
 private const val OBSERVE = "check-issue-42-watchers"
+private const val ADD = "add-cam-to-issue-42-watchers"
+private const val OBSERVE_ADD = "check-issue-42-watcher-addition"
 private val watchers = listOf(WATCHER, "Bea", "Cam")
 private val seeded = mapOf(ISSUE to setOf(WATCHER, "Bea"), "ISSUE-99" to setOf(WATCHER, "Cam"))
-private val migrated = seeded + (ISSUE to setOf("Bea"))
+private val removed = seeded + (ISSUE to setOf("Bea"))
+private val added = removed + (ISSUE to setOf("Bea", "Cam"))
+private val afterRemoval = setOf(REMOVE, OBSERVE)
+private val afterAddition = afterRemoval + setOf(ADD, OBSERVE_ADD)
 
 internal fun runWatchersDemo(base: Path, phase: DemoPhase) {
     XdModel.registerNode(WatchIssue)
     XdModel.registerNode(Watcher)
     val create = phase == DemoPhase.CREATE
-    val repeat = phase == DemoPhase.REPEAT
-    val completed = setOf(REMOVE, OBSERVE)
-    if (!create) {
-        check(readWatchersHistory(base) == if (repeat) completed else emptySet()) {
-            "Unexpected script history for the selected watchers launch"
-        }
-    }
+    val removing = phase == DemoPhase.MIGRATE
+    val adding = phase == DemoPhase.LATEST || phase == DemoPhase.FAIL
+    val fail = if (phase == DemoPhase.FAIL) IllegalStateException("Demo failure after observing the added watcher") else null
+    val before = if (create) emptySet() else readWatchersHistory(base)
+    val repeatAfterAddition = phase == DemoPhase.REPEAT && before == afterAddition
+    check(when (phase) {
+        DemoPhase.CREATE, DemoPhase.MIGRATE -> before.isEmpty()
+        DemoPhase.LATEST, DemoPhase.FAIL -> before == afterRemoval
+        DemoPhase.REPEAT -> before == afterRemoval || before == afterAddition
+    }) { "Unexpected script history for the selected watchers launch" }
 
     var removals = 0
+    var additions = 0
     var observations = 0
-    val scripts = if (create) emptyList() else listOf(
-        MigrationScript(REMOVE) {
-            check(!repeat && ++removals == 1) { "Unexpected execution of '$REMOVE'" }
+    val includesAddition = adding || repeatAfterAddition
+    val scripts = if (create) emptyList() else buildList {
+        add(MigrationScript(REMOVE) {
+            check(removing && ++removals == 1) { "Unexpected execution of '$REMOVE'" }
             checkWatcherLinks(seeded)
             val issue = rows("Issue").single { it.requireText("name") == ISSUE }
             val watcher = rows("Watcher").single { it.requireText("name") == WATCHER }
             issue.removeExistingLink("watchers", watcher)
-        },
-        MigrationScript(OBSERVE) {
-            check(!repeat && ++observations == 1) { "Unexpected execution of '$OBSERVE'" }
-            checkWatcherLinks(migrated)
-        },
-    )
+        })
+        add(MigrationScript(OBSERVE) {
+            check(removing && ++observations == 1) { "Unexpected execution of '$OBSERVE'" }
+            checkWatcherLinks(removed)
+        })
+        if (includesAddition) {
+            add(MigrationScript(ADD) {
+                check(adding && ++additions == 1) { "Unexpected execution of '$ADD'" }
+                checkWatcherLinks(removed)
+                val issue = rows("Issue").single { it.requireText("name") == ISSUE }
+                val cam = rows("Watcher").single { it.requireText("name") == "Cam" }
+                issue.addExistingLink("watchers", cam)
+            })
+            add(MigrationScript(OBSERVE_ADD) {
+                check(adding && ++observations == 1) { "Unexpected execution of '$OBSERVE_ADD'" }
+                checkWatcherLinks(added)
+                if (fail != null) throw fail
+            })
+        }
+    }
 
-    val expected = if (create) seeded else migrated
+    val expectAddition = phase == DemoPhase.LATEST || repeatAfterAddition
+    val expected = if (create) seeded else if (expectAddition) added else removed
     val mode = if (create) CREATE_ONLY else OPEN_EXISTING
-    withDemoStore(base, DATABASE, mode, scripts) { store ->
-        store.transactional {
-            if (create) {
+    if (fail != null) {
+        val failure = runCatching {
+            withDemoStore(base, DATABASE, mode, scripts) { error("Startup released the application after failure") }
+        }.exceptionOrNull() ?: error("Startup did not fail after the addition")
+        if (generateSequence(failure) { it.cause }.none { it === fail }) throw failure
+        withDemoStore(base, DATABASE, OPEN_EXISTING) { it.checkApplicationWatchers(expected) }
+    } else {
+        withDemoStore(base, DATABASE, mode, scripts) { store ->
+            if (create) store.transactional {
                 val byName = watchers.associateWith { label -> Watcher.new { name = label } }
                 for ((number, links) in seeded) WatchIssue.new {
                     name = number
@@ -79,23 +111,32 @@ internal fun runWatchersDemo(base: Path, phase: DemoPhase) {
                 }
                 MigrationDemoSeed.new { fingerprint = SEED_MARKER }
             }
-            val byIssue = WatchIssue.all().toList().associate { issue ->
-                issue.name to issue.watchers.toList().map { it.name }.toSet()
-            }
-            val byWatcher = Watcher.all().toList().associate { watcher ->
-                watcher.name to watcher.watchedIssues.toList().map { it.name }.toSet()
-            }
-            check(byIssue == expected && byWatcher == invert(expected)) {
-                "Stored DNQ memberships differ: issues=$byIssue, watchers=$byWatcher"
-            }
+            store.checkApplicationWatchers(expected)
         }
     }
-    val expectedRuns = if (phase == DemoPhase.MIGRATE) 1 else 0
-    check(removals == expectedRuns && observations == expectedRuns) { "Unexpected script execution counts" }
+    val expectedRemovalRuns = if (removing) 1 else 0
+    val expectedAdditionRuns = if (adding) 1 else 0
+    check(removals == expectedRemovalRuns && additions == expectedAdditionRuns &&
+        observations == expectedRemovalRuns + expectedAdditionRuns) { "Unexpected script execution counts" }
     val history = readWatchersHistory(base)
-    check(history == if (create) emptySet() else completed) { "Unexpected persisted demo script history: $history" }
-    println("Many-to-many watchers ${phase.title}: completed=${history.sorted()}; removal executions=$removals; observer executions=$observations")
+    val expectedIds = if (create) emptySet() else if (expectAddition) afterAddition else afterRemoval
+    check(history == expectedIds) { "Unexpected persisted demo script history: $history" }
+    val launch = if (repeatAfterAddition) "V3 repeat" else phase.title
+    val addCount = if (includesAddition) "; addition executions=$additions" else ""
+    println("Many-to-many watchers $launch: completed=${history.sorted()}; removal executions=$removals$addCount; observer executions=$observations")
     for ((issue, members) in expected) println("$issue -> ${members.sorted()}")
+}
+
+private fun TransientEntityStoreImpl.checkApplicationWatchers(expected: Map<String, Set<String>>) = transactional {
+    val byIssue = WatchIssue.all().toList().associate { issue ->
+        issue.name to issue.watchers.toList().map { it.name }.toSet()
+    }
+    val byWatcher = Watcher.all().toList().associate { watcher ->
+        watcher.name to watcher.watchedIssues.toList().map { it.name }.toSet()
+    }
+    check(byIssue == expected && byWatcher == invert(expected)) {
+        "Stored DNQ memberships differ: issues=$byIssue, watchers=$byWatcher"
+    }
 }
 
 private fun MigrationRows.checkWatcherLinks(expected: Map<String, Set<String>>) {

@@ -76,7 +76,7 @@ fun main(args: Array<String>) {
         return
     }
     val phaseIndex = if (scenario == Scenario.SCALAR) 0 else 1
-    val hasV3 = scenario == Scenario.LEAP || scenario == Scenario.DIRECTED_WATCHERS
+    val hasV3 = scenario == Scenario.LEAP || scenario == Scenario.DIRECTED_WATCHERS || scenario == Scenario.WATCHERS
     val usage = "Usage: dnq-migration-demo [issue-project|reviewer|watchers|leap|directed-watchers] <phase> <directory>"
     require(args.size == phaseIndex + 2) { usage }
     val phase = when (args[phaseIndex]) {
