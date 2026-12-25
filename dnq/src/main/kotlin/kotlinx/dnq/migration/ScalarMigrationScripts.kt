@@ -152,6 +152,7 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
         writableFields: Map<String, Set<String>>,
         relationship: ExistingRelationshipMove.Installed? = null,
         reportFailure: (String) -> Unit = {},
+        operationLocalLink: ExistingRelationshipMove.OperationLocalOriginal? = null,
         finalizeOutcome: ((ExistingRelationshipMove.Outcome?) -> ExistingRelationshipMove.Outcome)? = null,
     ): ExistingRelationshipMove.Outcome? {
         val record = session.readHistory(writable = true)
@@ -160,6 +161,9 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
         val pending = catalog.filterNot { it.id in completed }
         if (pending.isEmpty()) return null
         val claim = historicalLink
+        check(operationLocalLink == null || claim == null) {
+            "Operation-local access cannot share a catalog with historical relationship grants"
+        }
         if (claim != null && pending.any { it.historicalLink != null }) {
             val matchesPrepared = optionalDirectedLinkPreparation != null &&
                 relationship?.matchesPreparedLink(claim.owner, claim.name, claim.target) == true
@@ -170,6 +174,7 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
         val scriptOutcome = HistoricalScriptEngine().run(
             session, writableFields, pending, managedFields, relationship, claim,
             preparedLinkScope = optionalDirectedLinkPreparation != null,
+            operationLocalLink = operationLocalLink,
         ) {
             reportFailure(pending[it - 1].id)
         }

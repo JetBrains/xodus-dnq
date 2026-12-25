@@ -82,8 +82,11 @@ internal class HistoricalScriptEngine(
         if (scripts.isEmpty() && targets.isEmpty()) return
         transaction.requireActiveWritableTransaction()
         check(transaction.getStore().getCurrentTransaction() === transaction) { "Not the caller's current transaction" }
-        run(transaction.activeYtdbSession(), writableFields, scripts, reportFailure, transaction,
-            managedFields = emptyMap(), relationship = null, historicalLink = null, preparedLinkScope = false) { script -> script(this) }
+        run(
+            transaction.activeYtdbSession(), writableFields, scripts, reportFailure, transaction,
+            managedFields = emptyMap(), relationship = null, historicalLink = null, preparedLinkScope = false,
+            operationLocalLink = null,
+        ) { script -> script(this) }
     }
 
     fun run(
@@ -94,10 +97,12 @@ internal class HistoricalScriptEngine(
         relationship: ExistingRelationshipMove.Installed?,
         historicalLink: MigrationHistoricalDirectedLink?,
         preparedLinkScope: Boolean,
+        operationLocalLink: ExistingRelationshipMove.OperationLocalOriginal?,
         reportFailure: (position: Int) -> Unit,
-    ) = run(session, writableFields, scripts, reportFailure, null, managedFields, relationship, historicalLink, preparedLinkScope) { script ->
-        execute(script)
-    }
+    ) = run(
+        session, writableFields, scripts, reportFailure, null, managedFields, relationship, historicalLink,
+        preparedLinkScope, operationLocalLink,
+    ) { script -> execute(script) }
 
     private inline fun <S> run(
         session: DatabaseSessionEmbedded,
@@ -109,12 +114,15 @@ internal class HistoricalScriptEngine(
         relationship: ExistingRelationshipMove.Installed?,
         historicalLink: MigrationHistoricalDirectedLink?,
         preparedLinkScope: Boolean,
+        operationLocalLink: ExistingRelationshipMove.OperationLocalOriginal?,
         invoke: Run.(S) -> Unit,
     ): ExistingRelationshipMove.Outcome? {
         if (scripts.isEmpty() && targets.isEmpty()) return null
         check(executingRun.get() == null) { "Historical script runs cannot overlap on one thread" }
-        val run = Run(session, owner, writableFields.mapValues { it.value.toSet() }, undeclaredFields,
-            creation, afterNativeWrite, managedFields, relationship, historicalLink, preparedLinkScope)
+        val run = Run(
+            session, owner, writableFields.mapValues { it.value.toSet() }, undeclaredFields,
+            creation, afterNativeWrite, managedFields, relationship, historicalLink, preparedLinkScope, operationLocalLink,
+        )
         executingRun.set(run)
         try {
             run.preflight(targets)
@@ -153,9 +161,11 @@ internal class HistoricalScriptEngine(
         private val relationship: ExistingRelationshipMove.Installed?,
         private val historicalLink: MigrationHistoricalDirectedLink?,
         private val preparedLinkScope: Boolean,
+        private val operationLocalLink: ExistingRelationshipMove.OperationLocalOriginal?,
     ) : Scope {
         private val allocation = creation?.Allocation(session, ::checkActive)
         private var relationshipOperations: ExistingRelationshipMove.Operations? = null
+        private var operationLocalOperations: ExistingRelationshipMove.OperationLocalOperations? = null
         private val native = session.activeTransaction
         private val id = native.id
         private val operation = checkNotNull(native.atomicOperation) { "No writable native transaction" }
@@ -204,7 +214,10 @@ internal class HistoricalScriptEngine(
             relationshipOperations().assignPreparedLink(link.name, endpoints)
         }
 
-        fun relationshipOutcome() = relationshipOperations?.outcome
+        fun relationshipOutcome(): ExistingRelationshipMove.Outcome? {
+            val local = operationLocalOperations ?: return relationshipOperations?.outcome
+            return withRelationship { local.finish() }
+        }
 
         private fun relationshipVertex(handle: MigrationRow): VertexEntityImpl {
             require(handle is NativeRow) { "Relationship endpoint belongs to another script attempt" }
@@ -221,9 +234,17 @@ internal class HistoricalScriptEngine(
             }
         }
 
-        private fun relationshipOperations(): ExistingRelationshipMove.Operations =
-            relationshipOperations ?: checkNotNull(relationship) { "No bound existing relationship for this script attempt" }
+        private fun relationshipOperations(): ExistingRelationshipMove.Operations {
+            check(operationLocalOperations == null) { "Cannot mix operation-local and legacy relationship access" }
+            return relationshipOperations ?: checkNotNull(relationship) { "No bound existing relationship for this script attempt" }
                 .open(session).also { relationshipOperations = it }
+        }
+
+        private fun operationLocalOperations(): ExistingRelationshipMove.OperationLocalOperations {
+            check(relationshipOperations == null) { "Cannot mix operation-local and legacy relationship access" }
+            return operationLocalOperations ?: checkNotNull(operationLocalLink) { "No operation-local relationship in this attempt" }
+                .open(session).also { operationLocalOperations = it }
+        }
 
         fun checkActive() {
             check(failure == null) { "Historical script run failed" }
@@ -421,8 +442,25 @@ internal class HistoricalScriptEngine(
                 linkedRow(vertex(), name)?.let(::NativeRow)
             }
 
-            override fun linkedRow(link: MigrationHistoricalDirectedLink): Row? = related(link) {
-                linkedRow(vertex(), link.name)?.let(::NativeRow)
+            override fun linkedRow(link: MigrationHistoricalDirectedLink): Row? {
+                if (operationLocalLink == null) return related(link) { linkedRow(vertex(), link.name)?.let(::NativeRow) }
+                return withRelationship {
+                    val source = operationLocalSource(link)
+                    operationLocalOperations().linkedRow(link.owner, link.name, link.target, source)?.let(::NativeRow)
+                }
+            }
+
+            override fun setLink(link: MigrationHistoricalDirectedLink, target: MigrationRow) = withRelationship {
+                val source = operationLocalSource(link)
+                val destination = relationshipVertex(target)
+                require(destination.schemaClassName == link.target) { "Wrong target type for ${link.owner}.${link.name}" }
+                operationLocalOperations().setLink(link.owner, link.name, link.target, source, destination)
+            }
+
+            private fun operationLocalSource(link: MigrationHistoricalDirectedLink): VertexEntityImpl {
+                val source = vertex()
+                require(source.schemaClassName == link.owner) { "Wrong source type for ${link.owner}.${link.name}" }
+                return source
             }
 
             override fun linkedRows(name: String): List<Row> = related {

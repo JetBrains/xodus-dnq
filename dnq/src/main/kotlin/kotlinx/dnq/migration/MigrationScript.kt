@@ -81,8 +81,11 @@ interface MigrationRow {
     /** Reads the bound optional-one end by its stored name in the current script attempt. */
     fun linkedRow(name: String): MigrationRow?
 
-    /** Reads the exact historical singleton declared by the executing script. */
+    /** Reads the exact directed singleton; an operation-local read never creates storage. */
     fun linkedRow(link: MigrationHistoricalDirectedLink): MigrationRow?
+
+    /** Assigns a vacant row through the exact current operation-local directed link. */
+    fun setLink(link: MigrationHistoricalDirectedLink, target: MigrationRow)
 
     /** Reads the bound to-many end by its stored name; order is unspecified. */
     fun linkedRows(name: String): List<MigrationRow>
