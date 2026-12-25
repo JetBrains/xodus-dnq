@@ -18,7 +18,7 @@ package kotlinx.dnq.util
 import com.jetbrains.teamsys.dnq.database.PropertyConstraint
 import jetbrains.exodus.entitystore.constraints.inRange
 import jetbrains.exodus.entitystore.constraints.length
-import jetbrains.exodus.query.metadata.AssociationEndType.UndirectedAssociationEnd
+import jetbrains.exodus.query.metadata.AssociationEndType.*
 import jetbrains.exodus.query.metadata.ConstraintDeclaration
 import jetbrains.exodus.query.metadata.ConstraintImplementation
 import jetbrains.exodus.query.metadata.ConstraintKind
@@ -422,9 +422,10 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
                 } else null
                 links[LinkSlotId(name, key)] = LinkProvenance(target.category(), origins.pluginOrdinals, declaringType)
                 val targetName = names[target]
-                val registeredTarget = if (bindRegisteredOpposites && slot.delegate.endType == UndirectedAssociationEnd) {
-                    targetName?.let(model.hierarchy::get)
-                } else null
+                val registeredTarget = if (!bindRegisteredOpposites) null else when (slot.delegate.endType) {
+                    UndirectedAssociationEnd, ParentEnd, ChildEnd -> targetName?.let(model.hierarchy::get)
+                    DirectedAssociationEnd -> null
+                }
                 captureEndpoint(node, name, key, slot, member, targetName, identities, registeredTarget)
             }
             val declaration = capture(

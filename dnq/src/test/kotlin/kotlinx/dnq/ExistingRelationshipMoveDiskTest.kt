@@ -25,6 +25,7 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyTyp
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINKBAG
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
+import jetbrains.exodus.entitystore.Entity
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
 import jetbrains.exodus.query.metadata.*
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
@@ -36,11 +37,15 @@ import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.CLEAR
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.FAIL
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
 import kotlinx.dnq.migration.historicalDisk
+import kotlinx.dnq.query.XdMutableQuery
+import kotlinx.dnq.util.CHILD_TO_PARENT_FIELD
 import kotlinx.dnq.util.ExistingRelationshipMove
+import kotlinx.dnq.util.PARENT_TO_CHILD_FIELD
 import kotlinx.dnq.util.RelationshipLabelLayout
 import kotlinx.dnq.util.RelationshipLabelLayout.DNQ_RUNTIME
 import kotlinx.dnq.util.RelationshipLabelLayout.HISTORICAL_QUALIFIED
 import kotlinx.dnq.util.bag
+import kotlinx.dnq.util.captureMigrationDeclarations
 import org.junit.Rule
 import org.junit.Test
 import kotlin.test.*
@@ -708,6 +713,145 @@ class ExistingRelationshipMoveDiskTest {
         }
         val receipt = installed.evidence("f".repeat(64), *ids)
         assertTrue(receipt.length <= ExistingRelationshipMove.MAX_RECEIPT_LENGTH)
+    }
+
+    class Document(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<Document>(storeContainer = PreparationNoStore)
+        var folder: Folder by xdParent(Folder::documents)
+    }
+
+    class Folder(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<Folder>(storeContainer = PreparationNoStore)
+        val documents: XdMutableQuery<Document> by xdChildren0_N(Document::folder)
+    }
+
+    @Test
+    fun aggregationMovePreservesBothRolesAndChecksRawOwnershipAfterReopen() = withPreparationHierarchy {
+        XdModel.registerNode(Document)
+        XdModel.registerNode(Folder)
+        val selected = assertNotNull(ExistingRelationshipMove.select(XdModel.captureMigrationDeclarations(), DNQ_RUNTIME))
+        val forwardLabel = "folder_link"
+        val backLabel = "documents_link"
+        assertEquals(setOf(forwardLabel, backLabel), selected.edgeLabels)
+        val params = params()
+        val ids = open(params, create = true) {
+            val init = begin()
+            schema.createVertexClass("Document")
+            schema.createVertexClass("Folder")
+            selected.prepareNewStore(this)
+            init.commit()
+
+            val tx = begin()
+            val rows = (0..4).map { index ->
+                (newVertex(if (index < 3) "Document" else "Folder") as VertexEntityImpl).apply {
+                    setProperty("marker", index)
+                }
+            }
+            for ((child, parent) in listOf(0 to 3, 1 to 3, 2 to 4)) {
+                rows[child].addEdge(rows[parent], forwardLabel)
+                rows[parent].addEdge(rows[child], backLabel)
+                rows[child].setProperty(PARENT_TO_CHILD_FIELD, "documents")
+                rows[child].setProperty(CHILD_TO_PARENT_FIELD, "folder")
+            }
+            tx.commit()
+            rows.map { it.identity.key() }
+        }
+
+        fun DatabaseSessionEmbedded.bags() = snapshot(ids, forwardLabel, backLabel, issueCount = 3)
+
+        fun DatabaseSessionEmbedded.memberships(): List<Bags> {
+            val childBag = schema.getClass("Document").getProperty("out_$forwardLabel")
+            assertEquals("1", childBag.min)
+            assertEquals("1", childBag.max)
+            assertTrue(childBag.isMandatory && childBag.isNotNull)
+            for ((index, id) in ids.withIndex()) {
+                val row = load(id)
+                assertEquals(index, row.getProperty<Int>("marker"))
+                val roles = row.rawEntries.filter {
+                    it.value.exists() && (it.key == PARENT_TO_CHILD_FIELD || it.key == CHILD_TO_PARENT_FIELD)
+                }.associate { it.key to it.value.value }
+                if (index < 3) assertEquals(mapOf(PARENT_TO_CHILD_FIELD to "documents", CHILD_TO_PARENT_FIELD to "folder"), roles)
+                else assertTrue(roles.isEmpty())
+            }
+            return bags()
+        }
+
+        fun assertMoved(before: List<Bags>, after: List<Bags>) {
+            val moved = ids[0]
+            val destination = ids[4]
+            val forward = after[0].outgoing.getValue(destination)
+            val reverse = after[0].incoming.getValue(destination)
+            val wanted = before.toMutableList()
+            wanted[0] = Bags(mapOf(destination to forward), mapOf(destination to reverse))
+            wanted[3] = Bags(before[3].outgoing - moved, before[3].incoming - moved)
+            wanted[4] = Bags(before[4].outgoing + (moved to reverse), before[4].incoming + (moved to forward))
+            assertEquals(wanted, after)
+        }
+
+        fun DatabaseSessionEmbedded.assertRead(operations: ExistingRelationshipMove.Operations) {
+            assertSame(load(ids[4]), operations.linkedRow(load(ids[0]), "folder"))
+            assertEquals(listOf(load(ids[1])), operations.linkedRows(load(ids[3]), "documents"))
+            assertEquals(setOf(load(ids[0]), load(ids[2])), operations.linkedRows(load(ids[4]), "documents").toSet())
+        }
+
+        val (original, witness) = open(params) {
+            val (installed, before) = read { selected.acquireOriginal(this) to memberships() }
+            val fault = begin()
+            load(ids[0]).setProperty(PARENT_TO_CHILD_FIELD, "anotherRole")
+            val operations = installed.open(this)
+            val records = fault.recordOperationsCount
+            val refused = assertFailsWith<IllegalStateException> {
+                operations.moveExistingLink(load(ids[0]), "folder", load(ids[4]))
+            }
+            assertContains(refused.message.orEmpty(), PARENT_TO_CHILD_FIELD)
+            assertNull(operations.outcome)
+            assertEquals(records, fault.recordOperationsCount)
+            assertEquals(before, bags())
+            fault.rollback()
+
+            fun attempt(commit: Boolean): String {
+                val tx = begin()
+                val current = installed.open(this)
+                assertSame(load(ids[3]), current.linkedRow(load(ids[0]), "folder"))
+                assertFailsWith<IllegalArgumentException> { current.removeExistingLink(load(ids[0]), "folder", load(ids[3])) }
+                current.moveExistingLink(load(ids[0]), "folder", load(ids[4]))
+                assertSame(tx, activeTransaction)
+                assertRead(installed.open(this))
+                assertMoved(before, memberships())
+                val outcome = assertNotNull(current.outcome)
+                if (commit) tx.commit() else tx.rollback()
+                return outcome.evidence
+            }
+            val aborted = attempt(commit = false)
+            read {
+                assertEquals(before, memberships())
+                assertFailsWith<IllegalStateException> { installed.verifyPersistedOutcome(this, aborted) }
+            }
+            before to attempt(commit = true)
+        }
+
+        val persisted = open(params) {
+            val persisted = read {
+                val installed = selected.acquireOriginal(this)
+                installed.verifyPersistedOutcome(this, witness)
+                assertRead(installed.open(this))
+                memberships().also { assertMoved(original, it) }
+            }
+            // Break a retained child's ownership marker without changing either physical membership bag.
+            val tx = begin()
+            load(ids[2]).removeProperty<String>(CHILD_TO_PARENT_FIELD)
+            tx.commit()
+            persisted
+        }
+
+        open(params) {
+            read {
+                assertEquals(persisted, bags())
+                val installed = selected.acquireOriginal(this)
+                val refused = assertFailsWith<IllegalStateException> { installed.verifyPersistedOutcome(this, witness) }
+                assertContains(refused.message.orEmpty(), "Missing aggregation roles")
+            }
+        }
     }
 
     @Test

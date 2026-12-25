@@ -18,13 +18,16 @@ package kotlinx.dnq.util
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.id.RecordId
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.linkTargetEntityIdPropertyName
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_n
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._1
+import jetbrains.exodus.query.metadata.AssociationEndType.ChildEnd
 import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
+import jetbrains.exodus.query.metadata.AssociationEndType.ParentEnd
 import jetbrains.exodus.query.metadata.AssociationEndType.UndirectedAssociationEnd
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader
@@ -50,8 +53,11 @@ internal class ExistingRelationshipMove private constructor(
     private val directions = listOfNotNull(primary, reciprocal)
     private val collectionOnly = primary.use.end.declaration.cardinality == _0_n
     private val directedCollection = collectionOnly && reciprocal == null
-    private val requiredDirected = primary.use.end.declaration.cardinality == _1
-    private val singletonCardinality = if (requiredDirected) _1 else _0_1
+    private val requiredSingleton = primary.use.end.declaration.cardinality == _1
+    private val singletonCardinality = if (requiredSingleton) _1 else _0_1
+    private val ownership = if (primary.use.end.declaration.endType == ChildEnd) {
+        ParentLinks(checkNotNull(reciprocal).use.end.declaration.databaseName, primary.use.end.declaration.databaseName)
+    } else null
     private val replacementOnly = reciprocal?.use?.end?.declaration?.cardinality == _0_1
     // Four nonnegative Int/Long coordinate pairs need at most 4 × (1+6+1+13) chars.
     // With the kind and two hex digests, the replacement receipt fits the existing 256-char bound.
@@ -64,7 +70,8 @@ internal class ExistingRelationshipMove private constructor(
         replacementOnly -> "1-replace"
         directedCollection -> "1-directed-removal"
         collectionOnly -> "1-removal"
-        requiredDirected -> "1-directed-required"
+        ownership != null -> "1-aggregation"
+        requiredSingleton -> "1-directed-required"
         reciprocal == null -> "1-directed"
         else -> "1"
     }
@@ -112,8 +119,11 @@ internal class ExistingRelationshipMove private constructor(
                     }
                 }
             }
+            val child = bindings.singleOrNull {
+                it.use.end.declaration.endType == ChildEnd && it.use.end.declaration.cardinality == _1
+            }
             val primary = requireNotNull(
-                bindings.singleOrNull { it.use.end.declaration.cardinality == _0_1 }
+                child ?: bindings.singleOrNull { it.use.end.declaration.cardinality == _0_1 }
                     ?: bindings.takeIf { ends ->
                         ends.all { it.use.end.declaration.cardinality == _0_n } ||
                             ends.all { it.use.end.declaration.cardinality == _0_1 }
@@ -134,11 +144,23 @@ internal class ExistingRelationshipMove private constructor(
                 }
             } else {
                 val reverse = reciprocal.use.end.declaration
-                require(forward.endType == UndirectedAssociationEnd && reverse.endType == UndirectedAssociationEnd &&
-                    (reverse.cardinality == _0_n || reverse.cardinality == _0_1) &&
-                    primary.use.target == reciprocal.use.source && reciprocal.use.target == primary.use.source &&
-                    forward.oppositeProperty == reverse.property && reverse.oppositeProperty == forward.property) {
-                    "Unsupported reciprocal relationship binding"
+                val aggregation = primary === child && reverse.endType == ParentEnd && reverse.cardinality == _0_n
+                val ordinary = forward.endType == UndirectedAssociationEnd && reverse.endType == UndirectedAssociationEnd &&
+                    (reverse.cardinality == _0_n || reverse.cardinality == _0_1)
+                require((aggregation || ordinary) && primary.use.target == reciprocal.use.source &&
+                    reciprocal.use.target == primary.use.source && forward.oppositeProperty == reverse.property &&
+                    reverse.oppositeProperty == forward.property) { "Unsupported reciprocal relationship binding" }
+                if (aggregation) {
+                    require((forward.oppositeDatabaseNameOverride == null || forward.oppositeDatabaseNameOverride == reverse.databaseName) &&
+                        (reverse.oppositeDatabaseNameOverride == null || reverse.oppositeDatabaseNameOverride == forward.databaseName)) {
+                        "Conflicting aggregation role names"
+                    }
+                    for (binding in bindings) {
+                        require(types.getValue(binding.use.source).scalars.none { scalar ->
+                            scalar.databaseName.equals(PARENT_TO_CHILD_FIELD, ignoreCase = true) ||
+                                scalar.databaseName.equals(CHILD_TO_PARENT_FIELD, ignoreCase = true)
+                        }) { "Aggregation role fields are reserved on [${binding.use.source}]" }
+                    }
                 }
             }
             require((reciprocal == null || !primary.label.equals(reciprocal.label, ignoreCase = true)) && types.keys.none {
@@ -168,7 +190,7 @@ internal class ExistingRelationshipMove private constructor(
     }
 
     private data class Move(val source: Physical, val former: Physical, val destination: Physical) {
-        fun digest(members: List<Members>) = witness {
+        fun digest(members: List<Members>, ownership: ParentLinks?) = witness {
             physical(source)
             physical(former)
             physical(destination)
@@ -181,6 +203,10 @@ internal class ExistingRelationshipMove private constructor(
                     else -> null
                 }
                 ends.writeWitness(this, newPeer)
+            }
+            if (ownership != null) {
+                writeUTF(ownership.parentToChild)
+                writeUTF(ownership.childToParent)
             }
         }
     }
@@ -243,10 +269,15 @@ internal class ExistingRelationshipMove private constructor(
             check(cls.name !in vertexFields || helpers.none(cls::existsProperty)) {
                 "Unexpected relationship index helper on [${cls.name}]"
             }
+            if (ownership != null && cls.name in vertexFields) {
+                check(!cls.existsProperty(PARENT_TO_CHILD_FIELD) && !cls.existsProperty(CHILD_TO_PARENT_FIELD)) {
+                    "Unexpected declared aggregation roles on [${cls.name}]"
+                }
+            }
         }
         val reader = YouTrackDbRelationshipEvidenceReader()
         val facts = reader.readSchemaFields(session, fields, primary.label)
-        if (reciprocal == null || collectionOnly || replacementOnly) for (field in storage) {
+        if (reciprocal == null || collectionOnly || replacementOnly || ownership != null) for (field in storage) {
             val installed = schema.getClass(field.owner).getProperty(field.name)
             check(!installed.isReadonly && installed.regexp == null && installed.defaultValue == null &&
                 (field.bounds != null || installed.min == null && installed.max == null &&
@@ -406,13 +437,34 @@ internal class ExistingRelationshipMove private constructor(
             }
         }
 
+        private fun checkOwnership(vertex: VertexEntityImpl, child: Boolean) {
+            val roles = ownership ?: return
+            var parentRole = false
+            var childRole = false
+            for ((key, entry) in vertex.rawEntries) {
+                val parent = key.equals(PARENT_TO_CHILD_FIELD, ignoreCase = true)
+                if ((!parent && !key.equals(CHILD_TO_PARENT_FIELD, ignoreCase = true)) || !entry.exists()) continue
+                val name = if (parent) PARENT_TO_CHILD_FIELD else CHILD_TO_PARENT_FIELD
+                val value = if (parent) roles.parentToChild else roles.childToParent
+                check(child && key == name && !(if (parent) parentRole else childRole) &&
+                    (entry.type == null || entry.type == PropertyTypeInternal.STRING) && value == entry.value) {
+                    "Contradictory aggregation role [$key] on ${vertex.identity}"
+                }
+                if (parent) parentRole = true else childRole = true
+            }
+            check(!child || parentRole && childRole) { "Missing aggregation roles on ${vertex.identity}" }
+        }
+
         private fun checked(source: VertexEntityImpl, binding: ExpectedRelationshipBinding): List<BoundRelationshipEdge> {
             check(view.type(source) == binding.use.source)
             checkHelpers(source)
+            checkOwnership(source, child = binding === primary)
             val outgoing = view.readOutgoing(source, binding.use.end.slot)
             val reciprocal = opposite(binding)
-            if (reciprocal != null) view.checkReciprocal(source, reciprocal.use.end.slot, outgoing)
-            else {
+            if (reciprocal != null) {
+                view.checkReciprocal(source, reciprocal.use.end.slot, outgoing)
+                if (ownership != null && binding !== primary) outgoing.forEach { checkOwnership(it.target, child = true) }
+            } else {
                 check(!directedCollection || outgoing.size <= 1 ||
                     outgoing.mapTo(hashSetOf()) { it.target.identity }.size == outgoing.size) {
                     "Duplicate relationship member on ${source.identity}"
@@ -470,7 +522,7 @@ internal class ExistingRelationshipMove private constructor(
 
         internal fun verifyPersistedMove(source: Physical, former: Physical, destination: Physical, expected: String) {
             val current = listOf(members(load(source), primary), targetMembers(load(former)), targetMembers(load(destination)))
-            check(Move(source, former, destination).digest(current) == expected) { "Persisted move membership differs" }
+            check(Move(source, former, destination).digest(current, ownership) == expected) { "Persisted move membership differs" }
         }
 
         internal fun verifyPersistedMembershipEdit(source: Physical, target: Physical, expected: String, added: Boolean) {
@@ -648,7 +700,7 @@ internal class ExistingRelationshipMove private constructor(
             val destinationAfter = destinationBefore.with(from, reverse, forward)
             check(members(source, primary) == sourceAfter && targetMembers(former) == formerAfter &&
                 targetMembers(destination) == destinationAfter) { "Unexpected native move membership" }
-            val membership = Move(from, old, to).digest(listOf(sourceAfter, formerAfter, destinationAfter))
+            val membership = Move(from, old, to).digest(listOf(sourceAfter, formerAfter, destinationAfter), ownership)
             outcome = Outcome(installed, installed.evidence(membership, from, old, to))
         }
     }
