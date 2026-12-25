@@ -52,18 +52,26 @@ private val assurances = DiskStartupAssurances(true, true, true)
 private val seed = listOf(PersonRow("Alice", "Brown"), PersonRow("John", "Smith"))
 private val migrated = seed.map { it.copy(displayName = "${it.firstName} ${it.lastName}") }
 
-internal enum class DemoPhase { CREATE, FAIL, MIGRATE, REPEAT }
+internal enum class DemoPhase(val title: String) {
+    CREATE("V1"), FAIL("rollback"), MIGRATE("V2"), REPEAT("V2 repeat")
+}
+
+private enum class Scenario { SCALAR, ISSUE_PROJECT, REVIEWER }
 
 fun main(args: Array<String>) {
-    val issueProject = args.firstOrNull() == "issue-project"
-    val phaseIndex = if (issueProject) 1 else 0
-    val usage = "Usage: dnq-migration-demo <v1|v2|repeat> <directory> or issue-project <v1|fail|v2|repeat> <directory>"
+    val scenario = when (args.firstOrNull()) {
+        "issue-project" -> Scenario.ISSUE_PROJECT
+        "reviewer" -> Scenario.REVIEWER
+        else -> Scenario.SCALAR
+    }
+    val phaseIndex = if (scenario == Scenario.SCALAR) 0 else 1
+    val usage = "Usage: dnq-migration-demo [issue-project|reviewer] <v1|v2|repeat> <directory>; issue-project also accepts fail"
     require(args.size == phaseIndex + 2) { usage }
     val phase = when (args[phaseIndex]) {
         "v1" -> DemoPhase.CREATE
         "v2" -> DemoPhase.MIGRATE
         "repeat" -> DemoPhase.REPEAT
-        "fail" -> if (issueProject) DemoPhase.FAIL else throw IllegalArgumentException(usage)
+        "fail" -> if (scenario == Scenario.ISSUE_PROJECT) DemoPhase.FAIL else throw IllegalArgumentException(usage)
         else -> throw IllegalArgumentException(usage)
     }
     val base = Path.of(args[phaseIndex + 1]).toRealPath()
@@ -72,9 +80,12 @@ fun main(args: Array<String>) {
     FileChannel.open(base.resolve(".dnq-migration-demo.lock"), CREATE, WRITE, NOFOLLOW_LINKS).use { lockFile ->
         checkNotNull(lockFile.tryLock()) { "The demo is already running at $base" }.use {
             XdModel.registerNode(MigrationDemoSeed)
-            if (issueProject) runIssueProjectDemo(base, phase)
-            else if (phase == DemoPhase.CREATE) createV1(base)
-            else launchV2(base, repeat = phase == DemoPhase.REPEAT)
+            when (scenario) {
+                Scenario.ISSUE_PROJECT -> runIssueProjectDemo(base, phase)
+                Scenario.REVIEWER -> runDirectedReviewerDemo(base, phase)
+                Scenario.SCALAR -> if (phase == DemoPhase.CREATE) createV1(base)
+                else launchV2(base, repeat = phase == DemoPhase.REPEAT)
+            }
         }
     }
 }

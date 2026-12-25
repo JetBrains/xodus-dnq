@@ -34,4 +34,17 @@ V1 seeds two projects and three issues. `v2` moves one issue to the other projec
 
 To demonstrate rollback, insert `"$demo" issue-project fail "$links"` between `v1` and `v2`. The second script deliberately throws after reading the successful move. The command succeeds only if startup refuses, a fresh open still finds the original relationships, and neither script is recorded as complete. Then run `v2` normally.
 
+## One-way Issue → Reviewer assignment
+
+Use a fresh dedicated directory. `Issue.reviewer` is optional, and `Reviewer` declares no reverse link.
+
+```sh
+reviews=$(mktemp -d)
+"$demo" reviewer v1 "$reviews"
+"$demo" reviewer v2 "$reviews"
+"$demo" reviewer repeat "$reviews"
+```
+
+`v2` reassigns `ISSUE-42` from Kai to Sam and a later migration script reads the new assignment. The launcher checks the unchanged assignments and an issue that intentionally has no reviewer. `repeat` verifies that neither script runs again.
+
 These examples do not migrate application index definitions, erase data, or adopt databases populated before XD-1293.

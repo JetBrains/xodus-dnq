@@ -95,13 +95,7 @@ internal fun runIssueProjectDemo(base: Path, phase: DemoPhase) {
     check(moveRuns == expectedRuns && observerRuns == expectedRuns) { "Unexpected script execution counts" }
     val history = readIssueProjectHistory(base)
     check(history == if (expectMoved) completed else emptySet()) { "Unexpected persisted demo script history: $history" }
-    val launch = when (phase) {
-        DemoPhase.CREATE -> "V1"
-        DemoPhase.FAIL -> "rollback"
-        DemoPhase.MIGRATE -> "V2"
-        DemoPhase.REPEAT -> "V2 repeat"
-    }
-    println("Issue → Project $launch: completed=${history.sorted()}; move executions=$moveRuns; observer executions=$observerRuns")
+    println("Issue → Project ${phase.title}: completed=${history.sorted()}; move executions=$moveRuns; observer executions=$observerRuns")
     for ((issue, project) in expected) println("$issue -> $project")
 }
 
