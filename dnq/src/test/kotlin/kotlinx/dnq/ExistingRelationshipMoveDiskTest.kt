@@ -21,6 +21,7 @@ import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.id.RecordId
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass.INDEX_TYPE
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINK
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINKBAG
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
@@ -177,7 +178,13 @@ class ExistingRelationshipMoveDiskTest {
     fun directedRequiredRuntimeMovePreservesEnforcedCardinality() =
         moveDirectedSingleton("owner", "Owner", _1)
 
-    private fun moveDirectedSingleton(name: String, targetType: String, cardinality: AssociationEndCardinality) {
+    @Test
+    fun retainedHistoricalReviewerUsesTypedRuntimeLayoutOnDisk() =
+        moveDirectedSingleton("reviewer", "Reviewer", _0_1, useHistoricalIntent = true)
+
+    private fun moveDirectedSingleton(
+        name: String, targetType: String, cardinality: AssociationEndCardinality, useHistoricalIntent: Boolean = false,
+    ) {
         val required = cardinality == _1
         val property = DeclarationPropertyId("Issue", name)
         fun capture(bounds: AssociationEndCardinality) = candidateCapture(listOf(
@@ -187,13 +194,25 @@ class ExistingRelationshipMoveDiskTest {
             TypeDeclaration(targetType, false, emptyList(), NATURAL),
         ))
         val declared = capture(cardinality)
-        val directed = assertNotNull(ExistingRelationshipMove.select(declared, DNQ_RUNTIME))
+        val modeled = if (useHistoricalIntent) {
+            assertFailsWith<IllegalArgumentException> {
+                ExistingRelationshipMove.selectHistoricalDirected(declared, "Issue", name.uppercase(), targetType)
+            }
+            ExistingRelationshipMove.selectHistoricalDirected(declared, "Issue", name, targetType).also {
+                assertFalse(it.historicalOnly)
+            }
+        } else assertNotNull(ExistingRelationshipMove.select(declared, DNQ_RUNTIME))
+        val retained = if (useHistoricalIntent) {
+            ExistingRelationshipMove.selectHistoricalDirected(captureWithoutReviewer(), "Issue", name, targetType).also {
+                assertTrue(it.historicalOnly)
+            }
+        } else modeled
         val historical = assertNotNull(ExistingRelationshipMove.select(declared))
         val mismatched = assertNotNull(ExistingRelationshipMove.select(capture(if (required) _0_1 else _1), DNQ_RUNTIME))
         val edgeLabel = "${name}_link"
-        assertEquals(setOf(edgeLabel), directed.edgeLabels)
+        assertEquals(setOf(edgeLabel), retained.edgeLabels)
         assertEquals(setOf("Issue__${name}_link"), historical.edgeLabels)
-        assertEquals(mapOf("Issue" to setOf("out_$edgeLabel"), targetType to setOf("in_$edgeLabel")), directed.vertexFields)
+        assertEquals(mapOf("Issue" to setOf("out_$edgeLabel"), targetType to setOf("in_$edgeLabel")), retained.vertexFields)
 
         fun DatabaseSessionEmbedded.assertBounds() {
             val installed = schema.getClass("Issue").getProperty("out_$edgeLabel")
@@ -207,8 +226,18 @@ class ExistingRelationshipMoveDiskTest {
             val init = begin()
             schema.createVertexClass("Issue")
             schema.createVertexClass(targetType)
-            directed.prepareNewStore(this)
+            modeled.prepareNewStore(this)
             init.commit()
+
+            if (useHistoricalIntent) {
+                read {
+                    assertContains(assertFailsWith<IllegalStateException> { retained.acquireOriginalOrAbsent(this) }
+                        .message.orEmpty(), "Missing stock historical relationship index")
+                }
+                val backing = begin()
+                schema.getClass(edgeLabel).createIndex("${edgeLabel}_in_out_unique", INDEX_TYPE.UNIQUE, "in", "out")
+                backing.commit()
+            }
 
             val tx = begin()
             assertBounds()
@@ -242,7 +271,13 @@ class ExistingRelationshipMoveDiskTest {
                 assertFailsWith<IllegalStateException> { historical.acquireOriginal(this) }
                 assertContains(assertFailsWith<IllegalStateException> { mismatched.acquireOriginal(this) }
                     .message.orEmpty(), "Incompatible outgoing bounds")
-                directed.acquireOriginal(this) to snapshotDirected()
+                retained.acquireOriginal(this).also {
+                    if (useHistoricalIntent) {
+                        assertTrue(it.matchesHistoricalLink("Issue", name, targetType))
+                        assertFalse(it.matchesHistoricalLink(targetType, name, "Issue"))
+                        assertFalse(it.matchesHistoricalLink("Issue", name.uppercase(), targetType))
+                    }
+                } to snapshotDirected()
             }
             fun attempt(commit: Boolean): String {
                 val tx = begin()
@@ -276,8 +311,9 @@ class ExistingRelationshipMoveDiskTest {
 
         open(params) {
             read {
-                val installed = directed.acquireOriginal(this)
+                val installed = retained.acquireOriginal(this)
                 installed.verifyPersistedOutcome(this, witness)
+                if (useHistoricalIntent) modeled.acquireOriginal(this).verifyPersistedOutcome(this, witness)
                 assertBounds()
                 val wrongKind = if (required) "1-directed" else "1-directed-required"
                 assertFailsWith<IllegalArgumentException> {
@@ -285,6 +321,47 @@ class ExistingRelationshipMoveDiskTest {
                 }
                 assertSame(load(ids[4]), installed.open(this).linkedRow(load(ids[0]), name))
                 assertMoved(original, snapshotDirected())
+            }
+            if (useHistoricalIntent) {
+                schema.getClass(edgeLabel).createIndex("competingReviewerOut", INDEX_TYPE.NOTUNIQUE, "out")
+                read {
+                    assertContains(assertFailsWith<IllegalStateException> { retained.acquireOriginalOrAbsent(this) }
+                        .message.orEmpty(), "Unexpected historical relationship index")
+                }
+            }
+        }
+    }
+
+    private fun captureWithoutReviewer() = candidateCapture(listOf(
+        TypeDeclaration("Issue", false, emptyList(), NATURAL),
+        TypeDeclaration("Reviewer", false, emptyList(), NATURAL),
+    ))
+
+    @Test
+    fun absentHistoricalReviewerGrantsNoAccessAndRefusesAPartialFootprint() {
+        val retained = ExistingRelationshipMove.selectHistoricalDirected(captureWithoutReviewer(), "Issue", "reviewer", "Reviewer")
+        val params = params()
+        open(params, create = true) {
+            val init = begin()
+            schema.createVertexClass("Issue")
+            schema.createVertexClass("Reviewer")
+            assertFailsWith<IllegalStateException> { retained.prepareNewStore(this) }
+            init.commit()
+        }
+        open(params) {
+            read {
+                assertNull(retained.acquireOriginalOrAbsent(this))
+                assertFailsWith<IllegalStateException> { retained.acquireOriginal(this) }
+                assertNull(schema.getClass("reviewer_link"))
+            }
+            val partial = begin()
+            schema.getClass("Reviewer").createProperty("in_reviewer_link", LINKBAG)
+            partial.commit()
+        }
+        open(params) {
+            read {
+                assertContains(assertFailsWith<IllegalStateException> { retained.acquireOriginalOrAbsent(this) }
+                    .message.orEmpty(), "Unexpected historical field [Reviewer.in_reviewer_link]")
             }
         }
     }

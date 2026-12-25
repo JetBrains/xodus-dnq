@@ -16,9 +16,12 @@
 package kotlinx.dnq.util
 
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+import com.jetbrains.youtrackdb.internal.core.db.record.record.Edge
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.id.RecordId
+import com.jetbrains.youtrackdb.internal.core.index.IndexDefinitionFactory
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.linkTargetEntityIdPropertyName
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
@@ -34,6 +37,7 @@ import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.Physical
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.Property
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.SchemaFacts
+import jetbrains.exodus.query.metadata.legacyIndexName
 import kotlinx.dnq.util.LinkStorageRole.INCOMING
 import kotlinx.dnq.util.LinkStorageRole.OUTGOING
 import java.io.DataOutputStream
@@ -48,8 +52,10 @@ internal class ExistingRelationshipMove private constructor(
     private val primary: ExpectedRelationshipBinding,
     private val reciprocal: ExpectedRelationshipBinding?,
     private val mapping: ExpectedRelationshipMapping,
-    layout: RelationshipLabelLayout,
+    private val layout: RelationshipLabelLayout,
+    private val historicalContract: Boolean = false,
 ) {
+    val historicalOnly: Boolean get() = mapping.historicalIntent != null
     private val directions = listOfNotNull(primary, reciprocal)
     private val collectionOnly = primary.use.end.declaration.cardinality == _0_n
     private val directedCollection = collectionOnly && reciprocal == null
@@ -89,6 +95,36 @@ internal class ExistingRelationshipMove private constructor(
 
     companion object {
         const val MAX_RECEIPT_LENGTH = 256
+        private val edgeKeys = listOf(Edge.DIRECTION_IN, Edge.DIRECTION_OUT)
+
+        fun selectHistoricalDirected(
+            capture: CompleteDeclarationCapture, owner: String, name: String, target: String,
+        ): ExistingRelationshipMove {
+            val layout = RelationshipLabelLayout.DNQ_RUNTIME
+            val types = capture.declarations.types
+            require(owner != target && name.isNotBlank()) { "Invalid historical directed link intent" }
+            for (endpoint in listOf(owner, target)) {
+                val type = requireNotNull(types[endpoint]) { "Missing historical endpoint [$endpoint]" }
+                require(type.registrationCategory == NATURAL && !type.isAbstract && type.ancestors.isEmpty() &&
+                    types.values.none { endpoint in it.ancestors }) { "Unsupported historical endpoint [$endpoint]" }
+            }
+            val current = select(capture, layout)
+            val selected = if (current != null) {
+                require(current.matchesHistoricalLink(owner, name, target)) { "Historical link conflicts with the current model" }
+                ExistingRelationshipMove(capture, current.primary, null, current.mapping, layout, historicalContract = true)
+            } else {
+                val mapping = ExpectedRelationshipMapping.historicalDirected(owner, name, target)
+                val intent = checkNotNull(mapping.historicalIntent)
+                ExistingRelationshipMove(capture, mapping.select(intent.declaration, intent.slot), null, mapping,
+                    layout, historicalContract = true)
+            }
+            require(types.values.none { type ->
+                type.name.equals(selected.primary.label, ignoreCase = true) ||
+                    type.scalars.any { scalar -> selected.historicalField(scalar.databaseName) } ||
+                    type.indexes.any { index -> index.fields.any { !it.isProperty || selected.historicalField(it.databaseName) } }
+            }) { "Competing historical relationship declaration" }
+            return selected
+        }
 
         fun select(
             capture: CompleteDeclarationCapture,
@@ -246,11 +282,63 @@ internal class ExistingRelationshipMove private constructor(
         }
     }
 
-    private fun observe(session: DatabaseSessionEmbedded): BindingFacts {
+    private fun requireCallerView(session: DatabaseSessionEmbedded) {
         val tx = session.activeTransaction
         check(session.isActiveOnCurrentThread && tx.isActive && session.txSchemaState == null &&
             session.effectiveReadAtomicOperation === tx.atomicOperation && !tx.isCallBackProcessingInProgress &&
             session.hooks.isEmpty()) { "Relationship evidence requires the original unfiltered caller view" }
+    }
+
+    private fun matchesHistoricalLink(owner: String, name: String, target: String): Boolean {
+        val end = primary.use.end.declaration
+        return layout == RelationshipLabelLayout.DNQ_RUNTIME && reciprocal == null && end.endType == DirectedAssociationEnd &&
+            end.cardinality == _0_1 && primary.use.source == owner && end.databaseName == name && primary.use.target == target
+    }
+
+    private fun historicalField(name: String): Boolean =
+        bags.any { name.equals(it.name, ignoreCase = true) } || helpers.any { name.equals(it, ignoreCase = true) }
+
+    /** Catalog proof only: no endpoint rows or index entries are opened for absent or unchanged startup. */
+    private fun verifyHistoricalFootprint(session: DatabaseSessionEmbedded, present: Boolean) {
+        val schema = session.schema
+        val label = primary.label
+        for (name in vertexFields.keys) {
+            val cls = schema.getClass(name)
+            check(cls != null && cls.name == name && !cls.isAbstract && cls.isVertexType &&
+                cls.superClassesNames.singleOrNull() == "V" && cls.collectionIds.isNotEmpty()) {
+                "Invalid historical endpoint class [$name]"
+            }
+        }
+        for (cls in schema.classes) {
+            check(!cls.name.equals(label, ignoreCase = true) || present && cls.name == label) {
+                "Competing historical edge class [${cls.name}]"
+            }
+            check(cls.superClassesNames.none { it in classes }) { "Competing historical subclass [${cls.name}]" }
+            for (property in cls.declaredProperties) {
+                if (!historicalField(property.name) && !property.linkedClass?.name.equals(label, ignoreCase = true)) continue
+                check(present && bags.any { it.owner == cls.name && it.name == property.name }) {
+                    "Unexpected historical field [${cls.name}.${property.name}]"
+                }
+            }
+        }
+
+        val expectedIndex = legacyIndexName(label, edgeKeys, unique = true)
+        var found = false
+        for (index in session.sharedContext.indexManager.getIndexes(session)) {
+            val definition = index.definition
+            val competingField = definition?.properties.orEmpty().any { historicalField(IndexDefinitionFactory.extractFieldName(it)) }
+            if (!index.name.equals(expectedIndex, ignoreCase = true) &&
+                !definition?.className.equals(label, ignoreCase = true) && !competingField) continue
+            check(present && !found && index.name == expectedIndex && index.type == SchemaClass.INDEX_TYPE.UNIQUE.name &&
+                definition?.className == label && definition.properties == edgeKeys && definition.types.size == edgeKeys.size &&
+                definition.types.all { it == PropertyTypeInternal.LINK }) { "Unexpected historical relationship index [${index.name}]" }
+            found = true
+        }
+        check(found == present) { "Missing stock historical relationship index [$expectedIndex]" }
+    }
+
+    private fun observe(session: DatabaseSessionEmbedded): BindingFacts {
+        requireCallerView(session)
         val binder = YouTrackDbRelationshipOperationBinding(capture, mapping)
         for (selection in selections) {
             when (val bound = binder.bind(session, selection, selection.slot.host)) {
@@ -259,6 +347,7 @@ internal class ExistingRelationshipMove private constructor(
             }
         }
         val schema = session.schema
+        if (historicalContract) verifyHistoricalFootprint(session, present = true)
         for (cls in schema.classes) {
             check(cls.superClassesNames.none { it in classes }) { "Competing relationship subclass [${cls.name}]" }
             for (bag in bags) {
@@ -307,17 +396,31 @@ internal class ExistingRelationshipMove private constructor(
 
     /** Only for a runner-proven fresh target. Uses exactly the same physical projection as original binding. */
     fun prepareNewStore(session: DatabaseSessionEmbedded) {
+        check(!historicalOnly) { "Historical intent cannot provision a relationship" }
         YouTrackDbRelationshipSchemaPreparation(capture, selections, mapping).prepareNewStore(session)
     }
 
     /** The runner owns launcher exclusion and calls this before any preparation or script. */
     fun acquireOriginal(session: DatabaseSessionEmbedded): Installed = Installed(session)
 
+    /** Null grants no operation: only a retained-only intent may be wholly absent from the committed catalog. */
+    fun acquireOriginalOrAbsent(session: DatabaseSessionEmbedded): Installed? {
+        if (!historicalOnly) return acquireOriginal(session)
+        requireCommitted(session)
+        requireCallerView(session)
+        if (session.schema.getClass(primary.label) != null) return acquireOriginal(session)
+        verifyHistoricalFootprint(session, present = false)
+        return null
+    }
+
     inner class Installed internal constructor(session: DatabaseSessionEmbedded) {
         private val original = run {
             requireCommitted(session)
             observe(session)
         }
+
+        fun matchesHistoricalLink(owner: String, name: String, target: String): Boolean =
+            historicalContract && this@ExistingRelationshipMove.matchesHistoricalLink(owner, name, target)
 
         fun verifyPersisted(session: DatabaseSessionEmbedded) {
             requireCommitted(session)

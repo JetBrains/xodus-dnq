@@ -80,7 +80,8 @@ internal class YouTrackDbRelationshipOperationBinding(
         fun reject(failure: RelationshipBindingFailure, reason: String, context: String = source,
                    address: IndexFieldAddress? = null) = Rejected(failure, slot, context, reason, address)
         val canonical = types[slot.host]?.endpoints?.singleOrNull { it.property.kotlinName == slot.key }?.property
-            ?: return reject(UNVERIFIABLE, "No captured declaration at $slot")
+            ?: mapping.historicalIntent?.takeIf { it == selection }?.declaration
+            ?: return reject(UNVERIFIABLE, "No current declaration or selected historical intent at $slot")
         if (declaration != canonical) return reject(CONFLICT, "Declaration $declaration does not match $canonical at $slot")
         val binding = try {
             mapping.select(declaration, slot)
