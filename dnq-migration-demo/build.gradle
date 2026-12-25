@@ -1,0 +1,15 @@
+plugins {
+    id 'application'
+}
+
+application {
+    mainClass = 'kotlinx.dnq.demo.MigrationDemoKt'
+}
+
+dependencies {
+    implementation project(':dnq')
+    implementation project(':dnq-entity-store')
+    implementation project(':dnq-open-api')
+    implementation project(':dnq-transient-store')
+    runtimeOnly libs.slf4j.simple
+}

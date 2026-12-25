@@ -1,5 +1,7 @@
 import java.time.Duration
 
+def publishedProjects = subprojects.findAll { it.path != ':dnq-migration-demo' }
+
 if (project.hasProperty('ossrhUser') && project.hasProperty('ossrhPassword')) {
 
     // https://github.com/Codearte/gradle-nexus-staging-plugin to close and promote from Nexus staging to maven central
@@ -10,7 +12,7 @@ if (project.hasProperty('ossrhUser') && project.hasProperty('ossrhPassword')) {
         stagingProfileId = '89ee7caa6631c4'
     }
 
-    subprojects {
+    configure(publishedProjects) {
         apply plugin: 'signing'
         apply plugin: 'de.marcphilipp.nexus-publish'
 
@@ -86,7 +88,7 @@ if (project.hasProperty('ossrhUser') && project.hasProperty('ossrhPassword')) {
 }
 
 // always configure maven-publish so publishToMavenLocal works without extra properties
-subprojects {
+configure(publishedProjects) {
     apply plugin: 'maven-publish'
 
     java {
