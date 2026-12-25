@@ -25,6 +25,7 @@ import jetbrains.exodus.database.TransientEntityStore
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProvider
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProviderImpl
+import jetbrains.exodus.entitystore.youtrackdb.YTDBPersistentEntityStore
 import kotlinx.dnq.XdModel
 import kotlinx.dnq.migration.DiskStartupAssurances
 import kotlinx.dnq.migration.DiskStartupMode
@@ -33,7 +34,7 @@ import kotlinx.dnq.migration.ScalarMigrationRunner
 import kotlinx.dnq.migration.ScalarMigrationScripts
 import kotlinx.dnq.migration.withDiskMigrationTarget
 import kotlinx.dnq.util.captureMigrationDeclarations
-import kotlinx.dnq.util.initMetaData
+import kotlinx.dnq.util.initMigratedMetaData
 import java.io.Closeable
 import java.io.File
 import java.nio.file.Path
@@ -80,12 +81,12 @@ object StaticStoreContainer : StoreContainer {
      * migration readiness and successful DNQ runtime initialization. The store is closed and
      * unpublished when [services] returns or throws; stop services before leaving the block.
      *
-     * This opt-in startup has automatic application indexing disabled. It supports scalar
-     * migrations and an unchanged reciprocal optional-one/to-many relationship, but no
-     * application indexes or relationship schema changes on existing databases. Complete model
-     * registration first and keep it stable. Entity-type initializers must not publish the store
-     * or start services. The launcher must keep [assurances] true through startup and must not
-     * initialize this container concurrently or recursively.
+     * This opt-in startup has automatic application indexing disabled. A supported explicit
+     * native composite is built only on a newly created store and verified, not provisioned,
+     * on existing stores. The native route does not reconcile scalar or relationship schema
+     * changes. Complete model registration first and keep it stable. Entity-type initializers
+     * must not publish the store or start services. The launcher must keep [assurances] true
+     * through startup and must not initialize this container concurrently or recursively.
      */
     fun <T> withMigratedDiskStore(
         baseDirectory: Path,
@@ -109,10 +110,11 @@ object StaticStoreContainer : StoreContainer {
             Closeable(provider::close).use {
                 val runtime = createTransientEntityStore(provider, databaseName)
                 Closeable(runtime::close).use {
+                    runner.admitNativeLookup(runtime.persistentStore as YTDBPersistentEntityStore)
                     // Entity-type initialization can use the normal store on this thread only.
                     initializingMigratedStore.set(runtime)
                     try {
-                        initMetaData(XdModel.hierarchy, runtime)
+                        initMigratedMetaData(XdModel.hierarchy, runtime, runner.runtimeDeclarations)
                     } finally {
                         initializingMigratedStore.remove()
                     }

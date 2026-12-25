@@ -241,9 +241,29 @@ internal fun XdModel.captureModelDeclarations(
     traversal: PluginTraversalFacts? = null, vararg facts: DeclarationFact<*>
 ): CompleteDeclarationCapture = TypeCapture(facts).captureModel(this, traversal)
 
-/** Startup can bind audited compiler references to exact ordinary registered opposite getters. */
+/** Migration startup reads ordinary composite declarations once, before obtaining any storage. */
 internal fun XdModel.captureMigrationDeclarations(): CompleteDeclarationCapture =
-    TypeCapture(emptyArray()).captureModel(this, traversal = null, bindRegisteredOpposites = true)
+    TypeCapture(migrationCompositeFacts()).captureModel(this, traversal = null, bindRegisteredOpposites = true)
+
+private fun XdModel.migrationCompositeFacts(): Array<DeclarationFact<*>> = hierarchy.values.mapNotNull { node ->
+    val type = node.entityType as? XdNaturalEntityType<*> ?: return@mapNotNull null
+    if (type.usesGetter("getCompositeIndices", List::class.java, XdNaturalEntityType::class.java)) return@mapNotNull null
+    val owner = type.enclosingEntityClass
+    val fields = type.compositeIndices.map { index ->
+        index.map { reference ->
+            val getter = RelationshipMemberSelection.memberGetter(reference, owner)
+            val slots = node.simpleProperties.entries.asSequence() + node.linkProperties.entries.asSequence()
+            val declared = requireNotNull(slots.singleOrNull { (key, slot) ->
+                getter.declaringClass === owner && node.hasRegisteredPropertyOrigin(key, slot) && slot.property.javaGetter == getter
+            }) { "Composite index member is not a unique local declaration: $getter" }
+            require((declared.key in node.simpleProperties) != (declared.key in node.linkProperties)) {
+                "Ambiguous composite index member ${owner.name}::${declared.key}"
+            }
+            declared.key
+        }.toTypedArray()
+    }.toTypedArray()
+    DeclarationFactKind.INDEXES.at(node, ExplicitIndexFacts(*fields))
+}.toTypedArray()
 
 internal fun projectLiveIndexDeclarations(
     nodes: Map<String, XdHierarchyNode>, autoIndex: Boolean, facts: Array<out DeclarationFact<*>>

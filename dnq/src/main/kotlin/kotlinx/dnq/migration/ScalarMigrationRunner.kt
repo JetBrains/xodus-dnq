@@ -20,6 +20,8 @@ import com.jetbrains.youtrackdb.internal.core.db.record.record.Edge
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
+import jetbrains.exodus.entitystore.youtrackdb.NativeLinkIndexLookup
+import jetbrains.exodus.entitystore.youtrackdb.YTDBPersistentEntityStore
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_SEQUENCE_NAME
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME as LOCAL_ID
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.localEntityIdSequenceName
@@ -30,25 +32,30 @@ import jetbrains.exodus.query.metadata.applySchema
 import jetbrains.exodus.query.metadata.legacyIndexName
 import kotlinx.dnq.util.CompleteDeclarationCapture
 import kotlinx.dnq.util.ExistingRelationshipMove
+import kotlinx.dnq.util.FreshNativeLinkIndex
+import kotlinx.dnq.util.IndexFieldAddress
 import kotlinx.dnq.util.RelationshipLabelLayout.DNQ_RUNTIME
 import kotlinx.dnq.util.prepareRuntimeModel
 
 /** Owns all migration transactions. The target and launcher custody outlive this runner. */
 internal class ScalarMigrationRunner(
-    private val capture: CompleteDeclarationCapture,
+    capture: CompleteDeclarationCapture,
     private val scripts: ScalarMigrationScripts,
     mode: DiskStartupMode,
 ) {
-    private val entityNames = capture.declarations.types.keys
-    private val relationship = ExistingRelationshipMove.select(capture, layout = DNQ_RUNTIME)
+    private val nativeIndex = FreshNativeLinkIndex.select(capture)
+    val runtimeDeclarations = nativeIndex?.let { capture.withoutNativeIndex(it.linkAddress) } ?: capture
+    private val entityNames = runtimeDeclarations.declarations.types.keys
+    private val relationship = ExistingRelationshipMove.select(runtimeDeclarations, layout = DNQ_RUNTIME)
     private val retainedIntermediates = scripts.retainedIntermediates()
 
     init {
-        ScalarSchemaMigration.validateTarget(capture, relationship, retainedIntermediates)
+        ScalarSchemaMigration.validateTarget(runtimeDeclarations, relationship, retainedIntermediates)
     }
 
-    private val bootstrap = if (mode == DiskStartupMode.CREATE_ONLY) capture.prepareRuntimeModel(includeAssociations = false)
-        else null
+    private val bootstrap = if (mode == DiskStartupMode.CREATE_ONLY) {
+        runtimeDeclarations.prepareRuntimeModel(includeAssociations = false)
+    } else null
 
     private data class Installed(
         val scalars: ScalarSchemaMigration,
@@ -83,13 +90,30 @@ internal class ScalarMigrationRunner(
         }
     }
 
+    /** Call only after prepareForRuntime proved the exact installed native definition. */
+    fun admitNativeLookup(store: YTDBPersistentEntityStore) {
+        nativeIndex?.let { index ->
+            store.admitNativeLinkIndexLookup(NativeLinkIndexLookup(
+                index.indexName, index.sourceClass, index.logicalLink, index.outgoingBag,
+                index.edgeClass, index.targetClass, index.scopeProperty,
+            ))
+        }
+    }
+
     private fun upgrade(target: DiskMigrationTarget): Pair<Installed, ExistingRelationshipMove.Outcome?> {
         val (state, installed) = target.inTransaction(writable = false) { session ->
             // No legacy adoption and no recovery from an unmarked physical create.
             val state = readHistory(target, session)
+            check(nativeIndex == null || state.pendingIds.isEmpty() && state.relationshipReceipt == null) {
+                "${target.description}: native-index startup does not support pending migration work"
+            }
             val relation = relationship?.acquireOriginal(session)
             state.relationshipReceipt?.let { verifyReceipt(target, session, relation, it) }
-            state to acquireInstalled(session, relation, state.intermediates)
+            val installed = acquireInstalled(session, relation, state.intermediates)
+            check(nativeIndex == null || !installed.scalars.needsPreparation && !installed.scalars.needsFinalization) {
+                "${target.description}: native-index startup does not reconcile scalar schema changes"
+            }
+            state to installed
         }
         state.relationshipReceipt?.let { clearReceipt(target, it) }
 
@@ -114,7 +138,8 @@ internal class ScalarMigrationRunner(
         historical: List<IntermediateScalarPlan>,
     ): Installed {
         verifyRuntimeBackings(session)
-        return Installed(ScalarSchemaMigration.preflight(capture, session, relationship, historical), installed)
+        nativeIndex?.verifyInstalled(session)
+        return Installed(ScalarSchemaMigration.preflight(runtimeDeclarations, session, relationship, historical), installed)
     }
 
     private fun readHistory(target: DiskMigrationTarget, session: DatabaseSessionEmbedded): ScalarMigrationScripts.HistoryState =
@@ -162,6 +187,7 @@ internal class ScalarMigrationRunner(
             }
             session.applyIndices(indices + edgeIndices)
         }
+        nativeIndex?.let { target.withSession(it::buildNew) }
         val initial = target.inTransaction(writable = false) { session ->
             // The initial catalog is recorded as skipped, never as pending producers.
             acquireInstalled(session, relationship?.acquireOriginal(session), retainedIntermediates)
@@ -210,6 +236,18 @@ internal class ScalarMigrationRunner(
         val EDGE_FIELDS = listOf(Edge.DIRECTION_IN, Edge.DIRECTION_OUT)
         val EDGE_KEYS = EDGE_FIELDS.toSet()
     }
+}
+
+/** Pure admission has already consumed exactly one application index; don't prepare or validate it as legacy. */
+private fun CompleteDeclarationCapture.withoutNativeIndex(address: IndexFieldAddress): CompleteDeclarationCapture {
+    val type = declarations.types.getValue(address.owner)
+    val remaining = type.copy(indexes = type.indexes.filterIndexed { position, _ -> position != address.indexPosition })
+    return copy(
+        declarations = declarations.copy(types = declarations.types + (address.owner to remaining)),
+        indexKeys = indexKeys + (address.owner to indexKeys.getValue(address.owner)
+            .filterIndexed { position, _ -> position != address.indexPosition }),
+        indexLinkSlots = indexLinkSlots - address,
+    )
 }
 
 private fun <T> DiskMigrationTarget.inTransaction(writable: Boolean, operation: (DatabaseSessionEmbedded) -> T): T =

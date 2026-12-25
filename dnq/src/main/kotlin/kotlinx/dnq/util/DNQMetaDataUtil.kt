@@ -45,8 +45,15 @@ import kotlin.reflect.jvm.javaType
 fun initMetaData(hierarchy: Map<String, XdHierarchyNode>, entityStore: TransientEntityStoreImpl) =
     initMetaData(hierarchy, entityStore, firstUseBeforeIndices = null)
 
+internal fun initMigratedMetaData(
+    hierarchy: Map<String, XdHierarchyNode>, entityStore: TransientEntityStoreImpl, capture: CompleteDeclarationCapture,
+) = initMetaData(hierarchy, entityStore, firstUseBeforeIndices = null, migrationCapture = capture)
+
 private fun initMetaData(
-    hierarchy: Map<String, XdHierarchyNode>, entityStore: TransientEntityStoreImpl, firstUseBeforeIndices: (() -> Unit)?
+    hierarchy: Map<String, XdHierarchyNode>,
+    entityStore: TransientEntityStoreImpl,
+    firstUseBeforeIndices: (() -> Unit)?,
+    migrationCapture: CompleteDeclarationCapture? = null,
 ) {
     val naturalNodes = hierarchy.filter {
         it.value.entityType is XdNaturalEntityType<*>
@@ -80,7 +87,8 @@ private fun initMetaData(
             modelMetaData.addEntityMetaData(
                 entityTypeName, node, inherited.takeIf { entityTypeName in evidenceOwners }, scalars.takeIf { collect },
                 explicit, parent, inheritedNonUnique, inheritedUniqueOrigins, grandparent,
-                if (grandparent == null) null else bindings
+                if (grandparent == null) null else bindings,
+                capturedIndexes = migrationCapture?.declarations?.types?.getValue(entityTypeName)?.indexes,
             )
         }
 
@@ -189,7 +197,8 @@ internal fun ModelMetaDataImpl.addEntityMetaData(
     inheritedUniqueOrigins: MutableMap<Index, InheritedScalarDeclaration>?,
     modeledGrandparent: XdHierarchyNode?,
     bindings: InheritedScalarBindings?,
-    vararg indexingFacts: DeclarationFact<IndexingIntent>
+    vararg indexingFacts: DeclarationFact<IndexingIntent>,
+    capturedIndexes: List<IndexDeclaration>? = null,
 ) {
     addEntityMetaData(EntityMetaDataImpl().apply {
         type = entityTypeName
@@ -361,7 +370,8 @@ internal fun ModelMetaDataImpl.addEntityMetaData(
             simpleProperties.singleOrNull { it.name == field } != null &&
                 (node.parentNode == null || node.simpleProperties.values.none { it.dbPropertyName == field })
         }
-        val compositeIndices = node.getCompositeIndices()
+        val compositeIndices = capturedIndexes?.asSequence()?.map(IndexDeclaration::toRuntimeIndex)
+            ?: node.getCompositeIndices()
         // Check explicit declarations before equal requests can collapse together.
         val checkedIndices = if (evidence == null) compositeIndices else compositeIndices.onEach { index ->
             if (index.fields.isNotEmpty() && index.fields.all { it.isProperty && it.name == evidence?.key }) {

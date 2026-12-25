@@ -38,6 +38,9 @@ class YTDBPersistentEntityStore(
         nativeLinkIndexLookup = lookup
     }
 
+    fun admittedNativeLinkIndex(indexName: String): NativeLinkIndexLookup? =
+        nativeLinkIndexLookup?.takeIf { it.indexName == indexName }
+
     override val statistics: YTDBStatistics = YTDBStatisticsImpl(this, databaseProvider)
 
     override fun close() {

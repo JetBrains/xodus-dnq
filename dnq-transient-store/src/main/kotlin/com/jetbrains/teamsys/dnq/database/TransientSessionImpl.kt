@@ -25,6 +25,7 @@ import jetbrains.exodus.entitystore.*
 import jetbrains.exodus.entitystore.iterate.EntityIdSet
 import jetbrains.exodus.entitystore.util.EntityIdSetFactory
 import jetbrains.exodus.entitystore.youtrackdb.YTDBEntity
+import jetbrains.exodus.entitystore.youtrackdb.YTDBPersistentEntityStore
 import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransaction
 import jetbrains.exodus.env.ReadonlyTransactionException
 import mu.KLogging
@@ -358,9 +359,10 @@ class TransientSessionImpl(
                     replayChanges()
                 }
                 if (exception is RecordDuplicatedException) {
-                    val (fieldName, _) = exception.indexName.substringAfter("_")
-                        .substringBefore("_targetEntityId_unique").split("_")
-                    val typeName = exception.indexName.substringBefore("_")
+                    val native = (persistentStore as? YTDBPersistentEntityStore)?.admittedNativeLinkIndex(exception.indexName)
+                    val fieldName = native?.linkName ?: exception.indexName.substringAfter("_")
+                        .substringBefore("_targetEntityId_unique").split("_").first()
+                    val typeName = native?.sourceClass ?: exception.indexName.substringBefore("_")
                     val detailMessage = exception.message
                     val cause = UniqueIndexViolationException(
                         typeName,

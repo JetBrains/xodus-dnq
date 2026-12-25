@@ -48,17 +48,7 @@ internal fun CompleteDeclarationCapture.prepareRuntimeModel(includeAssociations:
                     inheritedScalarIndexes = this@prepareRuntimeModel.inheritedScalarIndexes.getValue(name).map { pin ->
                         InheritedScalarDeclaration(pin.databaseName, pin.slot.host, pin.primitiveTypeName)
                     }
-                    ownIndexes = context.ownIndexes.mapTo(LinkedHashSet()) { index ->
-                        IndexImpl().apply {
-                            ownerEntityType = index.owner
-                            fields = index.fields.map { field ->
-                                IndexFieldImpl().apply {
-                                    this.name = field.databaseName
-                                    isProperty = field.isProperty
-                                }
-                            }
-                        }
-                    }
+                    ownIndexes = context.ownIndexes.mapTo(LinkedHashSet(), IndexDeclaration::toRuntimeIndex)
                 })
             }
             if (!includeAssociations) return@buildModel
@@ -78,6 +68,16 @@ internal fun CompleteDeclarationCapture.prepareRuntimeModel(includeAssociations:
                     target?.onTargetDelete == CASCADE, target?.onTargetDelete == CLEAR
                 )
             }
+        }
+    }
+}
+
+internal fun IndexDeclaration.toRuntimeIndex(): IndexImpl = IndexImpl().also { index ->
+    index.ownerEntityType = owner
+    index.fields = fields.map { field ->
+        IndexFieldImpl().apply {
+            name = field.databaseName
+            isProperty = field.isProperty
         }
     }
 }

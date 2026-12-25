@@ -17,14 +17,22 @@ package kotlinx.dnq.migration
 
 import com.jetbrains.teamsys.dnq.database.TransientEntityStoreImpl
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+import com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag
+import com.jetbrains.youtrackdb.internal.core.index.CompositeKey
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
+import jetbrains.exodus.database.exceptions.ConstraintsValidationException
+import jetbrains.exodus.database.exceptions.UniqueIndexViolationException
 import jetbrains.exodus.entitystore.Entity
+import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinQueryCollector
 import kotlinx.dnq.XdEntity
 import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.query.XdMutableQuery
+import kotlinx.dnq.query.and
+import kotlinx.dnq.query.eq
+import kotlinx.dnq.query.filter
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.store.container.StaticStoreContainer
 import kotlinx.dnq.util.ExistingRelationshipMove
@@ -35,16 +43,19 @@ import kotlinx.dnq.xdLink0_1
 import kotlinx.dnq.xdLink0_N
 import kotlinx.dnq.xdLink1
 import kotlinx.dnq.xdParent
+import kotlinx.dnq.xdRequiredIntProp
 import kotlinx.dnq.xdRequiredStringProp
 import kotlinx.dnq.xdStringProp
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.nio.file.Files
+import kotlin.reflect.KProperty1
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
@@ -919,6 +930,122 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun freshNativeCompositeUsesByValueAndDoesNotRebuildOnReopen() = isolated {
+        install(NativeIndexedIssue, Reviewer)
+        val readsBefore = NativeIndexedIssue.indexReads
+        val nativeName = "Issue_out_reviewer_link_scope_unique"
+        fun assertNativeDuplicate(write: () -> Unit) {
+            val failure = assertFailsWith<ConstraintsValidationException>(block = write)
+            val duplicate = assertIs<UniqueIndexViolationException>(failure.causes.single())
+            assertEquals("Issue", duplicate.type)
+            assertEquals("reviewer", duplicate.propertyName)
+            assertTrue(nativeName in duplicate.displayMessage, "Expected the admitted native index, got ${duplicate.displayMessage}")
+        }
+
+        val (identities, absentIdentity) = start(CREATE_ONLY) { store ->
+            assertEquals(readsBefore + 1, NativeIndexedIssue.indexReads, "Use the captured declaration for runtime setup")
+            assertNotNull(StaticStoreContainer.dbProvider).withSession { session ->
+                session.read {
+                    val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, nativeName))
+                    assertEquals("Issue", index.definition.className)
+                    assertEquals(listOf("out_reviewer_link by value", "scope"), index.definition.fieldsToIndex)
+                    assertEquals("UNIQUE", index.type)
+                    assertFalse(index.definition.isNullValuesIgnored)
+                    assertNull(session.schema.getClass("Issue").getProperty("reviewer_targetEntityId"))
+                }
+            }
+            val identities = store.transactional {
+                val left = Reviewer.new { name = "left" }
+                val right = Reviewer.new { name = "right" }
+                listOf(left to 1, left to 2, right to 1).associate { (target, key) ->
+                    (target.name to key) to NativeIndexedIssue.new { reviewer = target; scope = key }.xdId
+                }
+            }
+
+            assertNativeDuplicate {
+                store.transactional {
+                    val left = Reviewer.all().toList().single { it.name == "left" }
+                    NativeIndexedIssue.new { reviewer = left; scope = 1 }
+                }
+            }
+
+            for ((key, identity) in identities) assertNativeHits(store, nativeName, key.first, key.second, setOf(identity))
+            store.transactional {
+                NativeIndexedIssue.all().toList().single { it.xdId == identities.getValue("left" to 1) }.reviewer = null
+            }
+            assertNativeHits(store, nativeName, "left", 1, emptySet())
+            // A cleared link still owns the unique partial-null key at its original scope.
+            assertNativeDuplicate { store.transactional { NativeIndexedIssue.new { scope = 1 } } }
+            val absent = store.transactional { NativeIndexedIssue.new { scope = 3 }.xdId }
+            identities to absent
+        }
+        start(OPEN_EXISTING) { store ->
+            assertEquals(readsBefore + 2, NativeIndexedIssue.indexReads)
+            assertNativeHits(store, nativeName, "left", 1, emptySet())
+            for (key in listOf("left" to 2, "right" to 1)) {
+                assertNativeHits(store, nativeName, key.first, key.second, setOf(identities.getValue(key)))
+            }
+            store.transactional {
+                val issues = NativeIndexedIssue.all().toList().associateBy { it.xdId }
+                assertEquals(identities.values.toSet() + absentIdentity, issues.keys)
+                assertNull(issues.getValue(identities.getValue("left" to 1)).reviewer)
+                assertNull(issues.getValue(absentIdentity).reviewer)
+            }
+        }
+        readDisk { session ->
+            val left = session.activeTransaction.query("select from Reviewer where name = ?", "left").use { rows ->
+                (rows.entityStream().iterator().asSequence().single() as EntityImpl).identity
+            }
+            val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, nativeName))
+            index.getRids(session, CompositeKey(left, 1)).use { assertEquals(0L, it.count()) }
+            fun EntityImpl.reviewerBag() =
+                rawEntries.singleOrNull { it.key == "out_reviewer_link" && it.value.exists() }?.value
+            session.activeTransaction.query("select from Issue where scope = 1").use { rows ->
+                val cleared = rows.entityStream().iterator().asSequence().map { it as EntityImpl }.single { issue ->
+                    val bag = issue.reviewerBag()
+                    bag == null || !(bag.value as LinkBag).iterator().hasNext()
+                }
+                index.getRids(session, CompositeKey(null, 1)).use {
+                    assertEquals(listOf(cleared.identity), it.toList())
+                }
+            }
+            session.activeTransaction.query("select from Issue where scope = 3").use { rows ->
+                val absent = rows.entityStream().iterator().asSequence().single() as EntityImpl
+                assertNull(absent.reviewerBag())
+                index.getRids(session, CompositeKey(null, 3)).use {
+                    assertEquals(listOf(absent.identity), it.toList())
+                }
+            }
+        }
+
+        // Deliberately damage this owned test database: open must not recreate a missing index on populated data.
+        withDiskMigrationTarget(base, NAME, USER, PASSWORD, OPEN_EXISTING, assurances) { target ->
+            target.withSession { session ->
+                val tx = session.begin()
+                session.sharedContext.indexManager.dropIndex(session, nativeName)
+                tx.commit()
+            }
+        }
+        val refusal = rejectStart(OPEN_EXISTING)
+        assertTrue(nativeName in refusal.message.orEmpty(), "Expected missing native backing refusal, got $refusal")
+        readDisk { session -> assertNull(session.sharedContext.indexManager.getIndex(session, nativeName)) }
+    }
+
+    private fun assertNativeHits(
+        store: TransientEntityStoreImpl, index: String, reviewerName: String, scope: Int, expected: Set<String>,
+    ) = store.transactional(readonly = true) {
+        val target = Reviewer.all().toList().single { it.name == reviewerName }
+        GremlinQueryCollector.withCollection {
+            val before = GremlinQueryCollector.snapshot()
+            val found = NativeIndexedIssue.filter { (it.reviewer eq target) and (it.scope eq scope) }
+                .toList().map { it.xdId }
+            assertEquals(expected.sorted(), found.sorted())
+            assertEquals(1, GremlinQueryCollector.countSince(before) { it == "NativeLinkIndex($index)" },
+                "Expected the admitted native BY VALUE lookup for $reviewerName/$scope")
+        }
+    }
+
+    @Test
     fun reopensACommittedMoveBeforeReadinessWasClearedWithoutReplayingIt() = isolated {
         seedRelationship()
         var executions = 0
@@ -1181,6 +1308,21 @@ class ScalarMigrationStartupTest {
         companion object : XdNaturalEntityType<Document>()
         var name by xdRequiredStringProp()
         var folder: Folder by xdParent(Folder::documents)
+    }
+
+    class NativeIndexedIssue(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<NativeIndexedIssue>("Issue") {
+            var indexReads = 0
+                private set
+
+            override val compositeIndices: List<List<KProperty1<NativeIndexedIssue, *>>>
+                get() {
+                    indexReads++
+                    return listOf(listOf(NativeIndexedIssue::reviewer, NativeIndexedIssue::scope))
+                }
+        }
+        var reviewer: Reviewer? by xdLink0_1(Reviewer)
+        var scope by xdRequiredIntProp()
     }
 
     class RequiredProject(entity: Entity) : XdEntity(entity) {
