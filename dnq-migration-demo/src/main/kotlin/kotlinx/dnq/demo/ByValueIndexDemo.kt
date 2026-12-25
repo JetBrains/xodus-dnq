@@ -29,6 +29,8 @@ import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.DiskStartupMode.PREPARE_NATIVE_LINK_INDEX
+import kotlinx.dnq.migration.DiskStartupMode.PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS
+import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.query.and
 import kotlinx.dnq.query.eq
 import kotlinx.dnq.query.filter
@@ -40,14 +42,21 @@ import java.nio.file.Path
 
 private const val DATABASE = "by-value"
 private const val SEED_MARKER = "xd-1293-by-value-reviewer-demo"
+private const val CLEANUP_MARKER = "xd-1293-by-value-after-scripts-demo"
+private const val CLEANUP = "separate-reviewer-scopes"
 private const val OUTGOING = "out_reviewer_link"
 private const val ISSUE = "ISSUE-42"
+private const val CLEANUP_ISSUE = "ISSUE-17"
+private const val REMAINING_DUPLICATE = "ISSUE-77"
 private const val DUPLICATE = "DUPLICATE"
 private const val KAI = "Kai"
 private const val SAM = "Sam"
 private data class Assignment(val scope: Int, val reviewer: String?)
-private val seeded = mapOf(ISSUE to Assignment(1, KAI), "ISSUE-17" to Assignment(2, KAI), "ISSUE-99" to Assignment(1, SAM))
+private val seeded = mapOf(ISSUE to Assignment(1, KAI), CLEANUP_ISSUE to Assignment(2, KAI), "ISSUE-99" to Assignment(1, SAM))
 private val cleared = seeded + (ISSUE to Assignment(1, null))
+private val afterCleanup = seeded + (REMAINING_DUPLICATE to Assignment(1, KAI))
+private val cleanupSeed = afterCleanup + (CLEANUP_ISSUE to Assignment(1, KAI))
+private val repaired = afterCleanup + (REMAINING_DUPLICATE to Assignment(3, KAI))
 
 internal enum class IndexDemoPhase { SEED, CREATE, PREPARE, CLEAR, OPEN }
 
@@ -66,14 +75,8 @@ internal fun runByValueIndexDemo(base: Path, phase: IndexDemoPhase) {
         if (mode == CREATE_ONLY) store.seedIssues(indexed = phase == IndexDemoPhase.CREATE)
         when (phase) {
             IndexDemoPhase.SEED -> {
-                store.transactional(readonly = true) {
-                    val issues = UnindexedReview.all().toList()
-                    check(issues.size == seeded.size && issues.associate { it.name to Assignment(it.scope, it.reviewer?.name) } == seeded)
-                    val session = (store.persistentStore.currentTransaction as YTDBStoreTransactionImpl).activeYtdbSession()
-                    session.checkNoReviewerHelper()
-                    check(session.reviewerBackings().isEmpty()) { "Unexpected reviewer index in the unindexed store" }
-                    println("Seeded ${issues.size} issues with no native reviewer index or reviewer helper")
-                }
+                store.checkUnindexedIssues(seeded)
+                println("Seeded ${seeded.size} issues with no native reviewer index or reviewer helper")
                 return@withDemoStore
             }
             IndexDemoPhase.CREATE, IndexDemoPhase.PREPARE -> store.checkDuplicateReviewer()
@@ -89,14 +92,77 @@ internal fun runByValueIndexDemo(base: Path, phase: IndexDemoPhase) {
     }
 }
 
-private fun TransientEntityStoreImpl.seedIssues(indexed: Boolean) = transactional {
+internal enum class IndexCleanupPhase { SEED, PREPARE, REPAIR, OPEN }
+
+internal fun runByValueCleanupDemo(base: Path, phase: IndexCleanupPhase) {
+    val unindexed = phase == IndexCleanupPhase.SEED || phase == IndexCleanupPhase.REPAIR
+    XdModel.registerNode(IndexedReviewer)
+    XdModel.registerNode(if (unindexed) UnindexedReview else IndexedReview)
+
+    val before = if (phase == IndexCleanupPhase.SEED) null else readSeededDemo(base, DATABASE, CLEANUP_MARKER) { session ->
+        session.issueIds() to session.completedDemoScripts()
+    }
+    if (phase == IndexCleanupPhase.REPAIR) {
+        check(before?.second == setOf(CLEANUP)) { "The cleanup must have committed before repairing the remaining duplicate" }
+    }
+    var runs = 0
+    val scripts = if (unindexed) emptyList() else listOf(MigrationScript(CLEANUP) {
+        check(phase == IndexCleanupPhase.PREPARE && CLEANUP !in checkNotNull(before).second && ++runs == 1) {
+            "Unexpected cleanup script execution"
+        }
+        val issue = rows("Issue").single { it.requireText("name") == CLEANUP_ISSUE }
+        check(issue.value("scope", Int::class) == 1) { "Unexpected starting scope on $CLEANUP_ISSUE" }
+        issue.writeValue("scope", Int::class, 2)
+        println("Cleanup assigned $CLEANUP_ISSUE to scope 2")
+    })
+    val mode = when (phase) {
+        IndexCleanupPhase.SEED -> CREATE_ONLY
+        IndexCleanupPhase.PREPARE -> PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS
+        else -> OPEN_EXISTING
+    }
+    withDemoStore(base, DATABASE, mode, scripts) { store ->
+        when (phase) {
+            IndexCleanupPhase.SEED -> {
+                store.seedIssues(indexed = false, assignments = cleanupSeed, fingerprint = CLEANUP_MARKER)
+                store.checkUnindexedIssues(cleanupSeed)
+                println("Seeded ${cleanupSeed.size} issues with a duplicate reviewer/scope key and no native index")
+            }
+            IndexCleanupPhase.REPAIR -> {
+                store.checkUnindexedIssues(afterCleanup)
+                store.transactional {
+                    UnindexedReview.all().toList().single { it.name == REMAINING_DUPLICATE }.scope = 3
+                }
+                println("Cleanup scope and completion survived the failed index build; repaired $REMAINING_DUPLICATE in V1")
+            }
+            IndexCleanupPhase.PREPARE, IndexCleanupPhase.OPEN -> {
+                check(runs == if (CLEANUP in checkNotNull(before).second) 0 else 1) { "Unexpected cleanup execution count" }
+                store.checkReviewerQueries(repaired, before.first)
+                println("Cleanup executions during this launch: $runs")
+            }
+        }
+    }
+}
+
+private fun TransientEntityStoreImpl.seedIssues(
+    indexed: Boolean, assignments: Map<String, Assignment> = seeded, fingerprint: String = SEED_MARKER,
+) = transactional {
     val reviewers = listOf(KAI, SAM).associateWith { label -> IndexedReviewer.new { name = label } }
-    for ((key, assignment) in seeded) {
+    for ((key, assignment) in assignments) {
         val target = reviewers.getValue(checkNotNull(assignment.reviewer))
         if (indexed) IndexedReview.new { name = key; scope = assignment.scope; reviewer = target }
         else UnindexedReview.new { name = key; scope = assignment.scope; reviewer = target }
     }
-    MigrationDemoSeed.new { fingerprint = SEED_MARKER }
+    MigrationDemoSeed.new { this.fingerprint = fingerprint }
+}
+
+private fun TransientEntityStoreImpl.checkUnindexedIssues(expected: Map<String, Assignment>) = transactional(readonly = true) {
+    val issues = UnindexedReview.all().toList()
+    check(issues.size == expected.size && issues.associate { it.name to Assignment(it.scope, it.reviewer?.name) } == expected) {
+        "Unexpected unindexed Issue assignments"
+    }
+    val session = (persistentStore.currentTransaction as YTDBStoreTransactionImpl).activeYtdbSession()
+    session.checkNoReviewerHelper()
+    check(session.reviewerBackings().isEmpty()) { "Unexpected reviewer index in the unindexed store" }
 }
 
 private fun TransientEntityStoreImpl.checkDuplicateReviewer() {
@@ -150,9 +216,10 @@ private fun TransientEntityStoreImpl.checkReviewerQueries(
 
     val reviewers = IndexedReviewer.all().toList().sortedBy { it.name }
     val route = "NativeLinkIndex(${index.name})"
+    val scopes = expected.values.mapTo(sortedSetOf()) { it.scope }
     GremlinQueryCollector.withCollection {
         for (reviewer in reviewers) {
-            for (scope in 1..2) {
+            for (scope in scopes) {
                 val before = GremlinQueryCollector.snapshot()
                 val rows = IndexedReview.filter { (it.reviewer eq reviewer) and (it.scope eq scope) }.toList()
                 check(GremlinQueryCollector.countSince(before) { it == route } == 1) {

@@ -62,6 +62,23 @@ private enum class Scenario {
 }
 
 fun main(args: Array<String>) {
+    if (args.firstOrNull() == "by-value-after-scripts") {
+        val usage = "Usage: dnq-migration-demo by-value-after-scripts <seed|prepare|repair|open> <directory>"
+        require(args.size == 3) { usage }
+        val phase = when (args[1]) {
+            "seed" -> IndexCleanupPhase.SEED
+            "prepare" -> IndexCleanupPhase.PREPARE
+            "repair" -> IndexCleanupPhase.REPAIR
+            "open" -> IndexCleanupPhase.OPEN
+            else -> throw IllegalArgumentException(usage)
+        }
+        val base = demoDirectory(args[2])
+        withDemoLock(base) {
+            XdModel.registerNode(MigrationDemoSeed)
+            runByValueCleanupDemo(base, phase)
+        }
+        return
+    }
     if (args.firstOrNull() == "by-value") {
         val usage = "Usage: dnq-migration-demo by-value <seed|create|prepare|clear|open> <directory>"
         require(args.size == 3) { usage }

@@ -242,4 +242,19 @@ populated=$(mktemp -d)
 
 `prepare` keeps the original Issue identities. Ordinary startup does not create a missing index. The subsequent launches query through the same native index and confirm that the cleared key stays absent.
 
+## Prepare BY VALUE after scalar cleanup
+
+Use a fresh directory. V1 starts with duplicate reviewer/scope keys and no native index. The V2 cleanup moves `ISSUE-17` to scope 2, then the index build fails on a remaining duplicate. The cleanup and its completion ID stay committed even though services do not start.
+
+```sh
+cleanup=$(mktemp -d)
+"$demo" by-value-after-scripts seed "$cleanup"
+"$demo" by-value-after-scripts prepare "$cleanup"  # expected to fail on the remaining duplicate
+"$demo" by-value-after-scripts repair "$cleanup"
+"$demo" by-value-after-scripts prepare "$cleanup"
+"$demo" by-value-after-scripts open "$cleanup"
+```
+
+`repair` confirms the completed cleanup survived, then makes an ordinary V1 write to move the remaining duplicate to scope 3. The second `prepare` builds and verifies the native index without rerunning the cleanup. `open` confirms ordinary DNQ queries use it on restart.
+
 These examples do not replace a helper-backed index, erase data, or adopt databases populated before XD-1293.
