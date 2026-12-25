@@ -21,6 +21,7 @@ import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag
 import com.jetbrains.youtrackdb.internal.core.index.CompositeKey
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import jetbrains.exodus.database.exceptions.ConstraintsValidationException
 import jetbrains.exodus.database.exceptions.UniqueIndexViolationException
@@ -1844,6 +1845,165 @@ class ScalarMigrationStartupTest {
             assertBounds(required = true)
             assertEquals(completedStaged, executions)
         }
+        assertUnpublished()
+    }
+
+    @Test
+    fun createsOperationLocalProjectLinkOnlyOnWriteAndRollsItBackWithScripts() = isolated {
+        val link = MigrationHistoricalDirectedLink("Issue", "project", "Project")
+        val expected = mapOf("alpha" to "a", "beta" to "b", "unmatched" to null)
+        val trial = "first-use"
+        val cold = "cold"
+        val collision = "occupied"
+        val attempt = listOf("set-projects", "observe-projects")
+        install(ProjectCodeIssueV1, CodedProject)
+        val originalIds = listOf(trial, cold, collision).associateWith { database ->
+            start(CREATE_ONLY, databaseName = database) { store ->
+                store.transactional {
+                    val projects = listOf("a", "b").associateWith { code -> CodedProject.new { this.code = code }.xdId }
+                    val issues = expected.mapValues { (label, code) ->
+                        ProjectCodeIssueV1.new { name = label; projectCode = code ?: "missing" }.xdId
+                    }
+                    issues to projects
+                }
+            }
+        }
+        withDiskMigrationTarget(base, collision, USER, PASSWORD, OPEN_EXISTING, assurances) { target ->
+            target.withSession { session ->
+                val tx = session.begin()
+                session.schema.getClass("Issue").createProperty("out_project_link", PropertyType.STRING)
+                tx.commit()
+            }
+        }
+
+        install(ProjectCodeIssueV2, CodedProject)
+        val executions = mutableListOf<String>()
+        val injected = IllegalStateException("after first-use project assignments")
+        var abort = true
+        val catalog = listOf(
+            MigrationScript(attempt[0]) {
+                executions += attempt[0]
+                val issues = rows("Issue").toList()
+                issues.single { it.requireText("name") == "unmatched" }.writeText("projectCode", "still-missing")
+                val projects = rows("Project").associateBy { it.requireText("code") }
+                for (issue in issues) {
+                    assertNull(issue.linkedRow(link))
+                    projects[issue.requireText("projectCode")]?.let { issue.setLink(link, it) }
+                }
+            },
+            MigrationScript(attempt[1]) {
+                executions += attempt[1]
+                val issues = rows("Issue").toList()
+                assertEquals(expected, issues.associate { it.requireText("name") to it.linkedRow(link)?.requireText("code") })
+                assertEquals("still-missing", issues.single { it.requireText("name") == "unmatched" }.requireText("projectCode"))
+                if (abort) throw injected
+            },
+        )
+
+        rejectStart(OPEN_EXISTING, catalog, collision)
+        assertTrue(executions.isEmpty())
+        readDisk(collision) { session ->
+            val state = ScalarMigrationScripts(catalog).readState(session)
+            assertEquals(attempt, state.pendingIds)
+            assertNull(state.relationshipReceipt)
+            assertEquals(PropertyType.STRING, session.schema.getClass("Issue").getProperty("out_project_link").type)
+            assertNull(session.schema.getClass("project_link"))
+            assertNull(session.schema.getClass("Project").getProperty("in_project_link"))
+        }
+
+        fun assertAbsent(database: String, scripts: List<MigrationScript>) = readDisk(database) { session ->
+            val state = ScalarMigrationScripts(scripts).readState(session)
+            assertEquals(scripts.map { it.id }, state.pendingIds)
+            assertNull(state.relationshipReceipt)
+            assertNull(session.schema.getClass("project_link"))
+            assertFalse(session.schema.indexExists("project_link_in_out_unique"))
+            assertNull(session.schema.getClass("Issue").getProperty("out_project_link"))
+            assertNull(session.schema.getClass("Project").getProperty("in_project_link"))
+        }
+        rejectStart(OPEN_EXISTING, databaseName = trial)
+        var looked = false
+        val readOnly = listOf(MigrationScript("look-at-uninstalled-project") {
+            assertNull(rows("Issue").first().linkedRow(link))
+            looked = true
+        })
+        rejectStart(OPEN_EXISTING, readOnly, trial)
+        assertTrue(looked)
+        assertAbsent(trial, readOnly)
+        assertSame(injected, rejectStart(OPEN_EXISTING, catalog, trial))
+        assertEquals(attempt, executions)
+        assertAbsent(trial, catalog)
+        install(ProjectCodeIssueV1, CodedProject)
+        start(OPEN_EXISTING, databaseName = trial) { store ->
+            store.transactional {
+                assertEquals("missing", ProjectCodeIssueV1.all().toList().single { it.name == "unmatched" }.projectCode)
+            }
+        }
+
+        install(ProjectCodeIssueV2, CodedProject)
+        abort = false
+        fun assertReopens(database: String) = start(OPEN_EXISTING, catalog, database) { store ->
+            store.transactional {
+                val issues = ProjectCodeIssueV2.all().toList()
+                assertEquals(expected, issues.associate { it.name to it.project?.code })
+                assertEquals("still-missing", issues.single { it.name == "unmatched" }.projectCode)
+                val (issueIds, projectIds) = originalIds.getValue(database)
+                assertEquals(issueIds, issues.associate { it.name to it.xdId })
+                assertEquals(projectIds, CodedProject.all().toList().associate { it.code to it.xdId })
+            }
+        }
+        repeat(2) { assertReopens(trial) }
+        readDisk(trial) { session ->
+            val state = ScalarMigrationScripts(catalog).readState(session)
+            assertTrue(state.pendingIds.isEmpty())
+            assertNull(state.relationshipReceipt)
+            assertTrue(session.schema.indexExists("project_link_in_out_unique"))
+            val tx = session.activeTransaction
+            fun vertices(name: String) = tx.query("select from $name").use { rows ->
+                rows.entityStream().iterator().asSequence().map { it as EntityImpl }.toList()
+            }
+            fun EntityImpl.roles(name: String): Map<RID, RID> {
+                val bag = rawEntries.singleOrNull { it.key == name && it.value.exists() }?.value?.value as? LinkBag
+                return bag?.iterator()?.asSequence()?.associate { it.primaryRid() to it.secondaryRid() }.orEmpty()
+            }
+            val issues = vertices("Issue").associateBy { it.getProperty<String>("name") }
+            val projects = vertices("Project").associateBy { it.getProperty<String>("code") }
+            for ((label, code) in expected) {
+                val issue = issues.getValue(label)
+                val outgoing = issue.roles("out_project_link")
+                if (code == null) assertTrue(outgoing.isEmpty())
+                else {
+                    val project = projects.getValue(code)
+                    val edge = outgoing.keys.single()
+                    assertEquals(project.identity, outgoing.getValue(edge))
+                    assertEquals(mapOf(edge to issue.identity), project.roles("in_project_link"))
+                }
+            }
+        }
+        assertEquals(attempt + attempt, executions)
+
+        // Leave the actual operation-local commit on disk, without executing readiness.
+        val local = assertNotNull(ExistingRelationshipMove.selectOperationLocal(XdModel.captureMigrationDeclarations()))
+        val scripts = ScalarMigrationScripts(catalog)
+        val receipt = withDiskMigrationTarget(base, cold, USER, PASSWORD, OPEN_EXISTING, assurances) { target ->
+            val original = target.withSession { session -> session.read { local.acquireOriginal(session) } }
+            target.withSession { session ->
+                val tx = session.begin()
+                val outcome = assertNotNull(scripts.runPending(
+                    session, mapOf("Issue" to setOf("projectCode")), operationLocalLink = original,
+                ))
+                tx.commit()
+                outcome.evidence
+            }
+        }
+        assertTrue(local.isReceipt(receipt))
+        readDisk(cold) { session ->
+            val state = scripts.readState(session)
+            assertTrue(state.pendingIds.isEmpty())
+            assertEquals(receipt, state.relationshipReceipt)
+        }
+        assertReopens(cold)
+        readDisk(cold) { assertNull(scripts.readState(it).relationshipReceipt) }
+        assertEquals(attempt + attempt + attempt, executions)
         assertUnpublished()
     }
 
