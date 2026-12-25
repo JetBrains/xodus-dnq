@@ -60,6 +60,21 @@ memberships=$(mktemp -d)
 
 `v2` removes Ada from `ISSUE-42`. Bea still watches `ISSUE-42`, and Ada still watches `ISSUE-99` alongside Cam. A second script and the application verify both named ends and the retained memberships. `repeat` verifies that neither script runs again.
 
+## One-way watcher collection: addition and removal
+
+Here `Issue.watchers` is a directed collection: a watcher does not declare a reverse link. Use a fresh directory, and run V2 before V3; each changes one membership in its own committed migration.
+
+```sh
+subscriptions=$(mktemp -d)
+"$demo" directed-watchers v1 "$subscriptions"
+"$demo" directed-watchers v2 "$subscriptions"
+"$demo" directed-watchers fail "$subscriptions"
+"$demo" directed-watchers v3 "$subscriptions"
+"$demo" directed-watchers repeat "$subscriptions"
+```
+
+V2 adds Cam to `ISSUE-42`. The optional `fail` launch removes Ada, lets a later script see the removal, and deliberately aborts. The launcher checks that V2's membership and script history survived. V3 then removes Ada successfully while preserving the other watchers. The repeat launch proves zero executions.
+
 ## Skip V2: direct versus stepped scalar upgrade
 
 V2 adds and populates an optional `normalizedName`. V3's Kotlin model no longer declares that field, but its script needs it to populate required `displayName`. Both routes keep the intermediate field as historical data; neither erases it.
