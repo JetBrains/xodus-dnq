@@ -35,4 +35,13 @@ interface MigrationRow {
     fun writeText(name: String, value: String?)
     fun <T : Any> value(name: String, type: KClass<T>): T?
     fun writeValue(name: String, type: KClass<*>, value: Any?)
+
+    /** Reads the bound optional-one end by its stored name in the current script attempt. */
+    fun linkedRow(name: String): MigrationRow?
+
+    /** Reads the bound to-many end by its stored name; order is unspecified. */
+    fun linkedRows(name: String): List<MigrationRow>
+
+    /** Moves an already attached row; both row handles must come from this script attempt. */
+    fun moveExistingLink(name: String, target: MigrationRow)
 }

@@ -121,7 +121,7 @@ class ScalarMigrationScriptsTest {
         }
         val reports = mutableListOf<String>()
         assertSame(scriptFailure, assertFailsWith<IllegalStateException> {
-            db.write { ScalarMigrationScripts(listOf(first, throwing)).runPending(this, writes, reports::add) }
+            db.write { ScalarMigrationScripts(listOf(first, throwing)).runPending(this, writes, reportFailure = reports::add) }
         })
         assertEquals(listOf("second"), reports)
 

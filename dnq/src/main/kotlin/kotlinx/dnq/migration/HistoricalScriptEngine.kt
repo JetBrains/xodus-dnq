@@ -26,6 +26,7 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaPrope
 import com.jetbrains.youtrackdb.internal.core.query.collection.embedded.EmbeddedSet
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityEntry
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
+import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransaction.TXSTATUS
 import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransactionImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_CUSTOM_PROPERTY_NAME
@@ -33,6 +34,7 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.IGNORE
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME as LOCAL_ID
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.blobHashProperty
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.blobSizeProperty
+import kotlinx.dnq.util.ExistingRelationshipMove
 import kotlin.reflect.KClass
 
 /**
@@ -80,15 +82,16 @@ internal class HistoricalScriptEngine(
         if (scripts.isEmpty() && targets.isEmpty()) return
         transaction.requireActiveWritableTransaction()
         check(transaction.getStore().getCurrentTransaction() === transaction) { "Not the caller's current transaction" }
-        run(transaction.activeYtdbSession(), writableFields, scripts, reportFailure, transaction)
+        run(transaction.activeYtdbSession(), writableFields, scripts, reportFailure, transaction, relationship = null)
     }
 
     fun run(
         session: DatabaseSessionEmbedded,
         writableFields: Map<String, Set<String>>,
         scripts: List<MigrationRows.() -> Unit>,
+        relationship: ExistingRelationshipMove.Installed?,
         reportFailure: (position: Int) -> Unit,
-    ) = run(session, writableFields, scripts, reportFailure, null)
+    ) = run(session, writableFields, scripts, reportFailure, owner = null, relationship = relationship)
 
     private fun run(
         session: DatabaseSessionEmbedded,
@@ -96,10 +99,12 @@ internal class HistoricalScriptEngine(
         scripts: List<Scope.() -> Unit>,
         reportFailure: (position: Int) -> Unit,
         owner: YTDBStoreTransactionImpl?,
-    ) {
-        if (scripts.isEmpty() && targets.isEmpty()) return
+        relationship: ExistingRelationshipMove.Installed?,
+    ): ExistingRelationshipMove.Outcome? {
+        if (scripts.isEmpty() && targets.isEmpty()) return null
         check(executingRun.get() == null) { "Historical script runs cannot overlap on one thread" }
-        val run = Run(session, owner, writableFields.mapValues { it.value.toSet() }, undeclaredFields, creation, afterNativeWrite)
+        val run = Run(session, owner, writableFields.mapValues { it.value.toSet() }, undeclaredFields,
+            creation, afterNativeWrite, relationship)
         executingRun.set(run)
         try {
             run.preflight(targets)
@@ -118,6 +123,7 @@ internal class HistoricalScriptEngine(
                 }
             }
             run.complete()
+            return run.relationshipOutcome()
         } catch (failure: Throwable) {
             // A preflight or completion error is not a failure of an individual script.
             throw run.invalidate(failure)
@@ -133,8 +139,10 @@ internal class HistoricalScriptEngine(
         private val undeclaredFields: Map<String, Map<String, ValueType>>,
         creation: HistoricalCreation?,
         private val afterNativeWrite: () -> Unit,
+        private val relationship: ExistingRelationshipMove.Installed?,
     ) : Scope {
         private val allocation = creation?.Allocation(session, ::checkActive)
+        private var relationshipOperations: ExistingRelationshipMove.Operations? = null
         private val native = session.activeTransaction
         private val id = native.id
         private val operation = checkNotNull(native.atomicOperation) { "No writable native transaction" }
@@ -145,6 +153,12 @@ internal class HistoricalScriptEngine(
         private val pending = mutableMapOf<RID, MutableMap<String, ValueType>>()
 
         fun invalidate(cause: Throwable): Throwable = failure ?: cause.also { failure = it }
+
+        fun relationshipOutcome() = relationshipOperations?.outcome
+
+        private fun relationshipOperations(): ExistingRelationshipMove.Operations =
+            relationshipOperations ?: checkNotNull(relationship) { "No bound existing relationship for this script attempt" }
+                .open(session).also { relationshipOperations = it }
 
         fun checkActive() {
             check(failure == null) { "Historical script run failed" }
@@ -336,6 +350,33 @@ internal class HistoricalScriptEngine(
             } else type == nativeType
 
         private inner class NativeRow(private val row: EntityImpl) : Row {
+            private val run get() = this@Run
+
+            override fun linkedRow(name: String): Row? = related {
+                linkedRow(vertex(), name)?.let(::NativeRow)
+            }
+
+            override fun linkedRows(name: String): List<Row> = related {
+                linkedRows(vertex(), name).map(::NativeRow)
+            }
+
+            override fun moveExistingLink(name: String, target: MigrationRow) = related {
+                require(target is NativeRow && target.run === run) { "Relationship destination belongs to another script attempt" }
+                moveExistingLink(vertex(), name, target.vertex())
+            }
+
+            private fun vertex() = checkNotNull(row as? VertexEntityImpl) { "Relationship endpoint is not a vertex" }
+
+            private inline fun <T> related(operation: ExistingRelationshipMove.Operations.() -> T): T {
+                check(executingRun.get() === run) { "Only the executing run can access historical relationships" }
+                try {
+                    checkActive()
+                    return relationshipOperations().operation().also { checkActive() }
+                } catch (failure: Throwable) {
+                    throw invalidate(failure)
+                }
+            }
+
             override val localId: Long get() = read {
                 row.field(LOCAL_ID)?.value as? Long ?: error("No stored DNQ local identity")
             }

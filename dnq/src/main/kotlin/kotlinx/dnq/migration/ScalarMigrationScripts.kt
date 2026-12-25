@@ -22,6 +22,7 @@ import com.jetbrains.youtrackdb.internal.core.query.collection.embedded.Embedded
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransaction.TXSTATUS
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_CUSTOM_PROPERTY_NAME
+import kotlinx.dnq.util.ExistingRelationshipMove
 
 /**
  * Validate the catalog before opening the database. All operations borrow the runner's
@@ -52,25 +53,44 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
         for (script in catalog) completed.add(script.id)
     }
 
-    fun pendingIds(session: DatabaseSessionEmbedded): List<String> {
-        val completed = session.readHistory()
-        return catalog.mapNotNull { if (it.id in completed) null else it.id }
+    data class HistoryState(val pendingIds: List<String>, val relationshipReceipt: String?)
+
+    fun readState(session: DatabaseSessionEmbedded): HistoryState {
+        val record = session.readHistory()
+        val completed = record.completedIds()
+        return HistoryState(catalog.mapNotNull { if (it.id in completed) null else it.id }, record.relationshipReceipt())
+    }
+
+    fun pendingIds(session: DatabaseSessionEmbedded): List<String> = readState(session).pendingIds
+
+    /** Call only after B's affected-end verification succeeds in a fresh committed read. */
+    fun clearRelationshipVerification(session: DatabaseSessionEmbedded, expectedReceipt: String) {
+        val record = session.readHistory(writable = true)
+        check(record.relationshipReceipt() == expectedReceipt) { "Pending relationship receipt changed before clearing" }
+        record.removeProperty<String>(RELATIONSHIP_RECEIPT)
     }
 
     /** On any failure the runner must abort the entire attempt, including prior script edits. */
     fun runPending(
         session: DatabaseSessionEmbedded,
         writableFields: Map<String, Set<String>>,
+        relationship: ExistingRelationshipMove.Installed? = null,
         reportFailure: (String) -> Unit = {},
-    ) {
-        val completed = session.readHistory(writable = true)
+    ): ExistingRelationshipMove.Outcome? {
+        val record = session.readHistory(writable = true)
+        check(record.relationshipReceipt() == null) { "An existing relationship receipt must be verified before running migrations" }
+        val completed = record.completedIds()
         val pending = catalog.filterNot { it.id in completed }
-        if (pending.isEmpty()) return
-        HistoricalScriptEngine().run(session, writableFields, pending.map { it.body }) { reportFailure(pending[it - 1].id) }
+        if (pending.isEmpty()) return null
+        val outcome = HistoricalScriptEngine().run(session, writableFields, pending.map { it.body }, relationship) {
+            reportFailure(pending[it - 1].id)
+        }
+        if (outcome != null) record.setProperty(RELATIONSHIP_RECEIPT, requireReceipt(outcome.evidence))
         for (script in pending) completed.add(script.id)
+        return outcome
     }
 
-    private fun DatabaseSessionEmbedded.readHistory(writable: Boolean = false): EmbeddedSet<Any?> {
+    private fun DatabaseSessionEmbedded.readHistory(writable: Boolean = false): EntityImpl {
         requireHistoryTransaction(writable)
         val history = checkNotNull(schema.getClass(HISTORY_CLASS)) { "Missing initialized migration history" }
         val completed = history.getProperty(COMPLETED)
@@ -93,9 +113,25 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
         }
         val record = checkNotNull(row) { "Missing initialized migration history record" }
         check(record.schemaClassName == HISTORY_CLASS) { "Invalid migration history record class" }
-        val ids = checkNotNull(record.getEmbeddedSet<Any?>(COMPLETED)) { "Missing completed migration IDs" }
+        return record
+    }
+
+    private fun EntityImpl.completedIds(): EmbeddedSet<Any?> {
+        val ids = checkNotNull(getEmbeddedSet<Any?>(COMPLETED)) { "Missing completed migration IDs" }
         check(ids.all { it is String && it.isNotBlank() }) { "Invalid completed migration ID" }
         return ids
+    }
+
+    private fun EntityImpl.relationshipReceipt(): String? {
+        val entry = rawEntries.firstOrNull { it.key == RELATIONSHIP_RECEIPT && it.value.exists() } ?: return null
+        return requireReceipt(entry.value.value)
+    }
+
+    private fun requireReceipt(receipt: Any?): String {
+        check(receipt is String && receipt.length <= ExistingRelationshipMove.MAX_RECEIPT_LENGTH && receipt.isNotBlank()) {
+            "Invalid pending relationship receipt"
+        }
+        return receipt
     }
 
     private fun DatabaseSessionEmbedded.requireHistoryTransaction(writable: Boolean) {
@@ -109,5 +145,6 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
     companion object {
         const val HISTORY_CLASS = "DnqMigrationHistory"
         private const val COMPLETED = "completedIds"
+        private const val RELATIONSHIP_RECEIPT = "pendingRelationshipReceipt"
     }
 }
