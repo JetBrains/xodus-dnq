@@ -33,6 +33,9 @@ private const val DATABASE = "independent-links"
 private const val SEED_MARKER = "xd-1293-independent-links-demo"
 private const val MOVE = "move-reviewer-only"
 private const val OBSERVE = "observe-reviewer-only"
+private const val MOVE_REVIEWER = "set-local-reviewer"
+private const val MOVE_PROJECT = "set-local-project"
+private const val OBSERVE_BOTH = "observe-both-local-moves"
 private const val ISSUE = "ISSUE-42"
 private const val KAI = "Kai"
 private const val SAM = "Sam"
@@ -48,43 +51,79 @@ private val seeded = sortedMapOf(
 )
 private val moved = seeded + (ISSUE to Assignments(SAM, CORE))
 
-internal fun runIndependentLinksDemo(base: Path, phase: DemoPhase) {
+internal fun runIndependentLinksDemo(base: Path, phase: DemoPhase, moveBoth: Boolean = false) {
+    val database = if (moveBoth) "two-local-moves" else DATABASE
+    val fingerprint = if (moveBoth) "xd-1293-two-local-moves-demo" else SEED_MARKER
+    val completed = if (moveBoth) setOf(MOVE_REVIEWER, MOVE_PROJECT, OBSERVE_BOTH) else setOf(MOVE, OBSERVE)
+    val migrated = if (moveBoth) seeded + (ISSUE to Assignments(SAM, WEB)) else moved
+    fun history() = readSeededDemo(base, database, fingerprint) { it.completedDemoScripts() }
     XdModel.registerNodes(IndependentLinkIssue, Reviewer, IndependentLinkProject)
     val create = phase == DemoPhase.CREATE
     val repeat = phase == DemoPhase.REPEAT
-    val completed = setOf(MOVE, OBSERVE)
-    if (!create) check(readIndependentLinkHistory(base) == if (repeat) completed else emptySet()) {
+    if (!create) check(history() == if (repeat) completed else emptySet()) {
         "Unexpected script history for the selected two-link launch"
     }
 
     var moves = 0
     var observations = 0
     val expectedRuns = if (phase == DemoPhase.MIGRATE || phase == DemoPhase.FAIL) 1 else 0
-    val injected = if (phase == DemoPhase.FAIL) IllegalStateException("Demo failure after moving and reading the reviewer") else null
-    val scripts = if (create) emptyList() else listOf(
-        MigrationScript(MOVE, historicalLink = reviewerLink) {
-            check(++moves == expectedRuns) { "Unexpected execution of '$MOVE'" }
-            val issue = rows("Issue").single { it.requireText("name") == ISSUE }
-            check(issue.linkedRow(reviewerLink)?.requireText("name") == KAI)
-            issue.moveExistingLink(reviewerLink, rows("Reviewer").single { it.requireText("name") == SAM })
-        },
-        MigrationScript(OBSERVE, historicalLink = reviewerLink) {
-            check(++observations == expectedRuns) { "Unexpected execution of '$OBSERVE'" }
-            val actual = rows("Issue").associate { it.requireText("name") to it.linkedRow(reviewerLink)?.requireText("name") }
-            check(actual == moved.mapValues { it.value.reviewer }) { "Unexpected reviewer assignments in the migration: $actual" }
-            if (injected != null) throw injected
-        },
-    )
+    val expectedMoves = if (moveBoth) 2 * expectedRuns else expectedRuns
+    val injected = if (phase == DemoPhase.FAIL) IllegalStateException("Demo failure after reading pending assignments") else null
+    val scripts = when {
+        create -> emptyList()
+        moveBoth -> listOf(
+            MigrationScript(MOVE_REVIEWER) {
+                check(expectedRuns == 1 && ++moves == 1) { "Unexpected execution of '$MOVE_REVIEWER'" }
+                val reviewer = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
+                val issue = rows("Issue").single { it.requireText("name") == ISSUE }
+                check(issue.linkedRow(reviewer)?.requireText("name") == KAI)
+                issue.setLink(reviewer, rows("Reviewer").single { it.requireText("name") == SAM })
+            },
+            MigrationScript(MOVE_PROJECT) {
+                check(expectedRuns == 1 && ++moves == 2) { "Unexpected execution of '$MOVE_PROJECT'" }
+                val project = MigrationHistoricalDirectedLink("Issue", "project", "Project")
+                val issue = rows("Issue").single { it.requireText("name") == ISSUE }
+                check(issue.linkedRow(project)?.requireText("name") == CORE)
+                issue.setLink(project, rows("Project").single { it.requireText("name") == WEB })
+            },
+            MigrationScript(OBSERVE_BOTH) {
+                check(++observations == expectedRuns) { "Unexpected execution of '$OBSERVE_BOTH'" }
+                val reviewer = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
+                val project = MigrationHistoricalDirectedLink("Issue", "project", "Project")
+                val actual = rows("Issue").associate { issue ->
+                    issue.requireText("name") to Assignments(
+                        issue.linkedRow(reviewer)?.requireText("name"), issue.linkedRow(project)?.requireText("name"),
+                    )
+                }
+                check(actual == migrated) { "Unexpected pending assignments: $actual" }
+                if (injected != null) throw injected
+            },
+        )
+        else -> listOf(
+            MigrationScript(MOVE, historicalLink = reviewerLink) {
+                check(++moves == expectedRuns) { "Unexpected execution of '$MOVE'" }
+                val issue = rows("Issue").single { it.requireText("name") == ISSUE }
+                check(issue.linkedRow(reviewerLink)?.requireText("name") == KAI)
+                issue.moveExistingLink(reviewerLink, rows("Reviewer").single { it.requireText("name") == SAM })
+            },
+            MigrationScript(OBSERVE, historicalLink = reviewerLink) {
+                check(++observations == expectedRuns) { "Unexpected execution of '$OBSERVE'" }
+                val actual = rows("Issue").associate { it.requireText("name") to it.linkedRow(reviewerLink)?.requireText("name") }
+                check(actual == migrated.mapValues { it.value.reviewer }) { "Unexpected reviewer assignments in the migration: $actual" }
+                if (injected != null) throw injected
+            },
+        )
+    }
 
-    val expected = if (create || injected != null) seeded else moved
+    val expected = if (create || injected != null) seeded else migrated
     if (injected != null) {
         val failure = runCatching {
-            withDemoStore(base, DATABASE, OPEN_EXISTING, scripts) { error("Services started after the migration failed") }
+            withDemoStore(base, database, OPEN_EXISTING, scripts) { error("Services started after the migration failed") }
         }.exceptionOrNull() ?: error("Startup succeeded without the expected failure")
         if (generateSequence(failure) { it.cause }.none { it === injected }) throw failure
-        withDemoStore(base, DATABASE, OPEN_EXISTING) { it.checkAssignments(expected) }
+        withDemoStore(base, database, OPEN_EXISTING) { it.checkAssignments(expected) }
     } else {
-        withDemoStore(base, DATABASE, if (create) CREATE_ONLY else OPEN_EXISTING, scripts) { store ->
+        withDemoStore(base, database, if (create) CREATE_ONLY else OPEN_EXISTING, scripts) { store ->
             if (create) store.transactional {
                 val reviewers = listOf(KAI, SAM).associateWith { label -> Reviewer.new { name = label } }
                 val projects = listOf(CORE, WEB).associateWith { label -> IndependentLinkProject.new { name = label } }
@@ -93,15 +132,16 @@ internal fun runIndependentLinksDemo(base: Path, phase: DemoPhase) {
                     reviewer = assignments.reviewer?.let(reviewers::getValue)
                     project = assignments.project?.let(projects::getValue)
                 }
-                MigrationDemoSeed.new { fingerprint = SEED_MARKER }
+                MigrationDemoSeed.new { this.fingerprint = fingerprint }
             }
             store.checkAssignments(expected)
         }
     }
-    check(moves == expectedRuns && observations == expectedRuns) { "Unexpected script executions" }
-    val history = readIndependentLinkHistory(base)
-    check(history == if (create || injected != null) emptySet() else completed) { "Unexpected script history: $history" }
-    println("Independent links ${phase.title}: completed=${history.sorted()}; move executions=$moves; observer executions=$observations")
+    check(moves == expectedMoves && observations == expectedRuns) { "Unexpected script executions" }
+    val completedIds = history()
+    check(completedIds == if (create || injected != null) emptySet() else completed) { "Unexpected script history: $completedIds" }
+    val title = if (moveBoth) "Local link moves" else "Independent links"
+    println("$title ${phase.title}: completed=${completedIds.sorted()}; move executions=$moves; observer executions=$observations")
     for ((issue, assignments) in expected) {
         println("$issue -> reviewer=${assignments.reviewer ?: "unassigned"}; project=${assignments.project ?: "unassigned"}")
     }
@@ -112,9 +152,6 @@ private fun TransientEntityStoreImpl.checkAssignments(expected: Map<String, Assi
     val actual = issues.associate { it.name to Assignments(it.reviewer?.name, it.project?.name) }
     check(issues.size == expected.size && actual == expected) { "Stored reviewer/project assignments differ: $actual" }
 }
-
-private fun readIndependentLinkHistory(base: Path): Set<String> =
-    readSeededDemo(base, DATABASE, SEED_MARKER) { it.completedDemoScripts() }
 
 class IndependentLinkIssue(entity: Entity) : XdEntity(entity) {
     companion object : XdNaturalEntityType<IndependentLinkIssue>("Issue")

@@ -61,6 +61,20 @@ links=$(mktemp -d)
 
 The failed launch observes the reviewer move and then rolls it back. V2 moves `ISSUE-42` from Kai to Sam and leaves all project assignments untouched, including unassigned issues. The launcher checks both relationships through ordinary DNQ reads. On restart neither script runs again.
 
+## Edit both installed links from local script descriptors
+
+Use a fresh directory. Both links already exist; there is no schema change and no catalog grant. V2 uses two ordinary scripts with local descriptors to move `ISSUE-42` from Kai/Core to Sam/Web. A later script sees both changes before commit.
+
+```sh
+moves=$(mktemp -d)
+"$demo" two-local-moves v1 "$moves"
+"$demo" two-local-moves fail "$moves"
+"$demo" two-local-moves v2 "$moves"
+"$demo" two-local-moves repeat "$moves"
+```
+
+Abort restores both old assignments. The committed migration verifies both new assignments together, and restart reruns neither move.
+
 ## Add an optional project link to existing issues
 
 Use a fresh directory. V1 contains Issues with `projectCode` and Projects with `code`, but no relationship. V2 installs optional `Issue.project` and links the existing rows by exact code.
