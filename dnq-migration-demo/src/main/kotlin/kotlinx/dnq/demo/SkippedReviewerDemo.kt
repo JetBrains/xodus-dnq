@@ -25,48 +25,87 @@ import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.MigrationHistoricalDirectedLink
+import kotlinx.dnq.migration.MigrationIntermediateScalar
 import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink0_1
 import kotlinx.dnq.xdRequiredStringProp
+import kotlinx.dnq.xdStringProp
 import java.nio.file.Path
+import java.util.Locale
 
-private const val DATABASE = "reviewer-leap"
-private const val SEED_MARKER = "xd-1293-reviewer-leap-demo"
-private const val REASSIGN = "reassign-historical-reviewer"
-private const val COPY_NAME = "copy-historical-reviewer-name"
 private const val ISSUE = "ISSUE-42"
 private const val KAI = "Kai"
 private const val SAM = "Sam"
 private val reviewerLink = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
+private val normalizedQueue = MigrationIntermediateScalar("Issue", "normalizedQueue", String::class)
 private val original = sortedMapOf("ISSUE-17" to KAI, ISSUE to KAI, "ISSUE-99" to SAM)
 private val reassigned = original + (ISSUE to SAM)
+private val rawQueues = mapOf("ISSUE-17" to "Triage", ISSUE to " Urgent ", "ISSUE-99" to "Backlog")
 
-private enum class ReviewEpoch(val completed: Set<String>) {
-    V1(emptySet()), V2(setOf(REASSIGN)), V3(setOf(REASSIGN, COPY_NAME));
+private fun normalize(queue: String): String = queue.trim().lowercase(Locale.ROOT)
+private fun routingLabel(queue: String, reviewer: String): String = "$queue / $reviewer"
+
+internal enum class ReviewerLeapCase(
+    val database: String,
+    val title: String,
+    val producer: String,
+    val consumer: String,
+    val output: String,
+    val intermediate: MigrationIntermediateScalar<String>? = null,
+) {
+    REVIEWER("reviewer-leap", "Reviewer leap", "reassign-historical-reviewer", "copy-historical-reviewer-name", "reviewerName"),
+    ROUTING("routing-leap", "Routing leap", "prepare-routing", "record-routing", "routingLabel", normalizedQueue);
+
+    val fingerprint get() = "xd-1293-$database-demo"
+
+    fun finalValues(): Map<String, String> = when (this) {
+        REVIEWER -> reassigned
+        ROUTING -> reassigned.mapValues { (key, reviewer) -> routingLabel(normalize(rawQueues.getValue(key)), reviewer) }
+    }
+}
+
+private enum class ReviewEpoch {
+    V1, V2, V3;
 
     val links get() = if (this == V1) original else reassigned
+
+    fun completed(demo: ReviewerLeapCase): Set<String> = when (this) {
+        V1 -> emptySet()
+        V2 -> setOf(demo.producer)
+        V3 -> setOf(demo.producer, demo.consumer)
+    }
 }
 
 private data class ReviewState(
     val issues: Map<String, String>,
     val reviewers: Map<String, String>,
     val links: Map<String, String>,
-    val names: Map<String, String?>,
-    val required: Boolean,
+    val outputs: Map<String, String?>,
+    val mandatory: Boolean,
+    val notNull: Boolean,
+    val queues: Map<String, String?>,
+    val queueDeclared: Boolean,
     val completed: Set<String>,
 ) {
-    fun checkEpoch(epoch: ReviewEpoch) {
+    fun checkEpoch(demo: ReviewerLeapCase, epoch: ReviewEpoch) {
         check(issues.keys == original.keys && reviewers.keys == setOf(KAI, SAM)) { "Unexpected demo identities" }
-        check(completed == epoch.completed && links == epoch.links) { "Unexpected $epoch state: $this" }
-        val expectedNames = if (epoch == ReviewEpoch.V3) reassigned else original.mapValues { null }
-        check(required == (epoch == ReviewEpoch.V3) && names == expectedNames) { "Unexpected $epoch reviewer names: $this" }
+        check(completed == epoch.completed(demo) && links == epoch.links) { "Unexpected $epoch state: $this" }
+        val final = epoch == ReviewEpoch.V3
+        val expected = if (final) demo.finalValues() else original.mapValues { null }
+        check(mandatory == final && notNull == final && outputs == expected) { "Unexpected $epoch ${demo.output}: $this" }
+        if (demo.intermediate != null) {
+            val expectedQueues = if (epoch == ReviewEpoch.V1) rawQueues.mapValues { null } else rawQueues.mapValues { normalize(it.value) }
+            check((epoch == ReviewEpoch.V1 || queueDeclared) && queues == expectedQueues) { "Unexpected $epoch normalized queues: $this" }
+        }
     }
 }
 
-internal fun runSkippedReviewerDemo(base: Path, phase: DemoPhase) {
-    val before = if (phase == DemoPhase.CREATE) null else readReviewState(base)
-    val prior = before?.let { state -> ReviewEpoch.entries.single { it.completed == state.completed }.also(state::checkEpoch) }
+internal fun runSkippedReviewerDemo(base: Path, phase: DemoPhase, demo: ReviewerLeapCase) {
+    val before = if (phase == DemoPhase.CREATE) null else readReviewState(base, demo)
+    val prior = before?.let { state ->
+        ReviewEpoch.entries.single { it.completed(demo) == state.completed }.also { state.checkEpoch(demo, it) }
+    }
     val target = when (phase) {
         DemoPhase.CREATE -> ReviewEpoch.V1
         DemoPhase.MIGRATE -> ReviewEpoch.V2.also { check(prior == ReviewEpoch.V1) { "V2 requires V1" } }
@@ -74,24 +113,36 @@ internal fun runSkippedReviewerDemo(base: Path, phase: DemoPhase) {
         DemoPhase.REPEAT -> ReviewEpoch.V3.also { check(prior == ReviewEpoch.V3) { "Repeat requires V3" } }
     }
     XdModel.registerNode(LeapReviewer)
-    XdModel.registerNode(if (target == ReviewEpoch.V3) LeapIssueV3 else LeapIssueWithReviewer)
+    XdModel.registerNode(when (demo) {
+        ReviewerLeapCase.REVIEWER -> if (target == ReviewEpoch.V3) LeapIssueV3 else LeapIssueWithReviewer
+        ReviewerLeapCase.ROUTING -> when (target) {
+            ReviewEpoch.V1 -> LeapRoutedIssueV1
+            ReviewEpoch.V2 -> LeapRoutedIssueV2
+            ReviewEpoch.V3 -> LeapRoutedIssueV3
+        }
+    })
 
     val expectedMoves = if (prior == ReviewEpoch.V1) 1 else 0
     val expectedCopies = if (target == ReviewEpoch.V3 && prior != ReviewEpoch.V3) 1 else 0
     var moves = 0
     var copies = 0
-    val deliberateFailure = if (phase == DemoPhase.FAIL) IllegalStateException("Demo V3 failure after copying reviewer names") else null
-    val reassign = MigrationScript(REASSIGN, historicalLink = reviewerLink) {
+    val deliberateFailure = if (phase == DemoPhase.FAIL) IllegalStateException("Demo V3 failure after writing ${demo.output}") else null
+    val reassign = MigrationScript(demo.producer, produces = demo.intermediate, historicalLink = reviewerLink) {
         check(++moves == expectedMoves) { "Unexpected V2 execution" }
         val issue = rows("Issue").single { it.requireText("name") == ISSUE }
         check(issue.linkedRow(reviewerLink)?.requireText("name") == KAI)
         issue.moveExistingLink(reviewerLink, rows("Reviewer").single { it.requireText("name") == SAM })
+        demo.intermediate?.let { field ->
+            for (row in rows("Issue")) row.writeIntermediate(field, normalize(row.requireText("queue")))
+        }
     }
-    val copy = MigrationScript(COPY_NAME, historicalLink = reviewerLink) {
+    val copy = MigrationScript(demo.consumer, consumes = demo.intermediate, historicalLink = reviewerLink) {
         check(++copies == expectedCopies) { "Unexpected V3 execution" }
         for (issue in rows("Issue")) {
             val reviewer = checkNotNull(issue.linkedRow(reviewerLink)) { "Missing reviewer on ${issue.requireText("name")}" }
-            issue.writeText("reviewerName", reviewer.requireText("name"))
+                .requireText("name")
+            val value = demo.intermediate?.let { routingLabel(issue.requireIntermediate(it), reviewer) } ?: reviewer
+            issue.writeText(demo.output, value)
         }
         if (deliberateFailure != null) throw deliberateFailure
     }
@@ -103,51 +154,83 @@ internal fun runSkippedReviewerDemo(base: Path, phase: DemoPhase) {
     val mode = if (target == ReviewEpoch.V1) CREATE_ONLY else OPEN_EXISTING
     if (deliberateFailure != null) {
         val failure = runCatching {
-            withDemoStore(base, DATABASE, mode, scripts) { error("Services started after the V3 migration failed") }
+            withDemoStore(base, demo.database, mode, scripts) { error("Services started after the V3 migration failed") }
         }.exceptionOrNull() ?: error("Startup succeeded without the expected V3 failure")
         if (generateSequence(failure) { it.cause }.none { it === deliberateFailure }) throw failure
     } else {
-        withDemoStore(base, DATABASE, mode, scripts) { store ->
+        withDemoStore(base, demo.database, mode, scripts) { store ->
             store.transactional {
                 when (target) {
                     ReviewEpoch.V1 -> {
                         val reviewers = listOf(KAI, SAM).associateWith { label -> LeapReviewer.new { name = label } }
-                        for ((key, label) in original) LeapIssueWithReviewer.new { name = key; reviewer = reviewers.getValue(label) }
-                        MigrationDemoSeed.new { fingerprint = SEED_MARKER }
+                        for ((key, label) in original) {
+                            val assigned = reviewers.getValue(label)
+                            when (demo) {
+                                ReviewerLeapCase.REVIEWER -> LeapIssueWithReviewer.new { name = key; reviewer = assigned }
+                                ReviewerLeapCase.ROUTING -> LeapRoutedIssueV1.new {
+                                    name = key
+                                    reviewer = assigned
+                                    queue = rawQueues.getValue(key)
+                                }
+                            }
+                        }
+                        MigrationDemoSeed.new { fingerprint = demo.fingerprint }
                     }
-                    ReviewEpoch.V2 -> check(LeapIssueWithReviewer.all().toList().associate { it.name to it.reviewer?.name } == reassigned)
-                    ReviewEpoch.V3 -> check(LeapIssueV3.all().toList().associate { it.name to it.reviewerName } == reassigned)
+                    ReviewEpoch.V2 -> when (demo) {
+                        ReviewerLeapCase.REVIEWER -> check(LeapIssueWithReviewer.all().toList().associate { it.name to it.reviewer?.name } == reassigned)
+                        ReviewerLeapCase.ROUTING -> {
+                            val issues = LeapRoutedIssueV2.all().toList()
+                            check(issues.associate { it.name to it.reviewer?.name } == reassigned)
+                            check(issues.associate { it.name to it.normalizedQueue } == rawQueues.mapValues { normalize(it.value) })
+                        }
+                    }
+                    ReviewEpoch.V3 -> {
+                        val values = when (demo) {
+                            ReviewerLeapCase.REVIEWER -> LeapIssueV3.all().toList().associate { it.name to it.reviewerName }
+                            ReviewerLeapCase.ROUTING -> LeapRoutedIssueV3.all().toList().associate { it.name to it.routingLabel }
+                        }
+                        check(values == demo.finalValues()) { "Unexpected V3 ${demo.output}: $values" }
+                    }
                 }
             }
         }
     }
     check(moves == expectedMoves && copies == expectedCopies) { "Unexpected executions: V2=$moves; V3=$copies" }
-    val after = readReviewState(base)
+    val after = readReviewState(base, demo)
     val persisted = if (deliberateFailure == null) target else checkNotNull(prior)
-    after.checkEpoch(persisted)
+    after.checkEpoch(demo, persisted)
     if (before != null) check(before.issues == after.issues && before.reviewers == after.reviewers) { "An original identity changed" }
     val launch = if (phase == DemoPhase.REPEAT) "V3 repeat" else phase.title
-    println("Reviewer leap $launch: persisted=$persisted; completed=${after.completed.sorted()}; V2 executions=$moves; V3 executions=$copies")
+    println("${demo.title} $launch: persisted=$persisted; completed=${after.completed.sorted()}; V2 executions=$moves; V3 executions=$copies")
     for ((issue, reviewer) in after.links.toSortedMap()) {
-        println("$issue -> $reviewer; reviewerName=${after.names.getValue(issue) ?: "unset"}")
+        val queue = if (demo.intermediate == null) "" else "normalizedQueue=${after.queues.getValue(issue) ?: "unset"}; "
+        println("$issue -> $reviewer; $queue${demo.output}=${after.outputs.getValue(issue) ?: "unset"}")
     }
 }
 
-internal fun compareSkippedReviewerRoutes(direct: Path, stepped: Path) {
-    readReviewState(direct).checkEpoch(ReviewEpoch.V3)
-    readReviewState(stepped).checkEpoch(ReviewEpoch.V3)
-    println("V1 → V3 matches V1 → V2 → V3: same retained reviewers, required names and completed IDs")
+internal fun compareSkippedReviewerRoutes(direct: Path, stepped: Path, demo: ReviewerLeapCase) {
+    readReviewState(direct, demo).checkEpoch(demo, ReviewEpoch.V3)
+    readReviewState(stepped, demo).checkEpoch(demo, ReviewEpoch.V3)
+    val result = when (demo) {
+        ReviewerLeapCase.REVIEWER -> "same retained reviewers, required names and completed IDs"
+        ReviewerLeapCase.ROUTING -> "same retained reviewers and queues, required routing labels and completed IDs"
+    }
+    println("V1 → V3 matches V1 → V2 → V3: $result")
 }
 
-private fun readReviewState(base: Path): ReviewState = readSeededDemo(base, DATABASE, SEED_MARKER) { session ->
+private fun readReviewState(base: Path, demo: ReviewerLeapCase): ReviewState = readSeededDemo(base, demo.database, demo.fingerprint) { session ->
     val tx = session.activeTransaction
-    val reviewerName = checkNotNull(session.schema.getClass("Issue")).getProperty("reviewerName")
-    val names = linkedMapOf<String, String?>()
+    val issueClass = checkNotNull(session.schema.getClass("Issue"))
+    val output = issueClass.getProperty(demo.output)
+    val queueDeclared = demo.intermediate?.let { issueClass.getProperty(it.name) != null } == true
+    val outputs = linkedMapOf<String, String?>()
+    val queues = linkedMapOf<String, String?>()
     val issuesByRid = tx.query("select from Issue").use { rows ->
         rows.entityStream().iterator().asSequence().associate { entity ->
             val row = entity as EntityImpl
             val name = checkNotNull(row.getProperty<String>("name"))
-            names[name] = row.getProperty<String>("reviewerName")
+            outputs[name] = row.getProperty<String>(demo.output)
+            demo.intermediate?.let { queues[name] = row.getProperty<String>(it.name) }
             row.identity.toString() to name
         }
     }
@@ -169,8 +252,8 @@ private fun readReviewState(base: Path): ReviewState = readSeededDemo(base, DATA
         }
     }
     ReviewState(issuesByRid.entries.associate { (rid, name) -> name to rid },
-        reviewersByRid.entries.associate { (rid, name) -> name to rid }, links, names,
-        reviewerName?.let { it.isMandatory && it.isNotNull } == true, session.completedDemoScripts())
+        reviewersByRid.entries.associate { (rid, name) -> name to rid }, links, outputs,
+        output?.isMandatory == true, output?.isNotNull == true, queues, queueDeclared, session.completedDemoScripts())
 }
 
 class LeapReviewer(entity: Entity) : XdEntity(entity) {
@@ -188,4 +271,26 @@ class LeapIssueV3(entity: Entity) : XdEntity(entity) {
     companion object : XdNaturalEntityType<LeapIssueV3>("Issue")
     var name by xdRequiredStringProp()
     var reviewerName by xdRequiredStringProp()
+}
+
+class LeapRoutedIssueV1(entity: Entity) : XdEntity(entity) {
+    companion object : XdNaturalEntityType<LeapRoutedIssueV1>("Issue")
+    var name by xdRequiredStringProp()
+    var reviewer by xdLink0_1(LeapReviewer)
+    var queue by xdRequiredStringProp()
+}
+
+class LeapRoutedIssueV2(entity: Entity) : XdEntity(entity) {
+    companion object : XdNaturalEntityType<LeapRoutedIssueV2>("Issue")
+    var name by xdRequiredStringProp()
+    var reviewer by xdLink0_1(LeapReviewer)
+    var queue by xdRequiredStringProp()
+    var normalizedQueue by xdStringProp()
+}
+
+class LeapRoutedIssueV3(entity: Entity) : XdEntity(entity) {
+    companion object : XdNaturalEntityType<LeapRoutedIssueV3>("Issue")
+    var name by xdRequiredStringProp()
+    var queue by xdRequiredStringProp()
+    var routingLabel by xdRequiredStringProp()
 }

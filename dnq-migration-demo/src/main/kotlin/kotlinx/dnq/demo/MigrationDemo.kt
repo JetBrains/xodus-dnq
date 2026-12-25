@@ -56,7 +56,9 @@ internal enum class DemoPhase(val title: String) {
     CREATE("V1"), FAIL("rollback"), MIGRATE("V2"), LATEST("V3"), REPEAT("V2 repeat")
 }
 
-private enum class Scenario { SCALAR, ISSUE_PROJECT, REVIEWER, WATCHERS, LEAP, REVIEWER_LEAP, DIRECTED_WATCHERS, APPROVAL, REQUIRED_OWNER, FOLDER }
+private enum class Scenario {
+    SCALAR, ISSUE_PROJECT, REVIEWER, WATCHERS, LEAP, REVIEWER_LEAP, ROUTING_LEAP, DIRECTED_WATCHERS, APPROVAL, REQUIRED_OWNER, FOLDER
+}
 
 fun main(args: Array<String>) {
     if (args.firstOrNull() == "by-value") {
@@ -81,13 +83,14 @@ fun main(args: Array<String>) {
         "watchers" -> Scenario.WATCHERS
         "leap" -> Scenario.LEAP
         "reviewer-leap" -> Scenario.REVIEWER_LEAP
+        "routing-leap" -> Scenario.ROUTING_LEAP
         "directed-watchers" -> Scenario.DIRECTED_WATCHERS
         "approval" -> Scenario.APPROVAL
         "required-owner" -> Scenario.REQUIRED_OWNER
         "folder" -> Scenario.FOLDER
         else -> Scenario.SCALAR
     }
-    val isLeap = scenario == Scenario.LEAP || scenario == Scenario.REVIEWER_LEAP
+    val isLeap = scenario == Scenario.LEAP || scenario == Scenario.REVIEWER_LEAP || scenario == Scenario.ROUTING_LEAP
     if (isLeap && args.getOrNull(1) == "compare") {
         require(args.size == 4) { "Usage: dnq-migration-demo ${args[0]} compare <direct-directory> <stepped-directory>" }
         val direct = demoDirectory(args[2])
@@ -95,15 +98,19 @@ fun main(args: Array<String>) {
         require(direct != stepped) { "Use distinct databases for the two upgrade routes" }
         withDemoLock(direct) {
             withDemoLock(stepped) {
-                if (scenario == Scenario.LEAP) compareSkippedScalarRoutes(direct, stepped)
-                else compareSkippedReviewerRoutes(direct, stepped)
+                when (scenario) {
+                    Scenario.LEAP -> compareSkippedScalarRoutes(direct, stepped)
+                    Scenario.REVIEWER_LEAP -> compareSkippedReviewerRoutes(direct, stepped, ReviewerLeapCase.REVIEWER)
+                    Scenario.ROUTING_LEAP -> compareSkippedReviewerRoutes(direct, stepped, ReviewerLeapCase.ROUTING)
+                    else -> error("Not a skipped-version scenario")
+                }
             }
         }
         return
     }
     val phaseIndex = if (scenario == Scenario.SCALAR) 0 else 1
     val hasV3 = isLeap || scenario == Scenario.DIRECTED_WATCHERS || scenario == Scenario.WATCHERS
-    val usage = "Usage: dnq-migration-demo [issue-project|reviewer|watchers|leap|reviewer-leap|directed-watchers|approval|required-owner|folder] <phase> <directory>"
+    val usage = "Usage: dnq-migration-demo [issue-project|reviewer|watchers|leap|reviewer-leap|routing-leap|directed-watchers|approval|required-owner|folder] <phase> <directory>"
     require(args.size == phaseIndex + 2) { usage }
     val phase = when (args[phaseIndex]) {
         "v1" -> DemoPhase.CREATE
@@ -122,7 +129,8 @@ fun main(args: Array<String>) {
             Scenario.REVIEWER -> runDirectedReviewerDemo(base, phase)
             Scenario.WATCHERS -> runWatchersDemo(base, phase)
             Scenario.LEAP -> runSkippedScalarDemo(base, phase)
-            Scenario.REVIEWER_LEAP -> runSkippedReviewerDemo(base, phase)
+            Scenario.REVIEWER_LEAP -> runSkippedReviewerDemo(base, phase, ReviewerLeapCase.REVIEWER)
+            Scenario.ROUTING_LEAP -> runSkippedReviewerDemo(base, phase, ReviewerLeapCase.ROUTING)
             Scenario.DIRECTED_WATCHERS -> runDirectedWatchersDemo(base, phase)
             Scenario.APPROVAL -> runOneToOneApprovalDemo(base, phase)
             Scenario.REQUIRED_OWNER -> runRequiredOwnerDemo(base, phase)

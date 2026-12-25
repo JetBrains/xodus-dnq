@@ -1122,6 +1122,117 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun combinesHistoricalReviewerAndQueueAcrossSkippedVersion() = isolated {
+        val link = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
+        val queue = MigrationIntermediateScalar("Issue", "normalizedQueue", String::class)
+        val before = mapOf("moving" to "left", "stay-left" to "left", "stay-right" to "right")
+        val after = before + ("moving" to "right")
+        val queues = mapOf("moving" to "urgent", "stay-left" to "triage", "stay-right" to "backlog")
+        val labels = mapOf("moving" to "urgent / right", "stay-left" to "triage / left", "stay-right" to "backlog / right")
+        val injected = IllegalStateException("fail after writing a label from both historical inputs")
+
+        class Catalog {
+            val executions = mutableListOf<String>()
+            var fail = true
+            val v2 = MigrationScript("route-v2", produces = queue, historicalLink = link) {
+                executions += "route-v2"
+                val right = rows("Reviewer").single { it.requireText("name") == "right" }
+                for (issue in rows("Issue")) {
+                    val key = issue.requireText("name")
+                    if (key == "moving") issue.moveExistingLink(link, right)
+                    issue.writeIntermediate(queue, queues.getValue(key))
+                }
+            }
+            val v3 = MigrationScript("route-v3", consumes = queue, historicalLink = link) {
+                executions += "route-v3"
+                for (issue in rows("Issue")) {
+                    val reviewer = checkNotNull(issue.linkedRow(link)).requireText("name")
+                    issue.writeText("routingLabel", "${issue.requireIntermediate(queue)} / $reviewer")
+                    if (fail) throw injected
+                }
+            }
+            val all = listOf(v2, v3)
+        }
+
+        install(HistoricalIssueV1, Reviewer)
+        val routes = listOf("direct", "stepped")
+        val identities = routes.associateWith { database ->
+            start(CREATE_ONLY, databaseName = database) { store ->
+                store.transactional {
+                    val reviewers = listOf("left", "right").associateWith { key -> Reviewer.new { name = key } }
+                    before.mapValues { (key, reviewerName) ->
+                        HistoricalIssueV1.new { name = key; reviewer = reviewers.getValue(reviewerName) }.xdId
+                    }
+                }
+            }
+        }
+
+        val stepped = Catalog()
+        install(QueuedHistoricalIssueV2, Reviewer)
+        start(OPEN_EXISTING, listOf(stepped.v2), "stepped") { store ->
+            assertEquals(queues, store.transactional {
+                QueuedHistoricalIssueV2.all().toList().associate { it.name to it.normalizedQueue }
+            })
+        }
+        assertEquals(listOf("route-v2"), stepped.executions)
+        stepped.executions.clear()
+
+        install(RoutedHistoricalIssueV3, Reviewer)
+        for (database in routes) {
+            val catalog = if (database == "stepped") stepped else Catalog()
+            val expectedPending = if (database == "stepped") listOf("route-v3") else listOf("route-v2", "route-v3")
+            val failure = rejectStart(OPEN_EXISTING, catalog.all, database)
+            assertTrue(generateSequence(failure) { it.cause }.any { it === injected }, "$database: $failure")
+            assertEquals(expectedPending, catalog.executions)
+            assertHistoricalReviewers(database, if (database == "stepped") after else before)
+            readDisk(database) { session ->
+                val state = ScalarMigrationScripts(catalog.all).readState(session)
+                assertEquals(expectedPending, state.pendingIds)
+                assertNull(state.relationshipReceipt)
+                session.activeTransaction.query("select name, normalizedQueue, routingLabel from Issue").use { rows ->
+                    val issues = rows.toList()
+                    assertEquals(if (database == "stepped") queues else before.mapValues { null }, issues.associate {
+                        assertNotNull(it.getProperty<String>("name")) to it.getProperty<String>("normalizedQueue")
+                    })
+                    assertTrue(issues.all { it.getProperty<String>("routingLabel") == null })
+                }
+            }
+
+            catalog.fail = false
+            repeat(2) {
+                start(OPEN_EXISTING, catalog.all, database) { store ->
+                    store.transactional {
+                        val issues = RoutedHistoricalIssueV3.all().toList()
+                        assertEquals(labels, issues.associate { it.name to it.routingLabel })
+                        assertEquals(identities.getValue(database), issues.associate { it.name to it.xdId })
+                    }
+                }
+            }
+            assertEquals(expectedPending + expectedPending, catalog.executions, "$database replayed a completed script")
+            assertHistoricalReviewers(database, after)
+            readDisk(database) { session ->
+                val label = assertNotNull(session.schema.getClass("Issue").getProperty("routingLabel"))
+                assertTrue(label.isMandatory && label.isNotNull)
+                assertEquals(emptyList(), ScalarMigrationScripts(catalog.all).pendingIds(session))
+            }
+        }
+
+        val fresh = Catalog()
+        start(CREATE_ONLY, fresh.all, "fresh") { store ->
+            store.transactional { RoutedHistoricalIssueV3.new { name = "fresh"; routingLabel = "manual" } }
+        }
+        start(OPEN_EXISTING, fresh.all, "fresh") { store ->
+            assertEquals("manual", store.transactional { RoutedHistoricalIssueV3.all().toList().single().routingLabel })
+        }
+        assertNoHistoricalReviewerLayout("fresh")
+        readDisk("fresh") { session ->
+            assertNull(session.schema.getClass("Issue").getProperty("normalizedQueue"))
+            assertEquals(emptyList(), ScalarMigrationScripts(fresh.all).pendingIds(session))
+        }
+        assertTrue(fresh.executions.isEmpty())
+    }
+
+    @Test
     fun freshFinalVersionNeverCreatesItsCatalogsHistoricalReviewer() = isolated {
         install(HistoricalIssueV3, Reviewer)
         val catalog = HistoricalReviewerCatalog()
@@ -1175,7 +1286,7 @@ class ScalarMigrationStartupTest {
         assertEquals(expected, issues)
     }
 
-    private fun assertNoHistoricalReviewerLayout() = readDisk { session ->
+    private fun assertNoHistoricalReviewerLayout(database: String = NAME) = readDisk(database) { session ->
         assertNull(session.schema.getClass("reviewer_link"))
         assertNull(session.schema.getClass("Issue").getProperty("out_reviewer_link"))
         assertNull(session.schema.getClass("Reviewer").getProperty("in_reviewer_link"))
@@ -1499,6 +1610,19 @@ class ScalarMigrationStartupTest {
         companion object : XdNaturalEntityType<HistoricalIssueV3>("Issue")
         var name by xdRequiredStringProp()
         var reviewerName by xdRequiredStringProp()
+    }
+
+    class QueuedHistoricalIssueV2(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<QueuedHistoricalIssueV2>("Issue")
+        var name by xdRequiredStringProp()
+        var reviewer: Reviewer? by xdLink0_1(Reviewer)
+        var normalizedQueue by xdStringProp()
+    }
+
+    class RoutedHistoricalIssueV3(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<RoutedHistoricalIssueV3>("Issue")
+        var name by xdRequiredStringProp()
+        var routingLabel by xdRequiredStringProp()
     }
 
     class RequiredProject(entity: Entity) : XdEntity(entity) {

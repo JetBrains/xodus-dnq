@@ -168,6 +168,12 @@ stepped=$(mktemp -d)
 
 The failed direct attempt leaves Kai assigned and both scripts pending. The failed stepped attempt keeps V2's committed reassignment to Sam. Retrying both paths produces the same reviewer names, retained links and completed IDs; restarting runs neither script.
 
+## Skip V2: combine a historical link and scalar
+
+Run the same direct/stepped commands as above with two fresh directories and `routing-leap` in place of `reviewer-leap`.
+
+V2 moves `ISSUE-42` to Sam and writes the optional `normalizedQueue` for every issue. V3 declares neither input, but reads both to populate required `routingLabel` (for example, `urgent / Sam`). After a failed V3 attempt, the direct store retains neither V2 data change; the stepped store retains both. Retry brings the stores to the same final state. Both historical inputs are retained as data, and restart does not rerun the scripts.
+
 ## Fresh BY VALUE reviewer index
 
 Use a fresh directory. This scenario starts with one native unique index over `(reviewer BY VALUE, scope)` and does not create a legacy reviewer helper.
