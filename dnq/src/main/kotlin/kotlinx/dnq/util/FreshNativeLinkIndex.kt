@@ -34,16 +34,22 @@ internal class FreshNativeLinkIndex private constructor(
     val logicalLink: String,
     val scopeProperty: String,
     private val field: ExpectedNativeLinkField,
+    val indexName: String,
     private val phases: DeclarationIndexPhases,
 ) {
     val sourceClass get() = linkAddress.owner
     val outgoingBag get() = field.propertyName
     val edgeClass get() = field.edgeClass
     val targetClass get() = field.targetVertexClass
-    val indexName = legacyIndexName(sourceClass, listOf(outgoingBag, scopeProperty), unique = true)
 
     /** The runner owns exclusive custody of a newly created store and has committed its typed schema. */
-    fun buildNew(session: DatabaseSessionEmbedded) = phases.build(session, setOf(indexName), emptySet())
+    fun buildNew(session: DatabaseSessionEmbedded) = phases.build(session, setOf(indexName), emptySet(), requireEmpty = true)
+
+    /**
+     * No active transaction. The launcher owns the same exclusive store through preflight and readiness.
+     * Install only a missing backing; an existing one must pass the same definition and exact entry checks.
+     */
+    fun buildPopulated(session: DatabaseSessionEmbedded) = phases.build(session, setOf(indexName), emptySet())
 
     /** No graph or index-entry reads here. On reopen even a confirmed missing definition is fatal. */
     fun verifyInstalled(session: DatabaseSessionEmbedded) {
@@ -107,9 +113,10 @@ internal class FreshNativeLinkIndex private constructor(
                 legacyIndexName(it, listOf(LOCAL_ENTITY_ID_PROPERTY_NAME), unique = false)
             }
             reserved.add(legacyIndexName(link.edgeClass, listOf(Edge.DIRECTION_IN, Edge.DIRECTION_OUT), unique = true))
+            val name = legacyIndexName(owner.name, listOf(link.propertyName, scope.databaseName), unique = true)
             val phases = DeclarationIndexPhases(plan, adapter,
-                YouTrackDbIndexEvidence(capture, ExpectedRelationshipMapping(projection), freshRuntimeBuild = true), reserved)
-            return FreshNativeLinkIndex(address, slot, end.databaseName, scope.databaseName, link, phases)
+                YouTrackDbIndexEvidence(capture, ExpectedRelationshipMapping(projection), stockIndexNames = reserved + name), reserved)
+            return FreshNativeLinkIndex(address, slot, end.databaseName, scope.databaseName, link, name, phases)
         }
     }
 }

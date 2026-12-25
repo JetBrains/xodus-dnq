@@ -25,6 +25,7 @@ import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.index.CompositeKey
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.INTEGER
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINK
+import jetbrains.exodus.database.exceptions.UniqueIndexViolationException
 import jetbrains.exodus.query.metadata.*
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
 import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
@@ -149,11 +150,131 @@ class FreshNativeLinkIndexDiskTest {
             }
             val wrongOrder = assertFailsWith<IllegalStateException> { candidateRead { plan.verifyInstalled(this) } }
             assertContains(wrongOrder.message.orEmpty(), "INCOMPATIBLE")
+            val wrongBuild = assertFailsWith<IllegalStateException> { session { plan.buildPopulated(this) } }
+            assertContains(wrongBuild.message.orEmpty(), "INCOMPATIBLE")
+            candidateRead { assertEquals(listOf("scope", "$bag by value"), index(appIndex).definition.fieldsToIndex) }
             session { sharedContext.indexManager.dropIndex(this, appIndex) }
             candidateWrite { candidateVertex(source, 1).setProperty("scope", 7) }
             val populated = assertFailsWith<IllegalStateException> { session { plan.buildNew(this) } }
             assertContains(populated.message.orEmpty(), "requires empty relationship extents")
             candidateRead { assertFalse(schema.indexExists(appIndex)) }
+        }
+    }
+
+    @Test fun populatedBuildVerifiesExistingEntriesAndRefusesAnIncompleteCompatibleBacking() {
+        val model = capture()
+        val plan = assertNotNull(FreshNativeLinkIndex.select(model))
+        val store = RelationshipCandidateStore(folder.newFolder(), DISK)
+        store.open {
+            setup(model)
+            candidateWrite {
+                val reviewer = candidateVertex(target, 1, "reviewer")
+                candidateVertex(source, 1, "first").apply { setProperty("scope", 7); addEdge(reviewer, label) }
+                candidateVertex(source, 2, "second").apply { setProperty("scope", 8); addEdge(reviewer, label) }
+                candidateVertex(source, 3, "unlinked").setProperty("scope", 7)
+            }
+        }
+        val indexId = store.open(create = false) {
+            candidateRead {
+                assertFalse(schema.indexExists(appIndex))
+                assertFailsWith<IllegalStateException> { plan.buildPopulated(this) }
+            }
+            session { plan.buildPopulated(this) }
+            candidateRead { index(appIndex).indexId }
+        }
+        store.open(create = false) {
+            session { plan.buildPopulated(this) }
+            candidateRead {
+                plan.verifyInstalled(this)
+                val reviewer = candidateRow(target, "reviewer").identity
+                val backing = index(appIndex)
+                assertEquals(indexId, backing.indexId)
+                assertEquals(
+                    setOf(CompositeKey(reviewer, 7) to candidateRow(source, "first").identity,
+                        CompositeKey(reviewer, 8) to candidateRow(source, "second").identity,
+                        CompositeKey(null, 7) to candidateRow(source, "unlinked").identity),
+                    backing.stream(this).use { rows -> rows.map { it.first to it.second }.toList().toSet() },
+                )
+            }
+            candidateWrite {
+                val key = CompositeKey(candidateRow(target, "reviewer").identity, 7)
+                index(appIndex).remove(activeTransaction, key, candidateRow(source, "first").identity)
+            }
+        }
+        store.open(create = false) {
+            val incomplete = assertFailsWith<IllegalStateException> { session { plan.buildPopulated(this) } }
+            assertContains(incomplete.message.orEmpty(), "Incomplete or unexpected index entries for '$appIndex'")
+            candidateRead {
+                val backing = index(appIndex)
+                assertEquals(indexId, backing.indexId)
+                val key = CompositeKey(candidateRow(target, "reviewer").identity, 7)
+                assertEquals(emptyList(), backing.getRids(this, key).use { it.toList() })
+            }
+        }
+    }
+
+    @Test fun populatedBuildAttributesExistingLinkedAndNullDuplicates() {
+        val model = capture()
+        val plan = assertNotNull(FreshNativeLinkIndex.select(model))
+        for (linked in listOf(true, false)) {
+            val store = RelationshipCandidateStore(folder.newFolder(), DISK)
+            store.open {
+                setup(model)
+                candidateWrite {
+                    val reviewer = candidateVertex(target, 1, "reviewer")
+                    repeat(2) { i ->
+                        candidateVertex(source, i + 1L, "issue-$i").apply {
+                            setProperty("scope", 7)
+                            if (linked) addEdge(reviewer, label)
+                        }
+                    }
+                }
+            }
+            store.open(create = false) {
+                val reviewer = candidateRead { candidateRow(target, "reviewer").identity }
+                val duplicate = assertFailsWith<UniqueIndexViolationException> { session { plan.buildPopulated(this) } }
+                assertEquals(source, duplicate.type)
+                assertEquals("reviewer", duplicate.propertyName)
+                val native = assertIs<RecordDuplicatedException>(duplicate.cause)
+                assertEquals(appIndex, native.indexName)
+                assertEquals(CompositeKey(reviewer.takeIf { linked }, 7), native.key)
+                candidateRead {
+                    assertFalse(schema.indexExists(appIndex))
+                    repeat(2) { i -> assertEquals(7, candidateRow(source, "issue-$i").getProperty<Int>("scope")) }
+                }
+            }
+        }
+    }
+
+    @Test fun populatedBuildRefusesOccupiedHelpersAndCompetingIndex() {
+        val model = capture()
+        val plan = assertNotNull(FreshNativeLinkIndex.select(model))
+        for ((owner, helper) in listOf(source to "reviewer_targetEntityId", target to "reviewer_link_targetEntityId")) {
+            RelationshipCandidateStore(folder.newFolder(), DISK).open {
+                setup(model)
+                candidateWrite {
+                    candidateVertex(owner, 1).apply {
+                        if (owner == source) setProperty("scope", 7)
+                        setPropertyInternal(helper, null)
+                    }
+                }
+                val failure = assertFailsWith<IllegalStateException> { session { plan.buildPopulated(this) } }
+                assertContains(failure.message.orEmpty(), "Occupied helper [$owner.$helper]")
+                candidateRead { assertFalse(schema.indexExists(appIndex)) }
+            }
+        }
+        RelationshipCandidateStore(folder.newFolder(), DISK).open {
+            setup(model)
+            session {
+                val specs = arrayOf("$bag by value", "scope")
+                schema.getClass(source).createIndex("alternate", "UNIQUE", null, mapOf("ignoreNullValues" to false), *specs)
+            }
+            val failure = assertFailsWith<IllegalStateException> { session { plan.buildPopulated(this) } }
+            assertContains(failure.message.orEmpty(), "Unexpected application index 'alternate' on [Issue]")
+            candidateRead {
+                assertFalse(schema.indexExists(appIndex))
+                assertEquals(listOf("$bag by value", "scope"), index("alternate").definition.fieldsToIndex)
+            }
         }
     }
 

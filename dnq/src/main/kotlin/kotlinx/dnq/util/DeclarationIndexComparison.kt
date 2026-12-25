@@ -86,7 +86,8 @@ internal fun interface NativeLinkBindingReader {
 internal interface NativeIndexPhaseEvidence : NativeLinkBindingReader {
     fun readMembership(
         session: DatabaseSessionEmbedded,
-        requests: Map<IndexFieldAddress, VerifiedNativeLinkBinding>
+        requests: Map<IndexFieldAddress, VerifiedNativeLinkBinding>,
+        requireEmpty: Boolean,
     ): CheckedIndexMembership
 }
 
@@ -118,9 +119,14 @@ internal class DeclarationIndexPhases(
     fun compare(session: DatabaseSessionEmbedded): List<DeclarationIndexCheck> =
         session.compareDeclarationIndexDefinitions(plan, expected, reader, separatelyManagedNames, modeled)
 
-    fun build(session: DatabaseSessionEmbedded, selected: Set<String>, requiredInstalled: Set<String>) {
+    fun build(
+        session: DatabaseSessionEmbedded,
+        selected: Set<String>,
+        requiredInstalled: Set<String>,
+        requireEmpty: Boolean = false,
+    ) {
         session.buildVerifiedIndexPhase(selected, requiredInstalled, { view ->
-            DeclarationIndexComparison(session, view, modeled).phase(plan, expected, reader, separatelyManagedNames)
+            DeclarationIndexComparison(session, view, modeled).phase(plan, expected, reader, separatelyManagedNames, requireEmpty)
         }) { declaration, failure ->
             val fields = declaration.fields.map { it.field.databaseName }
             UniqueIndexViolationException(declaration.owner, fields.first(),
@@ -195,7 +201,8 @@ private class DeclarationIndexComparison(
         plan: DeclarationIndexPlan,
         expectedLinks: NativeLinkIndexAdapter,
         reader: NativeIndexPhaseEvidence,
-        reserved: Set<String>
+        reserved: Set<String>,
+        requireEmpty: Boolean,
     ): BoundIndexPhase {
         resolve(plan, expectedLinks, reader, reserved)
         val indexes = candidates.map { candidate ->
@@ -215,7 +222,7 @@ private class DeclarationIndexComparison(
             }
             if (requests.isEmpty()) VerifiedIndexMembership(CommittedIndexView(session), emptyMap())
             else {
-                val proof = reader.readMembership(session, requests)
+                val proof = reader.readMembership(session, requests, requireEmpty)
                 check(proof.checked == requests) { "Incomplete or different membership coverage for ${requests.keys}" }
                 proof.membership
             }

@@ -356,8 +356,11 @@ class DeclarationIndexPhaseTest {
             })
         }
 
-        override fun readMembership(session: DatabaseSessionEmbedded, requests: Map<IndexFieldAddress, VerifiedNativeLinkBinding>)
-            : CheckedIndexMembership {
+        override fun readMembership(
+            session: DatabaseSessionEmbedded,
+            requests: Map<IndexFieldAddress, VerifiedNativeLinkBinding>,
+            requireEmpty: Boolean,
+        ): CheckedIndexMembership {
             check(view === session.activeTransaction)
             if (failAfterCreate && session.schema.indexExists(solo)) error("unavailable after create")
             val origin = CommittedIndexView(session)
