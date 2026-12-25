@@ -56,7 +56,7 @@ internal enum class DemoPhase(val title: String) {
     CREATE("V1"), FAIL("rollback"), MIGRATE("V2"), LATEST("V3"), REPEAT("V2 repeat")
 }
 
-private enum class Scenario { SCALAR, ISSUE_PROJECT, REVIEWER, WATCHERS, LEAP, DIRECTED_WATCHERS, APPROVAL }
+private enum class Scenario { SCALAR, ISSUE_PROJECT, REVIEWER, WATCHERS, LEAP, DIRECTED_WATCHERS, APPROVAL, REQUIRED_OWNER }
 
 fun main(args: Array<String>) {
     val scenario = when (args.firstOrNull()) {
@@ -66,6 +66,7 @@ fun main(args: Array<String>) {
         "leap" -> Scenario.LEAP
         "directed-watchers" -> Scenario.DIRECTED_WATCHERS
         "approval" -> Scenario.APPROVAL
+        "required-owner" -> Scenario.REQUIRED_OWNER
         else -> Scenario.SCALAR
     }
     if (scenario == Scenario.LEAP && args.getOrNull(1) == "compare") {
@@ -78,7 +79,7 @@ fun main(args: Array<String>) {
     }
     val phaseIndex = if (scenario == Scenario.SCALAR) 0 else 1
     val hasV3 = scenario == Scenario.LEAP || scenario == Scenario.DIRECTED_WATCHERS || scenario == Scenario.WATCHERS
-    val usage = "Usage: dnq-migration-demo [issue-project|reviewer|watchers|leap|directed-watchers|approval] <phase> <directory>"
+    val usage = "Usage: dnq-migration-demo [issue-project|reviewer|watchers|leap|directed-watchers|approval|required-owner] <phase> <directory>"
     require(args.size == phaseIndex + 2) { usage }
     val phase = when (args[phaseIndex]) {
         "v1" -> DemoPhase.CREATE
@@ -99,6 +100,7 @@ fun main(args: Array<String>) {
             Scenario.LEAP -> runSkippedScalarDemo(base, phase)
             Scenario.DIRECTED_WATCHERS -> runDirectedWatchersDemo(base, phase)
             Scenario.APPROVAL -> runOneToOneApprovalDemo(base, phase)
+            Scenario.REQUIRED_OWNER -> runRequiredOwnerDemo(base, phase)
             Scenario.SCALAR -> if (phase == DemoPhase.CREATE) createV1(base)
             else launchV2(base, repeat = phase == DemoPhase.REPEAT)
         }

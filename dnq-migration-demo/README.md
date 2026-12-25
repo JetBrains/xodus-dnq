@@ -99,6 +99,19 @@ approvals=$(mktemp -d)
 
 V2 gives `ISSUE-42` to Bea, who already approves `ISSUE-99`. Ada loses her old assignment to `ISSUE-42`, `ISSUE-99` becomes unassigned, and Cam's approval is untouched. The optional `fail` launch verifies that the two original pairs are restored before retry.
 
+## Existing required owner reassignment
+
+Use a fresh directory. The one-way `Issue.owner` link is required in both versions.
+
+```sh
+owners=$(mktemp -d)
+"$demo" required-owner v1 "$owners"
+"$demo" required-owner v2 "$owners"
+"$demo" required-owner repeat "$owners"
+```
+
+V2 reassigns `ISSUE-42` from Kai to Sam and the next script reads the new owner. The launcher checks the installed one-owner constraint and verifies that the other issues retained their owners. No requirement is added or weakened.
+
 ## Skip V2: direct versus stepped scalar upgrade
 
 V2 adds and populates an optional `normalizedName`. V3's Kotlin model no longer declares that field, but its script needs it to populate required `displayName`. Both routes keep the intermediate field as historical data; neither erases it.
