@@ -562,6 +562,127 @@ class ExistingRelationshipMoveDiskTest {
     }
 
     @Test
+    fun replacesOccupiedReciprocalSingletonsAndClearsBothDisplacedPartnersOnDisk() {
+        val approver = DeclarationPropertyId("Issue", "approver")
+        val issue = DeclarationPropertyId("Approver", "issue")
+        val types = listOf(
+            TypeDeclaration("Issue", false, emptyList(), NATURAL, endpoints = listOf(
+                EndpointDeclaration(approver, "approver", null, "Approver", issue, null, _0_1,
+                    UndirectedAssociationEnd, CLEAR, FAIL, NATURAL))),
+            TypeDeclaration("Approver", false, emptyList(), NATURAL, endpoints = listOf(
+                EndpointDeclaration(issue, "issue", null, "Issue", approver, null, _0_1,
+                    UndirectedAssociationEnd, CLEAR, FAIL, NATURAL))),
+        )
+        val selected = assertNotNull(ExistingRelationshipMove.select(candidateCapture(types), DNQ_RUNTIME))
+        val forwardLabel = "approver_link"
+        val backLabel = "issue_link"
+        assertEquals(setOf(forwardLabel, backLabel), selected.edgeLabels)
+        val params = params()
+        val ids = open(params, create = true) {
+            val init = begin()
+            schema.createVertexClass("Issue")
+            schema.createVertexClass("Approver")
+            selected.prepareNewStore(this)
+            init.commit()
+
+            val tx = begin()
+            val rows = (0..7).map { index ->
+                (newVertex(if (index < 4) "Issue" else "Approver") as VertexEntityImpl).apply {
+                    setProperty("marker", index)
+                }
+            }
+            for ((from, to) in listOf(0 to 4, 1 to 5, 2 to 6)) {
+                rows[from].addEdge(rows[to], forwardLabel)
+                rows[to].addEdge(rows[from], backLabel)
+            }
+            tx.commit()
+            rows.map { it.identity.key() }
+        }
+
+        fun DatabaseSessionEmbedded.memberships(): List<Bags> {
+            for ((index, id) in ids.withIndex()) assertEquals(index, load(id).getProperty<Int>("marker"))
+            return snapshot(ids, forwardLabel, backLabel)
+        }
+
+        fun assertReplaced(before: List<Bags>, after: List<Bags>) {
+            val forward = after[0].outgoing.getValue(ids[5])
+            val back = after[0].incoming.getValue(ids[5])
+            assertNotEquals(forward, back)
+            val wanted = before.toMutableList()
+            wanted[0] = Bags(mapOf(ids[5] to forward), mapOf(ids[5] to back))
+            wanted[5] = Bags(mapOf(ids[0] to back), mapOf(ids[0] to forward))
+            wanted[1] = Bags(emptyMap(), emptyMap())
+            wanted[4] = Bags(emptyMap(), emptyMap())
+            assertEquals(wanted, after)
+        }
+
+        fun DatabaseSessionEmbedded.assertRead(operations: ExistingRelationshipMove.Operations) {
+            assertSame(load(ids[5]), operations.linkedRow(load(ids[0]), "approver"))
+            assertSame(load(ids[0]), operations.linkedRow(load(ids[5]), "issue"))
+            assertNull(operations.linkedRow(load(ids[1]), "approver"))
+            assertNull(operations.linkedRow(load(ids[4]), "issue"))
+            assertSame(load(ids[6]), operations.linkedRow(load(ids[2]), "approver"))
+            assertSame(load(ids[2]), operations.linkedRow(load(ids[6]), "issue"))
+        }
+
+        val (original, witness) = open(params) {
+            val (installed, original) = read { selected.acquireOriginal(this) to memberships() }
+            assertMaximumReplacementReceiptFits(installed)
+            fun attempt(commit: Boolean): String {
+                val tx = begin()
+                val operations = installed.open(this)
+                val moving = load(ids[0])
+                val old = load(ids[4])
+                val destination = load(ids[5])
+                val displaced = load(ids[1])
+                assertSame(old, operations.linkedRow(moving, "approver"))
+                assertSame(displaced, operations.linkedRow(destination, "issue"))
+                assertFailsWith<IllegalArgumentException> { operations.moveExistingLink(moving, "approver", old) }
+                assertFailsWith<IllegalArgumentException> { operations.moveExistingLink(moving, "approver", load(ids[7])) }
+                assertFailsWith<IllegalArgumentException> { operations.moveExistingLink(load(ids[3]), "approver", destination) }
+                assertEquals(0, tx.recordOperationsCount)
+
+                if (commit) operations.moveExistingLink(destination, "issue", moving)
+                else operations.moveExistingLink(moving, "approver", destination)
+                assertSame(tx, activeTransaction)
+                assertRead(installed.open(this))
+                assertReplaced(original, memberships())
+                assertFailsWith<IllegalStateException> {
+                    operations.moveExistingLink(load(ids[2]), "approver", destination)
+                }
+                val evidence = assertNotNull(operations.outcome).evidence
+                if (commit) tx.commit() else tx.rollback()
+                return evidence
+            }
+            val aborted = attempt(commit = false)
+            read {
+                assertEquals(original, memberships())
+                assertFailsWith<IllegalStateException> { installed.verifyPersistedOutcome(this, aborted) }
+            }
+            original to attempt(commit = true).also { assertEquals(aborted, it) }
+        }
+
+        open(params) {
+            read {
+                val rebound = assertNotNull(ExistingRelationshipMove.select(candidateCapture(types.reversed()), DNQ_RUNTIME))
+                val installed = rebound.acquireOriginal(this)
+                installed.verifyPersistedOutcome(this, witness)
+                assertRead(installed.open(this))
+                assertReplaced(original, memberships())
+            }
+        }
+    }
+
+    @Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
+    private fun assertMaximumReplacementReceiptFits(installed: ExistingRelationshipMove.Installed) {
+        val ids = Array(4) {
+            jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.Physical(Int.MAX_VALUE - it, Long.MAX_VALUE - it)
+        }
+        val receipt = installed.evidence("f".repeat(64), *ids)
+        assertTrue(receipt.length <= ExistingRelationshipMove.MAX_RECEIPT_LENGTH)
+    }
+
+    @Test
     fun untypedInstalledEndpointIsRefusedInOriginalCommittedRead() {
         val params = params()
         open(params, create = true) {
