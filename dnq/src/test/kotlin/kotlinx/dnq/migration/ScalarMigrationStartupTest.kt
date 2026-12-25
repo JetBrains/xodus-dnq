@@ -1316,6 +1316,92 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun verifiesBothDeclaredLinksButGrantsOnlyReviewerDuringMigration() = isolated {
+        install(DualLinkIssue, Reviewer, IssueProject)
+        val before = mapOf("moving" to ("left" to "current"), "untouched" to ("right" to "other"))
+        val after = before + ("moving" to ("right" to "current"))
+        fun identities() = Triple(
+            DualLinkIssue.all().toList().associate { it.name to it.xdId },
+            Reviewer.all().toList().associate { it.name to it.xdId },
+            IssueProject.all().toList().associate { it.name to it.xdId },
+        )
+        val originalIds = start(CREATE_ONLY) { store ->
+            store.transactional {
+                val left = Reviewer.new { name = "left" }
+                val right = Reviewer.new { name = "right" }
+                val current = IssueProject.new { name = "current" }
+                val other = IssueProject.new { name = "other" }
+                DualLinkIssue.new { name = "moving"; reviewer = left; project = current }
+                DualLinkIssue.new { name = "untouched"; reviewer = right; project = other }
+                identities()
+            }
+        }
+
+        fun assertOrdinary(store: TransientEntityStoreImpl, moved: Boolean) = store.transactional {
+            val actual = DualLinkIssue.all().toList().associate { it.name to (it.reviewer?.name to it.project?.name) }
+            assertEquals(if (moved) after else before, actual)
+            assertEquals(originalIds, identities())
+        }
+        start(OPEN_EXISTING) { assertOrdinary(it, moved = false) }
+
+        val ungranted = MigrationScript("ungranted-project-read") {
+            rows("Issue").single { it.requireText("name") == "moving" }.linkedRow("project")
+        }
+        val refusal = rejectStart(OPEN_EXISTING, listOf(ungranted))
+        assertTrue(refusal.message.orEmpty().contains("No bound existing relationship"), "$refusal")
+
+        val reviewer = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
+        val project = MigrationHistoricalDirectedLink("Issue", "project", "Project")
+        val executions = mutableListOf<String>()
+        val attempt = listOf("move-reviewer-only", "observe-and-check-authority")
+        var attemptProjectEdit = true
+        val move = MigrationScript(attempt[0], historicalLink = reviewer) {
+            executions += "move-reviewer-only"
+            val issue = rows("Issue").single { it.requireText("name") == "moving" }
+            val right = rows("Reviewer").single { it.requireText("name") == "right" }
+            issue.moveExistingLink(reviewer, right)
+        }
+        val observe = MigrationScript(attempt[1], historicalLink = reviewer) {
+            executions += "observe-and-check-authority"
+            val actual = rows("Issue").associate { it.requireText("name") to it.linkedRow(reviewer)?.requireText("name") }
+            assertEquals(mapOf("moving" to "right", "untouched" to "right"), actual)
+            if (attemptProjectEdit) {
+                val issue = rows("Issue").single { it.requireText("name") == "moving" }
+                val other = rows("Project").single { it.requireText("name") == "other" }
+                issue.moveExistingLink(project, other)
+            }
+        }
+        val catalog = listOf(move, observe)
+        val failed = rejectStart(OPEN_EXISTING, catalog)
+        assertTrue(failed.message.orEmpty().contains("Not a declared historical relationship for this script and row: Issue.project"),
+            "The post-move project edit must be refused: $failed")
+        assertEquals(attempt, executions)
+        readDisk { session ->
+            val state = ScalarMigrationScripts(catalog).readState(session)
+            assertEquals(attempt, state.pendingIds)
+            assertNull(state.relationshipReceipt)
+        }
+        start(OPEN_EXISTING) { assertOrdinary(it, moved = false) }
+
+        attemptProjectEdit = false
+        start(OPEN_EXISTING, catalog) { assertOrdinary(it, moved = true) }
+        readDisk { session ->
+            val state = ScalarMigrationScripts(catalog).readState(session)
+            assertEquals(emptyList(), state.pendingIds)
+            assertNull(state.relationshipReceipt)
+            for (link in listOf("reviewer", "project")) {
+                val edge = "${link}_link"
+                assertEquals(edge, session.schema.getClass("Issue").getProperty("out_$edge").linkedClass?.name)
+                assertTrue(session.schema.indexExists("${edge}_in_out_unique"))
+            }
+        }
+        assertEquals(attempt + attempt, executions)
+        start(OPEN_EXISTING, catalog) { assertOrdinary(it, moved = true) }
+        assertUnpublished()
+        assertEquals(attempt + attempt, executions)
+    }
+
+    @Test
     fun reopensACommittedMoveBeforeReadinessWasClearedWithoutReplayingIt() = isolated {
         seedRelationship()
         var executions = 0
@@ -1623,6 +1709,18 @@ class ScalarMigrationStartupTest {
         companion object : XdNaturalEntityType<RoutedHistoricalIssueV3>("Issue")
         var name by xdRequiredStringProp()
         var routingLabel by xdRequiredStringProp()
+    }
+
+    class DualLinkIssue(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<DualLinkIssue>("Issue")
+        var name by xdRequiredStringProp()
+        var reviewer: Reviewer? by xdLink0_1(Reviewer)
+        var project: IssueProject? by xdLink0_1(IssueProject)
+    }
+
+    class IssueProject(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<IssueProject>("Project")
+        var name by xdRequiredStringProp()
     }
 
     class RequiredProject(entity: Entity) : XdEntity(entity) {

@@ -45,7 +45,7 @@ import jetbrains.exodus.query.metadata.expectedYouTrackDbScalarLimits
 import jetbrains.exodus.query.metadata.youTrackDbEngineSchemaClasses
 import jetbrains.exodus.query.metadata.youTrackDbStoredScalarSchema
 import kotlinx.dnq.util.CompleteDeclarationCapture
-import kotlinx.dnq.util.ExistingRelationshipMove
+import kotlinx.dnq.util.RelationshipFootprint
 import kotlinx.dnq.util.expectedScalarOwnership
 import kotlinx.dnq.util.toStoredScalarTarget
 
@@ -57,7 +57,7 @@ import kotlinx.dnq.util.toStoredScalarTarget
  */
 internal class ScalarSchemaMigration private constructor(
     private val target: StorageTarget,
-    private val relationship: ExistingRelationshipMove?,
+    private val relationship: RelationshipFootprint?,
     private val original: Comparison,
     val writableFields: Map<String, Set<String>>,
 ) {
@@ -128,7 +128,7 @@ internal class ScalarSchemaMigration private constructor(
         /** CREATE_ONLY callers use the same declaration gate before opening any storage. */
         fun validateTarget(
             target: CompleteDeclarationCapture,
-            relationship: ExistingRelationshipMove? = null,
+            relationship: RelationshipFootprint? = null,
             historical: List<IntermediateScalarPlan> = emptyList(),
         ) {
             projectHistorical(projectTarget(target, relationship), historical)
@@ -138,7 +138,7 @@ internal class ScalarSchemaMigration private constructor(
         fun preflight(
             target: CompleteDeclarationCapture,
             session: DatabaseSessionEmbedded,
-            relationship: ExistingRelationshipMove? = null,
+            relationship: RelationshipFootprint? = null,
             historical: List<IntermediateScalarPlan> = emptyList(),
         ): ScalarSchemaMigration {
             session.checkCleanView()
@@ -199,7 +199,7 @@ internal class ScalarSchemaMigration private constructor(
         )
 
         private fun projectTarget(
-            capture: CompleteDeclarationCapture, relationship: ExistingRelationshipMove?,
+            capture: CompleteDeclarationCapture, relationship: RelationshipFootprint?,
         ): Map<String, ExpectedStoredScalarClass> {
             check(relationship != null || capture.links.isEmpty() &&
                 capture.declarations.types.values.none { it.endpoints.isNotEmpty() }
@@ -288,7 +288,7 @@ internal class ScalarSchemaMigration private constructor(
         private fun compare(
             session: DatabaseSessionEmbedded,
             target: StorageTarget,
-            relationship: ExistingRelationshipMove?,
+            relationship: RelationshipFootprint?,
             verifyAbsent: Set<MigrationSlot>? = null,
         ): Comparison {
             val schema = session.schema
