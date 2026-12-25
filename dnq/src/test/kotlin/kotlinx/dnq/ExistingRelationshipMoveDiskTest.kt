@@ -29,6 +29,7 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
 import jetbrains.exodus.query.metadata.*
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_n
+import jetbrains.exodus.query.metadata.AssociationEndCardinality._1
 import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
 import jetbrains.exodus.query.metadata.AssociationEndType.UndirectedAssociationEnd
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.CLEAR
@@ -164,31 +165,50 @@ class ExistingRelationshipMoveDiskTest {
     }
 
     @Test
-    fun directedRuntimeMovePreservesBothPhysicalEndsButExposesOnlyForwardRead() {
-        val reviewer = DeclarationPropertyId("Issue", "reviewer")
-        val declared = candidateCapture(listOf(
+    fun directedRuntimeMovePreservesBothPhysicalEndsButExposesOnlyForwardRead() =
+        moveDirectedSingleton("reviewer", "Reviewer", _0_1)
+
+    @Test
+    fun directedRequiredRuntimeMovePreservesEnforcedCardinality() =
+        moveDirectedSingleton("owner", "Owner", _1)
+
+    private fun moveDirectedSingleton(name: String, targetType: String, cardinality: AssociationEndCardinality) {
+        val required = cardinality == _1
+        val property = DeclarationPropertyId("Issue", name)
+        fun capture(bounds: AssociationEndCardinality) = candidateCapture(listOf(
             TypeDeclaration("Issue", false, emptyList(), NATURAL, endpoints = listOf(
-                EndpointDeclaration(reviewer, "reviewer", null, "Reviewer", null, null, _0_1,
+                EndpointDeclaration(property, name, null, targetType, null, null, bounds,
                     DirectedAssociationEnd, CLEAR, FAIL, NATURAL))),
-            TypeDeclaration("Reviewer", false, emptyList(), NATURAL),
+            TypeDeclaration(targetType, false, emptyList(), NATURAL),
         ))
+        val declared = capture(cardinality)
         val directed = assertNotNull(ExistingRelationshipMove.select(declared, DNQ_RUNTIME))
         val historical = assertNotNull(ExistingRelationshipMove.select(declared))
-        val edgeLabel = "reviewer_link"
+        val mismatched = assertNotNull(ExistingRelationshipMove.select(capture(if (required) _0_1 else _1), DNQ_RUNTIME))
+        val edgeLabel = "${name}_link"
         assertEquals(setOf(edgeLabel), directed.edgeLabels)
-        assertEquals(setOf("Issue__reviewer_link"), historical.edgeLabels)
-        assertEquals(mapOf("Issue" to setOf("out_$edgeLabel"), "Reviewer" to setOf("in_$edgeLabel")), directed.vertexFields)
+        assertEquals(setOf("Issue__${name}_link"), historical.edgeLabels)
+        assertEquals(mapOf("Issue" to setOf("out_$edgeLabel"), targetType to setOf("in_$edgeLabel")), directed.vertexFields)
+
+        fun DatabaseSessionEmbedded.assertBounds() {
+            val installed = schema.getClass("Issue").getProperty("out_$edgeLabel")
+            assertEquals(if (required) "1" else "0", installed.min)
+            assertEquals("1", installed.max)
+            assertEquals(required, installed.isMandatory)
+            assertEquals(required, installed.isNotNull)
+        }
         val params = params()
         val ids = open(params, create = true) {
             val init = begin()
             schema.createVertexClass("Issue")
-            schema.createVertexClass("Reviewer")
+            schema.createVertexClass(targetType)
             directed.prepareNewStore(this)
             init.commit()
 
             val tx = begin()
+            assertBounds()
             val rows = (0..4).map { index ->
-                (newVertex(if (index < 3) "Issue" else "Reviewer") as VertexEntityImpl).apply {
+                (newVertex(if (index < 3) "Issue" else targetType) as VertexEntityImpl).apply {
                     setProperty("marker", index)
                 }
             }
@@ -215,21 +235,26 @@ class ExistingRelationshipMoveDiskTest {
         val (original, witness) = open(params) {
             val (installed, before) = read {
                 assertFailsWith<IllegalStateException> { historical.acquireOriginal(this) }
+                assertContains(assertFailsWith<IllegalStateException> { mismatched.acquireOriginal(this) }
+                    .message.orEmpty(), "Incompatible outgoing bounds")
                 directed.acquireOriginal(this) to snapshotDirected()
             }
             fun attempt(commit: Boolean): String {
                 val tx = begin()
                 val issue = load(ids[0])
-                val oldReviewer = load(ids[3])
-                val newReviewer = load(ids[4])
+                val oldTarget = load(ids[3])
+                val newTarget = load(ids[4])
                 val operations = installed.open(this)
-                assertSame(oldReviewer, operations.linkedRow(issue, "reviewer"))
-                assertFailsWith<IllegalArgumentException> { operations.linkedRows(oldReviewer, "reviewer") }
+                assertSame(oldTarget, operations.linkedRow(issue, name))
+                assertFailsWith<IllegalArgumentException> { operations.linkedRow(oldTarget, name) }
+                assertFailsWith<IllegalArgumentException> { operations.linkedRows(oldTarget, name) }
+                assertFailsWith<IllegalArgumentException> { operations.removeExistingLink(issue, name, oldTarget) }
                 assertEquals(0, tx.recordOperationsCount)
 
-                operations.moveExistingLink(issue, "reviewer", newReviewer)
+                operations.moveExistingLink(issue, name, newTarget)
                 assertSame(tx, activeTransaction)
-                assertSame(newReviewer, installed.open(this).linkedRow(issue, "reviewer"))
+                assertBounds()
+                assertSame(newTarget, installed.open(this).linkedRow(issue, name))
                 assertMoved(before, snapshotDirected())
                 val evidence = assertNotNull(operations.outcome).evidence
                 if (commit) tx.commit() else tx.rollback()
@@ -237,6 +262,7 @@ class ExistingRelationshipMoveDiskTest {
             }
             val aborted = attempt(commit = false)
             read {
+                assertBounds()
                 assertEquals(before, snapshotDirected())
                 assertFailsWith<IllegalStateException> { installed.verifyPersistedOutcome(this, aborted) }
             }
@@ -247,10 +273,12 @@ class ExistingRelationshipMoveDiskTest {
             read {
                 val installed = directed.acquireOriginal(this)
                 installed.verifyPersistedOutcome(this, witness)
+                assertBounds()
+                val wrongKind = if (required) "1-directed" else "1-directed-required"
                 assertFailsWith<IllegalArgumentException> {
-                    installed.verifyPersistedOutcome(this, "1:${witness.substringAfter(':')}")
+                    installed.verifyPersistedOutcome(this, "$wrongKind:${witness.substringAfter(':')}")
                 }
-                assertSame(load(ids[4]), installed.open(this).linkedRow(load(ids[0]), "reviewer"))
+                assertSame(load(ids[4]), installed.open(this).linkedRow(load(ids[0]), name))
                 assertMoved(original, snapshotDirected())
             }
         }

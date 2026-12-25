@@ -23,6 +23,7 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.linkTa
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_n
+import jetbrains.exodus.query.metadata.AssociationEndCardinality._1
 import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
 import jetbrains.exodus.query.metadata.AssociationEndType.UndirectedAssociationEnd
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
@@ -49,6 +50,8 @@ internal class ExistingRelationshipMove private constructor(
     private val directions = listOfNotNull(primary, reciprocal)
     private val collectionOnly = primary.use.end.declaration.cardinality == _0_n
     private val directedCollection = collectionOnly && reciprocal == null
+    private val requiredDirected = primary.use.end.declaration.cardinality == _1
+    private val singletonCardinality = if (requiredDirected) _1 else _0_1
     private val replacementOnly = reciprocal?.use?.end?.declaration?.cardinality == _0_1
     // Four nonnegative Int/Long coordinate pairs need at most 4 × (1+6+1+13) chars.
     // With the kind and two hex digests, the replacement receipt fits the existing 256-char bound.
@@ -61,6 +64,7 @@ internal class ExistingRelationshipMove private constructor(
         replacementOnly -> "1-replace"
         directedCollection -> "1-directed-removal"
         collectionOnly -> "1-removal"
+        requiredDirected -> "1-directed-required"
         reciprocal == null -> "1-directed"
         else -> "1"
     }
@@ -114,7 +118,8 @@ internal class ExistingRelationshipMove private constructor(
                         ends.all { it.use.end.declaration.cardinality == _0_n } ||
                             ends.all { it.use.end.declaration.cardinality == _0_1 }
                     }?.minBy { it.use.source }
-            ) { "Expected an optional singleton or optional-many relationship" }
+                    ?: bindings.singleOrNull()?.takeIf { it.use.end.declaration.cardinality == _1 }
+            ) { "Expected a supported singleton or optional-many relationship" }
             val forward = primary.use.end.declaration
             val reciprocal = bindings.singleOrNull { it !== primary }
             require(primary.use.source != primary.use.target &&
@@ -125,7 +130,7 @@ internal class ExistingRelationshipMove private constructor(
                 requireConcreteStandalone(primary.use.target)
                 require(forward.endType == DirectedAssociationEnd && forward.oppositeProperty == null &&
                     forward.oppositeDatabaseNameOverride == null) {
-                    "Expected an optional directed link without a declared inverse"
+                    "Expected a directed link without a declared inverse"
                 }
             } else {
                 val reverse = reciprocal.use.end.declaration
@@ -429,7 +434,7 @@ internal class ExistingRelationshipMove private constructor(
         }
 
         fun linkedRow(source: VertexEntityImpl, name: String): VertexEntityImpl? =
-            read(source, namedEnd(source, name, _0_1)).singleOrNull()?.target
+            read(source, namedEnd(source, name, singletonCardinality)).singleOrNull()?.target
 
         fun linkedRows(source: VertexEntityImpl, name: String): List<VertexEntityImpl> =
             read(source, namedEnd(source, name, _0_n)).map { it.target }
@@ -609,7 +614,7 @@ internal class ExistingRelationshipMove private constructor(
         /** If native application or readback fails, the caller must abort its transaction. */
         fun moveExistingLink(source: VertexEntityImpl, name: String, destination: VertexEntityImpl) {
             check(outcome == null) { "Only one existing relationship move is supported" }
-            val direction = namedEnd(source, name, _0_1)
+            val direction = namedEnd(source, name, singletonCardinality)
             require(view.type(destination) == direction.use.target) { "Wrong destination type for [$name]" }
             if (replacementOnly) {
                 replaceOccupiedPair(source, direction, destination)
