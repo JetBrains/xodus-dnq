@@ -56,16 +56,17 @@ internal enum class DemoPhase(val title: String) {
     CREATE("V1"), FAIL("rollback"), MIGRATE("V2"), REPEAT("V2 repeat")
 }
 
-private enum class Scenario { SCALAR, ISSUE_PROJECT, REVIEWER }
+private enum class Scenario { SCALAR, ISSUE_PROJECT, REVIEWER, WATCHERS }
 
 fun main(args: Array<String>) {
     val scenario = when (args.firstOrNull()) {
         "issue-project" -> Scenario.ISSUE_PROJECT
         "reviewer" -> Scenario.REVIEWER
+        "watchers" -> Scenario.WATCHERS
         else -> Scenario.SCALAR
     }
     val phaseIndex = if (scenario == Scenario.SCALAR) 0 else 1
-    val usage = "Usage: dnq-migration-demo [issue-project|reviewer] <v1|v2|repeat> <directory>; issue-project also accepts fail"
+    val usage = "Usage: dnq-migration-demo [issue-project|reviewer|watchers] <v1|v2|repeat> <directory>; issue-project also accepts fail"
     require(args.size == phaseIndex + 2) { usage }
     val phase = when (args[phaseIndex]) {
         "v1" -> DemoPhase.CREATE
@@ -83,6 +84,7 @@ fun main(args: Array<String>) {
             when (scenario) {
                 Scenario.ISSUE_PROJECT -> runIssueProjectDemo(base, phase)
                 Scenario.REVIEWER -> runDirectedReviewerDemo(base, phase)
+                Scenario.WATCHERS -> runWatchersDemo(base, phase)
                 Scenario.SCALAR -> if (phase == DemoPhase.CREATE) createV1(base)
                 else launchV2(base, repeat = phase == DemoPhase.REPEAT)
             }

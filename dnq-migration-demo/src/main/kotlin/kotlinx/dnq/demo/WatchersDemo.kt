@@ -1,0 +1,142 @@
+/*
+ * Copyright 2006 - 2026 JetBrains s.r.o.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package kotlinx.dnq.demo
+
+import jetbrains.exodus.entitystore.Entity
+import kotlinx.dnq.XdEntity
+import kotlinx.dnq.XdModel
+import kotlinx.dnq.XdNaturalEntityType
+import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
+import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
+import kotlinx.dnq.migration.MigrationRows
+import kotlinx.dnq.migration.MigrationScript
+import kotlinx.dnq.query.XdMutableQuery
+import kotlinx.dnq.query.toList
+import kotlinx.dnq.xdLink0_N
+import kotlinx.dnq.xdRequiredStringProp
+import java.nio.file.Path
+
+private const val DATABASE = "watchers"
+private const val SEED_MARKER = "xd-1293-watchers-demo"
+private const val ISSUE = "ISSUE-42"
+private const val WATCHER = "Ada"
+private const val REMOVE = "remove-watcher-from-issue-42"
+private const val OBSERVE = "check-issue-42-watchers"
+private val watchers = listOf(WATCHER, "Bea", "Cam")
+private val seeded = mapOf(ISSUE to setOf(WATCHER, "Bea"), "ISSUE-99" to setOf(WATCHER, "Cam"))
+private val migrated = seeded + (ISSUE to setOf("Bea"))
+
+internal fun runWatchersDemo(base: Path, phase: DemoPhase) {
+    XdModel.registerNode(WatchIssue)
+    XdModel.registerNode(Watcher)
+    val create = phase == DemoPhase.CREATE
+    val repeat = phase == DemoPhase.REPEAT
+    val completed = setOf(REMOVE, OBSERVE)
+    if (!create) {
+        check(readWatchersHistory(base) == if (repeat) completed else emptySet()) {
+            "Unexpected script history for the selected watchers launch"
+        }
+    }
+
+    var removals = 0
+    var observations = 0
+    val scripts = if (create) emptyList() else listOf(
+        MigrationScript(REMOVE) {
+            check(!repeat && ++removals == 1) { "Unexpected execution of '$REMOVE'" }
+            checkWatcherLinks(seeded)
+            val issue = rows("Issue").single { it.requireText("name") == ISSUE }
+            val watcher = rows("Watcher").single { it.requireText("name") == WATCHER }
+            issue.removeExistingLink("watchers", watcher)
+        },
+        MigrationScript(OBSERVE) {
+            check(!repeat && ++observations == 1) { "Unexpected execution of '$OBSERVE'" }
+            checkWatcherLinks(migrated)
+        },
+    )
+
+    val expected = if (create) seeded else migrated
+    val mode = if (create) CREATE_ONLY else OPEN_EXISTING
+    withDemoStore(base, DATABASE, mode, scripts) { store ->
+        store.transactional {
+            if (create) {
+                val byName = watchers.associateWith { label -> Watcher.new { name = label } }
+                for ((number, links) in seeded) WatchIssue.new {
+                    name = number
+                    links.forEach { this.watchers.add(byName.getValue(it)) }
+                }
+                MigrationDemoSeed.new { fingerprint = SEED_MARKER }
+            }
+            val byIssue = WatchIssue.all().toList().associate { issue ->
+                issue.name to issue.watchers.toList().map { it.name }.toSet()
+            }
+            val byWatcher = Watcher.all().toList().associate { watcher ->
+                watcher.name to watcher.watchedIssues.toList().map { it.name }.toSet()
+            }
+            check(byIssue == expected && byWatcher == invert(expected)) {
+                "Stored DNQ memberships differ: issues=$byIssue, watchers=$byWatcher"
+            }
+        }
+    }
+    val expectedRuns = if (phase == DemoPhase.MIGRATE) 1 else 0
+    check(removals == expectedRuns && observations == expectedRuns) { "Unexpected script execution counts" }
+    val history = readWatchersHistory(base)
+    check(history == if (create) emptySet() else completed) { "Unexpected persisted demo script history: $history" }
+    println("Many-to-many watchers ${phase.title}: completed=${history.sorted()}; removal executions=$removals; observer executions=$observations")
+    for ((issue, members) in expected) println("$issue -> ${members.sorted()}")
+}
+
+private fun MigrationRows.checkWatcherLinks(expected: Map<String, Set<String>>) {
+    val byIssue = rows("Issue").associate { issue ->
+        issue.requireText("name") to issue.linkedRows("watchers").map { it.requireText("name") }.toSet()
+    }
+    val byWatcher = rows("Watcher").associate { watcher ->
+        watcher.requireText("name") to watcher.linkedRows("watchedIssues").map { it.requireText("name") }.toSet()
+    }
+    check(byIssue == expected && byWatcher == invert(expected)) {
+        "Migration script saw unexpected memberships: issues=$byIssue, watchers=$byWatcher"
+    }
+}
+
+private fun invert(assignments: Map<String, Set<String>>): Map<String, Set<String>> =
+    watchers.associateWith { watcher ->
+        buildSet { for ((issue, peers) in assignments) if (watcher in peers) add(issue) }
+    }
+
+private fun readWatchersHistory(base: Path): Set<String> = readSeededDemo(base, DATABASE, SEED_MARKER) { session ->
+    val tx = session.activeTransaction
+    val issues = tx.query("select name from Issue order by name").use { rows ->
+        rows.toList().map { it.getProperty<String>("name") }
+    }
+    val installedWatchers = tx.query("select name from Watcher order by name").use { rows ->
+        rows.toList().map { it.getProperty<String>("name") }
+    }
+    check(issues == seeded.keys.sorted() && installedWatchers == watchers) { "Incomplete watchers demo seed" }
+    session.completedDemoScripts()
+}
+
+class Watcher(entity: Entity) : XdEntity(entity) {
+    companion object : XdNaturalEntityType<Watcher>()
+
+    var name by xdRequiredStringProp()
+    val watchedIssues: XdMutableQuery<WatchIssue> by xdLink0_N(WatchIssue::watchers)
+}
+
+class WatchIssue(entity: Entity) : XdEntity(entity) {
+    companion object : XdNaturalEntityType<WatchIssue>("Issue")
+
+    var name by xdRequiredStringProp()
+    val watchers: XdMutableQuery<Watcher> by xdLink0_N(Watcher::watchedIssues)
+}

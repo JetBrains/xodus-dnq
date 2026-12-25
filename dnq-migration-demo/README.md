@@ -47,4 +47,17 @@ reviews=$(mktemp -d)
 
 `v2` reassigns `ISSUE-42` from Kai to Sam and a later migration script reads the new assignment. The launcher checks the unchanged assignments and an issue that intentionally has no reviewer. `repeat` verifies that neither script runs again.
 
+## Many-to-many watcher membership removal
+
+Use a fresh dedicated directory. Both `Issue.watchers` and `Watcher.watchedIssues` are collections.
+
+```sh
+memberships=$(mktemp -d)
+"$demo" watchers v1 "$memberships"
+"$demo" watchers v2 "$memberships"
+"$demo" watchers repeat "$memberships"
+```
+
+`v2` removes Ada from `ISSUE-42`. Bea still watches `ISSUE-42`, and Ada still watches `ISSUE-99` alongside Cam. A second script and the application verify both named ends and the retained memberships. `repeat` verifies that neither script runs again.
+
 These examples do not migrate application index definitions, erase data, or adopt databases populated before XD-1293.
