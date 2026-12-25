@@ -38,6 +38,7 @@ import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.Phys
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.Property
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.SchemaFacts
 import jetbrains.exodus.query.metadata.legacyIndexName
+import kotlinx.dnq.migration.MigrationHistoricalDirectedLink
 import kotlinx.dnq.util.LinkStorageRole.INCOMING
 import kotlinx.dnq.util.LinkStorageRole.OUTGOING
 import java.io.DataOutputStream
@@ -46,6 +47,11 @@ import java.security.DigestOutputStream
 import java.security.MessageDigest
 import java.util.HexFormat
 
+internal data class RelationshipFootprint(
+    val edgeLabels: Set<String>,
+    val vertexFields: Map<String, Set<String>>,
+)
+
 /** Model intent for one unchanged standalone relationship. It grants no storage access. */
 internal class ExistingRelationshipMove private constructor(
     private val capture: CompleteDeclarationCapture,
@@ -53,7 +59,7 @@ internal class ExistingRelationshipMove private constructor(
     private val reciprocal: ExpectedRelationshipBinding?,
     private val mapping: ExpectedRelationshipMapping,
     private val layout: RelationshipLabelLayout,
-    private val historicalContract: Boolean = false,
+    private val exactStockDirected: Boolean = false,
 ) {
     val historicalOnly: Boolean get() = mapping.historicalIntent != null
     private val directions = listOfNotNull(primary, reciprocal)
@@ -101,29 +107,72 @@ internal class ExistingRelationshipMove private constructor(
             capture: CompleteDeclarationCapture, owner: String, name: String, target: String,
         ): ExistingRelationshipMove {
             val layout = RelationshipLabelLayout.DNQ_RUNTIME
-            val types = capture.declarations.types
             require(owner != target && name.isNotBlank()) { "Invalid historical directed link intent" }
-            for (endpoint in listOf(owner, target)) {
-                val type = requireNotNull(types[endpoint]) { "Missing historical endpoint [$endpoint]" }
-                require(type.registrationCategory == NATURAL && !type.isAbstract && type.ancestors.isEmpty() &&
-                    types.values.none { endpoint in it.ancestors }) { "Unsupported historical endpoint [$endpoint]" }
-            }
+            requireConcreteStandalone(capture, owner)
+            requireConcreteStandalone(capture, target)
             val current = select(capture, layout)
             val selected = if (current != null) {
                 require(current.matchesHistoricalLink(owner, name, target)) { "Historical link conflicts with the current model" }
-                ExistingRelationshipMove(capture, current.primary, null, current.mapping, layout, historicalContract = true)
+                ExistingRelationshipMove(capture, current.primary, null, current.mapping, layout, exactStockDirected = true)
             } else {
                 val mapping = ExpectedRelationshipMapping.historicalDirected(owner, name, target)
                 val intent = checkNotNull(mapping.historicalIntent)
                 ExistingRelationshipMove(capture, mapping.select(intent.declaration, intent.slot), null, mapping,
-                    layout, historicalContract = true)
+                    layout, exactStockDirected = true)
             }
-            require(types.values.none { type ->
-                type.name.equals(selected.primary.label, ignoreCase = true) ||
-                    type.scalars.any { scalar -> selected.historicalField(scalar.databaseName) } ||
-                    type.indexes.any { index -> index.fields.any { !it.isProperty || selected.historicalField(it.databaseName) } }
-            }) { "Competing historical relationship declaration" }
+            selected.requireUncontestedStockDeclarations()
             return selected
+        }
+
+        /** The only multi-link case: two exact current optional singleton ends from one owner to two targets. */
+        fun selectIndependentDirected(
+            capture: CompleteDeclarationCapture, grant: MigrationHistoricalDirectedLink?,
+        ): IndependentDirected? {
+            val types = capture.declarations.types
+            val ends = types.values.flatMap { type -> type.endpoints.map { type.name to it } }
+            if (ends.size != 2 || ends.any { (_, end) -> end.endType != DirectedAssociationEnd }) return null
+            val layout = RelationshipLabelLayout.DNQ_RUNTIME
+            val mapping = ExpectedRelationshipMapping(capture, layout)
+            val (owner, _) = ends.first()
+            require(ends.all { (source, end) ->
+                source == owner && end.oppositeType != owner && end.registrationCategory == NATURAL &&
+                    end.property.owner == owner && end.property.kotlinName == end.databaseName &&
+                    end.cardinality == _0_1 && end.databaseNameOverride == null &&
+                    end.oppositeProperty == null && end.oppositeDatabaseNameOverride == null &&
+                    end.installedExtension == null
+            } && !ends[0].second.oppositeType.equals(ends[1].second.oppositeType, ignoreCase = true) &&
+                mapping.indexFields.isEmpty()) { "Unsupported independent directed relationship shape" }
+
+            for (endpoint in listOf(owner, ends[0].second.oppositeType, ends[1].second.oppositeType)) {
+                requireConcreteStandalone(capture, endpoint)
+                require(types.keys.count { it.equals(endpoint, ignoreCase = true) } == 1) {
+                    "Competing independent directed endpoint class [$endpoint]"
+                }
+            }
+            val plans = ends.map { (_, end) ->
+                val slot = LinkSlotId(owner, end.property.kotlinName)
+                val binding = mapping.select(end.property, slot)
+                val origin = requireNotNull(binding.use.provenance) { "Missing runtime relationship origin for $slot" }
+                require(binding.edge.uses.size == 1 && binding.use.effectiveSources == setOf(owner) &&
+                    binding.indexFields.isEmpty() && origin.declaringType == owner &&
+                    origin.delegateTargetCategory == NATURAL && origin.installedPluginOrdinals.isEmpty()) {
+                    "Unsupported independent directed binding at $slot"
+                }
+                ExistingRelationshipMove(capture, binding, null, mapping, layout, exactStockDirected = true).also {
+                    it.requireUncontestedStockDeclarations()
+                }
+            }
+            val (first, second) = plans
+            require(capture.links.keys == setOf(first.primary.use.end.slot, second.primary.use.end.slot) &&
+                !first.primary.label.equals(second.primary.label, ignoreCase = true)) {
+                "Competing independent directed relationship labels"
+            }
+            val operation = grant?.let {
+                requireNotNull(plans.singleOrNull { plan -> plan.matchesHistoricalLink(it.owner, it.name, it.target) }) {
+                    "Directed relationship grant does not match exactly one current end"
+                }
+            }
+            return IndependentDirected(first, second, operation)
         }
 
         fun select(
@@ -135,14 +184,9 @@ internal class ExistingRelationshipMove private constructor(
             if (ends.isEmpty() && capture.links.isEmpty()) return null
             require(ends.size in 1..2) { "Expected one standalone relationship" }
             val mapping = ExpectedRelationshipMapping(capture, layout)
-            fun requireConcreteStandalone(name: String) {
-                val type = requireNotNull(types[name]) { "Missing modeled relationship endpoint [$name]" }
-                require(type.registrationCategory == NATURAL && !type.isAbstract && type.ancestors.isEmpty() &&
-                    types.values.none { name in it.ancestors }) { "Unsupported existing relationship endpoint [$name]" }
-            }
             val bindings = ends.map { (type, end) ->
                 val slot = LinkSlotId(type.name, end.property.kotlinName)
-                requireConcreteStandalone(type.name)
+                requireConcreteStandalone(capture, type.name)
                 require(end.registrationCategory == NATURAL && end.installedExtension == null &&
                     end.property.owner == type.name) { "Unsupported existing relationship end $slot" }
                 mapping.select(end.property, slot).also {
@@ -173,7 +217,7 @@ internal class ExistingRelationshipMove private constructor(
                 "Unsupported existing relationship binding"
             }
             if (reciprocal == null) {
-                requireConcreteStandalone(primary.use.target)
+                requireConcreteStandalone(capture, primary.use.target)
                 require(forward.endType == DirectedAssociationEnd && forward.oppositeProperty == null &&
                     forward.oppositeDatabaseNameOverride == null) {
                     "Expected a directed link without a declared inverse"
@@ -203,6 +247,63 @@ internal class ExistingRelationshipMove private constructor(
                 it.equals(primary.label, ignoreCase = true) || reciprocal != null && it.equals(reciprocal.label, ignoreCase = true)
             }) { "Competing declared relationship label" }
             return ExistingRelationshipMove(capture, primary, reciprocal, mapping, layout)
+        }
+
+        private fun requireConcreteStandalone(capture: CompleteDeclarationCapture, name: String) {
+            val types = capture.declarations.types
+            val type = requireNotNull(types[name]) { "Missing modeled relationship endpoint [$name]" }
+            require(type.registrationCategory == NATURAL && !type.isAbstract && type.ancestors.isEmpty() &&
+                types.values.none { name in it.ancestors }) { "Unsupported existing relationship endpoint [$name]" }
+        }
+    }
+
+    internal class IndependentDirected internal constructor(
+        private val first: ExistingRelationshipMove,
+        private val second: ExistingRelationshipMove,
+        private val granted: ExistingRelationshipMove?,
+    ) {
+        val footprint = RelationshipFootprint(
+            buildSet {
+                addAll(first.edgeLabels)
+                addAll(second.edgeLabels)
+            },
+            buildMap {
+                for (owner in first.vertexFields.keys + second.vertexFields.keys) {
+                    put(owner, buildSet {
+                        addAll(first.vertexFields[owner].orEmpty())
+                        addAll(second.vertexFields[owner].orEmpty())
+                    })
+                }
+            },
+        )
+
+        /** Both declarations share the fresh typed schema preparation, never a descriptor-driven bootstrap. */
+        fun prepareNewStore(session: DatabaseSessionEmbedded) {
+            YouTrackDbRelationshipSchemaPreparation(first.capture, first.selections + second.selections, first.mapping)
+                .prepareNewStore(session)
+        }
+
+        fun acquireOriginal(session: DatabaseSessionEmbedded): IndependentInstalled {
+            val left = first.acquireOriginal(session)
+            val right = second.acquireOriginal(session)
+            val operation = when (granted) {
+                first -> left
+                second -> right
+                else -> null
+            }
+            return IndependentInstalled(footprint, left, right, operation)
+        }
+    }
+
+    internal class IndependentInstalled internal constructor(
+        val footprint: RelationshipFootprint,
+        private val first: Installed,
+        private val second: Installed,
+        val operation: Installed?,
+    ) {
+        fun verifyPersisted(session: DatabaseSessionEmbedded) {
+            first.verifyPersisted(session)
+            second.verifyPersisted(session)
         }
     }
 
@@ -295,29 +396,38 @@ internal class ExistingRelationshipMove private constructor(
             end.cardinality == _0_1 && primary.use.source == owner && end.databaseName == name && primary.use.target == target
     }
 
-    private fun historicalField(name: String): Boolean =
+    private fun stockField(name: String): Boolean =
         bags.any { name.equals(it.name, ignoreCase = true) } || helpers.any { name.equals(it, ignoreCase = true) }
 
+    private fun requireUncontestedStockDeclarations() {
+        require(capture.declarations.types.values.none { type ->
+            type.name.equals(primary.label, ignoreCase = true) ||
+                type.scalars.any { scalar -> stockField(scalar.databaseName) } ||
+                type.indexes.any { index -> index.fields.any { !it.isProperty || stockField(it.databaseName) } }
+        }) { "Competing stock directed relationship declaration" }
+    }
+
     /** Catalog proof only: no endpoint rows or index entries are opened for absent or unchanged startup. */
-    private fun verifyHistoricalFootprint(session: DatabaseSessionEmbedded, present: Boolean) {
+    private fun verifyStockDirectedFootprint(session: DatabaseSessionEmbedded, present: Boolean) {
         val schema = session.schema
         val label = primary.label
+        val scope = if (historicalOnly) "historical" else "directed"
         for (name in vertexFields.keys) {
             val cls = schema.getClass(name)
             check(cls != null && cls.name == name && !cls.isAbstract && cls.isVertexType &&
                 cls.superClassesNames.singleOrNull() == "V" && cls.collectionIds.isNotEmpty()) {
-                "Invalid historical endpoint class [$name]"
+                "Invalid $scope endpoint class [$name]"
             }
         }
         for (cls in schema.classes) {
             check(!cls.name.equals(label, ignoreCase = true) || present && cls.name == label) {
-                "Competing historical edge class [${cls.name}]"
+                "Competing $scope edge class [${cls.name}]"
             }
-            check(cls.superClassesNames.none { it in classes }) { "Competing historical subclass [${cls.name}]" }
+            check(cls.superClassesNames.none { it in classes }) { "Competing $scope subclass [${cls.name}]" }
             for (property in cls.declaredProperties) {
-                if (!historicalField(property.name) && !property.linkedClass?.name.equals(label, ignoreCase = true)) continue
+                if (!stockField(property.name) && !property.linkedClass?.name.equals(label, ignoreCase = true)) continue
                 check(present && bags.any { it.owner == cls.name && it.name == property.name }) {
-                    "Unexpected historical field [${cls.name}.${property.name}]"
+                    "Unexpected $scope field [${cls.name}.${property.name}]"
                 }
             }
         }
@@ -326,15 +436,15 @@ internal class ExistingRelationshipMove private constructor(
         var found = false
         for (index in session.sharedContext.indexManager.getIndexes(session)) {
             val definition = index.definition
-            val competingField = definition?.properties.orEmpty().any { historicalField(IndexDefinitionFactory.extractFieldName(it)) }
+            val competingField = definition?.properties.orEmpty().any { stockField(IndexDefinitionFactory.extractFieldName(it)) }
             if (!index.name.equals(expectedIndex, ignoreCase = true) &&
                 !definition?.className.equals(label, ignoreCase = true) && !competingField) continue
             check(present && !found && index.name == expectedIndex && index.type == SchemaClass.INDEX_TYPE.UNIQUE.name &&
                 definition?.className == label && definition.properties == edgeKeys && definition.types.size == edgeKeys.size &&
-                definition.types.all { it == PropertyTypeInternal.LINK }) { "Unexpected historical relationship index [${index.name}]" }
+                definition.types.all { it == PropertyTypeInternal.LINK }) { "Unexpected $scope relationship index [${index.name}]" }
             found = true
         }
-        check(found == present) { "Missing stock historical relationship index [$expectedIndex]" }
+        check(found == present) { "Missing stock $scope relationship index [$expectedIndex]" }
     }
 
     private fun observe(session: DatabaseSessionEmbedded): BindingFacts {
@@ -347,7 +457,7 @@ internal class ExistingRelationshipMove private constructor(
             }
         }
         val schema = session.schema
-        if (historicalContract) verifyHistoricalFootprint(session, present = true)
+        if (exactStockDirected) verifyStockDirectedFootprint(session, present = true)
         for (cls in schema.classes) {
             check(cls.superClassesNames.none { it in classes }) { "Competing relationship subclass [${cls.name}]" }
             for (bag in bags) {
@@ -409,7 +519,7 @@ internal class ExistingRelationshipMove private constructor(
         requireCommitted(session)
         requireCallerView(session)
         if (session.schema.getClass(primary.label) != null) return acquireOriginal(session)
-        verifyHistoricalFootprint(session, present = false)
+        verifyStockDirectedFootprint(session, present = false)
         return null
     }
 
@@ -420,7 +530,7 @@ internal class ExistingRelationshipMove private constructor(
         }
 
         fun matchesHistoricalLink(owner: String, name: String, target: String): Boolean =
-            historicalContract && this@ExistingRelationshipMove.matchesHistoricalLink(owner, name, target)
+            exactStockDirected && this@ExistingRelationshipMove.matchesHistoricalLink(owner, name, target)
 
         fun verifyPersisted(session: DatabaseSessionEmbedded) {
             requireCommitted(session)

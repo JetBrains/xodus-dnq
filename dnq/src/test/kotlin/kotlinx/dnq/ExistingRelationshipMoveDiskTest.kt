@@ -37,6 +37,7 @@ import jetbrains.exodus.query.metadata.AssociationEndType.UndirectedAssociationE
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.CLEAR
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.FAIL
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
+import kotlinx.dnq.migration.MigrationHistoricalDirectedLink
 import kotlinx.dnq.migration.historicalDisk
 import kotlinx.dnq.query.XdMutableQuery
 import kotlinx.dnq.util.CHILD_TO_PARENT_FIELD
@@ -45,6 +46,7 @@ import kotlinx.dnq.util.PARENT_TO_CHILD_FIELD
 import kotlinx.dnq.util.RelationshipLabelLayout
 import kotlinx.dnq.util.RelationshipLabelLayout.DNQ_RUNTIME
 import kotlinx.dnq.util.RelationshipLabelLayout.HISTORICAL_QUALIFIED
+import kotlinx.dnq.util.RelationshipFootprint
 import kotlinx.dnq.util.bag
 import kotlinx.dnq.util.captureMigrationDeclarations
 import org.junit.Rule
@@ -362,6 +364,112 @@ class ExistingRelationshipMoveDiskTest {
             read {
                 assertContains(assertFailsWith<IllegalStateException> { retained.acquireOriginalOrAbsent(this) }
                     .message.orEmpty(), "Unexpected historical field [Reviewer.in_reviewer_link]")
+            }
+        }
+    }
+
+    class Issue(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<Issue>(storeContainer = PreparationNoStore)
+        var reviewer by xdLink0_1(Reviewer)
+        var project by xdLink0_1(Project)
+    }
+
+    class Reviewer(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<Reviewer>(storeContainer = PreparationNoStore)
+    }
+
+    class Project(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<Project>(storeContainer = PreparationNoStore)
+    }
+
+    @Test
+    fun independentDirectedStockBindingsProveBothButGrantOnlyOne() = withPreparationHierarchy {
+        XdModel.registerNodes(Issue, Reviewer, Project)
+        val declared = XdModel.captureMigrationDeclarations()
+        val grant = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
+        val modeled = assertNotNull(ExistingRelationshipMove.selectIndependentDirected(declared, grant = null))
+        val selected = assertNotNull(ExistingRelationshipMove.selectIndependentDirected(declared, grant))
+        assertFailsWith<IllegalArgumentException> {
+            ExistingRelationshipMove.selectIndependentDirected(declared, grant.copy(target = "Project"))
+        }
+        val footprint = RelationshipFootprint(setOf("reviewer_link", "project_link"), mapOf(
+            "Issue" to setOf("out_reviewer_link", "out_project_link"),
+            "Reviewer" to setOf("in_reviewer_link"),
+            "Project" to setOf("in_project_link"),
+        ))
+        assertEquals(footprint, selected.footprint)
+        val params = params()
+        val ids = open(params, create = true) {
+            val init = begin()
+            for (name in footprint.vertexFields.keys) schema.createVertexClass(name)
+            modeled.prepareNewStore(this)
+            init.commit()
+
+            val backing = begin()
+            for (label in footprint.edgeLabels) {
+                schema.getClass(label).createIndex("${label}_in_out_unique", INDEX_TYPE.UNIQUE, "in", "out")
+            }
+            backing.commit()
+
+            val tx = begin()
+            val rows = listOf("Issue", "Issue", "Reviewer", "Reviewer", "Project").map { newVertex(it) as VertexEntityImpl }
+            rows[0].addEdge(rows[2], "reviewer_link")
+            rows[1].addEdge(rows[3], "reviewer_link")
+            rows[0].addEdge(rows[4], "project_link")
+            rows[1].addEdge(rows[4], "project_link")
+            tx.commit()
+            rows.map { it.identity.key() }
+        }
+
+        fun DatabaseSessionEmbedded.projectMembers() = listOf(0, 1, 4).associate { index ->
+            val field = if (index == 4) "in_project_link" else "out_project_link"
+            ids[index] to load(ids[index]).bag(field)!!.iterator().asSequence().associate {
+                it.secondaryRid().key() to it.primaryRid().key()
+            }
+        }
+
+        val (originalProjects, witness) = open(params) {
+            val (installed, originalProjects) = read {
+                val schemaOnly = modeled.acquireOriginal(this)
+                assertEquals(footprint, schemaOnly.footprint)
+                assertNull(schemaOnly.operation)
+                val proved = selected.acquireOriginal(this)
+                assertEquals(footprint, proved.footprint)
+                checkNotNull(proved.operation) to projectMembers()
+            }
+            val tx = begin()
+            val operations = installed.open(this)
+            val issue = load(ids[0])
+            assertSame(load(ids[2]), operations.linkedRow(issue, "reviewer"))
+            assertFailsWith<IllegalArgumentException> { operations.linkedRow(issue, "project") }
+            assertFailsWith<IllegalArgumentException> { operations.moveExistingLink(issue, "project", load(ids[4])) }
+            assertEquals(0, tx.recordOperationsCount)
+
+            operations.moveExistingLink(issue, "reviewer", load(ids[3]))
+            assertSame(load(ids[3]), operations.linkedRow(issue, "reviewer"))
+            assertEquals(originalProjects, projectMembers())
+            val witness = assertNotNull(operations.outcome).evidence
+            tx.commit()
+            originalProjects to witness
+        }
+        open(params) {
+            read {
+                val proved = selected.acquireOriginal(this)
+                proved.verifyPersisted(this)
+                val operation = assertNotNull(proved.operation)
+                operation.verifyPersistedOutcome(this, witness)
+                assertEquals(originalProjects, projectMembers())
+            }
+            val malformed = begin()
+            schema.getClass("Issue").getProperty("out_project_link").setMax("2")
+            malformed.commit()
+        }
+        open(params) {
+            read {
+                val failure = assertFailsWith<IllegalStateException> { selected.acquireOriginal(this) }
+                assertContains(failure.message.orEmpty(), "out_project_link")
+                assertFailsWith<IllegalStateException> { modeled.acquireOriginal(this) }
+                assertEquals(0, activeTransaction.recordOperationsCount)
             }
         }
     }
