@@ -47,6 +47,9 @@ internal data class YouTrackDbStoredClass(
 
 internal data class YouTrackDbStoredSchema(val classes: Map<String, YouTrackDbStoredClass>)
 
+internal val youTrackDbEngineSchemaClasses = setOf("O", "V", "E", "OIdentity", "OUser", "ORole",
+    "OFunction", "OSchedule", "OSequence", "OSecurityPolicy")
+
 private fun <K, V> Map<K, V>.frozen(): Map<K, V> = Collections.unmodifiableMap(LinkedHashMap(this))
 private fun <T> Collection<T>.frozen(): List<T> = Collections.unmodifiableList(ArrayList(this))
 
@@ -73,8 +76,6 @@ internal fun readYouTrackDbStoredSchema(snapshot: () -> Schema): YouTrackDbStore
     }
     fun YouTrackDbStoredClass.isEdge() = name == "E" || "E" in ancestors
     fun YouTrackDbStoredClass.isVertex() = name == "V" || "V" in ancestors
-    val engineClasses = setOf("O", "V", "E", "OIdentity", "OUser", "ORole",
-        "OFunction", "OSchedule", "OSequence", "OSecurityPolicy")
     val suffix = "_targetEntityId"
     fun edgeName(rawLink: String) = rawLink.replace('/', '_') + "_link"
     val rawLinks = raw.values.flatMap { it.declaredProperties.values }
@@ -82,7 +83,7 @@ internal fun readYouTrackDbStoredSchema(snapshot: () -> Schema): YouTrackDbStore
         .map { it.name.removeSuffix(suffix) }.distinct().groupBy { edgeName(it) }
 
     fun classify(c: YouTrackDbStoredClass, p: YouTrackDbStoredProperty): StoredSchemaClassification {
-        if (c.name in engineClasses) {
+        if (c.name in youTrackDbEngineSchemaClasses) {
             return classification(StoredSchemaKind.INFRASTRUCTURE, "Property of exact engine base class ${c.name}")
         }
         if (c.isEdge() && p.name in setOf("in", "out") && p.type == EngineType.LINK) {
@@ -125,7 +126,7 @@ internal fun readYouTrackDbStoredSchema(snapshot: () -> Schema): YouTrackDbStore
     }
     return YouTrackDbStoredSchema(raw.mapValues { (_, c) ->
         val kind = when {
-            c.name in engineClasses -> classification(StoredSchemaKind.INFRASTRUCTURE, "Exact engine base class")
+            c.name in youTrackDbEngineSchemaClasses -> classification(StoredSchemaKind.INFRASTRUCTURE, "Exact engine base class")
             c.isEdge() -> classification(StoredSchemaKind.INFRASTRUCTURE, "Stored edge ancestry")
             else -> c.classification
         }

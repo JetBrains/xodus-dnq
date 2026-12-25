@@ -1,0 +1,257 @@
+/**
+ * Copyright 2006 - 2026 JetBrains s.r.o.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package kotlinx.dnq.migration
+
+import YouTrackDBFactory
+import com.jetbrains.youtrackdb.api.DatabaseType
+import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
+import com.jetbrains.youtrackdb.internal.core.exception.ValidationException
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.INTEGER
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.STRING
+import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
+import jetbrains.exodus.entitystore.Entity
+import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
+import jetbrains.exodus.entitystore.youtrackdb.withTx
+import kotlinx.dnq.PreparationNoStore
+import kotlinx.dnq.XdEntity
+import kotlinx.dnq.XdModel
+import kotlinx.dnq.XdNaturalEntityType
+import kotlinx.dnq.util.CompleteDeclarationCapture
+import kotlinx.dnq.util.captureModelDeclarations
+import kotlinx.dnq.withPreparationHierarchy
+import kotlinx.dnq.xdRequiredStringProp
+import kotlinx.dnq.xdStringProp
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class ScalarSchemaMigrationDiskTest {
+    @Rule @JvmField
+    val temp = TemporaryFolder()
+
+    open class Ledger(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<Ledger>(storeContainer = PreparationNoStore)
+        val label by xdRequiredStringProp(indexed = false)
+        var reference by xdRequiredStringProp(indexed = false)
+        var memo by xdStringProp(indexed = false)
+    }
+
+    class ChildLedger(entity: Entity) : Ledger(entity) {
+        companion object : XdNaturalEntityType<ChildLedger>(storeContainer = PreparationNoStore)
+    }
+
+    @Test
+    fun commitsCompatibleFieldsAndEnforcesRequiredFieldAfterReopen() = withPreparationHierarchy {
+        val target = capture()
+        val v1 = target.onlyLabel()
+        val params = databaseParams()
+        val plan = open(params, create = true) { session ->
+            session.seed()
+            session.read {
+                val loaded = session.stats.loadedRecords
+                val unchanged = ScalarSchemaMigration.preflight(v1, session)
+                unchanged.verifyPersisted(session)
+                assertFalse(unchanged.needsPreparation || unchanged.needsFinalization)
+                assertEquals(loaded, session.stats.loadedRecords)
+            }
+            val pending = session.read { ScalarSchemaMigration.preflight(target, session) }
+            assertTrue(pending.needsPreparation && pending.needsFinalization)
+            session.withTx(pending::prepare)
+            session.read {
+                session.assertSchema(required = false)
+                assertEquals(mapOf<String, String?>("parent" to null, "child" to null), session.references())
+            }
+            pending
+        }
+        open(params) { session ->
+            val restart = session.read { ScalarSchemaMigration.preflight(target, session) }
+            assertFalse(restart.needsPreparation)
+            assertTrue(restart.needsFinalization)
+            assertEquals(setOf("label", "reference", "memo"), restart.writableFields.getValue("ChildLedger"))
+            session.withTx {
+                for (row in session.rows()) row.setProperty("reference", row.label().uppercase())
+                // A transaction-local insertion must participate in the final check too.
+                session.newVertex("ChildLedger").apply {
+                    setProperty("label", "new")
+                    setProperty("reference", "NEW")
+                }
+                restart.finalizeSchema(session)
+            }
+        }
+        open(params) { session ->
+            session.read {
+                plan.verifyPersisted(session)
+                session.assertSchema(required = true)
+                assertEquals(mapOf<String, String?>("parent" to "PARENT", "child" to "CHILD", "new" to "NEW"),
+                    session.references())
+            }
+            assertFailsWith<ValidationException> {
+                session.withTx { it.newVertex("ChildLedger").setProperty("label", "invalid") }
+            }
+        }
+    }
+
+    @Test
+    fun rejectsUntouchedInvalidDescendantBeforeTighteningOrCommittingEdits() = withPreparationHierarchy {
+        val target = capture()
+        val params = databaseParams()
+        open(params, create = true) { session ->
+            session.seed()
+            val plan = session.read { ScalarSchemaMigration.preflight(target, session) }
+            session.withTx(plan::prepare)
+            val failure = assertFailsWith<IllegalStateException> {
+                session.withTx {
+                    session.rows().single { it.getProperty<String>("label") == "parent" }
+                        .setProperty("reference", "PARENT")
+                    try {
+                        plan.finalizeSchema(session)
+                    } catch (failure: IllegalStateException) {
+                        session.assertSchema(required = false)
+                        throw failure
+                    }
+                }
+            }
+            assertTrue(failure.message.orEmpty().startsWith("Required scalar Ledger.reference missing"), failure.toString())
+
+            // An invalid insert must be found in finalizeSchema, not only by native commit.
+            val pendingInvalid = assertFailsWith<IllegalStateException> {
+                session.withTx {
+                    for (row in session.rows()) row.setProperty("reference", "filled")
+                    session.newVertex("ChildLedger").setProperty("label", "pending")
+                    plan.finalizeSchema(session)
+                }
+            }
+            assertTrue(pendingInvalid.message.orEmpty().startsWith("Required scalar Ledger.reference missing"),
+                pendingInvalid.toString())
+        }
+        open(params) { session ->
+            session.read {
+                session.assertSchema(required = false)
+                assertEquals(mapOf<String, String?>("parent" to null, "child" to null), session.references())
+            }
+        }
+    }
+
+    @Test
+    fun rejectsTypeDriftAndUndeclaredValuesBeforePreparation() = withPreparationHierarchy {
+        val target = capture()
+        val params = databaseParams()
+        open(params, create = true) { session ->
+            session.seed()
+            session.withTx {
+                session.schema.getClass("Ledger").createProperty("reference", INTEGER)
+            }
+            val failure = assertFailsWith<IllegalStateException> {
+                session.read { ScalarSchemaMigration.preflight(target, session) }
+            }
+            assertTrue(failure.message.orEmpty().contains("Unsupported scalar change: Ledger.reference"))
+            session.read {
+                val root = session.schema.getClass("Ledger")
+                assertEquals(INTEGER, root.getProperty("reference").type)
+                assertNull(root.getProperty("memo"))
+            }
+        }
+        val rawParams = databaseParams()
+        open(rawParams, create = true) { session ->
+            session.seed()
+            session.withTx {
+                session.rows().single { it.getProperty<String>("label") == "child" }.setProperty("memo", "retained")
+            }
+            val failure = assertFailsWith<IllegalStateException> {
+                session.read { ScalarSchemaMigration.preflight(target, session) }
+            }
+            assertTrue(failure.message.orEmpty().contains("Undeclared scalar Ledger.memo already has storage"))
+            session.read {
+                assertNull(session.schema.getClass("Ledger").getProperty("reference"))
+                assertNull(session.schema.getClass("Ledger").getProperty("memo"))
+                assertEquals("retained", session.rows().single { it.getProperty<String>("label") == "child" }
+                    .getProperty<String>("memo"))
+            }
+        }
+    }
+
+    private fun capture(): CompleteDeclarationCapture {
+        XdModel.registerNode(ChildLedger)
+        return XdModel.captureModelDeclarations()
+    }
+
+    private fun CompleteDeclarationCapture.onlyLabel() = copy(
+        declarations = declarations.copy(types = declarations.types.mapValues { (_, cls) ->
+            cls.copy(scalars = cls.scalars.filter { it.databaseName == "label" })
+        }),
+        scalarInstallers = scalarInstallers.filterKeys { it.key == "label" },
+    )
+
+    private fun DatabaseSessionEmbedded.seed() = withTx {
+        val root = schema.createVertexClass("Ledger")
+        schema.createVertexClass("ChildLedger").addSuperClass(root)
+        schema.createClass("DnqMigrationHistory")
+        root.createProperty("label", STRING).setMandatory(true).setNotNull(true)
+        newVertex("Ledger").setProperty("label", "parent")
+        newVertex("ChildLedger").setProperty("label", "child")
+    }
+
+    private fun DatabaseSessionEmbedded.assertSchema(required: Boolean) {
+        val root = schema.getClass("Ledger")
+        val label = root.getProperty("label")
+        assertTrue(label.isMandatory && label.isNotNull)
+        val reference = root.getProperty("reference")
+        assertEquals(STRING, reference.type)
+        assertEquals(required, reference.isMandatory)
+        assertEquals(required, reference.isNotNull)
+        val memo = root.getProperty("memo")
+        assertEquals(STRING, memo.type)
+        assertFalse(memo.isMandatory || memo.isNotNull)
+    }
+
+    private fun DatabaseSessionEmbedded.rows(): List<EntityImpl> = buildList {
+        activeTransaction.query("select from Ledger").use { rows ->
+            while (rows.hasNext()) add(rows.next().asEntity() as EntityImpl)
+        }
+    }
+
+    private fun EntityImpl.label() = checkNotNull(getProperty<String>("label"))
+
+    private fun DatabaseSessionEmbedded.references(): Map<String, String?> = rows().associate {
+        it.label() to it.getProperty<String>("reference")
+    }
+
+    private inline fun <T> DatabaseSessionEmbedded.read(block: () -> T): T {
+        beginReadOnly()
+        try {
+            return block()
+        } finally {
+            activeTransaction.rollback()
+        }
+    }
+
+    private fun databaseParams() = YTDBDatabaseParams.builder().withDatabasePath(temp.newFolder().path)
+        .withDatabaseName("scalars").withDatabaseType(DatabaseType.DISK).withAppUser("admin", "password")
+        .withCallFsync(true).build()
+
+    private fun <T> open(
+        params: YTDBDatabaseParams, create: Boolean = false, action: (DatabaseSessionEmbedded) -> T,
+    ): T = (YouTrackDBFactory.createEmbedded(params) as YouTrackDBImpl).use { manager ->
+        if (create) manager.create("scalars", DatabaseType.DISK, params.youTrackDBConfig, "admin", "password", "admin")
+        manager.open("scalars", "admin", "password").use(action)
+    }
+}

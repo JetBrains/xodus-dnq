@@ -60,7 +60,14 @@ internal fun CompleteDeclarationCapture.compareStoredScalars(
     session: DatabaseSessionEmbedded
 ): DeclarationStoredScalarComparison {
     val ownership = expectedScalarOwnership()
-    val expected = ownership.mapValues { (_, cls) ->
+    val expected = ownership.toStoredScalarTarget()
+    val keys = expected.values.flatMapTo(linkedSetOf()) { it.lookups.keys }
+    val stored = session.youTrackDbStoredScalarSchema(keys)
+    return DeclarationStoredScalarComparison(ownership, compareYouTrackDbStoredScalars(expected, stored))
+}
+
+internal fun Map<String, ExpectedScalarClass>.toStoredScalarTarget(): Map<String, ExpectedStoredScalarClass> =
+    mapValues { (_, cls) ->
         ExpectedStoredScalarClass(
             parents = listOfNotNull(cls.type.ancestors.lastOrNull()),
             ancestors = cls.type.ancestors,
@@ -72,10 +79,6 @@ internal fun CompleteDeclarationCapture.compareStoredScalars(
             abstract = cls.type.isAbstract
         )
     }
-    val keys = expected.values.flatMapTo(linkedSetOf()) { it.lookups.keys }
-    val stored = session.youTrackDbStoredScalarSchema(keys)
-    return DeclarationStoredScalarComparison(ownership, compareYouTrackDbStoredScalars(expected, stored))
-}
 
 private fun ExpectedScalarLookup.toComparisonLookup() = ExpectedStoredScalarLookup(
     slot = owner?.let { MigrationSlot(it.declaringClass, it.databaseName) },

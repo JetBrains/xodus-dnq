@@ -15,6 +15,7 @@
  */
 package kotlinx.dnq.migration
 
+import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.iterator.RecordIteratorCollection
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaClassInternal
@@ -53,8 +54,8 @@ internal class HistoricalScriptEngine(
     private val undeclaredFields = undeclaredFields.mapValues { it.value.toMap() }
     private val targets = targets.mapValues { it.value.toMap() }
 
-    interface Scope {
-        fun rows(type: String, includeDescendants: Boolean = true): Scan
+    interface Scope : MigrationRows {
+        override fun rows(type: String, includeDescendants: Boolean): Scan
         fun create(type: String): Row
     }
 
@@ -62,15 +63,7 @@ internal class HistoricalScriptEngine(
         fun count(): Int
     }
 
-    interface Row {
-        val localId: Long
-        fun has(name: String): Boolean
-        fun text(name: String): String?
-        /** Missing or null input permanently fails the executing run, even if the script catches the error. */
-        fun requireText(name: String): String
-        fun writeText(name: String, value: String?)
-        fun <T : Any> value(name: String, type: KClass<T>): T?
-        fun writeValue(name: String, type: KClass<*>, value: Any?)
+    interface Row : MigrationRow {
         fun <T : Any> values(name: String, type: KClass<T>): Set<T>
         fun writeValues(name: String, type: KClass<*>, values: Set<*>?)
         fun clearValues(name: String, type: KClass<*>) = writeValues(name, type, null)
@@ -85,10 +78,28 @@ internal class HistoricalScriptEngine(
         reportFailure: (position: Int) -> Unit,
     ) {
         if (scripts.isEmpty() && targets.isEmpty()) return
-        check(executingRun.get() == null) { "Historical script runs cannot overlap on one thread" }
         transaction.requireActiveWritableTransaction()
         check(transaction.getStore().getCurrentTransaction() === transaction) { "Not the caller's current transaction" }
-        val run = Run(transaction, writableFields.mapValues { it.value.toSet() }, undeclaredFields, creation, afterNativeWrite)
+        run(transaction.activeYtdbSession(), writableFields, scripts, reportFailure, transaction)
+    }
+
+    fun run(
+        session: DatabaseSessionEmbedded,
+        writableFields: Map<String, Set<String>>,
+        scripts: List<MigrationRows.() -> Unit>,
+        reportFailure: (position: Int) -> Unit,
+    ) = run(session, writableFields, scripts, reportFailure, null)
+
+    private fun run(
+        session: DatabaseSessionEmbedded,
+        writableFields: Map<String, Set<String>>,
+        scripts: List<Scope.() -> Unit>,
+        reportFailure: (position: Int) -> Unit,
+        owner: YTDBStoreTransactionImpl?,
+    ) {
+        if (scripts.isEmpty() && targets.isEmpty()) return
+        check(executingRun.get() == null) { "Historical script runs cannot overlap on one thread" }
+        val run = Run(session, owner, writableFields.mapValues { it.value.toSet() }, undeclaredFields, creation, afterNativeWrite)
         executingRun.set(run)
         try {
             run.preflight(targets)
@@ -116,13 +127,13 @@ internal class HistoricalScriptEngine(
     }
 
     private class Run(
-        private val transaction: YTDBStoreTransactionImpl,
+        private val session: DatabaseSessionEmbedded,
+        private val owner: YTDBStoreTransactionImpl?,
         private val writableFields: Map<String, Set<String>>,
         private val undeclaredFields: Map<String, Map<String, ValueType>>,
         creation: HistoricalCreation?,
         private val afterNativeWrite: () -> Unit,
     ) : Scope {
-        private val session = transaction.activeYtdbSession()
         private val allocation = creation?.Allocation(session, ::checkActive)
         private val native = session.activeTransaction
         private val id = native.id
@@ -142,11 +153,12 @@ internal class HistoricalScriptEngine(
             val reason = when {
                 session.isClosed ||
                     session.activeTransactionOrNull !== native || native.id != id || native.status != TXSTATUS.BEGUN ||
-                    native.atomicOperation !== operation || session.effectiveReadAtomicOperation !== operation ||
-                    transaction.getStore().getCurrentTransaction() !== transaction -> inactiveMessage
+                    native.atomicOperation !== operation || session.effectiveReadAtomicOperation !== operation -> inactiveMessage
+                owner == null -> null
+                owner.getStore().getCurrentTransaction() !== owner -> inactiveMessage
                 // Session retrieval requires an active transaction.
-                transaction.isFinished -> "The transaction is finished"
-                transaction.activeYtdbSession() !== session -> inactiveMessage
+                owner.isFinished -> "The transaction is finished"
+                owner.activeYtdbSession() !== session -> inactiveMessage
                 else -> null
             }
             if (reason != null) {
@@ -331,7 +343,9 @@ internal class HistoricalScriptEngine(
             private fun logical(name: String): EntityEntry? {
                 if (reserved(name)) return null
                 // A reference retained from a successful run can still read in this transaction.
-                val owner = executingRun.get()?.takeIf { it.transaction === transaction } ?: this@Run
+                val owner = executingRun.get()?.takeIf {
+                    it.session === session && it.native === native && it.id == id && it.operation === operation
+                } ?: this@Run
                 check(owner.failure == null) { "Historical script run failed" }
                 val shape = owner.pending[row.identity]?.get(name)
                 val slot = TEMP + name
