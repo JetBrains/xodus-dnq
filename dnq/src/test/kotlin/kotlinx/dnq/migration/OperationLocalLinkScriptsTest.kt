@@ -42,6 +42,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
+import kotlin.test.fail
 
 class OperationLocalLinkScriptsTest {
     @Rule @JvmField val disk = historicalDisk()
@@ -141,6 +142,13 @@ class OperationLocalLinkScriptsTest {
             }
             candidateWrite { success.clearRelationshipVerification(this, outcome.evidence) }
             val legacy = assertNotNull(installed.legacyInstalled)
+            val unrelatedProof = candidateRead { assertNotNull(selected.acquireOriginal(this).legacyInstalled) }
+            val mismatched = ScalarMigrationScripts(listOf(MigrationScript("foreign-proof") {
+                fail("A script ran with a legacy proof not granted by its operation-local scope")
+            }))
+            assertFailsWith<IllegalStateException> {
+                candidateWrite { mismatched.runPending(this, emptyMap(), relationship = unrelatedProof, operationLocalLink = installed) }
+            }
             val mixed = ScalarMigrationScripts(listOf(MigrationScript("legacy-move") {
                 assertAssignments()
                 caught = assertFailsWith<IllegalStateException> { issue("a").moveExistingLink(project.name, target("q")) }

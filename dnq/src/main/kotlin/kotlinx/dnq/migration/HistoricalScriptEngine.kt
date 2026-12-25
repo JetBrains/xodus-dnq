@@ -97,7 +97,7 @@ internal class HistoricalScriptEngine(
         relationship: ExistingRelationshipMove.Installed?,
         historicalLink: MigrationHistoricalDirectedLink?,
         preparedLinkScope: Boolean,
-        operationLocalLink: ExistingRelationshipMove.OperationLocalOriginal?,
+        operationLocalLink: ExistingRelationshipMove.OperationLocalScope?,
         reportFailure: (position: Int) -> Unit,
     ) = run(
         session, writableFields, scripts, reportFailure, null, managedFields, relationship, historicalLink,
@@ -114,7 +114,7 @@ internal class HistoricalScriptEngine(
         relationship: ExistingRelationshipMove.Installed?,
         historicalLink: MigrationHistoricalDirectedLink?,
         preparedLinkScope: Boolean,
-        operationLocalLink: ExistingRelationshipMove.OperationLocalOriginal?,
+        operationLocalLink: ExistingRelationshipMove.OperationLocalScope?,
         invoke: Run.(S) -> Unit,
     ): ExistingRelationshipMove.Outcome? {
         if (scripts.isEmpty() && targets.isEmpty()) return null
@@ -161,11 +161,11 @@ internal class HistoricalScriptEngine(
         private val relationship: ExistingRelationshipMove.Installed?,
         private val historicalLink: MigrationHistoricalDirectedLink?,
         private val preparedLinkScope: Boolean,
-        private val operationLocalLink: ExistingRelationshipMove.OperationLocalOriginal?,
+        private val operationLocalLink: ExistingRelationshipMove.OperationLocalScope?,
     ) : Scope {
         private val allocation = creation?.Allocation(session, ::checkActive)
         private var relationshipOperations: ExistingRelationshipMove.Operations? = null
-        private var operationLocalOperations: ExistingRelationshipMove.OperationLocalOperations? = null
+        private var operationLocalOperations: ExistingRelationshipMove.OperationLocalAccess? = null
         private val native = session.activeTransaction
         private val id = native.id
         private val operation = checkNotNull(native.atomicOperation) { "No writable native transaction" }
@@ -240,7 +240,7 @@ internal class HistoricalScriptEngine(
                 .open(session).also { relationshipOperations = it }
         }
 
-        private fun operationLocalOperations(): ExistingRelationshipMove.OperationLocalOperations {
+        private fun operationLocalOperations(): ExistingRelationshipMove.OperationLocalAccess {
             check(relationshipOperations == null) { "Cannot mix operation-local and legacy relationship access" }
             return operationLocalOperations ?: checkNotNull(operationLocalLink) { "No operation-local relationship in this attempt" }
                 .open(session).also { operationLocalOperations = it }
