@@ -41,9 +41,10 @@ internal class ScalarMigrationRunner(
 ) {
     private val entityNames = capture.declarations.types.keys
     private val relationship = ExistingRelationshipMove.select(capture, layout = DNQ_RUNTIME)
+    private val retainedIntermediates = scripts.retainedIntermediates()
 
     init {
-        ScalarSchemaMigration.validateTarget(capture, relationship)
+        ScalarSchemaMigration.validateTarget(capture, relationship, retainedIntermediates)
     }
 
     private val bootstrap = if (mode == DiskStartupMode.CREATE_ONLY) capture.prepareRuntimeModel(includeAssociations = false)
@@ -88,7 +89,7 @@ internal class ScalarMigrationRunner(
             val state = readHistory(target, session)
             val relation = relationship?.acquireOriginal(session)
             state.relationshipReceipt?.let { verifyReceipt(target, session, relation, it) }
-            state to acquireInstalled(session, relation)
+            state to acquireInstalled(session, relation, state.intermediates)
         }
         state.relationshipReceipt?.let { clearReceipt(target, it) }
 
@@ -107,9 +108,13 @@ internal class ScalarMigrationRunner(
         return installed to outcome
     }
 
-    private fun acquireInstalled(session: DatabaseSessionEmbedded, installed: ExistingRelationshipMove.Installed?): Installed {
+    private fun acquireInstalled(
+        session: DatabaseSessionEmbedded,
+        installed: ExistingRelationshipMove.Installed?,
+        historical: List<IntermediateScalarPlan>,
+    ): Installed {
         verifyRuntimeBackings(session)
-        return Installed(ScalarSchemaMigration.preflight(capture, session, relationship), installed)
+        return Installed(ScalarSchemaMigration.preflight(capture, session, relationship, historical), installed)
     }
 
     private fun readHistory(target: DiskMigrationTarget, session: DatabaseSessionEmbedded): ScalarMigrationScripts.HistoryState =
@@ -158,7 +163,9 @@ internal class ScalarMigrationRunner(
             session.applyIndices(indices + edgeIndices)
         }
         val initial = target.inTransaction(writable = false) { session ->
-            acquireInstalled(session, relationship?.acquireOriginal(session)).also { it.scalars.verifyPersisted(session) }
+            // The initial catalog is recorded as skipped, never as pending producers.
+            acquireInstalled(session, relationship?.acquireOriginal(session), retainedIntermediates)
+                .also { it.scalars.verifyPersisted(session) }
         }
         // Do not mark origin until committed V1 schema and runtime backings are verified.
         target.inTransaction(writable = true, operation = scripts::initializeNewDatabase)

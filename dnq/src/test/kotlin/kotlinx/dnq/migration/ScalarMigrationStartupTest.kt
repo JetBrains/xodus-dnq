@@ -33,6 +33,7 @@ import kotlinx.dnq.xdLink0_1
 import kotlinx.dnq.xdLink0_N
 import kotlinx.dnq.xdLink1
 import kotlinx.dnq.xdRequiredStringProp
+import kotlinx.dnq.xdStringProp
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -115,6 +116,145 @@ class ScalarMigrationStartupTest {
             val display = session.schema.getClass("Person").getProperty("displayName")
             assertTrue(display.isMandatory && display.isNotNull)
         }
+    }
+
+    @Test
+    fun skippedAndSteppedUpgradesPreserveIdentityAndRetryOnlyPendingWork() = isolated {
+        install(PersonV1)
+        val people = mapOf("Dana" to "Lee", "Morgan" to "Day")
+        val normalized = people.mapValues { (first, last) -> "${first.lowercase()} ${last.lowercase()}" }
+        val display = normalized.mapValues { (_, name) -> "Display: $name" }
+        val identities = listOf("direct", "stepped").associateWith { database ->
+            start(CREATE_ONLY, databaseName = database) { store ->
+                store.transactional {
+                    people.mapValues { (first, last) ->
+                        PersonV1.new { firstName = first; lastName = last }.xdId
+                    }
+                }
+            }
+        }
+        val direct = SkippedCatalog()
+        val stepped = SkippedCatalog()
+
+        install(PersonWithNormalizedName)
+        start(OPEN_EXISTING, listOf(stepped.producer), "stepped") { store ->
+            assertEquals(normalized, store.transactional {
+                PersonWithNormalizedName.all().toList().associate { it.firstName to it.normalizedName }
+            })
+            assertEquals(identities.getValue("stepped"), store.transactional {
+                PersonWithNormalizedName.all().toList().associate { it.firstName to it.xdId }
+            })
+        }
+        assertEquals(listOf("normalize"), stepped.executions)
+
+        // The existing display-name model is the final V3 shape for this catalog.
+        install(PersonV2)
+        val actual = mapOf("direct" to direct, "stepped" to stepped).mapValues { (database, catalog) ->
+            val failure = rejectStart(OPEN_EXISTING, catalog.scripts, database)
+            assertTrue(generateSequence(failure) { it.cause }.any { it === catalog.injected },
+                "$database must fail after the consumer writes displayName")
+            assertEquals(listOf("normalize", "display"), catalog.executions)
+            val committedIntermediate = if (database == "stepped") normalized else people.mapValues { null }
+            checkSkippedState(database, catalog,
+                pending = if (database == "stepped") listOf("display") else listOf("normalize", "display"),
+                normalized = committedIntermediate, display = people.mapValues { null }, required = false)
+
+            catalog.failConsumer = false
+            fun startFinal() = start(OPEN_EXISTING, catalog.scripts, database) { store ->
+                store.transactional {
+                    val rows = PersonV2.all().toList()
+                    assertEquals(identities.getValue(database), rows.associate { it.firstName to it.xdId })
+                    assertEquals(people, rows.associate { it.firstName to it.lastName })
+                    rows.associate { it.firstName to it.displayName }
+                }
+            }
+            val result = startFinal()
+            checkSkippedState(database, catalog, pending = emptyList(),
+                normalized = normalized, display = display, required = true)
+            val expectedExecutions = if (database == "stepped") listOf("normalize", "display", "display")
+                else listOf("normalize", "display", "normalize", "display")
+            assertEquals(expectedExecutions, catalog.executions)
+            assertEquals(result, startFinal())
+            assertEquals(expectedExecutions, catalog.executions, "$database replayed a completed script")
+            result
+        }
+        assertEquals(mapOf("direct" to display, "stepped" to display), actual)
+    }
+
+    @Test
+    fun freshFinalVersionSkipsScriptsWithoutCreatingTheirIntermediateField() = isolated {
+        install(PersonV2)
+        val catalog = SkippedCatalog()
+        start(CREATE_ONLY, catalog.scripts) { store ->
+            store.transactional {
+                PersonV2.new { firstName = "Dana"; lastName = "Lee"; displayName = "Ready at V3" }
+            }
+        }
+        fun assertNoIntermediate() = readDisk { session ->
+            assertNull(session.schema.getClass("Person").getProperty("normalizedName"))
+            assertEquals(emptyList(), ScalarMigrationScripts(catalog.scripts).pendingIds(session))
+        }
+        assertNoIntermediate()
+        start(OPEN_EXISTING, catalog.scripts) { store ->
+            assertEquals("Ready at V3", store.transactional { PersonV2.all().toList().single().displayName })
+        }
+        assertNoIntermediate()
+        assertTrue(catalog.executions.isEmpty())
+    }
+
+    private fun checkSkippedState(
+        database: String,
+        catalog: SkippedCatalog,
+        pending: List<String>,
+        normalized: Map<String, String?>,
+        display: Map<String, String?>,
+        required: Boolean,
+    ) = readDisk(database) { session ->
+        assertEquals(pending, ScalarMigrationScripts(catalog.scripts).pendingIds(session))
+        val person = session.schema.getClass("Person")
+        val intermediate = person.getProperty("normalizedName")
+        if (normalized.values.any { it != null }) assertNotNull(intermediate)
+        if (intermediate != null) {
+            assertFalse(intermediate.isMandatory)
+            assertFalse(intermediate.isNotNull)
+        }
+        val output = person.getProperty("displayName")
+        if (required) assertNotNull(output)
+        assertEquals(required, output?.isMandatory == true)
+        assertEquals(required, output?.isNotNull == true)
+        session.activeTransaction.query("select firstName, normalizedName, displayName from Person").use { rows ->
+            val people = rows.toList()
+            assertEquals(normalized, people.associate {
+                assertNotNull(it.getProperty<String>("firstName")) to it.getProperty<String>("normalizedName")
+            })
+            assertEquals(display, people.associate {
+                assertNotNull(it.getProperty<String>("firstName")) to it.getProperty<String>("displayName")
+            })
+        }
+    }
+
+    private class SkippedCatalog {
+        val executions = mutableListOf<String>()
+        val injected = IllegalStateException("consumer failed after a real displayName write")
+        var failConsumer = true
+        private val field = MigrationIntermediateScalar("Person", "normalizedName", String::class)
+
+        val producer = MigrationScript("normalize", produces = field) {
+            executions += "normalize"
+            rows("Person").forEach { person ->
+                val first = person.requireText("firstName").lowercase()
+                val last = person.requireText("lastName").lowercase()
+                person.writeIntermediate(field, "$first $last")
+            }
+        }
+        val consumer = MigrationScript("display", consumes = field) {
+            executions += "display"
+            rows("Person").forEach { person ->
+                person.writeText("displayName", "Display: ${person.requireIntermediate(field)}")
+                if (failConsumer) throw injected
+            }
+        }
+        val scripts = listOf(producer, consumer)
     }
 
     @Test
@@ -470,19 +610,22 @@ class ScalarMigrationStartupTest {
     private fun <T> start(
         mode: DiskStartupMode,
         scripts: List<MigrationScript> = emptyList(),
+        databaseName: String = NAME,
         services: (TransientEntityStoreImpl) -> T,
-    ): T = StaticStoreContainer.withMigratedDiskStore(base, NAME, USER, PASSWORD, mode, assurances, scripts, services)
+    ): T = StaticStoreContainer.withMigratedDiskStore(base, databaseName, USER, PASSWORD, mode, assurances, scripts, services)
 
-    private fun rejectStart(mode: DiskStartupMode, scripts: List<MigrationScript> = emptyList()): Throwable {
+    private fun rejectStart(
+        mode: DiskStartupMode, scripts: List<MigrationScript> = emptyList(), databaseName: String = NAME,
+    ): Throwable {
         var released = false
-        val failure = assertFails { start(mode, scripts) { released = true } }
+        val failure = assertFails { start(mode, scripts, databaseName) { released = true } }
         assertFalse(released, "Released services on a failed startup")
         assertUnpublished()
         return failure
     }
 
-    private fun readDisk(block: (DatabaseSessionEmbedded) -> Unit) =
-        withDiskMigrationTarget(base, NAME, USER, PASSWORD, OPEN_EXISTING, assurances) { target ->
+    private fun readDisk(databaseName: String = NAME, block: (DatabaseSessionEmbedded) -> Unit) =
+        withDiskMigrationTarget(base, databaseName, USER, PASSWORD, OPEN_EXISTING, assurances) { target ->
             target.withSession { session -> session.read { block(session) } }
         }
 
@@ -536,6 +679,13 @@ class ScalarMigrationStartupTest {
         }
         var firstName by xdRequiredStringProp()
         var lastName by xdRequiredStringProp()
+    }
+
+    class PersonWithNormalizedName(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<PersonWithNormalizedName>("Person")
+        var firstName by xdRequiredStringProp()
+        var lastName by xdRequiredStringProp()
+        var normalizedName by xdStringProp()
     }
 
     class PersonV2(entity: Entity) : XdEntity(entity) {
