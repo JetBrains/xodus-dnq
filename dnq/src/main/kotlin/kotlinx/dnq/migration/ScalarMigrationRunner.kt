@@ -80,8 +80,8 @@ internal class ScalarMigrationRunner(
     private val footprint = required?.footprint ?: independent?.footprint
         ?: relationship?.let { RelationshipFootprint(it.edgeLabels, it.vertexFields) }
     private val retainedIntermediates = scripts.retainedIntermediates()
-    private val operationLocal = if (mode == DiskStartupMode.OPEN_EXISTING && nativeIndex == null &&
-        scripts.historicalLink == null && retainedIntermediates.isEmpty()) {
+    private val operationLocal = if ((mode == DiskStartupMode.OPEN_EXISTING && nativeIndex == null ||
+            preparesIndexAfterScripts) && scripts.historicalLink == null && retainedIntermediates.isEmpty()) {
         ExistingRelationshipMove.selectOperationLocal(runtimeDeclarations)
     } else null
 
@@ -133,8 +133,8 @@ internal class ScalarMigrationRunner(
     fun prepareForRuntime(target: DiskMigrationTarget) {
         if (preparesIndex) {
             val index = checkNotNull(nativeIndex)
-            if (indexedBackfill == null) preparePopulatedNativeIndex(target, index)
-            else commitIndexedBackfill(target)?.let { finishRelationshipReadiness(target, it) }
+            val readiness = if (indexedBackfill == null) commitIndexCleanup(target) else commitIndexedBackfill(target)
+            readiness?.let { finishRelationshipReadiness(target, it) }
             // The owned script commit and its receipt readiness precede nontransactional build.
             target.withSession(index::buildPopulated)
             return
@@ -194,25 +194,74 @@ internal class ScalarMigrationRunner(
         }
     }
 
-    private fun preparePopulatedNativeIndex(target: DiskMigrationTarget, index: FreshNativeLinkIndex) {
-        val hasPending = target.inTransaction(writable = false) { session ->
+    private sealed interface IndexCleanupStartup {
+        class FirstUse(val original: ExistingRelationshipMove.OperationLocalOriginal) : IndexCleanupStartup
+        class Committed(val receipt: String) : IndexCleanupStartup
+        data object ScalarScripts : IndexCleanupStartup
+        data object Ready : IndexCleanupStartup
+    }
+
+    /** Runs only the transactional predecessor of a populated build. */
+    internal fun commitIndexCleanup(target: DiskMigrationTarget): RelationshipReadiness? {
+        check(preparesIndex && indexedBackfill == null)
+        val index = checkNotNull(nativeIndex)
+        val startup = target.inTransaction(writable = false) { session ->
             val state = readHistory(target, session)
-            check(state.relationshipReceipt == null && (preparesIndexAfterScripts || state.pendingIds.isEmpty())) {
+            val receipt = state.relationshipReceipt
+            val pending = state.pendingIds.isNotEmpty()
+            val local = operationLocal
+            check((preparesIndexAfterScripts || !pending) &&
+                (receipt == null || !pending && local?.isReceipt(receipt) == true)) {
                 "${target.description}: native-index preparation does not support pending scripts or a relationship receipt"
             }
-            val installed = checkNotNull(acquireOriginalRelationships(session))
-            verifyRuntimeBackings(session, installed.footprint)
-            ScalarSchemaMigration.preflight(
-                runtimeDeclarations, session, installed.footprint, state.intermediates, requireUnchanged = true,
-            )
-            val pending = state.pendingIds.isNotEmpty()
-            if (pending) index.requireMissingBeforeScripts(session)
-            pending
-        }
-        if (hasPending) {
-            target.inTransaction(writable = true) { session ->
-                scripts.runPending(session, mapOf(index.sourceClass to setOf(index.scopeProperty)))
+            // The edge lookup only chooses which proof to ask for. It does not prove absence.
+            val action = when {
+                receipt != null -> {
+                    index.requireMissingBeforeScripts(session)
+                    verifyReceipt(target, session, null, receipt)
+                    IndexCleanupStartup.Committed(receipt)
+                }
+                pending && local != null && session.schema.getClass(index.edgeClass) == null -> {
+                    val original = local.acquireOriginal(session)
+                    check(!original.installed) { "${target.description}: expected an absent current link" }
+                    index.requireCatalogMissingBeforeLinkPreparation(session)
+                    IndexCleanupStartup.FirstUse(original)
+                }
+                pending -> IndexCleanupStartup.ScalarScripts
+                else -> IndexCleanupStartup.Ready
             }
+            val stored = when (action) {
+                is IndexCleanupStartup.FirstUse -> null
+                is IndexCleanupStartup.Committed -> checkNotNull(local).footprint
+                else -> checkNotNull(acquireOriginalRelationships(session)).footprint
+            }
+            // A committed operation-local receipt already proves the stock edge backing.
+            verifyRuntimeBackings(session, if (action is IndexCleanupStartup.Committed) null else stored)
+            ScalarSchemaMigration.preflight(
+                runtimeDeclarations, session, stored ?: checkNotNull(local).footprint, state.intermediates,
+                storedRelationship = stored, requireUnchanged = true,
+            )
+            if (action == IndexCleanupStartup.ScalarScripts) index.requireMissingBeforeScripts(session)
+            action
+        }
+        return when (startup) {
+            is IndexCleanupStartup.FirstUse -> {
+                val receipt = target.inTransaction(writable = true) { session ->
+                    checkNotNull(scripts.runPending(
+                        session, emptyMap(), operationLocalLink = startup.original,
+                        finalizeOutcome = { checkNotNull(it) { "${target.description}: pending scripts did not create the current link" } },
+                    )).evidence
+                }
+                RelationshipReadiness(receipt) { session -> verifyReceipt(target, session, null, receipt) }
+            }
+            is IndexCleanupStartup.Committed -> RelationshipReadiness(startup.receipt)
+            IndexCleanupStartup.ScalarScripts -> {
+                target.inTransaction(writable = true) { session ->
+                    scripts.runPending(session, mapOf(index.sourceClass to setOf(index.scopeProperty)))
+                }
+                null
+            }
+            IndexCleanupStartup.Ready -> null
         }
     }
 

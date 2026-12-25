@@ -937,6 +937,139 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun buildsNativeIndexAfterOperationLocalLinksAndRecoversWithoutReplay() = isolated {
+        val link = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
+        val nativeName = "Issue_out_reviewer_link_scope_unique"
+        val retry = "local-retry"
+        val cold = "local-cold"
+        val seeds = mapOf(retry to listOf(1, 1, 2), cold to listOf(5, 6))
+        val attempt = listOf("locally-set-reviewers", "observe-local-reviewers")
+        fun catalog(executions: MutableList<String>) = listOf(
+            MigrationScript(attempt[0]) {
+                executions += attempt[0]
+                val reviewer = rows("Reviewer").single()
+                for (issue in rows("Issue")) {
+                    assertNull(issue.linkedRow(link))
+                    issue.setLink(link, reviewer)
+                }
+            },
+            MigrationScript(attempt[1]) {
+                executions += attempt[1]
+                for (issue in rows("Issue")) assertEquals("left", issue.linkedRow(link)?.requireText("name"))
+            },
+        )
+        install(ScopeOnlyIssue, Reviewer)
+        val identities = seeds.mapValues { (database, scopes) ->
+            start(CREATE_ONLY, databaseName = database) { store ->
+                store.transactional {
+                    val reviewer = Reviewer.new { name = "left" }
+                    scopes.map { scope -> ScopeOnlyIssue.new { this.scope = scope }.xdId } to reviewer.xdId
+                }
+            }
+        }
+
+        install(NativeIndexedIssue, Reviewer)
+        val coldRuns = mutableListOf<String>()
+        val coldCatalog = catalog(coldRuns)
+        fun occupyIndex(occupied: Boolean) {
+            withDiskMigrationTarget(base, cold, USER, PASSWORD, OPEN_EXISTING, assurances) { target ->
+                target.withSession { session ->
+                    if (occupied) session.schema.getClass("Issue").createIndex(
+                        nativeName, "NOTUNIQUE", null, mapOf("ignoreNullValues" to false), *arrayOf("scope"),
+                    )
+                    else session.sharedContext.indexManager.dropIndex(session, nativeName)
+                }
+            }
+        }
+        occupyIndex(true)
+        val conflict = rejectStart(PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS, coldCatalog, cold)
+        assertTrue(conflict.message.orEmpty().contains("Planned index catalog name is occupied"), "$conflict")
+        assertTrue(coldRuns.isEmpty())
+        val coldScripts = ScalarMigrationScripts(coldCatalog)
+        readDisk(cold) { session ->
+            val state = coldScripts.readState(session)
+            assertEquals(attempt, state.pendingIds)
+            assertNull(state.relationshipReceipt)
+            assertNull(session.schema.getClass("reviewer_link"))
+            assertNull(session.schema.getClass("Issue").getProperty("out_reviewer_link"))
+        }
+        occupyIndex(false)
+        val runner = ScalarMigrationRunner(XdModel.captureMigrationDeclarations(), coldScripts, PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS)
+        val receipt = withDiskMigrationTarget(base, cold, USER, PASSWORD, PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS, assurances) {
+            assertNotNull(runner.commitIndexCleanup(it)).receipt
+        }
+        rejectStart(OPEN_EXISTING, coldCatalog, cold)
+        occupyIndex(true)
+        rejectStart(PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS, coldCatalog, cold)
+        readDisk(cold) { session ->
+            val state = coldScripts.readState(session)
+            assertTrue(state.pendingIds.isEmpty())
+            assertEquals(receipt, state.relationshipReceipt)
+            assertTrue(session.schema.indexExists("reviewer_link_in_out_unique"))
+        }
+        occupyIndex(false)
+
+        val retryRuns = mutableListOf<String>()
+        val retryCatalog = catalog(retryRuns)
+        val duplicate = assertIs<UniqueIndexViolationException>(
+            rejectStart(PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS, retryCatalog, retry),
+        )
+        assertEquals("reviewer", duplicate.propertyName)
+        assertEquals(nativeName, assertIs<RecordDuplicatedException>(duplicate.cause).indexName)
+        assertEquals(attempt, retryRuns)
+        readDisk(retry) { session ->
+            val state = ScalarMigrationScripts(retryCatalog).readState(session)
+            assertTrue(state.pendingIds.isEmpty())
+            assertNull(state.relationshipReceipt)
+            assertNull(session.sharedContext.indexManager.getIndex(session, nativeName))
+        }
+        rejectStart(OPEN_EXISTING, retryCatalog, retry)
+
+        install(UnindexedNativeIssue, Reviewer)
+        val (retryIssues, retryReviewer) = identities.getValue(retry)
+        start(OPEN_EXISTING, retryCatalog, retry) { store ->
+            store.transactional {
+                val issues = UnindexedNativeIssue.all().toList().associateBy { it.xdId }
+                assertEquals(retryIssues.toSet(), issues.keys)
+                assertEquals(listOf(1, 1, 2), retryIssues.map { issues.getValue(it).scope })
+                assertTrue(issues.values.all { it.reviewer?.xdId == retryReviewer })
+                issues.getValue(retryIssues[1]).scope = 3
+            }
+        }
+
+        install(NativeIndexedIssue, Reviewer)
+        for ((database, scripts) in mapOf(retry to retryCatalog, cold to coldCatalog)) {
+            val (issues, reviewer) = identities.getValue(database)
+            val scopes = if (database == retry) listOf(1, 3, 2) else seeds.getValue(cold)
+            for (mode in listOf(PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS, OPEN_EXISTING)) {
+                start(mode, scripts, database) { store ->
+                    for ((scope, id) in scopes.zip(issues)) assertNativeHits(store, nativeName, "left", scope, setOf(id))
+                    store.transactional { assertEquals(reviewer, Reviewer.all().toList().single().xdId) }
+                }
+            }
+            readDisk(database) { session ->
+                val state = ScalarMigrationScripts(scripts).readState(session)
+                assertTrue(state.pendingIds.isEmpty())
+                assertNull(state.relationshipReceipt)
+                val tx = session.activeTransaction
+                val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, nativeName))
+                val target = tx.query("select from Reviewer").use { rows ->
+                    (rows.entityStream().iterator().asSequence().single() as EntityImpl).identity
+                }
+                for (scope in scopes) {
+                    val issue = tx.query("select from Issue where scope = ?", scope).use { rows ->
+                        (rows.entityStream().iterator().asSequence().single() as EntityImpl).identity
+                    }
+                    index.getRids(session, CompositeKey(target, scope)).use { assertEquals(listOf(issue), it.toList()) }
+                }
+            }
+        }
+        assertEquals(attempt, retryRuns)
+        assertEquals(attempt, coldRuns)
+        assertUnpublished()
+    }
+
+    @Test
     fun backfillsReviewersBeforeBuildingNativeIndexAndRecoversWithoutReplay() = isolated {
         val link = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
         val nativeName = "Issue_out_reviewer_link_scope_unique"
