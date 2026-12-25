@@ -112,6 +112,20 @@ owners=$(mktemp -d)
 
 V2 reassigns `ISSUE-42` from Kai to Sam and the next script reads the new owner. The launcher checks the installed one-owner constraint and verifies that the other issues retained their owners. No requirement is added or weakened.
 
+## Parent–child document move
+
+Use a fresh directory. `Folder.documents` is an optional child collection and `Document.folder` is a required parent.
+
+```sh
+folders=$(mktemp -d)
+"$demo" folder v1 "$folders"
+"$demo" folder fail "$folders"
+"$demo" folder v2 "$folders"
+"$demo" folder repeat "$folders"
+```
+
+V2 moves the Guide from Drafts to Published. The other documents keep their parents. The demo checks both named directions and the stored parent-role fields. The optional `fail` launch proves the original ownership is restored before a retry.
+
 ## Skip V2: direct versus stepped scalar upgrade
 
 V2 adds and populates an optional `normalizedName`. V3's Kotlin model no longer declares that field, but its script needs it to populate required `displayName`. Both routes keep the intermediate field as historical data; neither erases it.

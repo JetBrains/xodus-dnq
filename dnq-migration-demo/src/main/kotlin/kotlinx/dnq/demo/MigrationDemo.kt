@@ -56,7 +56,7 @@ internal enum class DemoPhase(val title: String) {
     CREATE("V1"), FAIL("rollback"), MIGRATE("V2"), LATEST("V3"), REPEAT("V2 repeat")
 }
 
-private enum class Scenario { SCALAR, ISSUE_PROJECT, REVIEWER, WATCHERS, LEAP, DIRECTED_WATCHERS, APPROVAL, REQUIRED_OWNER }
+private enum class Scenario { SCALAR, ISSUE_PROJECT, REVIEWER, WATCHERS, LEAP, DIRECTED_WATCHERS, APPROVAL, REQUIRED_OWNER, FOLDER }
 
 fun main(args: Array<String>) {
     val scenario = when (args.firstOrNull()) {
@@ -67,6 +67,7 @@ fun main(args: Array<String>) {
         "directed-watchers" -> Scenario.DIRECTED_WATCHERS
         "approval" -> Scenario.APPROVAL
         "required-owner" -> Scenario.REQUIRED_OWNER
+        "folder" -> Scenario.FOLDER
         else -> Scenario.SCALAR
     }
     if (scenario == Scenario.LEAP && args.getOrNull(1) == "compare") {
@@ -79,14 +80,14 @@ fun main(args: Array<String>) {
     }
     val phaseIndex = if (scenario == Scenario.SCALAR) 0 else 1
     val hasV3 = scenario == Scenario.LEAP || scenario == Scenario.DIRECTED_WATCHERS || scenario == Scenario.WATCHERS
-    val usage = "Usage: dnq-migration-demo [issue-project|reviewer|watchers|leap|directed-watchers|approval|required-owner] <phase> <directory>"
+    val usage = "Usage: dnq-migration-demo [issue-project|reviewer|watchers|leap|directed-watchers|approval|required-owner|folder] <phase> <directory>"
     require(args.size == phaseIndex + 2) { usage }
     val phase = when (args[phaseIndex]) {
         "v1" -> DemoPhase.CREATE
         "v2" -> DemoPhase.MIGRATE
         "v3" -> if (hasV3) DemoPhase.LATEST else throw IllegalArgumentException(usage)
         "repeat" -> DemoPhase.REPEAT
-        "fail" -> if (scenario == Scenario.ISSUE_PROJECT || scenario == Scenario.APPROVAL || hasV3) DemoPhase.FAIL
+        "fail" -> if (scenario == Scenario.ISSUE_PROJECT || scenario == Scenario.APPROVAL || scenario == Scenario.FOLDER || hasV3) DemoPhase.FAIL
             else throw IllegalArgumentException(usage)
         else -> throw IllegalArgumentException(usage)
     }
@@ -101,6 +102,7 @@ fun main(args: Array<String>) {
             Scenario.DIRECTED_WATCHERS -> runDirectedWatchersDemo(base, phase)
             Scenario.APPROVAL -> runOneToOneApprovalDemo(base, phase)
             Scenario.REQUIRED_OWNER -> runRequiredOwnerDemo(base, phase)
+            Scenario.FOLDER -> runParentChildDemo(base, phase)
             Scenario.SCALAR -> if (phase == DemoPhase.CREATE) createV1(base)
             else launchV2(base, repeat = phase == DemoPhase.REPEAT)
         }
