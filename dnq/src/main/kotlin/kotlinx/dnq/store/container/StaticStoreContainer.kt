@@ -25,17 +25,30 @@ import jetbrains.exodus.database.TransientEntityStore
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProvider
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProviderImpl
+import kotlinx.dnq.XdModel
+import kotlinx.dnq.migration.DiskStartupAssurances
+import kotlinx.dnq.migration.DiskStartupMode
+import kotlinx.dnq.migration.MigrationScript
+import kotlinx.dnq.migration.ScalarMigrationRunner
+import kotlinx.dnq.migration.ScalarMigrationScripts
+import kotlinx.dnq.migration.ScalarSchemaMigration
+import kotlinx.dnq.migration.withDiskMigrationTarget
+import kotlinx.dnq.util.captureModelDeclarations
+import kotlinx.dnq.util.initMetaData
+import java.io.Closeable
 import java.io.File
+import java.nio.file.Path
 
 object StaticStoreContainer : StoreContainer {
     private var _store: TransientEntityStore? = null
     var dbProvider: YTDBDatabaseProvider? = null
     var db: YouTrackDB? = null
-
+    private val initializingMigratedStore = ThreadLocal<TransientEntityStoreImpl>()
 
     override var store: TransientEntityStore
         get() {
-            return _store ?: throw IllegalStateException("Transient store is not initialized")
+            return _store ?: initializingMigratedStore.get()
+                ?: throw IllegalStateException("Transient store is not initialized")
         }
         set(value) {
             this._store = value
@@ -61,6 +74,61 @@ object StaticStoreContainer : StoreContainer {
         val store = createTransientEntityStore(dbProvider!!, entityStoreName)
         this.store = store
         return store
+    }
+
+    /**
+     * Starts DNQ against one exact embedded DISK database and runs [services] only after persisted
+     * migration readiness and successful DNQ runtime initialization. The store is closed and
+     * unpublished when [services] returns or throws; stop services before leaving the block.
+     *
+     * This opt-in scalar startup has automatic application indexing disabled and rejects model
+     * requests for unsupported schema, including explicit indexes and links. Complete model
+     * registration first and keep it stable. Entity-type initializers must not publish the store
+     * or start services. The launcher must keep [assurances] true through startup and must not
+     * initialize this container concurrently or recursively.
+     */
+    fun <T> withMigratedDiskStore(
+        baseDirectory: Path,
+        databaseName: String,
+        user: String,
+        password: String,
+        mode: DiskStartupMode,
+        assurances: DiskStartupAssurances,
+        scripts: List<MigrationScript> = emptyList(),
+        services: (TransientEntityStoreImpl) -> T,
+    ): T {
+        check(_store == null && dbProvider == null && db == null && initializingMigratedStore.get() == null) {
+            "XD-1293: static DNQ container is already in use"
+        }
+        val catalog = ScalarMigrationScripts(scripts)
+        val capture = XdModel.captureModelDeclarations()
+        ScalarSchemaMigration.validateTarget(capture)
+        val runner = ScalarMigrationRunner(capture, catalog)
+        return withDiskMigrationTarget(baseDirectory, databaseName, user, password, mode, assurances) { target ->
+            runner.prepareForRuntime(target)
+            val provider = target.openVerifiedRuntimeProvider()
+            Closeable(provider::close).use {
+                val runtime = createTransientEntityStore(provider, databaseName)
+                Closeable(runtime::close).use {
+                    // Entity-type initialization can use the normal store on this thread only.
+                    initializingMigratedStore.set(runtime)
+                    try {
+                        initMetaData(XdModel.hierarchy, runtime)
+                    } finally {
+                        initializingMigratedStore.remove()
+                    }
+
+                    dbProvider = provider
+                    _store = runtime
+                    try {
+                        services(runtime)
+                    } finally {
+                        _store = null
+                        dbProvider = null
+                    }
+                }
+            }
+        }
     }
 
 }

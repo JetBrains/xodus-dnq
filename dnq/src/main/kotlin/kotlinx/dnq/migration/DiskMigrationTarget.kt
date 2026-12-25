@@ -20,13 +20,14 @@ import com.jetbrains.youtrackdb.api.DatabaseType
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
+import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProviderImpl
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 
-internal enum class DiskStartupMode { CREATE_ONLY, OPEN_EXISTING }
+enum class DiskStartupMode { CREATE_ONLY, OPEN_EXISTING }
 
 /**
  * Deployment prerequisites, not properties that can be inferred by opening or scanning the store.
@@ -34,7 +35,7 @@ internal enum class DiskStartupMode { CREATE_ONLY, OPEN_EXISTING }
  * DISK target (no aliases, other bindings, competing access or open callbacks) until readiness.
  * Access and storage assurances apply to the supplied credentials and this exact target.
  */
-internal data class DiskStartupAssurances(
+data class DiskStartupAssurances(
     val exclusiveTarget: Boolean,
     val unfilteredAdminAccess: Boolean,
     val safelyDecodableStorage: Boolean,
@@ -45,11 +46,18 @@ internal class DiskMigrationTarget internal constructor(
     private val params: YTDBDatabaseParams,
     val exclusivelyCreated: Boolean,
 ) {
+    val description: String
+        get() = "XD-1293 ${if (exclusivelyCreated) DiskStartupMode.CREATE_ONLY else DiskStartupMode.OPEN_EXISTING} " +
+            "${params.databasePath}/${params.databaseName}"
+
+    /** Only the runner's verified startup path may attach the runtime. The scope owns the manager. */
+    fun openVerifiedRuntimeProvider() = YTDBDatabaseProviderImpl.attachVerifiedStore(params, manager)
+
     /** A private, named native session, not a provider, pooled session or inherited transaction. */
     fun <T> withSession(block: (DatabaseSessionEmbedded) -> T): T =
         manager.open(params.databaseName, params.appUser.name, params.appUser.password).use { session ->
             check(session.activeTransactionOrNull == null) {
-                "XD-1293: inherited transaction for ${params.databasePath}/${params.databaseName}"
+                "$description: inherited transaction"
             }
             block(session)
         }
@@ -89,7 +97,9 @@ internal fun <T> withDiskMigrationTarget(
     }
 
     val params = YTDBDatabaseParams.builder().withDatabasePath(base.toString()).withDatabaseName(name)
-        .withDatabaseType(DatabaseType.DISK).withAppUser(user, password).withCallFsync(true).build()
+        .withDatabaseType(DatabaseType.DISK).withAppUser(user, password).withCallFsync(true)
+        .withAutoIndexSimpleProperties(false).withSkipSchemaApplication(true).withCloseDatabaseInDbProvider(false)
+        .build()
     return (YouTrackDBFactory.createEmbedded(params) as YouTrackDBImpl).use { manager ->
         val create = mode == DiskStartupMode.CREATE_ONLY
         if (create) {
