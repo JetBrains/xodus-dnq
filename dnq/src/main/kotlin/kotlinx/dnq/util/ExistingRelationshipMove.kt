@@ -37,20 +37,25 @@ import java.security.DigestOutputStream
 import java.security.MessageDigest
 import java.util.HexFormat
 
-/** Model intent for one unchanged standalone move. It grants no storage access. */
+/** Model intent for one unchanged standalone relationship. It grants no storage access. */
 internal class ExistingRelationshipMove private constructor(
     private val capture: CompleteDeclarationCapture,
-    private val one: ExpectedRelationshipBinding,
-    private val many: ExpectedRelationshipBinding?,
+    private val primary: ExpectedRelationshipBinding,
+    private val reciprocal: ExpectedRelationshipBinding?,
     private val mapping: ExpectedRelationshipMapping,
     layout: RelationshipLabelLayout,
 ) {
-    private val directions = listOfNotNull(one, many)
+    private val directions = listOfNotNull(primary, reciprocal)
+    private val removalOnly = primary.use.end.declaration.cardinality == _0_n
     val selections: List<RelationshipSchemaSelection> = directions.map {
         RelationshipSchemaSelection(it.use.end.declaration.property, it.use.end.slot)
     }
     val edgeLabels: Set<String> = directions.mapTo(linkedSetOf()) { it.label }
-    private val receiptKind = if (many == null) "1-directed" else "1"
+    private val receiptKind = when {
+        removalOnly -> "1-removal"
+        reciprocal == null -> "1-directed"
+        else -> "1"
+    }
     private val storage = directions.flatMap { it.edge.storage }
     private val bags = storage.filter { it.role == OUTGOING || it.role == INCOMING }
     val vertexFields: Map<String, Set<String>> = bags.groupBy({ it.owner }, { it.name }).mapValues { it.value.toSet() }
@@ -94,33 +99,35 @@ internal class ExistingRelationshipMove private constructor(
                     }
                 }
             }
-            val one = requireNotNull(bindings.singleOrNull { it.use.end.declaration.cardinality == _0_1 }) {
-                "Expected exactly one optional singleton end"
-            }
-            val forward = one.use.end.declaration
-            val many = bindings.singleOrNull { it !== one }
-            require(one.use.source != one.use.target &&
+            val primary = requireNotNull(
+                bindings.singleOrNull { it.use.end.declaration.cardinality == _0_1 }
+                    ?: bindings.takeIf { it.size == 2 && it.all { end -> end.use.end.declaration.cardinality == _0_n } }
+                        ?.minBy { it.use.source }
+            ) { "Expected an optional singleton or a reciprocal optional-many pair" }
+            val forward = primary.use.end.declaration
+            val reciprocal = bindings.singleOrNull { it !== primary }
+            require(primary.use.source != primary.use.target &&
                 capture.links.keys == bindings.mapTo(hashSetOf()) { it.use.end.slot } && mapping.indexFields.isEmpty()) {
                 "Unsupported existing relationship binding"
             }
-            if (many == null) {
-                requireConcreteStandalone(one.use.target)
+            if (reciprocal == null) {
+                requireConcreteStandalone(primary.use.target)
                 require(forward.endType == DirectedAssociationEnd && forward.oppositeProperty == null &&
                     forward.oppositeDatabaseNameOverride == null) {
                     "Expected an optional directed singleton without a declared inverse"
                 }
             } else {
-                val reverse = many.use.end.declaration
+                val reverse = reciprocal.use.end.declaration
                 require(forward.endType == UndirectedAssociationEnd && reverse.endType == UndirectedAssociationEnd &&
-                    reverse.cardinality == _0_n && one.use.target == many.use.source && many.use.target == one.use.source &&
+                    reverse.cardinality == _0_n && primary.use.target == reciprocal.use.source && reciprocal.use.target == primary.use.source &&
                     forward.oppositeProperty == reverse.property && reverse.oppositeProperty == forward.property) {
                     "Unsupported reciprocal relationship binding"
                 }
             }
-            require((many == null || !one.label.equals(many.label, ignoreCase = true)) && types.keys.none {
-                it.equals(one.label, ignoreCase = true) || many != null && it.equals(many.label, ignoreCase = true)
+            require((reciprocal == null || !primary.label.equals(reciprocal.label, ignoreCase = true)) && types.keys.none {
+                it.equals(primary.label, ignoreCase = true) || reciprocal != null && it.equals(reciprocal.label, ignoreCase = true)
             }) { "Competing declared relationship label" }
-            return ExistingRelationshipMove(capture, one, many, mapping, layout)
+            return ExistingRelationshipMove(capture, primary, reciprocal, mapping, layout)
         }
     }
 
@@ -156,16 +163,17 @@ internal class ExistingRelationshipMove private constructor(
                     2 -> source
                     else -> null
                 }
-                fun writeRole(role: Map<Physical, Physical>) {
-                    writeInt(role.size)
-                    for (peer in role.keys.sortedWith(compareBy(Physical::collection, Physical::position))) {
-                        physical(peer)
-                        if (peer != newPeer) physical(role.getValue(peer))
-                    }
-                }
-                writeRole(ends.outgoing)
-                writeRole(ends.incoming)
+                ends.writeWitness(this, newPeer)
             }
+        }
+    }
+
+    private data class Removal(val fromPrimary: Physical, val fromReciprocal: Physical) {
+        fun digest(primary: Members, reciprocal: Members) = witness {
+            physical(fromPrimary)
+            physical(fromReciprocal)
+            primary.writeWitness(this)
+            reciprocal.writeWitness(this)
         }
     }
 
@@ -201,8 +209,8 @@ internal class ExistingRelationshipMove private constructor(
             }
         }
         val reader = YouTrackDbRelationshipEvidenceReader()
-        val facts = reader.readSchemaFields(session, fields, one.label)
-        if (many == null) for (field in storage) {
+        val facts = reader.readSchemaFields(session, fields, primary.label)
+        if (reciprocal == null || removalOnly) for (field in storage) {
             val installed = schema.getClass(field.owner).getProperty(field.name)
             check(!installed.isReadonly && installed.regexp == null && installed.defaultValue == null &&
                 (field.bounds != null || installed.min == null && installed.max == null &&
@@ -253,16 +261,20 @@ internal class ExistingRelationshipMove private constructor(
             check(observe(session) == original) { "Installed relationship binding changed since original preflight" }
         }
 
-        internal fun evidence(source: Physical, former: Physical, destination: Physical, membership: String): String =
-            listOf(receiptKind, source.collection, source.position, former.collection, former.position,
-                destination.collection, destination.position, original.digest(), membership).joinToString(":")
+        internal fun evidence(membership: String, vararg affected: Physical): String = buildString {
+            append(receiptKind)
+            for (id in affected) append(':').append(id.collection).append(':').append(id.position)
+            append(':').append(original.digest()).append(':').append(membership)
+        }
 
         fun verifyPersistedOutcome(session: DatabaseSessionEmbedded, evidence: String) {
             requireCommitted(session)
-            require(evidence.length <= MAX_RECEIPT_LENGTH) { "Oversized existing move receipt" }
+            require(evidence.length <= MAX_RECEIPT_LENGTH) { "Oversized existing relationship receipt" }
             val parts = evidence.split(':')
-            require(parts.size == 9 && parts[0] == receiptKind && parts[8].matches(Regex("[0-9a-f]{64}"))) {
-                "Invalid existing move receipt"
+            require(parts.size == if (removalOnly) 7 else 9) { "Invalid existing relationship receipt size" }
+            val membership = parts.last()
+            require(parts[0] == receiptKind && membership.matches(Regex("[0-9a-f]{64}"))) {
+                "Invalid existing relationship receipt"
             }
             fun id(index: Int): Physical {
                 val collection = parts[index].toIntOrNull()
@@ -273,11 +285,16 @@ internal class ExistingRelationshipMove private constructor(
                 return Physical(collection, position)
             }
             val source = id(1)
-            val former = id(3)
-            val destination = id(5)
-            require(source != former && source != destination && former != destination) { "Duplicate move receipt identities" }
-            check(parts[7] == original.digest()) { "Existing move receipt does not match the installed binding" }
-            open(session).verifyPersistedMembership(source, former, destination, parts[8])
+            val other = id(3)
+            require(source != other) { "Duplicate relationship receipt identities" }
+            check(parts[parts.lastIndex - 1] == original.digest()) { "Relationship receipt does not match the installed binding" }
+            if (removalOnly) {
+                open(session).verifyPersistedRemoval(source, other, membership)
+            } else {
+                val destination = id(5)
+                require(source != destination && other != destination) { "Duplicate move receipt identities" }
+                open(session).verifyPersistedMove(source, other, destination, membership)
+            }
         }
 
         fun open(session: DatabaseSessionEmbedded): Operations = Operations(session, this)
@@ -289,6 +306,20 @@ internal class ExistingRelationshipMove private constructor(
             if (out == null) outgoing else outgoing + (peer to out),
             if (back == null) incoming else incoming + (peer to back),
         )
+
+        fun stable() = outgoing.values.all { it.position >= 0 } && incoming.values.all { it.position >= 0 }
+
+        fun writeWitness(output: DataOutputStream, newPeer: Physical? = null) {
+            fun writeRole(role: Map<Physical, Physical>) {
+                output.writeInt(role.size)
+                for (peer in role.keys.sortedWith(compareBy(Physical::collection, Physical::position))) {
+                    output.physical(peer)
+                    if (peer != newPeer) output.physical(role.getValue(peer))
+                }
+            }
+            writeRole(outgoing)
+            writeRole(incoming)
+        }
     }
 
     /** Bounded detached proof; persistence and clearing are the runner's responsibility. */
@@ -310,7 +341,14 @@ internal class ExistingRelationshipMove private constructor(
             }
         }
 
-        private fun opposite(binding: ExpectedRelationshipBinding) = if (binding === one) many else one
+        private fun opposite(binding: ExpectedRelationshipBinding) = if (binding === primary) reciprocal else primary
+
+        private fun collectionEnd(source: VertexEntityImpl, name: String): ExpectedRelationshipBinding {
+            val type = view.type(source)
+            return requireNotNull(directions.singleOrNull {
+                it.use.source == type && it.use.end.declaration.cardinality == _0_n && it.use.end.declaration.databaseName == name
+            }) { "No declared reciprocal collection end [$name] on ${source.identity}" }
+        }
 
         private fun checkHelpers(vertex: VertexEntityImpl) {
             check(vertex.rawEntries.none { it.key in helpers && it.value.exists() }) {
@@ -340,15 +378,13 @@ internal class ExistingRelationshipMove private constructor(
         }
 
         fun linkedRow(source: VertexEntityImpl, name: String): VertexEntityImpl? {
-            requireEnd(source, name, one)
-            return read(source, one).singleOrNull()?.target
+            require(!removalOnly) { "No declared singleton end [$name]" }
+            requireEnd(source, name, primary)
+            return read(source, primary).singleOrNull()?.target
         }
 
-        fun linkedRows(source: VertexEntityImpl, name: String): List<VertexEntityImpl> {
-            val reciprocal = requireNotNull(many) { "No declared reciprocal collection end [$name]" }
-            requireEnd(source, name, reciprocal)
-            return read(source, reciprocal).map { it.target }
-        }
+        fun linkedRows(source: VertexEntityImpl, name: String): List<VertexEntityImpl> =
+            read(source, collectionEnd(source, name)).map { it.target }
 
         private fun members(
             source: VertexEntityImpl,
@@ -366,60 +402,101 @@ internal class ExistingRelationshipMove private constructor(
         }
 
         private fun targetMembers(target: VertexEntityImpl): Members {
-            if (many != null) return members(target, many)
-            check(view.type(target) == one.use.target)
+            if (reciprocal != null) return members(target, reciprocal)
+            check(view.type(target) == primary.use.target)
             checkHelpers(target)
-            val incoming = view.readIncomingFromSingletons(target, one.use.end.slot, one.use.source)
+            val incoming = view.readIncomingFromSingletons(target, primary.use.end.slot, primary.use.source)
             return Members(emptyMap(), incoming.associate { it.source.key() to it.rid.key() })
         }
 
-        internal fun verifyPersistedMembership(source: Physical, former: Physical, destination: Physical, expected: String) {
-            fun load(id: Physical): VertexEntityImpl {
-                val row = session.activeTransaction.loadVertex(RecordId(id.collection, id.position)) as VertexEntityImpl
-                check(row.identity.key() == id) { "Unexpected persisted move endpoint $id" }
-                return row
-            }
-            val current = listOf(members(load(source), one), targetMembers(load(former)), targetMembers(load(destination)))
+        private fun load(id: Physical): VertexEntityImpl {
+            val row = session.activeTransaction.loadVertex(RecordId(id.collection, id.position)) as VertexEntityImpl
+            check(row.identity.key() == id) { "Unexpected persisted relationship endpoint $id" }
+            return row
+        }
+
+        internal fun verifyPersistedMove(source: Physical, former: Physical, destination: Physical, expected: String) {
+            val current = listOf(members(load(source), primary), targetMembers(load(former)), targetMembers(load(destination)))
             check(Move(source, former, destination).digest(current) == expected) { "Persisted move membership differs" }
+        }
+
+        internal fun verifyPersistedRemoval(source: Physical, target: Physical, expected: String) {
+            val current = Removal(source, target).digest(members(load(source), primary), targetMembers(load(target)))
+            check(current == expected) { "Persisted removal membership differs" }
+        }
+
+        /** Remove just this existing reciprocal membership; the caller aborts on a failed native application or readback. */
+        fun removeExistingLink(source: VertexEntityImpl, name: String, target: VertexEntityImpl) {
+            require(removalOnly) { "Removal requires two declared optional-many ends" }
+            check(outcome == null) { "Only one existing relationship edit is supported" }
+            val direction = collectionEnd(source, name)
+            val opposite = checkNotNull(opposite(direction))
+            require(view.type(target) == direction.use.target) { "Wrong target type for [$name]" }
+            val from = source.identity.key()
+            val to = target.identity.key()
+            val sourceBefore = members(source, direction)
+            val forward = requireNotNull(sourceBefore.outgoing[to]) { "No existing membership at [$name] for ${target.identity}" }
+            val back = sourceBefore.incoming.getValue(to)
+            val targetBefore = members(target, opposite)
+            check(forward != back && targetBefore.outgoing[from] == back && targetBefore.incoming[from] == forward) {
+                "Unproved reciprocal membership at [$name]"
+            }
+            val sourceAfter = sourceBefore.without(to)
+            val targetAfter = targetBefore.without(from)
+            check(from.position >= 0 && to.position >= 0 && sourceAfter.stable() && targetAfter.stable()) {
+                "Removal requires persistent endpoints and unaffected edge identities"
+            }
+            val plan = YouTrackDbRelationshipEditPlan.remove(view, source, direction.use.end.slot, target)
+            check(plan.parentChanges.isEmpty() && plan.additions.isEmpty() && plan.removals.size == 2 &&
+                plan.removals.map { it.rid.key() }.toSet() == setOf(forward, back)) { "Unexpected membership removal plan" }
+
+            YouTrackDbRelationshipWriter(session).apply(plan)
+            check(members(source, direction) == sourceAfter && members(target, opposite) == targetAfter) {
+                "Unexpected native removal membership"
+            }
+            // Canonical endpoint order is independent of which script-visible end initiated removal.
+            val removal = if (direction === primary) Removal(from, to) else Removal(to, from)
+            val membership = if (direction === primary) removal.digest(sourceAfter, targetAfter)
+                else removal.digest(targetAfter, sourceAfter)
+            outcome = Outcome(installed, installed.evidence(membership, removal.fromPrimary, removal.fromReciprocal))
         }
 
         /** If native application or readback fails, the caller must abort its transaction. */
         fun moveExistingLink(source: VertexEntityImpl, name: String, destination: VertexEntityImpl) {
+            require(!removalOnly) { "Move requires a declared optional singleton end" }
             check(outcome == null) { "Only one existing relationship move is supported" }
-            requireEnd(source, name, one)
-            require(view.type(destination) == one.use.target) { "Wrong destination type for [$name]" }
-            val current = checked(source, one)
+            requireEnd(source, name, primary)
+            require(view.type(destination) == primary.use.target) { "Wrong destination type for [$name]" }
+            val current = checked(source, primary)
             val former = requireNotNull(current.singleOrNull()?.target) { "A move requires an assigned source" }
             require(former !== destination) { "A move requires a different destination" }
             val from = source.identity.key()
             val old = former.identity.key()
             val to = destination.identity.key()
-            val sourceBefore = members(source, one, current)
+            val sourceBefore = members(source, primary, current)
             val formerBefore = targetMembers(former)
             val destinationBefore = targetMembers(destination)
-            check(listOf(from, old, to).all { it.position >= 0 } &&
-                listOf(formerBefore.without(from), destinationBefore).all { state ->
-                    (state.outgoing.values + state.incoming.values).all { it.position >= 0 }
-                }) { "A move requires persistent affected rows and unaffected edge identities" }
-            val plan = YouTrackDbRelationshipEditPlan.set(view, source, one.use.end.slot, destination)
+            check(listOf(from, old, to).all { it.position >= 0 } && formerBefore.without(from).stable() &&
+                destinationBefore.stable()) { "A move requires persistent affected rows and unaffected edge identities" }
+            val plan = YouTrackDbRelationshipEditPlan.set(view, source, primary.use.end.slot, destination)
             val expectedRemovals = (sourceBefore.outgoing.values + sourceBefore.incoming.values).toSet()
             check(plan.parentChanges.isEmpty() && plan.removals.size == directions.size &&
                 plan.removals.mapTo(hashSetOf()) { it.rid.key() } == expectedRemovals &&
                 plan.additions.size == directions.size && plan.additions.any { it.source === source && it.target === destination } &&
-                (many == null || plan.additions.any { it.source === destination && it.target === source })) {
+                (reciprocal == null || plan.additions.any { it.source === destination && it.target === source })) {
                 "Unexpected existing move plan"
             }
 
             val written = YouTrackDbRelationshipWriter(session).apply(plan).additions
             val forward = written.single { it.source === source }.rid.key()
-            val reverse = if (many == null) null else written.single { it.source === destination }.rid.key()
+            val reverse = if (reciprocal == null) null else written.single { it.source === destination }.rid.key()
             val sourceAfter = sourceBefore.without(old).with(to, forward, reverse)
             val formerAfter = formerBefore.without(from)
             val destinationAfter = destinationBefore.with(from, reverse, forward)
-            check(members(source, one) == sourceAfter && targetMembers(former) == formerAfter &&
+            check(members(source, primary) == sourceAfter && targetMembers(former) == formerAfter &&
                 targetMembers(destination) == destinationAfter) { "Unexpected native move membership" }
             val membership = Move(from, old, to).digest(listOf(sourceAfter, formerAfter, destinationAfter))
-            outcome = Outcome(installed, installed.evidence(from, old, to, membership))
+            outcome = Outcome(installed, installed.evidence(membership, from, old, to))
         }
     }
 }

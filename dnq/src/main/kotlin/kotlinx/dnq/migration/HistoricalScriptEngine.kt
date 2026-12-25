@@ -361,8 +361,16 @@ internal class HistoricalScriptEngine(
             }
 
             override fun moveExistingLink(name: String, target: MigrationRow) = related {
+                moveExistingLink(vertex(), name, targetVertex(target))
+            }
+
+            override fun removeExistingLink(name: String, target: MigrationRow) = related {
+                removeExistingLink(vertex(), name, targetVertex(target))
+            }
+
+            private fun targetVertex(target: MigrationRow): VertexEntityImpl {
                 require(target is NativeRow && target.run === run) { "Relationship destination belongs to another script attempt" }
-                moveExistingLink(vertex(), name, target.vertex())
+                return target.vertex()
             }
 
             private fun vertex() = checkNotNull(row as? VertexEntityImpl) { "Relationship endpoint is not a vertex" }

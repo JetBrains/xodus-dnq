@@ -268,6 +268,107 @@ class ExistingRelationshipMoveDiskTest {
     }
 
     @Test
+    fun removesOnlyOneReciprocalMembershipOnDiskWithRuntimeLabels() {
+        val watchers = DeclarationPropertyId("Issue", "watchers")
+        val watchedIssues = DeclarationPropertyId("Watcher", "watchedIssues")
+        val types = listOf(
+            TypeDeclaration("Issue", false, emptyList(), NATURAL, endpoints = listOf(
+                EndpointDeclaration(watchers, "watchers", null, "Watcher", watchedIssues, null, _0_n,
+                    UndirectedAssociationEnd, CLEAR, FAIL, NATURAL))),
+            TypeDeclaration("Watcher", false, emptyList(), NATURAL, endpoints = listOf(
+                EndpointDeclaration(watchedIssues, "watchedIssues", null, "Issue", watchers, null, _0_n,
+                    UndirectedAssociationEnd, CLEAR, FAIL, NATURAL))),
+        )
+        val declared = candidateCapture(types)
+        val removal = assertNotNull(ExistingRelationshipMove.select(declared, DNQ_RUNTIME))
+        val historical = assertNotNull(ExistingRelationshipMove.select(declared))
+        val forwardLabel = "watchers_link"
+        val backLabel = "watchedIssues_link"
+        assertEquals(setOf(forwardLabel, backLabel), removal.edgeLabels)
+        val params = params()
+        val ids = open(params, create = true) {
+            val init = begin()
+            schema.createVertexClass("Issue")
+            schema.createVertexClass("Watcher")
+            removal.prepareNewStore(this)
+            init.commit()
+
+            val tx = begin()
+            val rows = (0..3).map { index ->
+                (newVertex(if (index < 2) "Issue" else "Watcher") as VertexEntityImpl).apply {
+                    setProperty("marker", index)
+                }
+            }
+            for ((issue, watcher) in listOf(0 to 2, 0 to 3, 1 to 2)) {
+                rows[issue].addEdge(rows[watcher], forwardLabel)
+                rows[watcher].addEdge(rows[issue], backLabel)
+            }
+            tx.commit()
+            rows.map { it.identity.key() }
+        }
+
+        fun DatabaseSessionEmbedded.memberships(): List<Bags> {
+            for ((index, id) in ids.withIndex()) assertEquals(index, load(id).getProperty<Int>("marker"))
+            return snapshot(ids, forwardLabel, backLabel, issueCount = 2)
+        }
+
+        val (expected, witness) = open(params) {
+            val (installed, original) = read {
+                assertFailsWith<IllegalStateException> { historical.acquireOriginal(this) }
+                removal.acquireOriginal(this) to memberships()
+            }
+            val after = original.mapIndexed { index, bags ->
+                when (index) {
+                    0 -> Bags(bags.outgoing - ids[2], bags.incoming - ids[2])
+                    2 -> Bags(bags.outgoing - ids[0], bags.incoming - ids[0])
+                    else -> bags
+                }
+            }
+            fun attempt(commit: Boolean): String {
+                val tx = begin()
+                val (issue, otherIssue, watcher, otherWatcher) = ids.map { load(it) }
+                val operations = installed.open(this)
+                assertEquals(setOf(watcher, otherWatcher), operations.linkedRows(issue, "watchers").toSet())
+                assertEquals(setOf(issue, otherIssue), operations.linkedRows(watcher, "watchedIssues").toSet())
+                assertFailsWith<IllegalArgumentException> { operations.removeExistingLink(otherIssue, "watchers", otherWatcher) }
+                assertFailsWith<IllegalArgumentException> { operations.moveExistingLink(issue, "watchers", otherWatcher) }
+                assertEquals(0, tx.recordOperationsCount)
+
+                if (commit) operations.removeExistingLink(watcher, "watchedIssues", issue)
+                else operations.removeExistingLink(issue, "watchers", watcher)
+                assertSame(tx, activeTransaction)
+                val later = installed.open(this)
+                assertEquals(listOf(otherWatcher), later.linkedRows(issue, "watchers"))
+                assertEquals(listOf(otherIssue), later.linkedRows(watcher, "watchedIssues"))
+                assertEquals(after, memberships())
+                val evidence = assertNotNull(operations.outcome).evidence
+                if (commit) tx.commit() else tx.rollback()
+                return evidence
+            }
+            val rolledBack = attempt(commit = false)
+            read {
+                assertEquals(original, memberships())
+                assertFailsWith<IllegalStateException> { installed.verifyPersistedOutcome(this, rolledBack) }
+            }
+            val committed = attempt(commit = true)
+            assertEquals(rolledBack, committed)
+            after to committed
+        }
+
+        open(params) {
+            read {
+                val rebound = assertNotNull(ExistingRelationshipMove.select(candidateCapture(types.reversed()), DNQ_RUNTIME))
+                val installed = rebound.acquireOriginal(this)
+                installed.verifyPersistedOutcome(this, witness)
+                assertEquals(expected, memberships())
+                val operations = installed.open(this)
+                assertEquals(listOf(load(ids[3])), operations.linkedRows(load(ids[0]), "watchers"))
+                assertEquals(listOf(load(ids[1])), operations.linkedRows(load(ids[2]), "watchedIssues"))
+            }
+        }
+    }
+
+    @Test
     fun untypedInstalledEndpointIsRefusedInOriginalCommittedRead() {
         val params = params()
         open(params, create = true) {
@@ -310,13 +411,15 @@ class ExistingRelationshipMoveDiskTest {
     private data class Physical(val collection: Int, val position: Long)
     private data class Bags(val outgoing: Map<Physical, Physical>, val incoming: Map<Physical, Physical>)
 
-    private fun DatabaseSessionEmbedded.snapshot(ids: List<Physical>, outLabel: String, inLabel: String): List<Bags> =
+    private fun DatabaseSessionEmbedded.snapshot(
+        ids: List<Physical>, outLabel: String, inLabel: String, issueCount: Int = 4,
+    ): List<Bags> =
         ids.mapIndexed { index, id ->
             val vertex = load(id)
             fun members(field: String) = vertex.bag(field)?.iterator()?.asSequence()?.associate {
                 it.secondaryRid().key() to it.primaryRid().key()
             }.orEmpty()
-            if (index < 4) Bags(members("out_$outLabel"), members("in_$inLabel"))
+            if (index < issueCount) Bags(members("out_$outLabel"), members("in_$inLabel"))
             else Bags(members("out_$inLabel"), members("in_$outLabel"))
         }
 
