@@ -1399,6 +1399,94 @@ class ExistingRelationshipMoveDiskTest {
     }
 
     @Test
+    fun operationLocalFirstSetCreatesAndPopulatesOnlyItsOwnedDiskLayout() = withPreparationHierarchy {
+        XdModel.registerNodes(BackfillIssue, Project)
+        val selected = assertNotNull(ExistingRelationshipMove.selectOperationLocal(XdModel.captureMigrationDeclarations()))
+        val params = params()
+        val ids = open(params, create = true) {
+            val init = begin()
+            schema.createVertexClass("Issue")
+            schema.createVertexClass("Project")
+            init.commit()
+            val seed = begin()
+            val rows = List(5) { index ->
+                (newVertex(if (index < 3) "Issue" else "Project") as VertexEntityImpl).apply {
+                    setProperty("marker", index)
+                }
+            }
+            seed.commit()
+            rows.map { it.identity.key() }
+        }
+
+        fun DatabaseSessionEmbedded.assertLayoutAbsent() {
+            assertNull(schema.getClass("project_link"))
+            assertNull(schema.getClass("Issue").getProperty("out_project_link"))
+            assertNull(schema.getClass("Project").getProperty("in_project_link"))
+        }
+
+        open(params) {
+            val original = read { selected.acquireOriginal(this).also { assertFalse(it.installed) } }
+            val tx = begin()
+            val operations = original.open(this)
+            assertNull(operations.linkedRow("Issue", "project", "Project", load(ids[0])))
+            assertFailsWith<IllegalArgumentException> {
+                operations.setLink("Issue", "Project", "Project", load(ids[0]), load(ids[3]))
+            }
+            assertFailsWith<IllegalArgumentException> {
+                operations.setLink("Issue", "project", "Project", load(ids[0]), load(ids[1]))
+            }
+            assertLayoutAbsent()
+            assertNull(operations.finish())
+            tx.rollback()
+        }
+
+        fun attempt(commit: Boolean): ExistingRelationshipMove.Outcome = open(params) {
+            val original = read {
+                assertLayoutAbsent()
+                selected.acquireOriginal(this).also { assertFalse(it.installed) }
+            }
+            val tx = begin()
+            if (commit) load(ids[0]).setProperty("ordinary", "prior scalar edit")
+            val operations = original.open(this)
+            val first = load(ids[0])
+            val second = load(ids[1])
+            val project = load(ids[3])
+            assertNull(operations.linkedRow("Issue", "project", "Project", first))
+            operations.setLink("Issue", "project", "Project", first, project)
+            operations.setLink("Issue", "project", "Project", second, project)
+            assertSame(tx, activeTransaction)
+            assertSame(project, operations.linkedRow("Issue", "project", "Project", first))
+            assertSame(project, operations.linkedRow("Issue", "project", "Project", second))
+            assertNull(operations.linkedRow("Issue", "project", "Project", load(ids[2])))
+            val witness = assertNotNull(operations.finish())
+            if (commit) tx.commit() else tx.rollback()
+            witness
+        }
+        attempt(commit = false)
+        open(params) {
+            read {
+                assertLayoutAbsent()
+                assertFalse(selected.acquireOriginal(this).installed)
+                assertNull(load(ids[0]).getProperty<String>("ordinary"))
+            }
+        }
+        val committed = attempt(commit = true)
+        open(params) {
+            read {
+                val proved = selected.acquireOriginal(this)
+                assertTrue(proved.installed)
+                assertTrue(selected.isReceipt(committed.evidence))
+                selected.verifyReceipt(this, committed.evidence)
+                val view = assertNotNull(proved.legacyInstalled).open(this)
+                assertSame(load(ids[3]), view.linkedRow(load(ids[0]), "project"))
+                assertSame(load(ids[3]), view.linkedRow(load(ids[1]), "project"))
+                assertNull(view.linkedRow(load(ids[2]), "project"))
+                assertEquals("prior scalar edit", load(ids[0]).getProperty<String>("ordinary"))
+            }
+        }
+    }
+
+    @Test
     fun untypedInstalledEndpointIsRefusedInOriginalCommittedRead() {
         val params = params()
         open(params, create = true) {

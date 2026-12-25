@@ -22,6 +22,26 @@ import com.jetbrains.youtrackdb.internal.core.record.RecordAbstract
 import com.jetbrains.youtrackdb.internal.core.record.impl.EdgeEntityImpl
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader
 
+/** Capability for the one empty stock extent created by the current writer. */
+internal class OwnedNewRelationshipLayout(private val session: DatabaseSessionEmbedded, val label: String) {
+    private val tx = session.activeTransaction
+    private val atomic = checkNotNull(tx.atomicOperation)
+    private val schemaState = checkNotNull(session.txSchemaState) { "Expected transaction-local relationship schema" }
+
+    fun isCurrent(candidate: DatabaseSessionEmbedded): Boolean =
+        candidate === session && session.activeTransactionOrNull === tx && tx.isActive &&
+            tx.atomicOperation === atomic && session.effectiveReadAtomicOperation === atomic &&
+            session.txSchemaState === schemaState
+
+    /** A provisional coordinate is valid only when both actual local ownership views identify the new edge. */
+    fun ownsCollection(candidate: DatabaseSessionEmbedded, id: Int): Boolean {
+        if (!isCurrent(candidate)) return false
+        val schema = candidate.schema
+        return schema.getClassByCollectionId(id)?.name == label &&
+            schema.classes.singleOrNull { id in it.collectionIds }?.name == label
+    }
+}
+
 /**
  * Explicit cold preparation for a batch in one DNQ admin transaction. No concurrent schema changes,
  * read hooks or temporary committed-read overrides. Never populated from vertex fields or an index.
@@ -29,7 +49,8 @@ import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader
  */
 internal class YouTrackDbRelationshipEndpoints(
     private val session: DatabaseSessionEmbedded, labels: Set<String>,
-    extentOpens: YouTrackDbRelationshipEvidenceReader.ExtentOpens?
+    extentOpens: YouTrackDbRelationshipEvidenceReader.ExtentOpens?,
+    private val newLayout: OwnedNewRelationshipLayout? = null,
 ) {
     data class Edge(val rid: RID, val source: RID, val target: RID)
 
@@ -52,6 +73,7 @@ internal class YouTrackDbRelationshipEndpoints(
     private var generation = 0L
 
     init {
+        check(newLayout == null || labels.singleOrNull() == newLayout.label) { "Invalid new relationship extent scope" }
         guard()
         val before = tx.mutationVersion
         val schema = session.schema
@@ -63,9 +85,12 @@ internal class YouTrackDbRelationshipEndpoints(
             val buckets = Buckets()
             val seen = hashSetOf<RID>()
             for (id in cls.collectionIds) {
-                check(id >= 0 && schema.getClassByCollectionId(id)?.name == label && owners.put(id, label) == null) {
+                val owned = if (newLayout == null) id >= 0 && schema.getClassByCollectionId(id)?.name == label
+                    else newLayout.ownsCollection(session, id)
+                check(owned && owners.put(id, label) == null) {
                     "Uncertain extent owner: $id for [$label]"
                 }
+                if (newLayout != null) continue // Previously absent; only this writer can have rows in the new extent.
                 extentOpens?.opening(id)
                 YouTrackDbRelationshipEvidenceReader.openNativeExtent(session, id).use { rows ->
                     while (rows.hasNext()) {
@@ -89,7 +114,7 @@ internal class YouTrackDbRelationshipEndpoints(
 
     fun guard() {
         check(session.isActiveOnCurrentThread && session.activeTransactionOrNull === tx && tx.isActive &&
-            session.txSchemaState == null &&
+            (if (newLayout == null) session.txSchemaState == null else newLayout.isCurrent(session)) &&
             session.effectiveReadAtomicOperation === tx.atomicOperation && !tx.isCallBackProcessingInProgress &&
             session.hooks.isEmpty()) { "Relationship operation requires the original active caller view" }
         if (Thread.currentThread().isInterrupted) throw InterruptedException("Relationship operation interrupted")

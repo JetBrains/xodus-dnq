@@ -112,6 +112,7 @@ internal class ExistingRelationshipMove private constructor(
         private val edgeKeys = listOf(Edge.DIRECTION_IN, Edge.DIRECTION_OUT)
         private const val PREPARED_ASSIGNMENTS_RECEIPT = "1-prepared-assignments"
         private const val FINALIZED_REQUIRED_RECEIPT = "1-finalized-required-assignments"
+        private const val OPERATION_LOCAL_RECEIPT = "1-operation-local-directed"
 
         /** The optional predecessor is an expected storage contract, not a second current declaration. */
         fun selectRequiredDirectedTightening(
@@ -140,6 +141,14 @@ internal class ExistingRelationshipMove private constructor(
             val optional = ExistingRelationshipMove(capture,
                 optionalMapping.select(end.property, use.end.slot), null, optionalMapping, layout, exactStockDirected = true)
             return RequiredDirectedTightening(optional, required)
+        }
+
+        fun selectOperationLocal(capture: CompleteDeclarationCapture): OperationLocalDirected? {
+            val ends = capture.declarations.types.values.flatMap { it.endpoints }
+            val end = ends.singleOrNull() ?: return null
+            if (end.endType != DirectedAssociationEnd || end.cardinality != _0_1 ||
+                end.databaseNameOverride != null || end.property.kotlinName != end.databaseName) return null
+            return OperationLocalDirected(selectPreparedDirected(capture, end.property.owner, end.databaseName, end.oppositeType))
         }
 
         fun selectPreparedDirected(
@@ -310,6 +319,158 @@ internal class ExistingRelationshipMove private constructor(
         }
     }
 
+    internal class OperationLocalDirected internal constructor(private val selected: ExistingRelationshipMove) {
+        private val legacy by lazy {
+            ExistingRelationshipMove(selected.capture, selected.primary, null, selected.mapping, selected.layout, exactStockDirected = true)
+        }
+        val footprint = RelationshipFootprint(selected.edgeLabels, selected.vertexFields)
+
+        fun prepareNewStore(session: DatabaseSessionEmbedded) = selected.prepareNewStore(session)
+
+        fun acquireOriginal(session: DatabaseSessionEmbedded): OperationLocalOriginal {
+            selected.requireCommitted(session)
+            selected.requireCallerView(session)
+            val installed = if (session.schema.getClass(selected.primary.label) == null) {
+                selected.verifyStockDirectedFootprint(session, present = false)
+                checkNotNull(selected.preparedContents).requireAbsent(session)
+                null
+            } else legacy.acquireOriginal(session)
+            return OperationLocalOriginal(selected, session.storage, installed)
+        }
+
+        fun isReceipt(evidence: String): Boolean = evidence.startsWith("$OPERATION_LOCAL_RECEIPT:")
+
+        fun verifyReceipt(session: DatabaseSessionEmbedded, evidence: String) {
+            require(evidence.length <= MAX_RECEIPT_LENGTH) { "Oversized operation-local relationship receipt" }
+            val parts = evidence.split(':')
+            require(parts.size == 3 && parts[0] == OPERATION_LOCAL_RECEIPT &&
+                parts[2].matches(Regex("[0-9a-f]{64}"))) { "Invalid operation-local relationship receipt" }
+            val installed = selected.acquireOriginal(session)
+            installed.verifyOperationLocalBindingWitness(parts[1])
+            installed.open(session).verifyPreparedAssignments(parts[2])
+        }
+    }
+
+    internal class OperationLocalOriginal internal constructor(
+        private val selected: ExistingRelationshipMove,
+        private val storage: Storage,
+        val legacyInstalled: Installed?,
+    ) {
+        val installed: Boolean get() = legacyInstalled != null
+
+        fun open(session: DatabaseSessionEmbedded): OperationLocalOperations {
+            check(session.storage === storage) { "Wrong operation-local relationship target" }
+            selected.requireCallerView(session)
+            return OperationLocalOperations(selected, session, legacyInstalled)
+        }
+
+        fun verifyPersisted(session: DatabaseSessionEmbedded) {
+            check(session.storage === storage) { "Wrong operation-local relationship target" }
+            if (legacyInstalled != null) legacyInstalled.verifyPersisted(session) else {
+                selected.requireCommitted(session)
+                selected.requireCallerView(session)
+                selected.verifyStockDirectedFootprint(session, present = false)
+            }
+        }
+    }
+
+    internal class OperationLocalOperations internal constructor(
+        private val selected: ExistingRelationshipMove,
+        private val session: DatabaseSessionEmbedded,
+        private val installed: Installed?,
+    ) {
+        private val tx = session.activeTransaction
+        private val atomic = checkNotNull(tx.atomicOperation) { "Operation-local relationships require an owned writer" }
+        private val expected = linkedMapOf<Physical, Physical>()
+        private val existing by lazy { installed?.open(session) }
+        private var layout: OwnedNewRelationshipLayout? = null
+        private var view: YouTrackDbBoundRelationshipView? = null
+        private var finished = false
+
+        private fun requireWriter() {
+            check(!finished && session.activeTransactionOrNull === tx && tx.isActive && tx.atomicOperation === atomic &&
+                session.effectiveReadAtomicOperation === atomic && session.isActiveOnCurrentThread &&
+                !tx.isCallBackProcessingInProgress && session.hooks.isEmpty()) {
+                "Operation-local relationship lost the owned writer view"
+            }
+        }
+
+        private fun guard() {
+            requireWriter()
+            check(layout?.isCurrent(session) ?: (session.txSchemaState == null)) {
+                "Operation-local relationship lost its exact schema view"
+            }
+        }
+
+        private fun operand(vertex: VertexEntityImpl, type: String) {
+            require(vertex.boundedToSession === session && vertex.identity.isPersistent &&
+                tx.loadRecord(vertex.identity) === vertex && vertex.getImmutableSchemaClass(session)?.name == type) {
+                "Foreign, stale or wrong-type operation-local operand at ${vertex.identity}; expected [$type]"
+            }
+        }
+
+        private fun bindIntent(owner: String, name: String, targetType: String, source: VertexEntityImpl) {
+            guard()
+            require(selected.matchesDirectedSingleton(owner, name, targetType)) { "No exact declared operation-local link [$owner.$name]" }
+            operand(source, owner)
+        }
+
+        fun linkedRow(owner: String, name: String, targetType: String, source: VertexEntityImpl): VertexEntityImpl? {
+            bindIntent(owner, name, targetType, source)
+            return view?.readOutgoing(source, selected.primary.use.end.slot)?.singleOrNull()?.target
+                ?: existing?.linkedRow(source, name)
+        }
+
+        fun setLink(owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl) {
+            bindIntent(owner, name, targetType, source)
+            operand(target, targetType)
+            check(installed == null) { "Operation-local mutation requires a link newly created by this writer" }
+            val active = view ?: createLayout()
+            val plan = YouTrackDbRelationshipEditPlan.assignVacantDirected(
+                active, selected.primary.use.end.slot, listOf(source to target),
+            )
+            YouTrackDbRelationshipWriter(session).apply(plan)
+            check(expected.put(source.identity.key(), target.identity.key()) == null)
+            check(active.readOutgoing(source, selected.primary.use.end.slot).single().target === target) {
+                "Wrong pending operation-local membership"
+            }
+        }
+
+        private fun createLayout(): YouTrackDbBoundRelationshipView {
+            val label = selected.primary.label
+            selected.verifyStockDirectedFootprint(session, present = false)
+            checkNotNull(selected.preparedContents).requireAbsent(session)
+            selected.prepareNewStore(session)
+            requireWriter()
+            session.schema.getClass(label).createIndex(legacyIndexName(label, edgeKeys, unique = true),
+                SchemaClass.INDEX_TYPE.UNIQUE, Edge.DIRECTION_IN, Edge.DIRECTION_OUT)
+            val owned = OwnedNewRelationshipLayout(session, label)
+            layout = owned
+            guard()
+            selected.observeBound(session, owned)
+            return YouTrackDbBoundRelationshipView.prepareOwnedNew(
+                session, selected.capture, selected.selections.single(), selected.mapping, owned,
+            ).also { view = it }
+        }
+
+        fun finish(): Outcome? {
+            guard()
+            val active = view
+            if (active == null) {
+                check(layout == null) { "Incomplete operation-local relationship preparation" }
+                finished = true
+                return null
+            }
+            val actual = checkNotNull(selected.preparedContents).read(active)
+            check(expected.isNotEmpty() && actual == expected) { "Unexpected operation-local relationship membership" }
+            guard()
+            val observed = selected.observeBound(session, checkNotNull(layout))
+            val receipt = "$OPERATION_LOCAL_RECEIPT:${observed.digest(allocatedEdge = selected.primary.label)}:${assignmentWitness(actual)}"
+            finished = true
+            return selected.Outcome(receipt, OperationLocalDirected(selected)::verifyReceipt)
+        }
+    }
+
     internal class RequiredDirectedTightening internal constructor(
         private val optional: ExistingRelationshipMove,
         private val required: ExistingRelationshipMove,
@@ -341,7 +502,7 @@ internal class ExistingRelationshipMove private constructor(
             require(parts.size == 3 && parts[0] == FINALIZED_REQUIRED_RECEIPT &&
                 parts[2].matches(Regex("[0-9a-f]{64}"))) { "Invalid required transition receipt" }
             val installed = verifyRequired(session)
-            installed.verifyRequiredBindingWitness(parts[1])
+            installed.verifyBindingWitness(parts[1])
             installed.open(session).verifyRequiredMembershipWitness(contents, parts[2])
         }
 
@@ -451,11 +612,14 @@ internal class ExistingRelationshipMove private constructor(
     }
 
     private data class BindingFacts(val schema: SchemaFacts, val collections: Map<String, Set<Int>>) {
-        fun digest(tightened: ExpectedLinkStorage? = null) = witness {
+        fun digest(tightened: ExpectedLinkStorage? = null, allocatedEdge: String? = null) = witness {
             for ((owner, ids) in collections.toSortedMap()) {
                 writeUTF(owner)
                 writeInt(ids.size)
-                for (id in ids.sorted()) writeInt(id)
+                if (owner == allocatedEdge) {
+                    check(ids.size == 1) { "Expected one newly allocated relationship collection [$owner]" }
+                    writeInt(0) // The exact scoped provisional collection receives its persistent coordinate at commit.
+                } else for (id in ids.sorted()) writeInt(id)
             }
             writeUTF("")
             for ((name, cls) in schema.classes.toSortedMap()) {
@@ -595,6 +759,11 @@ internal class ExistingRelationshipMove private constructor(
 
     private fun observe(session: DatabaseSessionEmbedded): BindingFacts {
         requireCallerView(session)
+        return observeBound(session)
+    }
+
+    /** Caller supplies the normal committed-schema guard or the private newly owned layout guard. */
+    private fun observeBound(session: DatabaseSessionEmbedded, owned: OwnedNewRelationshipLayout? = null): BindingFacts {
         val binder = YouTrackDbRelationshipOperationBinding(capture, mapping)
         for (selection in selections) {
             when (val bound = binder.bind(session, selection, selection.slot.host)) {
@@ -642,8 +811,13 @@ internal class ExistingRelationshipMove private constructor(
                 "Missing concrete relationship extent for [$name]"
             }
             cls.collectionIds.toSet().also { ids ->
-                check(ids.all { it >= 0 && schema.getClassByCollectionId(it)?.name == name }) {
-                    "Unknown relationship extent owner for [$name]"
+                check(ids.all {
+                    if (owned?.label == name) owned.ownsCollection(session, it)
+                    else it >= 0 && schema.getClassByCollectionId(it)?.name == name
+                }) {
+                    "Unknown relationship extent owner for [$name]: collections=$ids, reverse=" +
+                        ids.associateWith { schema.getClassByCollectionId(it)?.name } + ", claims=" +
+                        schema.classes.filter { cls -> cls.collectionIds.any { it in ids } }.map { it.name }
                 }
             }
         }
@@ -714,8 +888,14 @@ internal class ExistingRelationshipMove private constructor(
         /** Projection of the three allowed flags from independently checked optional facts, not an installed observation. */
         internal fun expectedRequiredBindingWitness(outgoing: ExpectedLinkStorage): String = original.digest(outgoing)
 
-        internal fun verifyRequiredBindingWitness(expected: String) {
-            check(original.digest() == expected) { "Finalized receipt does not match the installed required binding" }
+        internal fun verifyOperationLocalBindingWitness(expected: String) {
+            check(original.digest(allocatedEdge = primary.label) == expected) {
+                "Operation-local receipt does not match the installed relationship binding"
+            }
+        }
+
+        internal fun verifyBindingWitness(expected: String) {
+            check(original.digest() == expected) { "Receipt does not match the installed relationship binding" }
         }
 
         fun verifyPersisted(session: DatabaseSessionEmbedded) {
