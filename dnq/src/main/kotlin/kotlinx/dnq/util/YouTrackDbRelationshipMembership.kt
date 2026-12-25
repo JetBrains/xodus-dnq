@@ -27,7 +27,8 @@ internal data class KnownEmptyRelationship(val source: Physical, val slot: LinkS
 /** Checks storage in a fresh committed caller view. No writer or index evidence is inferred. */
 internal class YouTrackDbRelationshipMembership(
     capture: CompleteDeclarationCapture,
-    selections: List<RelationshipSchemaSelection>
+    selections: List<RelationshipSchemaSelection>,
+    mapping: ExpectedRelationshipMapping = ExpectedRelationshipMapping(capture),
 ) {
     private data class Scope(
         val label: String, val outgoing: ExpectedLinkStorage, val incoming: ExpectedLinkStorage,
@@ -36,11 +37,10 @@ internal class YouTrackDbRelationshipMembership(
 
     private data class FieldCheck(val scope: Scope, val storage: ExpectedLinkStorage)
 
-    private val schema = YouTrackDbRelationshipSchemaPreparation(capture, selections)
+    private val schema = YouTrackDbRelationshipSchemaPreparation(capture, selections, mapping)
     private val byLabel = mutableMapOf<String, Scope>()
     private val bySlot = mutableMapOf<LinkSlotId, Scope>()
     private val fields = buildMap<String, MutableMap<String, FieldCheck>> {
-        val mapping = ExpectedRelationshipMapping(capture)
         val descendants = mutableMapOf<String, MutableSet<String>>()
         for (type in capture.declarations.types.values) if (type.registrationCategory == NATURAL) {
             for (base in type.ancestors) descendants.getOrPut(base) { mutableSetOf(base) }.add(type.name)

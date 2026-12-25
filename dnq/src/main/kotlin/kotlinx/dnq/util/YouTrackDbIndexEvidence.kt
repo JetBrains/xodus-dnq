@@ -18,6 +18,7 @@ package kotlinx.dnq.util
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.id.RecordId
+import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.linkTargetEntityIdPropertyName
 import jetbrains.exodus.query.metadata.CommittedIndexView
 import jetbrains.exodus.query.metadata.IndexBagField
 import jetbrains.exodus.query.metadata.NativeIndexComponent.LinkBagByValue
@@ -37,18 +38,20 @@ internal fun CompleteDeclarationCapture.nativeIndexPhases(
     autoIndex: Boolean, separatelyManagedNames: Set<String>
 ): DeclarationIndexPhases {
     val target = expectedRelationshipTarget()
-    return DeclarationIndexPhases(this, autoIndex, { ExpectedNativeLinkIndexAdapter(target) },
-        { YouTrackDbIndexEvidence(it, target.indexFields) }, separatelyManagedNames)
+    return DeclarationIndexPhases(planIndexes(autoIndex), ExpectedNativeLinkIndexAdapter(target),
+        YouTrackDbIndexEvidence(this, ExpectedRelationshipMapping(target)), separatelyManagedNames)
 }
 
 /** Retain only declaration facts across views. Never use an expected adapter result as a writer selection. */
-private class YouTrackDbIndexEvidence(
-    private val capture: CompleteDeclarationCapture, indexFields: Map<IndexFieldAddress, ExpectedLinkIndexField>
+internal class YouTrackDbIndexEvidence(
+    private val capture: CompleteDeclarationCapture,
+    private val mapping: ExpectedRelationshipMapping,
+    private val freshRuntimeBuild: Boolean = false,
 ) : NativeIndexPhaseEvidence {
-    private val binder = YouTrackDbRelationshipOperationBinding(capture)
+    private val binder = YouTrackDbRelationshipOperationBinding(capture, mapping)
     // An empty requiredHelpers set isn't proof of B's native-only writer scope. Every occurrence
     // excludes its own helper on its owner and descendants, not on unrelated siblings.
-    private val claims = indexFields.filterValues { !it.field.isProperty }
+    private val claims = mapping.indexFields.filterValues { !it.field.isProperty }
     private val sourcesByOwner = buildMap<String, MutableList<String>> {
         for (address in claims.keys) getOrPut(address.owner) { arrayListOf(address.owner) }
         for (type in capture.declarations.types.values) if (type.registrationCategory == NATURAL) {
@@ -113,8 +116,13 @@ private class YouTrackDbIndexEvidence(
                 }
                 val installed = session.schema.getClass(source)
                     ?: return Rejected(address, source, UNVERIFIABLE, "Missing source class [$source]")
-                if (installed.existsProperty(claim.helper.name)) {
-                    return Rejected(address, source, CONFLICT, "Cannot exclude existing helper [$source.${claim.helper.name}]")
+                val helper = when {
+                    installed.existsProperty(claim.helper.name) -> claim.helper.name
+                    freshRuntimeBuild -> linkTargetEntityIdPropertyName(binding.expected.label).takeIf(installed::existsProperty)
+                    else -> null
+                }
+                if (helper != null) {
+                    return Rejected(address, source, CONFLICT, "Cannot exclude existing helper [$source.$helper]")
                 }
             }
             verified[address] = VerifiedNativeLinkBinding(slot, request.sourceClasses, binding.outgoing.owner,
@@ -131,7 +139,12 @@ private class YouTrackDbIndexEvidence(
         val selected = slots.map { selections.getValue(it) }
         // One batch checks both stored IDs in both directions against independently enumerated
         // endpoints. A link can cover more classes than its index (for example a sibling).
-        val inventory = YouTrackDbRelationshipMembership(capture, selected).verify(session).inventory
+        val inventory = YouTrackDbRelationshipMembership(capture, selected, mapping).verify(session).inventory
+        if (freshRuntimeBuild) {
+            check(inventory.vertices.isEmpty() && inventory.edges.isEmpty()) {
+                "Fresh native application index build requires empty relationship extents"
+            }
+        }
         // Include all occurrences of each selected writer slot, even indexes due later.
         val excluded = mutableMapOf<String, MutableMap<String, IndexFieldAddress>>()
         for ((address, claim) in claims) {

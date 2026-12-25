@@ -100,16 +100,23 @@ internal class CheckedIndexMembership(
  * Both providers must be bound to the same detached capture. There is no default provider.
  */
 internal class DeclarationIndexPhases(
-    capture: CompleteDeclarationCapture,
-    autoIndex: Boolean,
-    expectedLinks: (CompleteDeclarationCapture) -> NativeLinkIndexAdapter,
-    evidence: (CompleteDeclarationCapture) -> NativeIndexPhaseEvidence,
+    private val plan: DeclarationIndexPlan,
+    private val expected: NativeLinkIndexAdapter,
+    private val reader: NativeIndexPhaseEvidence,
     private val separatelyManagedNames: Set<String>
 ) {
-    private val plan = capture.planIndexes(autoIndex)
+    constructor(
+        capture: CompleteDeclarationCapture,
+        autoIndex: Boolean,
+        expectedLinks: (CompleteDeclarationCapture) -> NativeLinkIndexAdapter,
+        evidence: (CompleteDeclarationCapture) -> NativeIndexPhaseEvidence,
+        separatelyManagedNames: Set<String>
+    ) : this(capture.planIndexes(autoIndex), expectedLinks(capture), evidence(capture), separatelyManagedNames)
+
     private val modeled = lowerIndexDefinitionsForComparison(plan.model)
-    private val expected = expectedLinks(capture)
-    private val reader = evidence(capture)
+
+    fun compare(session: DatabaseSessionEmbedded): List<DeclarationIndexCheck> =
+        session.compareDeclarationIndexDefinitions(plan, expected, reader, separatelyManagedNames, modeled)
 
     fun build(session: DatabaseSessionEmbedded, selected: Set<String>, requiredInstalled: Set<String>) {
         session.buildVerifiedIndexPhase(selected, requiredInstalled, { view ->
@@ -147,10 +154,19 @@ internal fun DatabaseSessionEmbedded.compareDeclarationIndexDefinitions(
         return plan.model.required.map { DeclarationIndexCheck(it, null, failure) }
     }
     if (modeled.isEmpty()) return emptyList()
-    return inPhysicalIndexView({ failure -> modeled.map { DeclarationIndexCheck(it.backing, it.name, failure) } }) { view ->
+    return compareDeclarationIndexDefinitions(plan, expectedLinks, bindingReader, separatelyManagedNames, modeled)
+}
+
+private fun DatabaseSessionEmbedded.compareDeclarationIndexDefinitions(
+    plan: DeclarationIndexPlan,
+    expectedLinks: NativeLinkIndexAdapter,
+    bindingReader: NativeLinkBindingReader,
+    separatelyManagedNames: Set<String>,
+    modeled: List<PhysicalIndexDefinition>,
+): List<DeclarationIndexCheck> =
+    inPhysicalIndexView({ failure -> modeled.map { DeclarationIndexCheck(it.backing, it.name, failure) } }) { view ->
         DeclarationIndexComparison(this, view, modeled).compare(plan, expectedLinks, bindingReader, separatelyManagedNames)
     }
-}
 
 private class Candidate(val modeled: PhysicalIndexDefinition) {
     val hasLinks = modeled.backing.fields.any { !it.field.isProperty }

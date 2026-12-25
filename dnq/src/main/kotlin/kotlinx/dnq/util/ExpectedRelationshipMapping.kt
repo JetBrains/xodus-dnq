@@ -29,11 +29,12 @@ internal class ExpectedRelationshipBinding(
 )
 
 /** Inactive view over the existing projection. Callers must already know the declaration and slot. */
-internal class ExpectedRelationshipMapping(
-    capture: CompleteDeclarationCapture,
-    layout: RelationshipLabelLayout = RelationshipLabelLayout.HISTORICAL_QUALIFIED,
-) {
-    private val projection = capture.expectedRelationshipTarget(layout)
+internal class ExpectedRelationshipMapping(private val projection: ExpectedRelationshipTarget) {
+    constructor(
+        capture: CompleteDeclarationCapture,
+        layout: RelationshipLabelLayout = RelationshipLabelLayout.HISTORICAL_QUALIFIED,
+    ) : this(capture.expectedRelationshipTarget(layout))
+
     val indexFields: Map<IndexFieldAddress, ExpectedLinkIndexField> get() = projection.indexFields
     val conflictedSlots: Set<LinkSlotId> by lazy {
         buildSet {
