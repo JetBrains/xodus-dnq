@@ -18,7 +18,14 @@ package kotlinx.dnq.migration
 import kotlin.reflect.KClass
 
 /** A migration with a stable identifier. Never reuse an identifier for a different transformation. */
-class MigrationScript(val id: String, internal val body: MigrationRows.() -> Unit)
+class MigrationScript(
+    val id: String,
+    internal val produces: MigrationIntermediateScalar<*>? = null,
+    internal val consumes: MigrationIntermediateScalar<*>? = null,
+    internal val body: MigrationRows.() -> Unit,
+) {
+    constructor(id: String, body: MigrationRows.() -> Unit) : this(id, null, null, body)
+}
 
 interface MigrationRows {
     /** Reads by stored class name, independently of the current Kotlin model. */
@@ -35,6 +42,12 @@ interface MigrationRow {
     fun writeText(name: String, value: String?)
     fun <T : Any> value(name: String, type: KClass<T>): T?
     fun writeValue(name: String, type: KClass<*>, value: Any?)
+
+    /** Read this script's declared input; missing or null input fails the attempt. */
+    fun <T : Any> requireIntermediate(field: MigrationIntermediateScalar<T>): T
+
+    /** Write this script's declared output to the approved stored scalar. */
+    fun <T : Any> writeIntermediate(field: MigrationIntermediateScalar<T>, value: T)
 
     /** Reads the bound optional-one end by its stored name in the current script attempt. */
     fun linkedRow(name: String): MigrationRow?

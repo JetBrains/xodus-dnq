@@ -32,13 +32,41 @@ import kotlinx.dnq.util.ExistingRelationshipMove
 internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
     private val catalog = scripts.toList()
 
+    private class Intermediate(val field: MigrationIntermediateScalar<*>, val producer: String) {
+        val consumers = mutableListOf<String>()
+    }
+
+    private val intermediates: List<Intermediate>
+    private val managedFields: Map<String, Set<String>>
+
     init {
         val ids = HashSet<String>()
+        val producers = linkedMapOf<Pair<String, String>, Intermediate>()
+        fun MigrationIntermediateScalar<*>.key() = owner.lowercase() to name.lowercase()
         for (script in catalog) {
             require(script.id.isNotBlank()) { "Migration script IDs must not be blank" }
             require(ids.add(script.id)) { "Duplicate migration script ID: ${script.id}" }
+            script.consumes?.let { field ->
+                val claim = producers[field.key()]
+                require(claim != null && claim.field == field) {
+                    "Script ${script.id} needs an earlier producer of the exact scalar ${field.owner}.${field.name}"
+                }
+                claim.consumers += script.id
+            }
+            script.produces?.let { field ->
+                HistoricalScriptEngine.validateIntermediateScalar(field)
+                require(producers.putIfAbsent(field.key(), Intermediate(field, script.id)) == null) {
+                    "Multiple producers or ambiguous declarations for ${field.owner}.${field.name}"
+                }
+            }
         }
+        intermediates = producers.values.toList()
+        managedFields = intermediates.groupBy({ it.field.owner.lowercase() }, { it.field.name.lowercase() })
+            .mapValues { it.value.toSet() }
     }
+
+    fun retainedIntermediates(): List<IntermediateScalarPlan> =
+        intermediates.map { IntermediateScalarPlan(it.field, IntermediateScalarNeed.RETAIN) }
 
     /** Call only with proof that the runner exclusively created this exact database. */
     fun initializeNewDatabase(session: DatabaseSessionEmbedded) {
@@ -53,12 +81,24 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
         for (script in catalog) completed.add(script.id)
     }
 
-    data class HistoryState(val pendingIds: List<String>, val relationshipReceipt: String?)
+    data class HistoryState(
+        val pendingIds: List<String>,
+        val relationshipReceipt: String?,
+        val intermediates: List<IntermediateScalarPlan>,
+    )
 
     fun readState(session: DatabaseSessionEmbedded): HistoryState {
         val record = session.readHistory()
         val completed = record.completedIds()
-        return HistoryState(catalog.mapNotNull { if (it.id in completed) null else it.id }, record.relationshipReceipt())
+        val plan = intermediates.map {
+            val need = when {
+                it.producer !in completed -> IntermediateScalarNeed.PRODUCE
+                it.consumers.any { id -> id !in completed } -> IntermediateScalarNeed.CONSUME
+                else -> IntermediateScalarNeed.RETAIN
+            }
+            IntermediateScalarPlan(it.field, need)
+        }
+        return HistoryState(catalog.mapNotNull { if (it.id in completed) null else it.id }, record.relationshipReceipt(), plan)
     }
 
     fun pendingIds(session: DatabaseSessionEmbedded): List<String> = readState(session).pendingIds
@@ -82,7 +122,7 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
         val completed = record.completedIds()
         val pending = catalog.filterNot { it.id in completed }
         if (pending.isEmpty()) return null
-        val outcome = HistoricalScriptEngine().run(session, writableFields, pending.map { it.body }, relationship) {
+        val outcome = HistoricalScriptEngine().run(session, writableFields, pending, managedFields, relationship) {
             reportFailure(pending[it - 1].id)
         }
         if (outcome != null) record.setProperty(RELATIONSHIP_RECEIPT, requireReceipt(outcome.evidence))

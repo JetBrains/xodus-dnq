@@ -82,36 +82,42 @@ internal class HistoricalScriptEngine(
         if (scripts.isEmpty() && targets.isEmpty()) return
         transaction.requireActiveWritableTransaction()
         check(transaction.getStore().getCurrentTransaction() === transaction) { "Not the caller's current transaction" }
-        run(transaction.activeYtdbSession(), writableFields, scripts, reportFailure, transaction, relationship = null)
+        run(transaction.activeYtdbSession(), writableFields, scripts, reportFailure, transaction,
+            managedFields = emptyMap(), relationship = null) { script -> script(this) }
     }
 
     fun run(
         session: DatabaseSessionEmbedded,
         writableFields: Map<String, Set<String>>,
-        scripts: List<MigrationRows.() -> Unit>,
+        scripts: List<MigrationScript>,
+        managedFields: Map<String, Set<String>>,
         relationship: ExistingRelationshipMove.Installed?,
         reportFailure: (position: Int) -> Unit,
-    ) = run(session, writableFields, scripts, reportFailure, owner = null, relationship = relationship)
+    ) = run(session, writableFields, scripts, reportFailure, null, managedFields, relationship) { script ->
+        execute(script)
+    }
 
-    private fun run(
+    private inline fun <S> run(
         session: DatabaseSessionEmbedded,
         writableFields: Map<String, Set<String>>,
-        scripts: List<Scope.() -> Unit>,
+        scripts: List<S>,
         reportFailure: (position: Int) -> Unit,
         owner: YTDBStoreTransactionImpl?,
+        managedFields: Map<String, Set<String>>,
         relationship: ExistingRelationshipMove.Installed?,
+        invoke: Run.(S) -> Unit,
     ): ExistingRelationshipMove.Outcome? {
         if (scripts.isEmpty() && targets.isEmpty()) return null
         check(executingRun.get() == null) { "Historical script runs cannot overlap on one thread" }
         val run = Run(session, owner, writableFields.mapValues { it.value.toSet() }, undeclaredFields,
-            creation, afterNativeWrite, relationship)
+            creation, afterNativeWrite, managedFields, relationship)
         executingRun.set(run)
         try {
             run.preflight(targets)
             scripts.forEachIndexed { index, script ->
                 try {
                     run.checkActive()
-                    script(run)
+                    invoke(run, script)
                     run.checkActive()
                 } catch (failure: Throwable) {
                     val original = run.invalidate(failure)
@@ -139,6 +145,7 @@ internal class HistoricalScriptEngine(
         private val undeclaredFields: Map<String, Map<String, ValueType>>,
         creation: HistoricalCreation?,
         private val afterNativeWrite: () -> Unit,
+        private val managedFields: Map<String, Set<String>>,
         private val relationship: ExistingRelationshipMove.Installed?,
     ) : Scope {
         private val allocation = creation?.Allocation(session, ::checkActive)
@@ -148,11 +155,21 @@ internal class HistoricalScriptEngine(
         private val operation = checkNotNull(native.atomicOperation) { "No writable native transaction" }
         private val thread = Thread.currentThread()
         private var failure: Throwable? = null
+        private var activeScript: MigrationScript? = null
         private val targets = mutableMapOf<String, MutableMap<String, ValueType>>()
         // Only ownership and shape are in memory. The actual values live on the native records.
         private val pending = mutableMapOf<RID, MutableMap<String, ValueType>>()
 
         fun invalidate(cause: Throwable): Throwable = failure ?: cause.also { failure = it }
+
+        fun execute(script: MigrationScript) {
+            activeScript = script
+            try {
+                script.body(this)
+            } finally {
+                activeScript = null
+            }
+        }
 
         fun relationshipOutcome() = relationshipOperations?.outcome
 
@@ -407,7 +424,10 @@ internal class HistoricalScriptEngine(
                 return entry
             }
 
-            override fun has(name: String) = read { logical(name) != null }
+            override fun has(name: String) = read {
+                requireOrdinaryAccess(name)
+                logical(name) != null
+            }
             override fun text(name: String): String? = value(name, String::class)
 
             override fun requireText(name: String): String {
@@ -418,11 +438,53 @@ internal class HistoricalScriptEngine(
             override fun writeText(name: String, value: String?) = writeValue(name, String::class, value)
 
             override fun <T : Any> value(name: String, type: KClass<T>): T? = read {
+                requireOrdinaryAccess(name)
                 scalarType(type)
                 checkedValue(name, type, logical(name)?.value)
             }
 
+            override fun <T : Any> requireIntermediate(field: MigrationIntermediateScalar<T>): T =
+                intermediate(field, activeScript?.consumes) {
+                    val entry = checkNotNull(row.field(field.name)?.takeIf { it.value != null }) {
+                        "Missing required intermediate scalar: ${field.owner}.${field.name}"
+                    }
+                    checkStored(field.name, ValueType(field.type), entry)
+                    field.type.javaObjectType.cast(entry.value)
+                }
+
+            override fun <T : Any> writeIntermediate(field: MigrationIntermediateScalar<T>, value: T) =
+                intermediate(field, activeScript?.produces) {
+                    writeScalar(field.name, field.type, value, intermediate = true)
+                }
+
+            private inline fun <T> intermediate(
+                field: MigrationIntermediateScalar<*>,
+                allowed: MigrationIntermediateScalar<*>?,
+                operation: () -> T,
+            ): T {
+                check(executingRun.get() === this@Run) { "Only the executing run can access intermediate scalars" }
+                try {
+                    checkActive()
+                    require(field == allowed && row.schemaClassName == field.owner) {
+                        "Not a declared intermediate scalar for this script and row: ${field.owner}.${field.name}"
+                    }
+                    return operation()
+                } catch (failure: Throwable) {
+                    throw invalidate(failure)
+                }
+            }
+
+            private fun requireOrdinaryAccess(name: String) {
+                if (managedFields.isEmpty()) return
+                val owner = row.schemaClassName ?: return
+                val fields = managedFields[owner.lowercase()] ?: return
+                if (name.lowercase() in fields) {
+                    throw invalidate(IllegalArgumentException("Use declared intermediate scalar access: $owner.$name"))
+                }
+            }
+
             override fun <T : Any> values(name: String, type: KClass<T>): Set<T> = read {
+                requireOrdinaryAccess(name)
                 val nativeType = scalarType(type)
                 val stored = logical(name)?.value
                 val values = snapshot(name, type, stored)
@@ -443,8 +505,11 @@ internal class HistoricalScriptEngine(
                 values
             }
 
-            override fun writeValue(name: String, type: KClass<*>, value: Any?) {
-                requireWritable(name)
+            override fun writeValue(name: String, type: KClass<*>, value: Any?) =
+                writeScalar(name, type, value, intermediate = false)
+
+            private fun writeScalar(name: String, type: KClass<*>, value: Any?, intermediate: Boolean) {
+                requireWritable(name, intermediate)
                 val shape = ValueType(type)
                 val slot = destination(name, shape)
                 val next = writableValue(name, type, value) ?: return clear(name)
@@ -513,9 +578,10 @@ internal class HistoricalScriptEngine(
                 return stored.mapTo(linkedSetOf()) { member(name, type, it) }
             }
 
-            private fun requireWritable(name: String) {
+            private fun requireWritable(name: String, intermediate: Boolean = false) {
                 checkActive()
                 check(executingRun.get() === this@Run) { "Only the executing run can write through this row" }
+                if (!intermediate) requireOrdinaryAccess(name)
                 val type = checkNotNull(row.schemaClassName)
                 val unapproved = "Not an approved application field: $type.$name"
                 if (name.equals(LOCAL_ID, ignoreCase = true)) {
@@ -627,6 +693,13 @@ internal class HistoricalScriptEngine(
 
         private fun scalarType(type: KClass<*>): PropertyType =
             requireNotNull(scalarTypes[type]) { "Unsupported ordinary scalar type: $type" }
+
+        fun validateIntermediateScalar(field: MigrationIntermediateScalar<*>) {
+            require(field.owner.isNotBlank() && isApplicationName(field.name) && !field.name.equals(LOCAL_ID, true)) {
+                "Invalid intermediate scalar: ${field.owner}.${field.name}"
+            }
+            scalarType(field.type)
+        }
 
         private fun <T : Any> checkedValue(name: String, type: KClass<T>, value: Any?): T? {
             if (value == null) return null
