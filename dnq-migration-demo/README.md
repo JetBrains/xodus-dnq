@@ -306,4 +306,10 @@ indexed_link=$(mktemp -d)
 
 `repair` uses the ordinary unindexed V2 model to change one existing scope. The second `prepare` and normal `open` report zero backfill and observer executions, preserve the original Issue identities, and observe ordinary DNQ queries using the native index.
 
+## Build BY VALUE after transactional first-use link creation
+
+Repeat the `seed`, failed `prepare`, `repair`, `prepare`, and `open` commands above with a new directory and `by-value-first-use`. No script predeclares a grant. Its first `setLink` creates the link inside the writer transaction. The new layout, assignments, and script IDs commit together; the index is built and verified **after** that commit.
+
+The remaining duplicate blocks services, not the already committed link changes. After an ordinary unindexed V2 repair, retry skips both scripts and normal reopen uses the verified index.
+
 These examples do not replace a helper-backed index, erase data, or adopt databases populated before XD-1293.

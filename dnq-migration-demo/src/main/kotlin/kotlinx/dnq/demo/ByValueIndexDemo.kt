@@ -31,6 +31,8 @@ import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.DiskStartupMode.PREPARE_NATIVE_LINK_INDEX
 import kotlinx.dnq.migration.DiskStartupMode.PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS
 import kotlinx.dnq.migration.MigrationHistoricalDirectedLink
+import kotlinx.dnq.migration.MigrationRow
+import kotlinx.dnq.migration.MigrationRows
 import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.query.and
 import kotlinx.dnq.query.eq
@@ -45,9 +47,12 @@ private const val DATABASE = "by-value"
 private const val SEED_MARKER = "xd-1293-by-value-reviewer-demo"
 private const val CLEANUP_MARKER = "xd-1293-by-value-after-scripts-demo"
 private const val BACKFILL_MARKER = "xd-1293-by-value-backfill-demo"
+private const val LOCAL_BACKFILL_MARKER = "xd-1293-by-value-first-use-demo"
 private const val CLEANUP = "separate-reviewer-scopes"
 private const val BACKFILL = "populate-native-reviewer"
 private const val OBSERVE_BACKFILL = "verify-native-reviewer-population"
+private const val LOCAL_BACKFILL = "set-native-reviewer-links"
+private const val OBSERVE_LOCAL_BACKFILL = "check-local-native-reviewer-links"
 private const val OUTGOING = "out_reviewer_link"
 private const val ISSUE = "ISSUE-42"
 private const val CLEANUP_ISSUE = "ISSUE-17"
@@ -65,6 +70,7 @@ private val repairedBackfill = seeded + ("ISSUE-00" to Assignment(3, null))
 private val indexedBackfill = repairedBackfill + (CLEANUP_ISSUE to Assignment(1, KAI))
 private val reviewerBackfill = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
 private val backfillIds = setOf(BACKFILL, OBSERVE_BACKFILL)
+private val localBackfillIds = setOf(LOCAL_BACKFILL, OBSERVE_LOCAL_BACKFILL)
 
 internal enum class IndexDemoPhase { SEED, CREATE, PREPARE, CLEAR, OPEN }
 
@@ -151,41 +157,52 @@ internal fun runByValueCleanupDemo(base: Path, phase: IndexRecoveryPhase) {
     }
 }
 
-internal fun runByValueBackfillDemo(base: Path, phase: IndexRecoveryPhase) {
+internal fun runByValueBackfillDemo(base: Path, phase: IndexRecoveryPhase, operationLocal: Boolean = false) {
+    val marker = if (operationLocal) LOCAL_BACKFILL_MARKER else BACKFILL_MARKER
+    val completed = if (operationLocal) localBackfillIds else backfillIds
     XdModel.registerNode(IndexedReviewer)
     XdModel.registerNode(when (phase) {
         IndexRecoveryPhase.SEED -> NoReviewerIssue
         IndexRecoveryPhase.REPAIR -> UnindexedReview
         else -> IndexedReview
     })
-    val before = if (phase == IndexRecoveryPhase.SEED) null else readSeededDemo(base, DATABASE, BACKFILL_MARKER) { session ->
+    val before = if (phase == IndexRecoveryPhase.SEED) null else readSeededDemo(base, DATABASE, marker) { session ->
         session.issueIds() to session.completedDemoScripts()
     }
     val pending = before?.second?.isEmpty() == true
     if (phase == IndexRecoveryPhase.REPAIR || phase == IndexRecoveryPhase.OPEN) {
-        check(before?.second == backfillIds) { "Expected both backfill scripts to be completed" }
+        check(before?.second == completed) { "Expected both backfill scripts to be completed" }
     }
     var runs = 0
     var observations = 0
     val expectedRuns = if (phase == IndexRecoveryPhase.PREPARE && pending) 1 else 0
-    val scripts = if (phase == IndexRecoveryPhase.SEED) emptyList() else listOf(
-        MigrationScript.addOptionalDirectedLink(BACKFILL, reviewerBackfill) {
-            check(++runs == expectedRuns) { "Unexpected relationship backfill execution" }
-            val reviewers = rows("Reviewer").associateBy { it.requireText("name") }
-            val assignments = rows("Issue").mapNotNull { issue ->
-                indexedBackfill.getValue(issue.requireText("name")).reviewer?.let { issue to reviewers.getValue(it) }
-            }
-            assignPreparedLink(reviewerBackfill, assignments)
-        },
-        MigrationScript(OBSERVE_BACKFILL, historicalLink = reviewerBackfill) {
-            check(++observations == expectedRuns) { "Unexpected backfill observer execution" }
-            val reviewers = rows("Issue").associate {
-                it.requireText("name") to it.linkedRow(reviewerBackfill)?.requireText("name")
-            }
-            check(reviewers == indexedBackfill.mapValues { it.value.reviewer }) { "Unexpected pending reviewer links" }
-            println("Backfill observer saw the new reviewer assignments")
-        },
-    )
+    val onBackfill = { check(++runs == expectedRuns) { "Unexpected relationship backfill execution" } }
+    val onReadback = { check(++observations == expectedRuns) { "Unexpected backfill observer execution" } }
+    val scripts = when {
+        phase == IndexRecoveryPhase.SEED -> emptyList()
+        operationLocal -> listOf(
+            MigrationScript(LOCAL_BACKFILL) {
+                onBackfill()
+                val link = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
+                for ((issue, reviewer) in reviewerAssignments()) issue.setLink(link, reviewer)
+            },
+            MigrationScript(OBSERVE_LOCAL_BACKFILL) {
+                onReadback()
+                val link = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
+                checkPendingReviewerAssignments(link)
+            },
+        )
+        else -> listOf(
+            MigrationScript.addOptionalDirectedLink(BACKFILL, reviewerBackfill) {
+                onBackfill()
+                assignPreparedLink(reviewerBackfill, reviewerAssignments())
+            },
+            MigrationScript(OBSERVE_BACKFILL, historicalLink = reviewerBackfill) {
+                onReadback()
+                checkPendingReviewerAssignments(reviewerBackfill)
+            },
+        )
+    }
     val mode = when (phase) {
         IndexRecoveryPhase.SEED -> CREATE_ONLY
         IndexRecoveryPhase.PREPARE -> PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS
@@ -199,7 +216,7 @@ internal fun runByValueBackfillDemo(base: Path, phase: IndexRecoveryPhase) {
                     name = key
                     scope = assignment.scope
                 }
-                MigrationDemoSeed.new { fingerprint = BACKFILL_MARKER }
+                MigrationDemoSeed.new { fingerprint = marker }
                 println("Seeded ${indexedBackfill.size} issues with no reviewer relationship or native index")
             }
             IndexRecoveryPhase.REPAIR -> {
@@ -217,6 +234,19 @@ internal fun runByValueBackfillDemo(base: Path, phase: IndexRecoveryPhase) {
             }
         }
     }
+}
+
+private fun MigrationRows.reviewerAssignments(): List<Pair<MigrationRow, MigrationRow>> {
+    val reviewers = rows("Reviewer").associateBy { it.requireText("name") }
+    return rows("Issue").mapNotNull { issue ->
+        indexedBackfill.getValue(issue.requireText("name")).reviewer?.let { issue to reviewers.getValue(it) }
+    }
+}
+
+private fun MigrationRows.checkPendingReviewerAssignments(link: MigrationHistoricalDirectedLink) {
+    val reviewers = rows("Issue").associate { it.requireText("name") to it.linkedRow(link)?.requireText("name") }
+    check(reviewers == indexedBackfill.mapValues { it.value.reviewer }) { "Unexpected pending reviewer links" }
+    println("Backfill observer saw the new reviewer assignments")
 }
 
 private fun TransientEntityStoreImpl.seedIssues(
