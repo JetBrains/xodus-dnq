@@ -36,19 +36,21 @@ internal data class BoundRelationshipEdge(
 /** Inactive direct operations. Keep this prepared batch for the lifetime of the caller transaction. */
 internal class YouTrackDbBoundRelationshipView private constructor(
     val session: DatabaseSessionEmbedded, capture: CompleteDeclarationCapture,
-    selections: List<RelationshipSchemaSelection>, nativeIndexes: Set<IndexFieldAddress>, extentOpens: ExtentOpens?
+    selections: List<RelationshipSchemaSelection>, nativeIndexes: Set<IndexFieldAddress>, extentOpens: ExtentOpens?,
+    mapping: ExpectedRelationshipMapping,
 ) {
     companion object {
         fun prepare(
             session: DatabaseSessionEmbedded, capture: CompleteDeclarationCapture,
             selections: List<RelationshipSchemaSelection>, nativeIndexes: Set<IndexFieldAddress> = emptySet(),
-            extentOpens: ExtentOpens? = null
-        ) = YouTrackDbBoundRelationshipView(session, capture, selections, nativeIndexes, extentOpens)
+            extentOpens: ExtentOpens? = null,
+            mapping: ExpectedRelationshipMapping = ExpectedRelationshipMapping(capture),
+        ) = YouTrackDbBoundRelationshipView(session, capture, selections, nativeIndexes, extentOpens, mapping)
     }
 
     val contexts = DeclarationSchemaContexts(capture)
     val capturedTypes = capture.declarations.types.keys
-    private val binder = YouTrackDbRelationshipOperationBinding(capture)
+    private val binder = YouTrackDbRelationshipOperationBinding(capture, mapping)
     private val selected = selections.associateBy({ it.slot }, { it.copy(requiredHelpers = it.requiredHelpers.toSet()) })
     private data class Context(val slot: LinkSlotId, val source: String, val target: String?)
     private val bindings = mutableMapOf<Context, Prepared>()
@@ -58,7 +60,6 @@ internal class YouTrackDbBoundRelationshipView private constructor(
 
     init {
         require(selected.size == selections.size) { "Duplicate relationship selection" }
-        val mapping = ExpectedRelationshipMapping(capture)
         val labels = hashSetOf<String>()
         val unresolvedOwners = mapping.indexFields.entries.mapNotNullTo(hashSetOf()) { (position, field) ->
             position.owner.takeIf { !field.field.isProperty && field.link == null }

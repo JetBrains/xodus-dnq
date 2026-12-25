@@ -29,9 +29,19 @@ internal class ExpectedRelationshipBinding(
 )
 
 /** Inactive view over the existing projection. Callers must already know the declaration and slot. */
-internal class ExpectedRelationshipMapping(capture: CompleteDeclarationCapture) {
-    private val projection = capture.expectedRelationshipTarget()
+internal class ExpectedRelationshipMapping(
+    capture: CompleteDeclarationCapture,
+    layout: RelationshipLabelLayout = RelationshipLabelLayout.HISTORICAL_QUALIFIED,
+) {
+    private val projection = capture.expectedRelationshipTarget(layout)
     val indexFields: Map<IndexFieldAddress, ExpectedLinkIndexField> get() = projection.indexFields
+    val conflictedSlots: Set<LinkSlotId> by lazy {
+        buildSet {
+            for (edge in projection.edges.values) {
+                if (edge.status == CONFLICT) for (use in edge.uses) add(use.end.slot)
+            }
+        }
+    }
 
     private val uses = buildMap<LinkSlotId, ExpectedLinkUse> {
         // The projection checks all visits sharing a label; retain them in the binding's edge.

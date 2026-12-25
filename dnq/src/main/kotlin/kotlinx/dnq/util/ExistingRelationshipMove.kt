@@ -41,6 +41,8 @@ internal class ExistingRelationshipMove private constructor(
     private val capture: CompleteDeclarationCapture,
     private val one: ExpectedRelationshipBinding,
     private val many: ExpectedRelationshipBinding,
+    private val mapping: ExpectedRelationshipMapping,
+    layout: RelationshipLabelLayout,
 ) {
     val selections: List<RelationshipSchemaSelection> = listOf(one, many).map {
         RelationshipSchemaSelection(it.use.end.declaration.property, it.use.end.slot)
@@ -50,18 +52,25 @@ internal class ExistingRelationshipMove private constructor(
     private val bags = storage.filter { it.role == OUTGOING || it.role == INCOMING }
     val vertexFields: Map<String, Set<String>> = bags.groupBy({ it.owner }, { it.name }).mapValues { it.value.toSet() }
     private val fields = storage.groupBy({ it.owner }, { it.name }).mapValues { it.value.toSet() }
-    private val helpers = edgeLabels.mapTo(hashSetOf(), ::linkTargetEntityIdPropertyName)
+    private val helpers = edgeLabels.mapTo(hashSetOf(), ::linkTargetEntityIdPropertyName).also {
+        if (layout == RelationshipLabelLayout.DNQ_RUNTIME) {
+            for (binding in listOf(one, many)) it.add(linkTargetEntityIdPropertyName(binding.use.end.declaration.databaseName))
+        }
+    }
     private val classes = fields.keys
 
     companion object {
         const val MAX_RECEIPT_LENGTH = 256
 
-        fun select(capture: CompleteDeclarationCapture): ExistingRelationshipMove? {
+        fun select(
+            capture: CompleteDeclarationCapture,
+            layout: RelationshipLabelLayout = RelationshipLabelLayout.HISTORICAL_QUALIFIED,
+        ): ExistingRelationshipMove? {
             val types = capture.declarations.types.values
             val ends = types.flatMap { type -> type.endpoints.map { type to it } }
             if (ends.isEmpty() && capture.links.isEmpty()) return null
             require(ends.size == 2) { "Expected one reciprocal optional-one/to-many relationship" }
-            val mapping = ExpectedRelationshipMapping(capture)
+            val mapping = ExpectedRelationshipMapping(capture, layout)
             val bindings = ends.map { (type, end) ->
                 val slot = LinkSlotId(type.name, end.property.kotlinName)
                 require(type.registrationCategory == NATURAL && end.registrationCategory == NATURAL &&
@@ -71,6 +80,11 @@ internal class ExistingRelationshipMove private constructor(
                 mapping.select(end.property, slot).also {
                     require(it.edge.uses.size == 1 && it.use.effectiveSources == setOf(type.name) &&
                         it.indexFields.isEmpty()) { "Ambiguous or indexed relationship end $slot" }
+                    if (layout == RelationshipLabelLayout.DNQ_RUNTIME) {
+                        val origin = requireNotNull(it.use.provenance) { "Missing runtime relationship origin for $slot" }
+                        require(origin.declaringType == type.name && origin.delegateTargetCategory == NATURAL &&
+                            origin.installedPluginOrdinals.isEmpty()) { "Unsupported runtime relationship origin for $slot" }
+                    }
                 }
             }
             val one = requireNotNull(bindings.singleOrNull { it.use.end.declaration.cardinality == _0_1 }) {
@@ -89,7 +103,7 @@ internal class ExistingRelationshipMove private constructor(
             require(!one.label.equals(many.label, ignoreCase = true) && types.none {
                 it.name.equals(one.label, ignoreCase = true) || it.name.equals(many.label, ignoreCase = true)
             }) { "Competing declared relationship label" }
-            return ExistingRelationshipMove(capture, one, many)
+            return ExistingRelationshipMove(capture, one, many, mapping, layout)
         }
     }
 
@@ -150,7 +164,7 @@ internal class ExistingRelationshipMove private constructor(
         check(session.isActiveOnCurrentThread && tx.isActive && session.txSchemaState == null &&
             session.effectiveReadAtomicOperation === tx.atomicOperation && !tx.isCallBackProcessingInProgress &&
             session.hooks.isEmpty()) { "Relationship evidence requires the original unfiltered caller view" }
-        val binder = YouTrackDbRelationshipOperationBinding(capture)
+        val binder = YouTrackDbRelationshipOperationBinding(capture, mapping)
         for (selection in selections) {
             when (val bound = binder.bind(session, selection, selection.slot.host)) {
                 is RelationshipOperationCheck.Prepared -> Unit
@@ -189,6 +203,11 @@ internal class ExistingRelationshipMove private constructor(
             }
         }
         return BindingFacts(facts, collections)
+    }
+
+    /** Only for a runner-proven fresh target. Uses exactly the same physical projection as original binding. */
+    fun prepareNewStore(session: DatabaseSessionEmbedded) {
+        YouTrackDbRelationshipSchemaPreparation(capture, selections, mapping).prepareNewStore(session)
     }
 
     /** The runner owns launcher exclusion and calls this before any preparation or script. */
@@ -252,7 +271,7 @@ internal class ExistingRelationshipMove private constructor(
     inner class Operations internal constructor(private val session: DatabaseSessionEmbedded, private val installed: Installed) {
         private val view = run {
             installed.verifyCurrent(session)
-            YouTrackDbBoundRelationshipView.prepare(session, capture, selections)
+            YouTrackDbBoundRelationshipView.prepare(session, capture, selections, mapping = mapping)
         }
         var outcome: Outcome? = null
             private set

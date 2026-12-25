@@ -31,11 +31,11 @@ internal data class RelationshipSchemaSelection(
 /** An inactive setup and readback boundary. Neither method certifies writer selection or stored members. */
 internal class YouTrackDbRelationshipSchemaPreparation(
     capture: CompleteDeclarationCapture,
-    selections: List<RelationshipSchemaSelection>
+    selections: List<RelationshipSchemaSelection>,
+    mapping: ExpectedRelationshipMapping = ExpectedRelationshipMapping(capture),
 ) {
     private val edges = linkedMapOf<String, String>()
     private val fields = buildMap<Pair<String, String>, ExpectedLinkStorage> {
-        val mapping = ExpectedRelationshipMapping(capture)
         val descendants = mutableMapOf<String, MutableList<String>>()
         for (type in capture.declarations.types.values) if (type.registrationCategory == NATURAL) {
             for (base in type.ancestors) descendants.getOrPut(base) { mutableListOf() }.add(type.name)

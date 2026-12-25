@@ -42,22 +42,14 @@ internal sealed interface RelationshipOperationCheck {
 }
 
 /** Inactive schema-only preflight for an operation. Neither entry changes the caller's transaction. */
-internal class YouTrackDbRelationshipOperationBinding(capture: CompleteDeclarationCapture) {
+internal class YouTrackDbRelationshipOperationBinding(
+    capture: CompleteDeclarationCapture,
+    private val mapping: ExpectedRelationshipMapping = ExpectedRelationshipMapping(capture),
+) {
     private data class FieldCheck(val context: String, val field: ExpectedLinkStorage, val address: IndexFieldAddress?)
 
     private val types = capture.declarations.types
-    private val mapping = ExpectedRelationshipMapping(capture)
     private val reader = YouTrackDbRelationshipEvidenceReader()
-
-    // The existing selector throws on rejection. Diagnose edge conflicts from the same typed
-    // projection only when needed; never interpret the exception's text as a status.
-    private val conflictedSlots by lazy {
-        buildSet {
-            for (edge in capture.expectedRelationshipTarget().edges.values) {
-                if (edge.status == LinkProjectionStatus.CONFLICT) for (use in edge.uses) add(use.end.slot)
-            }
-        }
-    }
 
     fun bindByName(
         session: DatabaseSessionEmbedded, name: String, source: String, target: String? = null,
@@ -94,7 +86,7 @@ internal class YouTrackDbRelationshipOperationBinding(capture: CompleteDeclarati
             mapping.select(declaration, slot)
         } catch (rejection: IllegalArgumentException) {
             val conflict = mapping.indexFields.values.any { it.link == slot && it.status == LinkProjectionStatus.CONFLICT } ||
-                slot in conflictedSlots
+                slot in mapping.conflictedSlots
             val failedHelper = requiredHelpers.firstOrNull { address ->
                 val field = mapping.indexFields[address]
                 field?.link == slot && field.status != LinkProjectionStatus.RESOLVED

@@ -34,7 +34,9 @@ import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.FAIL
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
 import kotlinx.dnq.migration.historicalDisk
 import kotlinx.dnq.util.ExistingRelationshipMove
-import kotlinx.dnq.util.YouTrackDbRelationshipSchemaPreparation
+import kotlinx.dnq.util.RelationshipLabelLayout
+import kotlinx.dnq.util.RelationshipLabelLayout.DNQ_RUNTIME
+import kotlinx.dnq.util.RelationshipLabelLayout.HISTORICAL_QUALIFIED
 import kotlinx.dnq.util.bag
 import org.junit.Rule
 import org.junit.Test
@@ -45,26 +47,48 @@ class ExistingRelationshipMoveDiskTest {
 
     private val project = DeclarationPropertyId("Issue", "projectRef")
     private val issues = DeclarationPropertyId("Project", "issueList")
-    private val capture = candidateCapture(listOf(
-        TypeDeclaration("Issue", false, emptyList(), NATURAL, endpoints = listOf(
-            EndpointDeclaration(project, "project", "project", "Project", issues, "issues", _0_1,
-                UndirectedAssociationEnd, CLEAR, FAIL, NATURAL))),
-        TypeDeclaration("Project", false, emptyList(), NATURAL, endpoints = listOf(
-            EndpointDeclaration(issues, "issues", "issues", "Issue", project, "project", _0_n,
-                UndirectedAssociationEnd, CLEAR, FAIL, NATURAL))),
-    ))
+    private fun capture(projectName: String = "project", issuesName: String = "issues", extraType: String? = null) =
+        candidateCapture(buildList {
+            add(TypeDeclaration("Issue", false, emptyList(), NATURAL, endpoints = listOf(
+                EndpointDeclaration(project, projectName, projectName, "Project", issues, issuesName, _0_1,
+                    UndirectedAssociationEnd, CLEAR, FAIL, NATURAL))))
+            add(TypeDeclaration("Project", false, emptyList(), NATURAL, endpoints = listOf(
+                EndpointDeclaration(issues, issuesName, issuesName, "Issue", project, projectName, _0_n,
+                    UndirectedAssociationEnd, CLEAR, FAIL, NATURAL))))
+            if (extraType != null) add(TypeDeclaration(extraType, false, emptyList(), NATURAL))
+        })
+    private val capture = capture()
     private val selection = assertNotNull(ExistingRelationshipMove.select(capture))
     private val forward = "Issue__project_link"
     private val back = "Project__issues_link"
 
     @Test
-    fun moveReadsOwnWritesAndPreservesBothRolesOnAbortAndReopen() {
+    fun moveReadsOwnWritesAndPreservesBothRolesOnAbortAndReopen() = move(HISTORICAL_QUALIFIED)
+
+    @Test
+    fun runtimeNamesAreUsedForTypedPreparationBindingAndMove() = move(DNQ_RUNTIME)
+
+    @Test
+    fun runtimeSelectionRejectsCaseSanitizerAndEntityClassCollisions() {
+        val collisions = listOf(capture("owner", "OWNER"), capture("owner/group", "owner_group"),
+            capture(extraType = "PROJECT_LINK"))
+        for (declared in collisions) {
+            assertFailsWith<IllegalArgumentException> { ExistingRelationshipMove.select(declared, DNQ_RUNTIME) }
+        }
+    }
+
+    private fun move(layout: RelationshipLabelLayout) {
+        val runtime = layout == DNQ_RUNTIME
+        val outLabel = if (runtime) "project_link" else forward
+        val inLabel = if (runtime) "issues_link" else back
+        val selected = assertNotNull(ExistingRelationshipMove.select(capture, layout))
+        assertEquals(setOf(outLabel, inLabel), selected.edgeLabels)
         val params = params()
         val ids = open(params, create = true) {
             begin().also { tx ->
                 schema.createVertexClass("Issue")
                 schema.createVertexClass("Project")
-                YouTrackDbRelationshipSchemaPreparation(capture, selection.selections).prepareNewStore(this)
+                selected.prepareNewStore(this)
                 tx.commit()
             }
             val tx = begin()
@@ -72,15 +96,19 @@ class ExistingRelationshipMoveDiskTest {
                 newVertex(it) as VertexEntityImpl
             }
             for ((from, to) in listOf(0 to 4, 1 to 4, 2 to 5)) {
-                vertices[from].addEdge(vertices[to], forward)
-                vertices[to].addEdge(vertices[from], back)
+                vertices[from].addEdge(vertices[to], outLabel)
+                vertices[to].addEdge(vertices[from], inLabel)
             }
             tx.commit()
             vertices.map { it.identity.key() }
         }
+        fun DatabaseSessionEmbedded.snapshot() = snapshot(ids, outLabel, inLabel)
         val (before, witness) = open(params) {
+            val otherLayout = assertNotNull(ExistingRelationshipMove.select(capture,
+                if (runtime) HISTORICAL_QUALIFIED else DNQ_RUNTIME))
             val (installed, original) = read {
-                selection.acquireOriginal(this) to snapshot(ids)
+                assertFailsWith<IllegalStateException> { otherLayout.acquireOriginal(this) }
+                selected.acquireOriginal(this) to snapshot()
             }
             var witness: String? = null
             for (commit in listOf(false, true)) {
@@ -92,7 +120,7 @@ class ExistingRelationshipMoveDiskTest {
                 assertFailsWith<IllegalArgumentException> { operations.moveExistingLink(unassigned, "project", newProject) }
                 assertFailsWith<IllegalArgumentException> { operations.moveExistingLink(issue, "project", oldProject) }
                 assertEquals(0, tx.recordOperationsCount)
-                assertEquals(original, snapshot(ids))
+                assertEquals(original, snapshot())
 
                 operations.moveExistingLink(issue, "project", newProject)
                 assertSame(tx, activeTransaction)
@@ -101,7 +129,7 @@ class ExistingRelationshipMoveDiskTest {
                 assertSame(newProject, later.linkedRow(issue, "project"))
                 assertEquals(listOf(oldMember), later.linkedRows(oldProject, "issues"))
                 assertEquals(setOf(newMember, issue), later.linkedRows(newProject, "issues").toSet())
-                assertPreserved(ids, original, snapshot(ids))
+                assertPreserved(ids, original, snapshot())
                 if (commit) {
                     witness = assertNotNull(operations.outcome).evidence
                     tx.commit()
@@ -109,7 +137,7 @@ class ExistingRelationshipMoveDiskTest {
                     val abortedWitness = assertNotNull(operations.outcome).evidence
                     tx.rollback()
                     read {
-                        assertEquals(original, snapshot(ids))
+                        assertEquals(original, snapshot())
                         assertFailsWith<IllegalStateException> { installed.verifyPersistedOutcome(this, abortedWitness) }
                     }
                 }
@@ -118,7 +146,7 @@ class ExistingRelationshipMoveDiskTest {
         }
         open(params) {
             read {
-                val installed = selection.acquireOriginal(this)
+                val installed = selected.acquireOriginal(this)
                 installed.verifyPersistedOutcome(this, witness)
                 val operations = installed.open(this)
                 val (issue, oldMember, newMember, _, oldProject) = ids.map { load(it) }
@@ -126,7 +154,7 @@ class ExistingRelationshipMoveDiskTest {
                 assertSame(newProject, operations.linkedRow(issue, "project"))
                 assertEquals(listOf(oldMember), operations.linkedRows(oldProject, "issues"))
                 assertEquals(setOf(newMember, issue), operations.linkedRows(newProject, "issues").toSet())
-                assertPreserved(ids, before, snapshot(ids))
+                assertPreserved(ids, before, snapshot())
             }
         }
     }
@@ -174,14 +202,15 @@ class ExistingRelationshipMoveDiskTest {
     private data class Physical(val collection: Int, val position: Long)
     private data class Bags(val outgoing: Map<Physical, Physical>, val incoming: Map<Physical, Physical>)
 
-    private fun DatabaseSessionEmbedded.snapshot(ids: List<Physical>): List<Bags> = ids.mapIndexed { index, id ->
-        val vertex = load(id)
-        fun members(field: String) = vertex.bag(field)?.iterator()?.asSequence()?.associate {
-            it.secondaryRid().key() to it.primaryRid().key()
-        }.orEmpty()
-        if (index < 4) Bags(members("out_$forward"), members("in_$back"))
-        else Bags(members("out_$back"), members("in_$forward"))
-    }
+    private fun DatabaseSessionEmbedded.snapshot(ids: List<Physical>, outLabel: String, inLabel: String): List<Bags> =
+        ids.mapIndexed { index, id ->
+            val vertex = load(id)
+            fun members(field: String) = vertex.bag(field)?.iterator()?.asSequence()?.associate {
+                it.secondaryRid().key() to it.primaryRid().key()
+            }.orEmpty()
+            if (index < 4) Bags(members("out_$outLabel"), members("in_$inLabel"))
+            else Bags(members("out_$inLabel"), members("in_$outLabel"))
+        }
 
     private fun DatabaseSessionEmbedded.load(id: Physical) =
         activeTransaction.loadVertex(RecordId(id.collection, id.position)) as VertexEntityImpl

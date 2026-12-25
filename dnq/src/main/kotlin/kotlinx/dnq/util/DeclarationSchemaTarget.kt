@@ -15,6 +15,7 @@
  */
 package kotlinx.dnq.util
 
+import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.edgeClassName
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
 import jetbrains.exodus.query.metadata.AssociationEndType
 import jetbrains.exodus.query.metadata.AssociationEndType.*
@@ -172,7 +173,11 @@ internal data class ExpectedRelationshipTarget(
     val indexFields: Map<IndexFieldAddress, ExpectedLinkIndexField>
 )
 
-internal fun CompleteDeclarationCapture.expectedRelationshipTarget(): ExpectedRelationshipTarget {
+internal enum class RelationshipLabelLayout { HISTORICAL_QUALIFIED, DNQ_RUNTIME }
+
+internal fun CompleteDeclarationCapture.expectedRelationshipTarget(
+    layout: RelationshipLabelLayout = RelationshipLabelLayout.HISTORICAL_QUALIFIED,
+): ExpectedRelationshipTarget {
     val contexts = DeclarationSchemaContexts(this)
     val missingOpposites = contexts.visits.filter {
         it.declaration.endType != DirectedAssociationEnd && contexts.localOpposite(it.declaration) == null
@@ -185,7 +190,12 @@ internal fun CompleteDeclarationCapture.expectedRelationshipTarget(): ExpectedRe
     fun use(visit: LinkSlotId, end: SelectedEnd, target: String): ExpectedLinkUse {
         val provenance = links[end.slot]
         val raw = end.declaration.databaseName
-        val label = provenance?.declaringType?.takeIf { it in declarations.types }?.let { edgeLabel(it, raw) }
+        val label = provenance?.declaringType?.takeIf { it in declarations.types }?.let {
+            when (layout) {
+                RelationshipLabelLayout.HISTORICAL_QUALIFIED -> edgeLabel(it, raw)
+                RelationshipLabelLayout.DNQ_RUNTIME -> raw.takeIf(String::isNotBlank)?.let(::edgeClassName)
+            }
+        }
         return ExpectedLinkUse(visit, end, provenance, target, effective[end.slot.host].orEmpty(), label)
     }
 
