@@ -34,32 +34,45 @@ internal class PreparedDirectedLinkContents(
     private class Seen(val edge: Edge, var outgoing: Boolean = false, var incoming: Boolean = false)
 
     fun requireAbsent(session: DatabaseSessionEmbedded) {
-        val refuse: (VertexEntityImpl, String, LinkBag?) -> Unit = { vertex, field, _ ->
-            error("Relationship storage [$field] exists on ${vertex.identity} before link preparation")
+        for (field in listOf(outgoing, incoming)) {
+            visitFields(session, field) { vertex, _, present ->
+                check(!present) { "Relationship storage [${field.name}] exists on ${vertex.identity} before link preparation" }
+            }
         }
-        visitFields(session, outgoing, refuse)
-        visitFields(session, incoming, refuse)
     }
 
-    fun read(view: YouTrackDbBoundRelationshipView): Map<Physical, Physical> {
+    fun read(view: YouTrackDbBoundRelationshipView): Map<Physical, Physical> = buildMap {
+        verify(view, required = false) { edge -> put(edge.source.physical(), edge.target.physical()) }
+    }
+
+    fun requireCoverage(view: YouTrackDbBoundRelationshipView) = verify(view, required = true) {}
+
+    private fun verify(view: YouTrackDbBoundRelationshipView, required: Boolean, observe: (Edge) -> Unit) {
         val stamp = view.stamp()
         val edges = hashMapOf<RID, Seen>()
-        val assignments = hashMapOf<Physical, Physical>()
         view.visitScopeEdges(label) { edge ->
-            check(edge.source.isPersistent && edge.target.isPersistent &&
-                assignments.put(edge.source.physical(), edge.target.physical()) == null &&
-                edges.put(edge.rid, Seen(edge)) == null) { "Duplicate or unpersisted prepared link operand: $edge" }
+            check(edge.source.isPersistent && edge.target.isPersistent && edges.put(edge.rid, Seen(edge)) == null) {
+                "Duplicate or unpersisted link operand: $edge"
+            }
+            observe(edge)
         }
         fun checkSide(field: ExpectedLinkStorage, out: Boolean) {
-            visitFields(view.session, field) { vertex, _, bag ->
+            visitFields(view.session, field) { vertex, bag, _ ->
+                var assigned = false
                 bag?.iterator()?.forEach { pair ->
-                    val seen = checkNotNull(edges[pair.primaryRid()]) { "Orphan prepared member at ${vertex.identity}" }
+                    val seen = checkNotNull(edges[pair.primaryRid()]) { "Orphan relationship member at ${vertex.identity}" }
                     val edge = seen.edge
-                    check(if (out) !seen.outgoing && edge.source == vertex.identity && edge.target == pair.secondaryRid()
+                    check(if (out) !assigned && !seen.outgoing && edge.source == vertex.identity && edge.target == pair.secondaryRid()
                         else !seen.incoming && edge.target == vertex.identity && edge.source == pair.secondaryRid()) {
-                        "Mismatched or repeated prepared member at ${vertex.identity} for ${edge.rid}"
+                        "Mismatched or repeated relationship member at ${vertex.identity} for ${edge.rid}"
                     }
-                    if (out) seen.outgoing = true else seen.incoming = true
+                    if (out) {
+                        seen.outgoing = true
+                        assigned = true
+                    } else seen.incoming = true
+                }
+                check(!out || !required || assigned) {
+                    "Missing required relationship on [${field.owner}.${field.name}] for ${vertex.identity}"
                 }
             }
         }
@@ -67,12 +80,11 @@ internal class PreparedDirectedLinkContents(
         checkSide(incoming, out = false)
         check(edges.values.all { it.outgoing && it.incoming }) { "Incomplete stored adjacency in [$label]" }
         view.requireCurrent(view.session, stamp)
-        return assignments
     }
 
     private inline fun visitFields(
         session: DatabaseSessionEmbedded, field: ExpectedLinkStorage,
-        visit: (VertexEntityImpl, String, LinkBag?) -> Unit,
+        visit: (VertexEntityImpl, LinkBag?, Boolean) -> Unit,
     ) {
         val schema = session.schema
         val owner = field.owner
@@ -96,6 +108,7 @@ internal class PreparedDirectedLinkContents(
                         "Uncertain prepared relationship endpoint $rid in [$owner]"
                     }
                     var found = false
+                    var bag: LinkBag? = null
                     for ((key, entry) in vertex.rawEntries) {
                         if (!reserved(key) || !entry.exists()) continue
                         check(key == field.name && !found) { "Competing prepared link field [$owner.$key] on $rid" }
@@ -103,8 +116,9 @@ internal class PreparedDirectedLinkContents(
                         val value = entry.value
                         check((entry.type == null || entry.type == PropertyTypeInternal.LINKBAG) &&
                             (value == null || value is LinkBag)) { "Invalid prepared relationship bag [$owner.$key] on $rid" }
-                        visit(vertex, key, value as LinkBag?)
+                        bag = value as LinkBag?
                     }
+                    visit(vertex, bag, found)
                 }
             }
         }

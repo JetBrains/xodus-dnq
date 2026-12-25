@@ -1172,6 +1172,111 @@ class ExistingRelationshipMoveDiskTest {
         }
     }
 
+    class RequiredProjectIssue(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<RequiredProjectIssue>("Issue", storeContainer = PreparationNoStore)
+        var project by xdLink1(Project)
+    }
+
+    @Test
+    fun tightensOnlyAfterEveryExistingProjectMembershipIsProvedOnDisk() = withPreparationHierarchy {
+        XdModel.registerNodes(BackfillIssue, Project)
+        val v2 = XdModel.captureMigrationDeclarations()
+        val optional = ExistingRelationshipMove.selectPreparedDirected(v2, "Issue", "project", "Project")
+        assertNull(ExistingRelationshipMove.selectRequiredDirectedTightening(v2, "Issue", "project", "Project"))
+        XdModel.hierarchy.remove("Issue")
+        XdModel.registerNode(RequiredProjectIssue)
+        val v3 = XdModel.captureMigrationDeclarations()
+        val transition = assertNotNull(ExistingRelationshipMove.selectRequiredDirectedTightening(v3, "Issue", "project", "Project"))
+        val params = params()
+        val ids = open(params, create = true) {
+            val init = begin()
+            schema.createVertexClass("Issue")
+            schema.createVertexClass("Project")
+            optional.prepareNewStore(this)
+            schema.getClass("project_link").createIndex("project_link_in_out_unique", INDEX_TYPE.UNIQUE, "in", "out")
+            init.commit()
+
+            val tx = begin()
+            val rows = List(5) { index ->
+                (newVertex(if (index < 3) "Issue" else "Project") as VertexEntityImpl).apply {
+                    setProperty("marker", index)
+                }
+            }
+            rows[0].addEdge(rows[3], "project_link")
+            rows[1].addEdge(rows[3], "project_link")
+            tx.commit()
+            rows.map { it.identity.key() }
+        }
+
+        fun DatabaseSessionEmbedded.memberships(): List<Map<Physical, Physical>> = snapshotDirected(ids, "project_link")
+        fun DatabaseSessionEmbedded.outgoingBag() = schema.getClass("Issue").getProperty("out_project_link")
+        val repaired = open(params) {
+            read {
+                val failure = assertFailsWith<IllegalStateException> { transition.acquireOriginal(this) }
+                assertContains(failure.message.orEmpty(), "Missing required relationship on [Issue.out_project_link]")
+                val missing = ids[2]
+                assertContains(failure.message.orEmpty(), RecordId(missing.collection, missing.position).toString())
+                assertEquals(0, activeTransaction.recordOperationsCount)
+                val property = outgoingBag()
+                assertEquals("0", property.min)
+                assertFalse(property.isMandatory)
+                assertFalse(property.isNotNull)
+                assertTrue(memberships()[2].isEmpty())
+            }
+            val tx = begin()
+            load(ids[2]).addEdge(load(ids[4]), "project_link")
+            tx.commit()
+            read { memberships() }
+        }
+
+        (YouTrackDBFactory.createEmbedded(params) as YouTrackDBImpl).use { manager ->
+            fun <T> session(block: DatabaseSessionEmbedded.() -> T): T = manager.open("move", "admin", "password").use(block)
+            fun coverage() = session { read { assertNotNull(transition.acquireOriginal(this)) } }
+
+            val stale = coverage()
+            session {
+                val drift = begin()
+                outgoingBag().setMax("2")
+                drift.commit()
+
+                val refuse = begin()
+                assertContains(assertFailsWith<IllegalStateException> { stale.tighten(this) }
+                    .message.orEmpty(), "Incompatible outgoing bounds")
+                assertEquals("0", outgoingBag().min)
+                assertFalse(outgoingBag().isMandatory)
+                assertFalse(outgoingBag().isNotNull)
+                refuse.rollback()
+
+                val restore = begin()
+                outgoingBag().setMax("1")
+                restore.commit()
+            }
+
+            val proved = coverage()
+            session {
+                val tightening = begin()
+                proved.tighten(this)
+                assertEquals(0, tightening.recordOperationsCount)
+                tightening.commit()
+            }
+        }
+
+        open(params) {
+            read {
+                assertNull(transition.acquireOriginal(this))
+                val required = transition.verifyRequired(this)
+                val property = outgoingBag()
+                assertEquals("1", property.min)
+                assertEquals("1", property.max)
+                assertTrue(property.isMandatory && property.isNotNull)
+                assertEquals(repaired, memberships())
+                val operations = required.open(this)
+                assertSame(load(ids[3]), operations.linkedRow(load(ids[0]), "project"))
+                assertSame(load(ids[4]), operations.linkedRow(load(ids[2]), "project"))
+            }
+        }
+    }
+
     @Test
     fun untypedInstalledEndpointIsRefusedInOriginalCommittedRead() {
         val params = params()

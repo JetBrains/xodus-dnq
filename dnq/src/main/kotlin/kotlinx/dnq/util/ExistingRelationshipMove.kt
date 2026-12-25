@@ -23,6 +23,7 @@ import com.jetbrains.youtrackdb.internal.core.index.IndexDefinitionFactory
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
+import com.jetbrains.youtrackdb.internal.core.storage.Storage
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.linkTargetEntityIdPropertyName
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
@@ -99,14 +100,45 @@ internal class ExistingRelationshipMove private constructor(
         }
     }
     private val classes = fields.keys
-    private val preparedContents = if (preparedContract) PreparedDirectedLinkContents(
+    private val preparedContents = if (preparedContract) directedContents() else null
+
+    private fun directedContents() = PreparedDirectedLinkContents(
         primary.label, bags.single { it.role == OUTGOING }, bags.single { it.role == INCOMING }, ::stockField,
-    ) else null
+    )
 
     companion object {
         const val MAX_RECEIPT_LENGTH = 256
         private val edgeKeys = listOf(Edge.DIRECTION_IN, Edge.DIRECTION_OUT)
         private const val PREPARED_ASSIGNMENTS_RECEIPT = "1-prepared-assignments"
+
+        /** The optional predecessor is an expected storage contract, not a second current declaration. */
+        fun selectRequiredDirectedTightening(
+            capture: CompleteDeclarationCapture, owner: String, name: String, target: String,
+        ): RequiredDirectedTightening? {
+            val layout = RelationshipLabelLayout.DNQ_RUNTIME
+            val current = requireNotNull(select(capture, layout)) { "Missing current declaration for link tightening" }
+            val end = current.primary.use.end.declaration
+            require(!owner.equals(target, ignoreCase = true) && end.databaseNameOverride == null &&
+                end.property.kotlinName == name && current.matchesDirectedSingleton(owner, name, target, end.cardinality) &&
+                (end.cardinality == _0_1 || end.cardinality == _1)) {
+                "Tightening requires the exact current stock directed singleton"
+            }
+            current.requireUncontestedStockDeclarations()
+            if (end.cardinality == _0_1) return null
+
+            val required = ExistingRelationshipMove(capture, current.primary, null, current.mapping, layout,
+                exactStockDirected = true)
+            val use = current.primary.use
+            val optionalUse = use.copy(end = use.end.copy(declaration = end.copy(cardinality = _0_1)))
+            val label = current.primary.label
+            val optionalEdge = current.primary.edge.copy(uses = listOf(optionalUse), storage = optionalUse.requirements(label))
+            val optionalMapping = ExpectedRelationshipMapping(
+                ExpectedRelationshipTarget(mapOf(label to optionalEdge), emptyList(), emptyList(), emptyMap()),
+            )
+            val optional = ExistingRelationshipMove(capture,
+                optionalMapping.select(end.property, use.end.slot), null, optionalMapping, layout, exactStockDirected = true)
+            return RequiredDirectedTightening(optional, required)
+        }
 
         fun selectPreparedDirected(
             capture: CompleteDeclarationCapture, owner: String, name: String, target: String,
@@ -114,7 +146,7 @@ internal class ExistingRelationshipMove private constructor(
             val layout = RelationshipLabelLayout.DNQ_RUNTIME
             val current = requireNotNull(select(capture, layout)) { "Missing current declaration for prepared link" }
             val end = current.primary.use.end.declaration
-            require(!owner.equals(target, ignoreCase = true) && current.matchesHistoricalLink(owner, name, target) &&
+            require(!owner.equals(target, ignoreCase = true) && current.matchesDirectedSingleton(owner, name, target) &&
                 end.databaseNameOverride == null && end.property.kotlinName == name) {
                 "Preparation requires the exact current stock optional directed singleton"
             }
@@ -131,7 +163,7 @@ internal class ExistingRelationshipMove private constructor(
             requireConcreteStandalone(capture, target)
             val current = select(capture, layout)
             val selected = if (current != null) {
-                require(current.matchesHistoricalLink(owner, name, target)) { "Historical link conflicts with the current model" }
+                require(current.matchesDirectedSingleton(owner, name, target)) { "Historical link conflicts with the current model" }
                 ExistingRelationshipMove(capture, current.primary, null, current.mapping, layout, exactStockDirected = true)
             } else {
                 val mapping = ExpectedRelationshipMapping.historicalDirected(owner, name, target)
@@ -187,7 +219,7 @@ internal class ExistingRelationshipMove private constructor(
                 "Competing independent directed relationship labels"
             }
             val operation = grant?.let {
-                requireNotNull(plans.singleOrNull { plan -> plan.matchesHistoricalLink(it.owner, it.name, it.target) }) {
+                requireNotNull(plans.singleOrNull { plan -> plan.matchesDirectedSingleton(it.owner, it.name, it.target) }) {
                     "Directed relationship grant does not match exactly one current end"
                 }
             }
@@ -273,6 +305,51 @@ internal class ExistingRelationshipMove private constructor(
             val type = requireNotNull(types[name]) { "Missing modeled relationship endpoint [$name]" }
             require(type.registrationCategory == NATURAL && !type.isAbstract && type.ancestors.isEmpty() &&
                 types.values.none { name in it.ancestors }) { "Unsupported existing relationship endpoint [$name]" }
+        }
+    }
+
+    internal class RequiredDirectedTightening internal constructor(
+        private val optional: ExistingRelationshipMove,
+        private val required: ExistingRelationshipMove,
+    ) {
+        private val outgoing = required.bags.single { it.role == OUTGOING }
+        private val contents = optional.directedContents()
+        val footprint = RelationshipFootprint(required.edgeLabels, required.vertexFields)
+
+        /** Null is exact required metadata; a non-null proof covers every current source under launcher custody. */
+        fun acquireOriginal(session: DatabaseSessionEmbedded): OptionalCoverage? {
+            required.requireCommitted(session)
+            required.requireCallerView(session)
+            val field = session.schema.getClass(outgoing.owner)?.getProperty(outgoing.name)
+            if (field == null || field.min != "0" || field.max != "1" || field.isMandatory || field.isNotNull) {
+                verifyRequired(session)
+                return null
+            }
+            val original = optional.acquireOriginal(session)
+            original.open(session).requireCoverage(contents)
+            return OptionalCoverage(session.storage, original, outgoing)
+        }
+
+        /** Exact typed and stock index metadata only, in the caller's committed view. */
+        fun verifyRequired(session: DatabaseSessionEmbedded): Installed = required.acquireOriginal(session)
+    }
+
+    internal class OptionalCoverage internal constructor(
+        private val storage: Storage,
+        private val original: Installed,
+        private val outgoing: ExpectedLinkStorage,
+    ) {
+        private var consumed = false
+
+        /** Only the launcher may carry this proof from its original read into the owned schema transaction. */
+        fun tighten(session: DatabaseSessionEmbedded) {
+            check(session.storage === storage && !consumed) { "Wrong target or spent relationship coverage" }
+            original.verifyPersisted(session)
+            consumed = true
+            val property = session.schema.getClass(outgoing.owner).getProperty(outgoing.name)
+            property.setMin("1")
+            property.setMandatory(true)
+            property.setNotNull(true)
         }
     }
 
@@ -409,10 +486,12 @@ internal class ExistingRelationshipMove private constructor(
             session.hooks.isEmpty()) { "Relationship evidence requires the original unfiltered caller view" }
     }
 
-    private fun matchesHistoricalLink(owner: String, name: String, target: String): Boolean {
+    private fun matchesDirectedSingleton(
+        owner: String, name: String, target: String, cardinality: AssociationEndCardinality = _0_1,
+    ): Boolean {
         val end = primary.use.end.declaration
         return layout == RelationshipLabelLayout.DNQ_RUNTIME && reciprocal == null && end.endType == DirectedAssociationEnd &&
-            end.cardinality == _0_1 && primary.use.source == owner && end.databaseName == name && primary.use.target == target
+            end.cardinality == cardinality && primary.use.source == owner && end.databaseName == name && primary.use.target == target
     }
 
     private fun stockField(name: String): Boolean =
@@ -572,10 +651,10 @@ internal class ExistingRelationshipMove private constructor(
         }
 
         fun matchesHistoricalLink(owner: String, name: String, target: String): Boolean =
-            exactStockDirected && !preparedContract && this@ExistingRelationshipMove.matchesHistoricalLink(owner, name, target)
+            exactStockDirected && !preparedContract && this@ExistingRelationshipMove.matchesDirectedSingleton(owner, name, target)
 
         fun matchesPreparedLink(owner: String, name: String, target: String): Boolean =
-            preparedContract && this@ExistingRelationshipMove.matchesHistoricalLink(owner, name, target)
+            preparedContract && this@ExistingRelationshipMove.matchesDirectedSingleton(owner, name, target)
 
         internal fun requirePreparedPending() {
             check(preparedContract && preparedPending) { "Prepared assignment requires original empty evidence" }
@@ -693,6 +772,8 @@ internal class ExistingRelationshipMove private constructor(
         var outcome: Outcome? = null
             private set
         private var assignedPreparedLink = false
+
+        internal fun requireCoverage(contents: PreparedDirectedLinkContents) = contents.requireCoverage(view)
 
         internal fun requireEmptyPreparedLink() {
             val contents = checkNotNull(preparedContents)
