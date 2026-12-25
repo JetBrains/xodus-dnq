@@ -53,42 +53,61 @@ private val seed = listOf(PersonRow("Alice", "Brown"), PersonRow("John", "Smith"
 private val migrated = seed.map { it.copy(displayName = "${it.firstName} ${it.lastName}") }
 
 internal enum class DemoPhase(val title: String) {
-    CREATE("V1"), FAIL("rollback"), MIGRATE("V2"), REPEAT("V2 repeat")
+    CREATE("V1"), FAIL("rollback"), MIGRATE("V2"), LATEST("V3"), REPEAT("V2 repeat")
 }
 
-private enum class Scenario { SCALAR, ISSUE_PROJECT, REVIEWER, WATCHERS }
+private enum class Scenario { SCALAR, ISSUE_PROJECT, REVIEWER, WATCHERS, LEAP }
 
 fun main(args: Array<String>) {
     val scenario = when (args.firstOrNull()) {
         "issue-project" -> Scenario.ISSUE_PROJECT
         "reviewer" -> Scenario.REVIEWER
         "watchers" -> Scenario.WATCHERS
+        "leap" -> Scenario.LEAP
         else -> Scenario.SCALAR
     }
+    if (scenario == Scenario.LEAP && args.getOrNull(1) == "compare") {
+        require(args.size == 4) { "Usage: dnq-migration-demo leap compare <direct-directory> <stepped-directory>" }
+        val direct = demoDirectory(args[2])
+        val stepped = demoDirectory(args[3])
+        require(direct != stepped) { "Use distinct databases for the two upgrade routes" }
+        withDemoLock(direct) { withDemoLock(stepped) { compareSkippedScalarRoutes(direct, stepped) } }
+        return
+    }
     val phaseIndex = if (scenario == Scenario.SCALAR) 0 else 1
-    val usage = "Usage: dnq-migration-demo [issue-project|reviewer|watchers] <v1|v2|repeat> <directory>; issue-project also accepts fail"
+    val usage = "Usage: dnq-migration-demo [issue-project|reviewer|watchers|leap] <v1|v2|repeat> <directory>; leap also accepts v3, and issue-project and leap accept fail"
     require(args.size == phaseIndex + 2) { usage }
     val phase = when (args[phaseIndex]) {
         "v1" -> DemoPhase.CREATE
         "v2" -> DemoPhase.MIGRATE
+        "v3" -> if (scenario == Scenario.LEAP) DemoPhase.LATEST else throw IllegalArgumentException(usage)
         "repeat" -> DemoPhase.REPEAT
-        "fail" -> if (scenario == Scenario.ISSUE_PROJECT) DemoPhase.FAIL else throw IllegalArgumentException(usage)
+        "fail" -> if (scenario == Scenario.ISSUE_PROJECT || scenario == Scenario.LEAP) DemoPhase.FAIL
+            else throw IllegalArgumentException(usage)
         else -> throw IllegalArgumentException(usage)
     }
-    val base = Path.of(args[phaseIndex + 1]).toRealPath()
-    require(Files.isDirectory(base)) { "Expected a dedicated demo directory: $base" }
+    val base = demoDirectory(args[phaseIndex + 1])
+    withDemoLock(base) {
+        XdModel.registerNode(MigrationDemoSeed)
+        when (scenario) {
+            Scenario.ISSUE_PROJECT -> runIssueProjectDemo(base, phase)
+            Scenario.REVIEWER -> runDirectedReviewerDemo(base, phase)
+            Scenario.WATCHERS -> runWatchersDemo(base, phase)
+            Scenario.LEAP -> runSkippedScalarDemo(base, phase)
+            Scenario.SCALAR -> if (phase == DemoPhase.CREATE) createV1(base)
+            else launchV2(base, repeat = phase == DemoPhase.REPEAT)
+        }
+    }
+}
+
+private fun demoDirectory(path: String): Path = Path.of(path).toRealPath().also {
+    require(Files.isDirectory(it)) { "Expected a dedicated demo directory: $it" }
+}
+
+private inline fun withDemoLock(base: Path, action: () -> Unit) {
     // The operator reserves this directory for the demo. This lock excludes other demo launches.
     FileChannel.open(base.resolve(".dnq-migration-demo.lock"), CREATE, WRITE, NOFOLLOW_LINKS).use { lockFile ->
-        checkNotNull(lockFile.tryLock()) { "The demo is already running at $base" }.use {
-            XdModel.registerNode(MigrationDemoSeed)
-            when (scenario) {
-                Scenario.ISSUE_PROJECT -> runIssueProjectDemo(base, phase)
-                Scenario.REVIEWER -> runDirectedReviewerDemo(base, phase)
-                Scenario.WATCHERS -> runWatchersDemo(base, phase)
-                Scenario.SCALAR -> if (phase == DemoPhase.CREATE) createV1(base)
-                else launchV2(base, repeat = phase == DemoPhase.REPEAT)
-            }
-        }
+        checkNotNull(lockFile.tryLock()) { "The demo is already running at $base" }.use { action() }
     }
 }
 

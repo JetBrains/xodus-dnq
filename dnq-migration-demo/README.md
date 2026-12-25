@@ -60,4 +60,25 @@ memberships=$(mktemp -d)
 
 `v2` removes Ada from `ISSUE-42`. Bea still watches `ISSUE-42`, and Ada still watches `ISSUE-99` alongside Cam. A second script and the application verify both named ends and the retained memberships. `repeat` verifies that neither script runs again.
 
+## Skip V2: direct versus stepped scalar upgrade
+
+V2 adds and populates an optional `normalizedName`. V3's Kotlin model no longer declares that field, but its script needs it to populate required `displayName`. Both routes keep the intermediate field as historical data; neither erases it.
+
+```sh
+direct=$(mktemp -d)
+stepped=$(mktemp -d)
+"$demo" leap v1 "$direct"
+"$demo" leap v1 "$stepped"
+"$demo" leap v2 "$stepped"
+"$demo" leap fail "$direct"
+"$demo" leap fail "$stepped"
+"$demo" leap v3 "$direct"
+"$demo" leap v3 "$stepped"
+"$demo" leap repeat "$direct"
+"$demo" leap repeat "$stepped"
+"$demo" leap compare "$direct" "$stepped"
+```
+
+`fail` deliberately aborts the V3 script after it changes data. The direct path keeps both scripts pending; the stepped path preserves the already committed V2 data and completion. On retry the direct path runs both scripts, while the stepped path runs only V3. Each launch checks that the original row identities are retained. `compare` checks the same persisted values, constraints, and completed IDs across the two stores.
+
 These examples do not migrate application index definitions, erase data, or adopt databases populated before XD-1293.
