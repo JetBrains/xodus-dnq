@@ -277,4 +277,19 @@ cleanup=$(mktemp -d)
 
 `repair` confirms the completed cleanup survived, then makes an ordinary V1 write to move the remaining duplicate to scope 3. The second `prepare` builds and verifies the native index without rerunning the cleanup. `open` confirms ordinary DNQ queries use it on restart.
 
+## Add and index a reviewer link in one upgrade
+
+Use a fresh directory. V1 contains Issues and Reviewers but no reviewer link. `prepare` backfills the new link, verifies the committed assignments, and then builds the BY VALUE index. A duplicate reviewer/scope key blocks startup after the backfill commits.
+
+```sh
+indexed_link=$(mktemp -d)
+"$demo" by-value-backfill seed "$indexed_link"
+"$demo" by-value-backfill prepare "$indexed_link"  # expected to fail on a duplicate
+"$demo" by-value-backfill repair "$indexed_link"
+"$demo" by-value-backfill prepare "$indexed_link"
+"$demo" by-value-backfill open "$indexed_link"
+```
+
+`repair` uses the ordinary unindexed V2 model to change one existing scope. The second `prepare` and normal `open` report zero backfill and observer executions, preserve the original Issue identities, and observe ordinary DNQ queries using the native index.
+
 These examples do not replace a helper-backed index, erase data, or adopt databases populated before XD-1293.

@@ -30,6 +30,7 @@ import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.DiskStartupMode.PREPARE_NATIVE_LINK_INDEX
 import kotlinx.dnq.migration.DiskStartupMode.PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS
+import kotlinx.dnq.migration.MigrationHistoricalDirectedLink
 import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.query.and
 import kotlinx.dnq.query.eq
@@ -43,7 +44,10 @@ import java.nio.file.Path
 private const val DATABASE = "by-value"
 private const val SEED_MARKER = "xd-1293-by-value-reviewer-demo"
 private const val CLEANUP_MARKER = "xd-1293-by-value-after-scripts-demo"
+private const val BACKFILL_MARKER = "xd-1293-by-value-backfill-demo"
 private const val CLEANUP = "separate-reviewer-scopes"
+private const val BACKFILL = "populate-native-reviewer"
+private const val OBSERVE_BACKFILL = "verify-native-reviewer-population"
 private const val OUTGOING = "out_reviewer_link"
 private const val ISSUE = "ISSUE-42"
 private const val CLEANUP_ISSUE = "ISSUE-17"
@@ -57,6 +61,10 @@ private val cleared = seeded + (ISSUE to Assignment(1, null))
 private val afterCleanup = seeded + (REMAINING_DUPLICATE to Assignment(1, KAI))
 private val cleanupSeed = afterCleanup + (CLEANUP_ISSUE to Assignment(1, KAI))
 private val repaired = afterCleanup + (REMAINING_DUPLICATE to Assignment(3, KAI))
+private val repairedBackfill = seeded + ("ISSUE-00" to Assignment(3, null))
+private val indexedBackfill = repairedBackfill + (CLEANUP_ISSUE to Assignment(1, KAI))
+private val reviewerBackfill = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
+private val backfillIds = setOf(BACKFILL, OBSERVE_BACKFILL)
 
 internal enum class IndexDemoPhase { SEED, CREATE, PREPARE, CLEAR, OPEN }
 
@@ -92,22 +100,22 @@ internal fun runByValueIndexDemo(base: Path, phase: IndexDemoPhase) {
     }
 }
 
-internal enum class IndexCleanupPhase { SEED, PREPARE, REPAIR, OPEN }
+internal enum class IndexRecoveryPhase { SEED, PREPARE, REPAIR, OPEN }
 
-internal fun runByValueCleanupDemo(base: Path, phase: IndexCleanupPhase) {
-    val unindexed = phase == IndexCleanupPhase.SEED || phase == IndexCleanupPhase.REPAIR
+internal fun runByValueCleanupDemo(base: Path, phase: IndexRecoveryPhase) {
+    val unindexed = phase == IndexRecoveryPhase.SEED || phase == IndexRecoveryPhase.REPAIR
     XdModel.registerNode(IndexedReviewer)
     XdModel.registerNode(if (unindexed) UnindexedReview else IndexedReview)
 
-    val before = if (phase == IndexCleanupPhase.SEED) null else readSeededDemo(base, DATABASE, CLEANUP_MARKER) { session ->
+    val before = if (phase == IndexRecoveryPhase.SEED) null else readSeededDemo(base, DATABASE, CLEANUP_MARKER) { session ->
         session.issueIds() to session.completedDemoScripts()
     }
-    if (phase == IndexCleanupPhase.REPAIR) {
+    if (phase == IndexRecoveryPhase.REPAIR) {
         check(before?.second == setOf(CLEANUP)) { "The cleanup must have committed before repairing the remaining duplicate" }
     }
     var runs = 0
     val scripts = if (unindexed) emptyList() else listOf(MigrationScript(CLEANUP) {
-        check(phase == IndexCleanupPhase.PREPARE && CLEANUP !in checkNotNull(before).second && ++runs == 1) {
+        check(phase == IndexRecoveryPhase.PREPARE && CLEANUP !in checkNotNull(before).second && ++runs == 1) {
             "Unexpected cleanup script execution"
         }
         val issue = rows("Issue").single { it.requireText("name") == CLEANUP_ISSUE }
@@ -116,28 +124,96 @@ internal fun runByValueCleanupDemo(base: Path, phase: IndexCleanupPhase) {
         println("Cleanup assigned $CLEANUP_ISSUE to scope 2")
     })
     val mode = when (phase) {
-        IndexCleanupPhase.SEED -> CREATE_ONLY
-        IndexCleanupPhase.PREPARE -> PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS
+        IndexRecoveryPhase.SEED -> CREATE_ONLY
+        IndexRecoveryPhase.PREPARE -> PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS
         else -> OPEN_EXISTING
     }
     withDemoStore(base, DATABASE, mode, scripts) { store ->
         when (phase) {
-            IndexCleanupPhase.SEED -> {
+            IndexRecoveryPhase.SEED -> {
                 store.seedIssues(indexed = false, assignments = cleanupSeed, fingerprint = CLEANUP_MARKER)
                 store.checkUnindexedIssues(cleanupSeed)
                 println("Seeded ${cleanupSeed.size} issues with a duplicate reviewer/scope key and no native index")
             }
-            IndexCleanupPhase.REPAIR -> {
+            IndexRecoveryPhase.REPAIR -> {
                 store.checkUnindexedIssues(afterCleanup)
                 store.transactional {
                     UnindexedReview.all().toList().single { it.name == REMAINING_DUPLICATE }.scope = 3
                 }
                 println("Cleanup scope and completion survived the failed index build; repaired $REMAINING_DUPLICATE in V1")
             }
-            IndexCleanupPhase.PREPARE, IndexCleanupPhase.OPEN -> {
+            IndexRecoveryPhase.PREPARE, IndexRecoveryPhase.OPEN -> {
                 check(runs == if (CLEANUP in checkNotNull(before).second) 0 else 1) { "Unexpected cleanup execution count" }
                 store.checkReviewerQueries(repaired, before.first)
                 println("Cleanup executions during this launch: $runs")
+            }
+        }
+    }
+}
+
+internal fun runByValueBackfillDemo(base: Path, phase: IndexRecoveryPhase) {
+    XdModel.registerNode(IndexedReviewer)
+    XdModel.registerNode(when (phase) {
+        IndexRecoveryPhase.SEED -> NoReviewerIssue
+        IndexRecoveryPhase.REPAIR -> UnindexedReview
+        else -> IndexedReview
+    })
+    val before = if (phase == IndexRecoveryPhase.SEED) null else readSeededDemo(base, DATABASE, BACKFILL_MARKER) { session ->
+        session.issueIds() to session.completedDemoScripts()
+    }
+    val pending = before?.second?.isEmpty() == true
+    if (phase == IndexRecoveryPhase.REPAIR || phase == IndexRecoveryPhase.OPEN) {
+        check(before?.second == backfillIds) { "Expected both backfill scripts to be completed" }
+    }
+    var runs = 0
+    var observations = 0
+    val expectedRuns = if (phase == IndexRecoveryPhase.PREPARE && pending) 1 else 0
+    val scripts = if (phase == IndexRecoveryPhase.SEED) emptyList() else listOf(
+        MigrationScript.addOptionalDirectedLink(BACKFILL, reviewerBackfill) {
+            check(++runs == expectedRuns) { "Unexpected relationship backfill execution" }
+            val reviewers = rows("Reviewer").associateBy { it.requireText("name") }
+            val assignments = rows("Issue").mapNotNull { issue ->
+                indexedBackfill.getValue(issue.requireText("name")).reviewer?.let { issue to reviewers.getValue(it) }
+            }
+            assignPreparedLink(reviewerBackfill, assignments)
+        },
+        MigrationScript(OBSERVE_BACKFILL, historicalLink = reviewerBackfill) {
+            check(++observations == expectedRuns) { "Unexpected backfill observer execution" }
+            val reviewers = rows("Issue").associate {
+                it.requireText("name") to it.linkedRow(reviewerBackfill)?.requireText("name")
+            }
+            check(reviewers == indexedBackfill.mapValues { it.value.reviewer }) { "Unexpected pending reviewer links" }
+            println("Backfill observer saw the new reviewer assignments")
+        },
+    )
+    val mode = when (phase) {
+        IndexRecoveryPhase.SEED -> CREATE_ONLY
+        IndexRecoveryPhase.PREPARE -> PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS
+        else -> OPEN_EXISTING
+    }
+    withDemoStore(base, DATABASE, mode, scripts) { store ->
+        when (phase) {
+            IndexRecoveryPhase.SEED -> store.transactional {
+                for (name in listOf(KAI, SAM)) IndexedReviewer.new { this.name = name }
+                for ((key, assignment) in indexedBackfill) NoReviewerIssue.new {
+                    name = key
+                    scope = assignment.scope
+                }
+                MigrationDemoSeed.new { fingerprint = BACKFILL_MARKER }
+                println("Seeded ${indexedBackfill.size} issues with no reviewer relationship or native index")
+            }
+            IndexRecoveryPhase.REPAIR -> {
+                store.checkUnindexedIssues(indexedBackfill)
+                store.transactional {
+                    UnindexedReview.all().toList().single { it.name == CLEANUP_ISSUE }.scope = 2
+                }
+                check(runs == 0 && observations == 0) { "V2 repair replayed the backfill" }
+                println("Backfill and script IDs survived; repaired the remaining duplicate in unindexed V2")
+            }
+            IndexRecoveryPhase.PREPARE, IndexRecoveryPhase.OPEN -> {
+                check(runs == expectedRuns && observations == expectedRuns) { "Unexpected script executions" }
+                store.checkReviewerQueries(repairedBackfill, checkNotNull(before).first)
+                println("Reviewer backfill executions=$runs; observer executions=$observations")
             }
         }
     }
@@ -238,6 +314,13 @@ class IndexedReviewer(entity: Entity) : XdEntity(entity) {
     companion object : XdNaturalEntityType<IndexedReviewer>("Reviewer")
 
     var name by xdRequiredStringProp()
+}
+
+class NoReviewerIssue(entity: Entity) : XdEntity(entity) {
+    companion object : XdNaturalEntityType<NoReviewerIssue>("Issue")
+
+    var name by xdRequiredStringProp()
+    var scope by xdRequiredIntProp()
 }
 
 class UnindexedReview(entity: Entity) : XdEntity(entity) {
