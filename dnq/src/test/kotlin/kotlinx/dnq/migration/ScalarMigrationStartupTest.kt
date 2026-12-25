@@ -30,6 +30,7 @@ import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
+import kotlinx.dnq.migration.DiskStartupMode.PREPARE_NATIVE_LINK_INDEX
 import kotlinx.dnq.query.XdMutableQuery
 import kotlinx.dnq.query.and
 import kotlinx.dnq.query.eq
@@ -928,6 +929,73 @@ class ScalarMigrationStartupTest {
         assertUnpublished()
         checkPersisted(emptyList())
         assertEquals(attempt + attempt, executions, "Reopen must not replay the committed folder move or observer")
+    }
+
+    @Test
+    fun explicitlyPreparesAPopulatedNativeCompositeWithoutProvisioningOnNormalOpen() = isolated {
+        val nativeName = "Issue_out_reviewer_link_scope_unique"
+        install(UnindexedNativeIssue, Reviewer)
+        val (original, reviewers, unlinked) = start(CREATE_ONLY) { store ->
+            store.transactional {
+                val left = Reviewer.new { name = "left" }
+                val right = Reviewer.new { name = "right" }
+                val linked = listOf(left to 1, left to 2, right to 1).associate { (target, key) ->
+                    (target.name to key) to UnindexedNativeIssue.new { reviewer = target; scope = key }.xdId
+                }
+                Triple(linked, mapOf("left" to left.xdId, "right" to right.xdId), UnindexedNativeIssue.new { scope = 3 }.xdId)
+            }
+        }
+
+        install(NativeIndexedIssue, Reviewer)
+        val absent = rejectStart(PREPARE_NATIVE_LINK_INDEX, databaseName = "notcreated")
+        assertTrue(absent.message.orEmpty().contains("exact DISK target is absent"), "$absent")
+        assertFalse(Files.exists(base.resolve("notcreated")))
+        val ordinary = rejectStart(OPEN_EXISTING)
+        assertTrue(nativeName in ordinary.message.orEmpty(), "$ordinary")
+        val pending = MigrationScript("must-not-run-during-preparation") { error("Unexpected pending script execution") }
+        val refusal = rejectStart(PREPARE_NATIVE_LINK_INDEX, listOf(pending))
+        assertTrue(refusal.message.orEmpty().contains("does not support pending scripts"), "$refusal")
+        readDisk { session ->
+            assertNull(session.sharedContext.indexManager.getIndex(session, nativeName))
+            assertNull(session.schema.getClass("Issue").getProperty("reviewer_targetEntityId"))
+            assertEquals(listOf("must-not-run-during-preparation"), ScalarMigrationScripts(listOf(pending)).readState(session).pendingIds)
+        }
+
+        val inserted = start(PREPARE_NATIVE_LINK_INDEX) { store ->
+            for ((key, id) in original) assertNativeHits(store, nativeName, key.first, key.second, setOf(id))
+            store.transactional {
+                val issues = NativeIndexedIssue.all().toList().associateBy { it.xdId }
+                assertEquals(original.values.toSet() + unlinked, issues.keys)
+                assertNull(issues.getValue(unlinked).reviewer)
+                val right = Reviewer.all().toList().single { it.name == "right" }
+                val inserted = NativeIndexedIssue.new { reviewer = right; scope = 2 }
+                issues.getValue(original.getValue("left" to 1)).reviewer = null
+                inserted.xdId
+            }
+        }
+        val expected = original - ("left" to 1) + (("right" to 2) to inserted)
+        val cleared = original.getValue("left" to 1)
+        for (mode in listOf(PREPARE_NATIVE_LINK_INDEX, OPEN_EXISTING)) {
+            start(mode) { store ->
+                assertNativeHits(store, nativeName, "left", 1, emptySet())
+                for ((key, id) in expected) assertNativeHits(store, nativeName, key.first, key.second, setOf(id))
+                store.transactional {
+                    val issues = NativeIndexedIssue.all().toList().associateBy { it.xdId }
+                    assertEquals(original.values.toSet() + unlinked + inserted, issues.keys)
+                    assertNull(issues.getValue(cleared).reviewer)
+                    assertNull(issues.getValue(unlinked).reviewer)
+                    assertEquals(reviewers, Reviewer.all().toList().associate { it.name to it.xdId })
+                }
+            }
+        }
+        readDisk { session ->
+            val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, nativeName))
+            assertEquals("UNIQUE", index.type)
+            assertEquals(listOf("out_reviewer_link by value", "scope"), index.definition.fieldsToIndex)
+            assertFalse(index.definition.isNullValuesIgnored)
+            assertNull(session.schema.getClass("Issue").getProperty("reviewer_targetEntityId"))
+        }
+        assertUnpublished()
     }
 
     @Test
@@ -1875,6 +1943,12 @@ class ScalarMigrationStartupTest {
         companion object : XdNaturalEntityType<Document>()
         var name by xdRequiredStringProp()
         var folder: Folder by xdParent(Folder::documents)
+    }
+
+    class UnindexedNativeIssue(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<UnindexedNativeIssue>("Issue")
+        var reviewer: Reviewer? by xdLink0_1(Reviewer)
+        var scope by xdRequiredIntProp()
     }
 
     class NativeIndexedIssue(entity: Entity) : XdEntity(entity) {

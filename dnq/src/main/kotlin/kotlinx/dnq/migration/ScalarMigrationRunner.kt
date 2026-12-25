@@ -68,6 +68,9 @@ internal class ScalarMigrationRunner(
     private val retainedIntermediates = scripts.retainedIntermediates()
 
     init {
+        require(mode != DiskStartupMode.PREPARE_NATIVE_LINK_INDEX || nativeIndex != null) {
+            "Native link index preparation requires the supported [link, scope] declaration"
+        }
         require(independent == null || nativeIndex == null) { "Two-link startup does not support a native application index" }
         require(required == null || mode == DiskStartupMode.OPEN_EXISTING) {
             "Required relationship tightening requires an existing store with the completed backfill"
@@ -100,6 +103,10 @@ internal class ScalarMigrationRunner(
     )
 
     fun prepareForRuntime(target: DiskMigrationTarget) {
+        if (target.mode == DiskStartupMode.PREPARE_NATIVE_LINK_INDEX) {
+            preparePopulatedNativeIndex(target, checkNotNull(nativeIndex))
+            return
+        }
         if (required != null) {
             tightenRequiredRelationship(target, required)
             return
@@ -141,6 +148,23 @@ internal class ScalarMigrationRunner(
                 }
             }
         }
+    }
+
+    private fun preparePopulatedNativeIndex(target: DiskMigrationTarget, index: FreshNativeLinkIndex) {
+        target.inTransaction(writable = false) { session ->
+            val state = readHistory(target, session)
+            check(state.pendingIds.isEmpty() && state.relationshipReceipt == null) {
+                "${target.description}: native-index preparation does not support pending scripts or a relationship receipt"
+            }
+            val installed = checkNotNull(acquireOriginalRelationships(session))
+            verifyRuntimeBackings(session, installed.footprint)
+            ScalarSchemaMigration.preflight(
+                runtimeDeclarations, session, installed.footprint, state.intermediates, requireUnchanged = true,
+            )
+        }
+        // Nontransactional population is confined to this explicit launch. It verifies contents
+        // even on reuse; OPEN_EXISTING never reaches this path.
+        target.withSession(index::buildPopulated)
     }
 
     private fun tightenRequiredRelationship(

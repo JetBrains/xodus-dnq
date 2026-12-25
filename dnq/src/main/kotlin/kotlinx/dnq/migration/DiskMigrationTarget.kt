@@ -27,7 +27,7 @@ import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 
-enum class DiskStartupMode { CREATE_ONLY, OPEN_EXISTING }
+enum class DiskStartupMode { CREATE_ONLY, OPEN_EXISTING, PREPARE_NATIVE_LINK_INDEX }
 
 /**
  * Deployment prerequisites, not properties that can be inferred by opening or scanning the store.
@@ -44,11 +44,10 @@ data class DiskStartupAssurances(
 internal class DiskMigrationTarget internal constructor(
     private val manager: YouTrackDBImpl,
     private val params: YTDBDatabaseParams,
-    val exclusivelyCreated: Boolean,
+    val mode: DiskStartupMode,
 ) {
-    val description: String
-        get() = "XD-1293 ${if (exclusivelyCreated) DiskStartupMode.CREATE_ONLY else DiskStartupMode.OPEN_EXISTING} " +
-            "${params.databasePath}/${params.databaseName}"
+    val exclusivelyCreated: Boolean get() = mode == DiskStartupMode.CREATE_ONLY
+    val description: String get() = "XD-1293 $mode ${params.databasePath}/${params.databaseName}"
 
     /** Only the runner's verified startup path may attach the runtime. The scope owns the manager. */
     fun openVerifiedRuntimeProvider() = YTDBDatabaseProviderImpl.attachVerifiedStore(params, manager)
@@ -89,7 +88,7 @@ internal fun <T> withDiskMigrationTarget(
     val path = base.resolve(name)
     when (mode) {
         DiskStartupMode.CREATE_ONLY -> check(path.attributesOrNull() == null) { "$request: target already exists" }
-        DiskStartupMode.OPEN_EXISTING -> {
+        DiskStartupMode.OPEN_EXISTING, DiskStartupMode.PREPARE_NATIVE_LINK_INDEX -> {
             check(path.attributesOrNull()?.isDirectory == true && path.toRealPath() == path) {
                 "$request: exact DISK target is absent or not a real directory"
             }
@@ -111,7 +110,7 @@ internal fun <T> withDiskMigrationTarget(
                 "$request: engine did not create the exact DISK directory"
             }
         }
-        block(DiskMigrationTarget(manager, params, create))
+        block(DiskMigrationTarget(manager, params, mode))
     }
 }
 

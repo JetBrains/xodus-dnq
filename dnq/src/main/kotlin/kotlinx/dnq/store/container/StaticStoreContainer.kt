@@ -81,11 +81,13 @@ object StaticStoreContainer : StoreContainer {
      * migration readiness and successful DNQ runtime initialization. The store is closed and
      * unpublished when [services] returns or throws; stop services before leaving the block.
      *
-     * This opt-in startup has automatic application indexing disabled. A supported explicit
-     * native composite is built only on a newly created store and verified, not provisioned,
-     * on existing stores. The native route does not reconcile scalar or relationship schema
-     * changes. Complete model registration first and keep it stable. Entity-type initializers
-     * must not publish the store or start services. The launcher must keep [assurances] true
+     * This opt-in startup has automatic application indexing disabled. A supported native
+     * composite is built on a new store or during explicit [DiskStartupMode.PREPARE_NATIVE_LINK_INDEX].
+     * Preparation requires an initialized existing store and verifies physical index contents before
+     * services; [DiskStartupMode.OPEN_EXISTING] verifies metadata without provisioning. Neither native
+     * route reconciles scalar or relationship schema changes. Complete model registration first and
+     * keep it stable. Entity-type initializers must not publish the store or start services.
+     * The launcher must keep [assurances] true
      * through startup and must not initialize this container concurrently or recursively.
      */
     fun <T> withMigratedDiskStore(
