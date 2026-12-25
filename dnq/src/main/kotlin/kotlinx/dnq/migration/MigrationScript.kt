@@ -18,13 +18,22 @@ package kotlinx.dnq.migration
 import kotlin.reflect.KClass
 
 /** A migration with a stable identifier. Never reuse an identifier for a different transformation. */
-class MigrationScript(
+class MigrationScript private constructor(
     val id: String,
-    internal val produces: MigrationIntermediateScalar<*>? = null,
-    internal val consumes: MigrationIntermediateScalar<*>? = null,
-    internal val historicalLink: MigrationHistoricalDirectedLink? = null,
+    internal val produces: MigrationIntermediateScalar<*>?,
+    internal val consumes: MigrationIntermediateScalar<*>?,
+    internal val historicalLink: MigrationHistoricalDirectedLink?,
+    internal val preparesOptionalDirectedLink: Boolean,
     internal val body: MigrationRows.() -> Unit,
 ) {
+    constructor(
+        id: String,
+        produces: MigrationIntermediateScalar<*>? = null,
+        consumes: MigrationIntermediateScalar<*>? = null,
+        historicalLink: MigrationHistoricalDirectedLink? = null,
+        body: MigrationRows.() -> Unit,
+    ) : this(id, produces, consumes, historicalLink, false, body)
+
     constructor(id: String, body: MigrationRows.() -> Unit) : this(id, null, null, null, body)
 
     constructor(
@@ -33,11 +42,23 @@ class MigrationScript(
         consumes: MigrationIntermediateScalar<*>?,
         body: MigrationRows.() -> Unit,
     ) : this(id, produces, consumes, null, body)
+
+    companion object {
+        /** Opts into verified preparation of a new optional directed singleton before script execution. */
+        fun addOptionalDirectedLink(
+            id: String,
+            link: MigrationHistoricalDirectedLink,
+            body: MigrationRows.() -> Unit,
+        ): MigrationScript = MigrationScript(id, null, null, link, true, body)
+    }
 }
 
 interface MigrationRows {
     /** Reads by stored class name, independently of the current Kotlin model. */
     fun rows(type: String, includeDescendants: Boolean = true): Iterable<MigrationRow>
+
+    /** Submits the preparation script's one batch of existing source-to-target rows. */
+    fun assignPreparedLink(link: MigrationHistoricalDirectedLink, assignments: List<Pair<MigrationRow, MigrationRow>>)
 }
 
 interface MigrationRow {
