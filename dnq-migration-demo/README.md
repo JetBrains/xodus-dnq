@@ -17,4 +17,21 @@ Use the same dedicated local directory for all three commands. No other tool or 
 2. `v2` reopens it with the V2 Kotlin model. DNQ prepares `displayName`, runs `populate-person-display-name`, enforces that the field is required and commits completion. The launcher checks the stored values, schema and history in a fresh read.
 3. `repeat` reopens with the same model and script ID. The script body fails if called in this mode, so a successful run with `script executions=0` proves it did not replay.
 
-`v1` refuses an existing target. `v2` and `repeat` refuse missing, unrelated or incomplete demo data before migration. This demonstrates the scalar upgrade path, not relationship migrations, application index changes, cleanup or legacy database adoption.
+`v1` refuses an existing target. `v2` and `repeat` refuse missing, unrelated or incomplete demo data before migration.
+
+## Reciprocal Issue → Project move
+
+Use a fresh dedicated directory. This scenario uses an optional `Issue.project` link and the reciprocal `Project.issues` collection; it does not change the relationship declarations.
+
+```sh
+links=$(mktemp -d)
+"$demo" issue-project v1 "$links"
+"$demo" issue-project v2 "$links"
+"$demo" issue-project repeat "$links"
+```
+
+V1 seeds two projects and three issues. `v2` moves one issue to the other project, then a second script reads the new assignment in the same transaction. The application reads both relationship ends after startup and checks that the other issues stayed in place. `repeat` supplies the same two script IDs and verifies zero executions.
+
+To demonstrate rollback, insert `"$demo" issue-project fail "$links"` between `v1` and `v2`. The second script deliberately throws after reading the successful move. The command succeeds only if startup refuses, a fresh open still finds the original relationships, and neither script is recorded as complete. Then run `v2` normally.
+
+These examples do not migrate application index definitions, erase data, or adopt databases populated before XD-1293.

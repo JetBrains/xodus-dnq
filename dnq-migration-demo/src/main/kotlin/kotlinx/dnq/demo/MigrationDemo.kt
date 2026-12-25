@@ -16,7 +16,9 @@
 package kotlinx.dnq.demo
 
 import YouTrackDBFactory
+import com.jetbrains.teamsys.dnq.database.TransientEntityStoreImpl
 import com.jetbrains.youtrackdb.api.DatabaseType
+import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import jetbrains.exodus.entitystore.Entity
@@ -25,6 +27,7 @@ import kotlinx.dnq.XdEntity
 import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupAssurances
+import kotlinx.dnq.migration.DiskStartupMode
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.MigrationScript
@@ -49,24 +52,36 @@ private val assurances = DiskStartupAssurances(true, true, true)
 private val seed = listOf(PersonRow("Alice", "Brown"), PersonRow("John", "Smith"))
 private val migrated = seed.map { it.copy(displayName = "${it.firstName} ${it.lastName}") }
 
+internal enum class DemoPhase { CREATE, FAIL, MIGRATE, REPEAT }
+
 fun main(args: Array<String>) {
-    require(args.size == 2 && args[0] in listOf("v1", "v2", "repeat")) {
-        "Usage: dnq-migration-demo <v1|v2|repeat> <existing-dedicated-directory>"
+    val issueProject = args.firstOrNull() == "issue-project"
+    val phaseIndex = if (issueProject) 1 else 0
+    val usage = "Usage: dnq-migration-demo <v1|v2|repeat> <directory> or issue-project <v1|fail|v2|repeat> <directory>"
+    require(args.size == phaseIndex + 2) { usage }
+    val phase = when (args[phaseIndex]) {
+        "v1" -> DemoPhase.CREATE
+        "v2" -> DemoPhase.MIGRATE
+        "repeat" -> DemoPhase.REPEAT
+        "fail" -> if (issueProject) DemoPhase.FAIL else throw IllegalArgumentException(usage)
+        else -> throw IllegalArgumentException(usage)
     }
-    val base = Path.of(args[1]).toRealPath()
+    val base = Path.of(args[phaseIndex + 1]).toRealPath()
     require(Files.isDirectory(base)) { "Expected a dedicated demo directory: $base" }
     // The operator reserves this directory for the demo. This lock excludes other demo launches.
     FileChannel.open(base.resolve(".dnq-migration-demo.lock"), CREATE, WRITE, NOFOLLOW_LINKS).use { lockFile ->
         checkNotNull(lockFile.tryLock()) { "The demo is already running at $base" }.use {
             XdModel.registerNode(MigrationDemoSeed)
-            if (args[0] == "v1") createV1(base) else launchV2(base, repeat = args[0] == "repeat")
+            if (issueProject) runIssueProjectDemo(base, phase)
+            else if (phase == DemoPhase.CREATE) createV1(base)
+            else launchV2(base, repeat = phase == DemoPhase.REPEAT)
         }
     }
 }
 
 private fun createV1(base: Path) {
     XdModel.registerNode(PersonV1)
-    StaticStoreContainer.withMigratedDiskStore(base, DATABASE, USER, PASSWORD, CREATE_ONLY, assurances) { store ->
+    withDemoStore(base, DATABASE, CREATE_ONLY) { store ->
         store.transactional {
             for (person in seed) {
                 PersonV1.new { firstName = person.firstName; lastName = person.lastName }
@@ -93,7 +108,7 @@ private fun launchV2(base: Path, repeat: Boolean) {
             person.writeText("displayName", "${person.requireText("firstName")} ${person.requireText("lastName")}")
         }
     }
-    StaticStoreContainer.withMigratedDiskStore(base, DATABASE, USER, PASSWORD, OPEN_EXISTING, assurances, listOf(script)) { store ->
+    withDemoStore(base, DATABASE, OPEN_EXISTING, listOf(script)) { store ->
         check(store.transactional { PersonV2.all().toList().map { it.displayName }.sorted() } == migrated.map { it.displayName }) {
             "The V2 application cannot read the migrated people"
         }
@@ -126,16 +141,49 @@ private data class DemoState(val people: List<PersonRow>, val displayName: Displ
     }
 }
 
+private fun readDemo(base: Path): DemoState = readSeededDemo(base, DATABASE, SEED_MARKER) { session ->
+    val personClass = checkNotNull(session.schema.getClass("Person")) { "Missing demo Person class: $base" }
+    val display = personClass.getProperty("displayName")
+    val displayState = if (display == null) DisplayName.ABSENT else {
+        check(display.type == PropertyType.STRING && display.isMandatory == display.isNotNull) {
+            "Unexpected stored demo displayName definition: $base"
+        }
+        if (display.isMandatory) DisplayName.REQUIRED else DisplayName.OPTIONAL
+    }
+    val people = session.activeTransaction.query(
+        "select firstName, lastName, displayName from Person order by firstName"
+    ).use { rows ->
+        rows.toList().map {
+            PersonRow(checkNotNull(it.getProperty<String>("firstName")),
+                checkNotNull(it.getProperty<String>("lastName")), it.getProperty<String>("displayName"))
+        }
+    }
+    DemoState(people, displayState, session.completedDemoScripts())
+}
+
+internal fun <T> withDemoStore(
+    base: Path,
+    database: String,
+    mode: DiskStartupMode,
+    scripts: List<MigrationScript> = emptyList(),
+    started: (TransientEntityStoreImpl) -> T,
+): T = StaticStoreContainer.withMigratedDiskStore(base, database, USER, PASSWORD, mode, assurances, scripts, started)
+
 /** Read-only app-fixture guard and persisted-state diagnostic; migration itself always uses DNQ startup. */
-private fun readDemo(base: Path): DemoState {
-    val path = base.resolve(DATABASE)
+internal fun <T> readSeededDemo(
+    base: Path,
+    database: String,
+    fingerprint: String,
+    read: (DatabaseSessionEmbedded) -> T,
+): T {
+    val path = base.resolve(database)
     check(Files.isDirectory(path, NOFOLLOW_LINKS) && path.toRealPath() == path) {
         "The existing demo database is missing: $path"
     }
-    val params = YTDBDatabaseParams.builder().withDatabasePath(base.toString()).withDatabaseName(DATABASE)
+    val params = YTDBDatabaseParams.builder().withDatabasePath(base.toString()).withDatabaseName(database)
         .withDatabaseType(DatabaseType.DISK).withAppUser(USER, PASSWORD).build()
     return (YouTrackDBFactory.createEmbedded(params) as YouTrackDBImpl).use { manager ->
-        manager.open(DATABASE, USER, PASSWORD).use { session ->
+        manager.open(database, USER, PASSWORD).use { session ->
             session.beginReadOnly()
             val tx = session.activeTransaction
             try {
@@ -143,32 +191,22 @@ private fun readDemo(base: Path): DemoState {
                 val fingerprints = tx.query("select fingerprint from $SEED_CLASS").use { rows ->
                     rows.toList().map { it.getProperty<String>("fingerprint") }
                 }
-                check(fingerprints == listOf(SEED_MARKER)) { "Invalid demo seed marker: $path" }
-                val personClass = checkNotNull(session.schema.getClass("Person")) { "Missing demo Person class: $path" }
-                val display = personClass.getProperty("displayName")
-                val displayState = if (display == null) DisplayName.ABSENT else {
-                    check(display.type == PropertyType.STRING && display.isMandatory == display.isNotNull) {
-                        "Unexpected stored demo displayName definition: $path"
-                    }
-                    if (display.isMandatory) DisplayName.REQUIRED else DisplayName.OPTIONAL
-                }
-                val people = tx.query("select firstName, lastName, displayName from Person order by firstName").use { rows ->
-                    rows.toList().map {
-                        PersonRow(checkNotNull(it.getProperty<String>("firstName")),
-                            checkNotNull(it.getProperty<String>("lastName")), it.getProperty<String>("displayName"))
-                    }
-                }
-                // Diagnostics for this demo only, not a public migration-history API.
-                check(session.schema.getClass("DnqMigrationHistory") != null) { "Missing demo migration history: $path" }
-                val history = tx.query("select completedIds from DnqMigrationHistory").use { rows ->
-                    rows.toList().singleOrNull()?.getProperty<Set<String>>("completedIds")?.toSet()
-                }
-                DemoState(people, displayState, checkNotNull(history) { "Incomplete demo migration history: $path" })
+                check(fingerprints == listOf(fingerprint)) { "Invalid demo seed marker: $path" }
+                read(session)
             } finally {
                 tx.rollback()
             }
         }
     }
+}
+
+// Diagnostics for the demo only, not a public migration-history API.
+internal fun DatabaseSessionEmbedded.completedDemoScripts(): Set<String> {
+    check(schema.getClass("DnqMigrationHistory") != null) { "Missing demo migration history" }
+    val completed = activeTransaction.query("select completedIds from DnqMigrationHistory").use { rows ->
+        rows.toList().singleOrNull()?.getProperty<Set<String>>("completedIds")?.toSet()
+    }
+    return checkNotNull(completed) { "Incomplete demo migration history" }
 }
 
 class PersonV1(entity: Entity) : XdEntity(entity) {
