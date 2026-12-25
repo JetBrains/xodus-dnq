@@ -63,10 +63,12 @@ private enum class Scenario {
 
 fun main(args: Array<String>) {
     if (args.firstOrNull() == "by-value") {
-        val usage = "Usage: dnq-migration-demo by-value <create|clear|open> <directory>"
+        val usage = "Usage: dnq-migration-demo by-value <seed|create|prepare|clear|open> <directory>"
         require(args.size == 3) { usage }
         val phase = when (args[1]) {
+            "seed" -> IndexDemoPhase.SEED
             "create" -> IndexDemoPhase.CREATE
+            "prepare" -> IndexDemoPhase.PREPARE
             "clear" -> IndexDemoPhase.CLEAR
             "open" -> IndexDemoPhase.OPEN
             else -> throw IllegalArgumentException(usage)

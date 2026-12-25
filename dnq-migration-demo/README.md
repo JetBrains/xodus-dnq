@@ -228,4 +228,18 @@ reviews=$(mktemp -d)
 
 `create` assigns reviewers through ordinary DNQ writes and rejects a duplicate reviewer/scope pair. `clear` removes the reviewer from `ISSUE-42`. `open` confirms that the former key stays empty and the other assignments remain queryable. Each launch reports the exact native index executed by the ordinary DNQ filter and compares the resulting entity IDs with an independent scan. The index includes nulls: at most one issue per scope can have no reviewer.
 
-These examples do not replace application index definitions in populated databases, erase data, or adopt databases populated before XD-1293.
+## Prepare BY VALUE on a populated store
+
+Use a separate fresh directory. `seed` creates the same optional reviewer link and integer scope, but no application index or complementary helper. `prepare` explicitly builds the unique native index over those committed keys outside a transaction, verifies its contents, and starts the app only after verification.
+
+```sh
+populated=$(mktemp -d)
+"$demo" by-value seed "$populated"
+"$demo" by-value prepare "$populated"
+"$demo" by-value clear "$populated"
+"$demo" by-value open "$populated"
+```
+
+`prepare` keeps the original Issue identities. Ordinary startup does not create a missing index. The subsequent launches query through the same native index and confirm that the cleared key stays absent.
+
+These examples do not replace a helper-backed index, erase data, or adopt databases populated before XD-1293.

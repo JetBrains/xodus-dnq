@@ -16,6 +16,8 @@
 package kotlinx.dnq.demo
 
 import com.jetbrains.teamsys.dnq.database.TransientEntityStoreImpl
+import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import jetbrains.exodus.database.exceptions.ConstraintsValidationException
 import jetbrains.exodus.database.exceptions.UniqueIndexViolationException
 import jetbrains.exodus.entitystore.Entity
@@ -26,6 +28,7 @@ import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
+import kotlinx.dnq.migration.DiskStartupMode.PREPARE_NATIVE_LINK_INDEX
 import kotlinx.dnq.query.and
 import kotlinx.dnq.query.eq
 import kotlinx.dnq.query.filter
@@ -46,36 +49,34 @@ private data class Assignment(val scope: Int, val reviewer: String?)
 private val seeded = mapOf(ISSUE to Assignment(1, KAI), "ISSUE-17" to Assignment(2, KAI), "ISSUE-99" to Assignment(1, SAM))
 private val cleared = seeded + (ISSUE to Assignment(1, null))
 
-internal enum class IndexDemoPhase { CREATE, CLEAR, OPEN }
+internal enum class IndexDemoPhase { SEED, CREATE, PREPARE, CLEAR, OPEN }
 
 internal fun runByValueIndexDemo(base: Path, phase: IndexDemoPhase) {
     XdModel.registerNode(IndexedReviewer)
-    XdModel.registerNode(IndexedReview)
-    if (phase != IndexDemoPhase.CREATE) readSeededDemo(base, DATABASE, SEED_MARKER) { Unit }
-    withDemoStore(base, DATABASE, if (phase == IndexDemoPhase.CREATE) CREATE_ONLY else OPEN_EXISTING) { store ->
+    XdModel.registerNode(if (phase == IndexDemoPhase.SEED) UnindexedReview else IndexedReview)
+    val mode = when (phase) {
+        IndexDemoPhase.SEED, IndexDemoPhase.CREATE -> CREATE_ONLY
+        IndexDemoPhase.PREPARE -> PREPARE_NATIVE_LINK_INDEX
+        else -> OPEN_EXISTING
+    }
+    val originalIds = if (mode == CREATE_ONLY) null else readSeededDemo(base, DATABASE, SEED_MARKER) { session ->
+        if (phase == IndexDemoPhase.PREPARE) session.issueIds() else null
+    }
+    withDemoStore(base, DATABASE, mode) { store ->
+        if (mode == CREATE_ONLY) store.seedIssues(indexed = phase == IndexDemoPhase.CREATE)
         when (phase) {
-            IndexDemoPhase.CREATE -> {
-                store.transactional {
-                    val reviewers = listOf(KAI, SAM).associateWith { label -> IndexedReviewer.new { name = label } }
-                    for ((key, assignment) in seeded) IndexedReview.new {
-                        name = key
-                        scope = assignment.scope
-                        reviewer = reviewers.getValue(checkNotNull(assignment.reviewer))
-                    }
-                    MigrationDemoSeed.new { fingerprint = SEED_MARKER }
+            IndexDemoPhase.SEED -> {
+                store.transactional(readonly = true) {
+                    val issues = UnindexedReview.all().toList()
+                    check(issues.size == seeded.size && issues.associate { it.name to Assignment(it.scope, it.reviewer?.name) } == seeded)
+                    val session = (store.persistentStore.currentTransaction as YTDBStoreTransactionImpl).activeYtdbSession()
+                    session.checkNoReviewerHelper()
+                    check(session.reviewerBackings().isEmpty()) { "Unexpected reviewer index in the unindexed store" }
+                    println("Seeded ${issues.size} issues with no native reviewer index or reviewer helper")
                 }
-                try {
-                    store.transactional {
-                        val kai = IndexedReviewer.all().toList().single { it.name == KAI }
-                        IndexedReview.new { name = DUPLICATE; scope = 1; reviewer = kai }
-                    }
-                    error("Duplicate reviewer and scope committed")
-                } catch (failure: ConstraintsValidationException) {
-                    val violation = failure.causes.singleOrNull() as? UniqueIndexViolationException
-                    check(violation?.type == "Issue" && violation.propertyName == "reviewer") { failure }
-                }
-                println("Duplicate ($KAI, 1) refused")
+                return@withDemoStore
             }
+            IndexDemoPhase.CREATE, IndexDemoPhase.PREPARE -> store.checkDuplicateReviewer()
             IndexDemoPhase.CLEAR -> store.transactional {
                 val issue = IndexedReview.all().toList().single { it.name == ISSUE }
                 check(issue.scope == 1 && issue.reviewer?.name == KAI) { "Expected $ISSUE to be assigned to $KAI in scope 1" }
@@ -83,20 +84,67 @@ internal fun runByValueIndexDemo(base: Path, phase: IndexDemoPhase) {
             }
             IndexDemoPhase.OPEN -> Unit
         }
-        store.checkReviewerQueries(if (phase == IndexDemoPhase.CREATE) seeded else cleared)
+        val expected = if (phase == IndexDemoPhase.CLEAR || phase == IndexDemoPhase.OPEN) cleared else seeded
+        store.checkReviewerQueries(expected, originalIds)
     }
 }
 
-private fun TransientEntityStoreImpl.checkReviewerQueries(expected: Map<String, Assignment>) = transactional(readonly = true) {
+private fun TransientEntityStoreImpl.seedIssues(indexed: Boolean) = transactional {
+    val reviewers = listOf(KAI, SAM).associateWith { label -> IndexedReviewer.new { name = label } }
+    for ((key, assignment) in seeded) {
+        val target = reviewers.getValue(checkNotNull(assignment.reviewer))
+        if (indexed) IndexedReview.new { name = key; scope = assignment.scope; reviewer = target }
+        else UnindexedReview.new { name = key; scope = assignment.scope; reviewer = target }
+    }
+    MigrationDemoSeed.new { fingerprint = SEED_MARKER }
+}
+
+private fun TransientEntityStoreImpl.checkDuplicateReviewer() {
+    try {
+        transactional {
+            val kai = IndexedReviewer.all().toList().single { it.name == KAI }
+            IndexedReview.new { name = DUPLICATE; scope = 1; reviewer = kai }
+        }
+        error("Duplicate reviewer and scope committed")
+    } catch (failure: ConstraintsValidationException) {
+        val violation = failure.causes.singleOrNull() as? UniqueIndexViolationException
+        check(violation?.type == "Issue" && violation.propertyName == "reviewer") { failure }
+    }
+    println("Duplicate ($KAI, 1) refused")
+}
+
+private fun DatabaseSessionEmbedded.issueIds(): Map<String, String> = activeTransaction.query("select from Issue").use { rows ->
+    rows.entityStream().iterator().asSequence().associate { entity ->
+        val row = entity as EntityImpl
+        checkNotNull(row.getProperty<String>("name")) to row.identity.toString()
+    }
+}
+
+private fun DatabaseSessionEmbedded.checkNoReviewerHelper() {
+    val issue = checkNotNull(schema.getClass("Issue"))
+    check(issue.getProperty("reviewer_targetEntityId") == null && issue.getProperty("reviewer_link_targetEntityId") == null) {
+        "Unexpected legacy reviewer helper"
+    }
+}
+
+private fun DatabaseSessionEmbedded.reviewerBackings() =
+    sharedContext.indexManager.getClassInvolvedIndexes(this, "Issue", setOf(OUTGOING, "scope"))
+        .filter { it.definition.className == "Issue" && it.definition.fieldsToIndex == listOf("$OUTGOING by value", "scope") }
+
+private fun TransientEntityStoreImpl.checkReviewerQueries(
+    expected: Map<String, Assignment>, originalIds: Map<String, String>?,
+) = transactional(readonly = true) {
     val issues = IndexedReview.all().toList()
     check(issues.size == expected.size && issues.associate { it.name to Assignment(it.scope, it.reviewer?.name) } == expected) {
         "Stored review assignments differ from $expected"
     }
     val session = (persistentStore.currentTransaction as YTDBStoreTransactionImpl).activeYtdbSession()
-    val issue = checkNotNull(session.schema.getClass("Issue"))
-    check(issue.getProperty("reviewer_targetEntityId") == null) { "Unexpected legacy reviewer helper" }
-    val index = session.sharedContext.indexManager.getClassInvolvedIndexes(session, issue.name, setOf(OUTGOING, "scope"))
-        .single { it.definition.className == issue.name && it.definition.fieldsToIndex == listOf("$OUTGOING by value", "scope") }
+    if (originalIds != null) {
+        check(session.issueIds() == originalIds) { "A populated Issue identity changed during index preparation" }
+        println("Preserved ${originalIds.size} populated Issue identities")
+    }
+    session.checkNoReviewerHelper()
+    val index = session.reviewerBackings().single()
     check(index.type == "UNIQUE" && !index.definition.isNullValuesIgnored) { "Unexpected reviewer index definition" }
     println("${index.name}: UNIQUE ($OUTGOING BY VALUE, scope), no reviewer helper")
 
@@ -123,6 +171,14 @@ class IndexedReviewer(entity: Entity) : XdEntity(entity) {
     companion object : XdNaturalEntityType<IndexedReviewer>("Reviewer")
 
     var name by xdRequiredStringProp()
+}
+
+class UnindexedReview(entity: Entity) : XdEntity(entity) {
+    companion object : XdNaturalEntityType<UnindexedReview>("Issue")
+
+    var name by xdRequiredStringProp()
+    var scope by xdRequiredIntProp()
+    var reviewer by xdLink0_1(IndexedReviewer)
 }
 
 class IndexedReview(entity: Entity) : XdEntity(entity) {
