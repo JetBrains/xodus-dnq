@@ -17,6 +17,7 @@ package kotlinx.dnq.migration
 
 import com.jetbrains.teamsys.dnq.database.TransientEntityStoreImpl
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag
 import com.jetbrains.youtrackdb.internal.core.index.CompositeKey
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
@@ -1046,6 +1047,164 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun skipsHistoricalReviewerVersionAndRecoversLikeASteppedUpgrade() = isolated {
+        install(HistoricalIssueV1, Reviewer)
+        val before = mapOf("moving" to "left", "stay-left" to "left", "stay-right" to "right")
+        val after = before + ("moving" to "right")
+        val identities = listOf("direct", "stepped").associateWith { database ->
+            start(CREATE_ONLY, databaseName = database) { store ->
+                store.transactional {
+                    val reviewers = before.values.distinct().associateWith { name -> Reviewer.new { this.name = name } }
+                    val issues = before.mapValues { (name, reviewerName) ->
+                        HistoricalIssueV1.new { this.name = name; reviewer = reviewers.getValue(reviewerName) }
+                    }
+                    assertEquals(before, issues.mapValues { it.value.reviewer?.name })
+                    issues.mapValues { it.value.xdId } to reviewers.mapValues { it.value.xdId }
+                }
+            }
+        }
+        val direct = HistoricalReviewerCatalog()
+        val stepped = HistoricalReviewerCatalog()
+        start(OPEN_EXISTING, listOf(stepped.move), "stepped") { store ->
+            assertEquals(after, store.transactional {
+                HistoricalIssueV1.all().toList().associate { it.name to it.reviewer?.name }
+            })
+        }
+        assertEquals(listOf("move-reviewer"), stepped.executions)
+        assertHistoricalReviewers("stepped", after)
+
+        install(HistoricalIssueV3, Reviewer)
+        val finalValues = mapOf("direct" to direct, "stepped" to stepped).mapValues { (database, catalog) ->
+            val failure = rejectStart(OPEN_EXISTING, catalog.scripts, database)
+            assertTrue(generateSequence(failure) { it.cause }.any { it === catalog.injected },
+                "$database must fail after reading the real retained link and writing reviewerName")
+            assertEquals(listOf("move-reviewer", "record-reviewer"), catalog.executions)
+            assertHistoricalReviewers(database, if (database == "stepped") after else before)
+            readDisk(database) { session ->
+                val state = ScalarMigrationScripts(catalog.scripts).readState(session)
+                val pending = if (database == "stepped") listOf("record-reviewer") else listOf("move-reviewer", "record-reviewer")
+                assertEquals(pending, state.pendingIds)
+                assertNull(state.relationshipReceipt)
+                session.activeTransaction.query("select reviewerName from Issue").use { rows ->
+                    assertEquals(List(before.size) { null }, rows.toList().map { it.getProperty<String>("reviewerName") })
+                }
+            }
+
+            catalog.failConsumer = false
+            fun startFinal() = start(OPEN_EXISTING, catalog.scripts, database) { store ->
+                assertNull(assertNotNull(store.modelMetaData).getEntityMetaData("Issue")?.getAssociationEndMetaData("reviewer"))
+                store.transactional {
+                    val issues = HistoricalIssueV3.all().toList()
+                    val reviewers = Reviewer.all().toList()
+                    assertEquals(identities.getValue(database),
+                        issues.associate { it.name to it.xdId } to reviewers.associate { it.name to it.xdId })
+                    issues.associate { it.name to it.reviewerName }
+                }
+            }
+            val result = startFinal()
+            assertHistoricalReviewers(database, after)
+            readDisk(database) { session ->
+                val reviewerName = assertNotNull(session.schema.getClass("Issue").getProperty("reviewerName"))
+                assertTrue(reviewerName.isMandatory && reviewerName.isNotNull)
+                val state = ScalarMigrationScripts(catalog.scripts).readState(session)
+                assertEquals(emptyList(), state.pendingIds)
+                assertNull(state.relationshipReceipt)
+            }
+            val runs = if (database == "stepped") listOf("move-reviewer", "record-reviewer", "record-reviewer")
+                else listOf("move-reviewer", "record-reviewer", "move-reviewer", "record-reviewer")
+            assertEquals(runs, catalog.executions)
+            assertEquals(result, startFinal())
+            assertHistoricalReviewers(database, after)
+            assertEquals(runs, catalog.executions, "$database replayed a completed script")
+            result
+        }
+        assertEquals(mapOf("direct" to after, "stepped" to after), finalValues)
+    }
+
+    @Test
+    fun freshFinalVersionNeverCreatesItsCatalogsHistoricalReviewer() = isolated {
+        install(HistoricalIssueV3, Reviewer)
+        val catalog = HistoricalReviewerCatalog()
+        start(CREATE_ONLY, catalog.scripts) { store ->
+            store.transactional {
+                HistoricalIssueV3.new { name = "fresh"; reviewerName = "Imported" }
+            }
+        }
+        assertNoHistoricalReviewerLayout()
+        start(OPEN_EXISTING, catalog.scripts) { store ->
+            assertNull(assertNotNull(store.modelMetaData).getEntityMetaData("Issue")?.getAssociationEndMetaData("reviewer"))
+            assertEquals("Imported", store.transactional { HistoricalIssueV3.all().toList().single().reviewerName })
+        }
+        assertNoHistoricalReviewerLayout()
+        readDisk { session -> assertEquals(emptyList(), ScalarMigrationScripts(catalog.scripts).pendingIds(session)) }
+        assertTrue(catalog.executions.isEmpty())
+    }
+
+    @Test
+    fun refusesPendingHistoricalReviewerWhenItsLayoutWasNeverInstalled() = isolated {
+        install(IssueWithoutReviewer, Reviewer)
+        start(CREATE_ONLY) { store ->
+            store.transactional { IssueWithoutReviewer.new { name = "never-linked" } }
+        }
+        install(HistoricalIssueV3, Reviewer)
+        val catalog = HistoricalReviewerCatalog()
+        val refused = rejectStart(OPEN_EXISTING, catalog.scripts)
+        assertTrue(refused.message.orEmpty().contains("reviewer", ignoreCase = true), "$refused")
+        assertTrue(catalog.executions.isEmpty())
+        assertNoHistoricalReviewerLayout()
+        readDisk { session ->
+            assertNull(session.schema.getClass("Issue").getProperty("reviewerName"))
+            assertEquals(listOf("move-reviewer", "record-reviewer"), ScalarMigrationScripts(catalog.scripts).pendingIds(session))
+        }
+    }
+
+    private fun assertHistoricalReviewers(database: String, expected: Map<String, String?>) = readDisk(database) { session ->
+        val tx = session.activeTransaction
+        val reviewers: Map<RID, String> = tx.query("select from Reviewer").use { rows ->
+            rows.entityStream().iterator().asSequence().map { it as EntityImpl }.associate {
+                it.identity to assertNotNull(it.getProperty<String>("name"))
+            }
+        }
+        val issues = tx.query("select from Issue").use { rows ->
+            rows.entityStream().iterator().asSequence().map { it as EntityImpl }.associate { issue ->
+                val bag = issue.rawEntries.singleOrNull { it.key == "out_reviewer_link" && it.value.exists() }?.value?.value as? LinkBag
+                val linked = bag?.iterator()?.asSequence()?.singleOrNull()?.secondaryRid()
+                assertNotNull(issue.getProperty<String>("name")) to linked?.let { reviewers.getValue(it) }
+            }
+        }
+        assertEquals(expected, issues)
+    }
+
+    private fun assertNoHistoricalReviewerLayout() = readDisk { session ->
+        assertNull(session.schema.getClass("reviewer_link"))
+        assertNull(session.schema.getClass("Issue").getProperty("out_reviewer_link"))
+        assertNull(session.schema.getClass("Reviewer").getProperty("in_reviewer_link"))
+        assertFalse(session.schema.indexExists("reviewer_link_in_out_unique"))
+    }
+
+    private class HistoricalReviewerCatalog {
+        private val link = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
+        val executions = mutableListOf<String>()
+        val injected = IllegalStateException("fail after a real historical reviewerName write")
+        var failConsumer = true
+        val move = MigrationScript("move-reviewer", historicalLink = link) {
+            executions += "move-reviewer"
+            val issue = rows("Issue").single { it.requireText("name") == "moving" }
+            val right = rows("Reviewer").single { it.requireText("name") == "right" }
+            issue.moveExistingLink(link, right)
+        }
+        private val consume = MigrationScript("record-reviewer", historicalLink = link) {
+            executions += "record-reviewer"
+            rows("Issue").forEach { issue ->
+                val reviewer = checkNotNull(issue.linkedRow(link)).requireText("name")
+                issue.writeText("reviewerName", reviewer)
+                if (failConsumer) throw injected
+            }
+        }
+        val scripts = listOf(move, consume)
+    }
+
+    @Test
     fun reopensACommittedMoveBeforeReadinessWasClearedWithoutReplayingIt() = isolated {
         seedRelationship()
         var executions = 0
@@ -1323,6 +1482,23 @@ class ScalarMigrationStartupTest {
         }
         var reviewer: Reviewer? by xdLink0_1(Reviewer)
         var scope by xdRequiredIntProp()
+    }
+
+    class HistoricalIssueV1(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<HistoricalIssueV1>("Issue")
+        var name by xdRequiredStringProp()
+        var reviewer: Reviewer? by xdLink0_1(Reviewer)
+    }
+
+    class IssueWithoutReviewer(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<IssueWithoutReviewer>("Issue")
+        var name by xdRequiredStringProp()
+    }
+
+    class HistoricalIssueV3(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<HistoricalIssueV3>("Issue")
+        var name by xdRequiredStringProp()
+        var reviewerName by xdRequiredStringProp()
     }
 
     class RequiredProject(entity: Entity) : XdEntity(entity) {
