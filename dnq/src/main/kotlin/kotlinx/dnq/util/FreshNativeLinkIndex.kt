@@ -23,6 +23,7 @@ import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
 import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
 import jetbrains.exodus.query.metadata.DeclarationRequirement.REQUIRED
 import jetbrains.exodus.query.metadata.PhysicalIndexStatus.COMPATIBLE
+import jetbrains.exodus.query.metadata.PhysicalIndexStatus.CONFIRMED_MISSING
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
 import jetbrains.exodus.query.metadata.legacyIndexName
 import jetbrains.exodus.query.metadata.rejection
@@ -55,6 +56,23 @@ internal class FreshNativeLinkIndex private constructor(
     fun verifyInstalled(session: DatabaseSessionEmbedded) {
         val result = phases.compare(session).single()
         if (result.check.status != COMPATIBLE) throw result.check.rejection(indexName)
+        verifyIdentity(result)
+    }
+
+    /** Cleanup may not execute against an installed or unproved destination backing. */
+    fun requireMissingBeforeScripts(session: DatabaseSessionEmbedded) {
+        val result = phases.compare(session).single()
+        when (result.check.status) {
+            CONFIRMED_MISSING -> verifyIdentity(result)
+            COMPATIBLE -> {
+                verifyIdentity(result)
+                error("Pending native-index cleanup requires missing backing [$indexName]")
+            }
+            else -> throw result.check.rejection(indexName)
+        }
+    }
+
+    private fun verifyIdentity(result: DeclarationIndexCheck) {
         check(result.name == indexName) { "Unexpected native index identity ${result.name}; expected $indexName" }
     }
 

@@ -16,6 +16,7 @@
 package kotlinx.dnq.migration
 
 import com.jetbrains.teamsys.dnq.database.TransientEntityStoreImpl
+import com.jetbrains.youtrackdb.api.exception.RecordDuplicatedException
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag
@@ -31,6 +32,7 @@ import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.DiskStartupMode.PREPARE_NATIVE_LINK_INDEX
+import kotlinx.dnq.migration.DiskStartupMode.PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS
 import kotlinx.dnq.query.XdMutableQuery
 import kotlinx.dnq.query.and
 import kotlinx.dnq.query.eq
@@ -929,6 +931,85 @@ class ScalarMigrationStartupTest {
         assertUnpublished()
         checkPersisted(emptyList())
         assertEquals(attempt + attempt, executions, "Reopen must not replay the committed folder move or observer")
+    }
+
+    @Test
+    fun commitsScopeCleanupBeforeNativeBuildAndDoesNotReplayOnRetry() = isolated {
+        val nativeName = "Issue_out_reviewer_link_scope_unique"
+        install(UnindexedNativeIssue, Reviewer)
+        val (issueIds, reviewerId) = start(CREATE_ONLY) { store ->
+            store.transactional {
+                val reviewer = Reviewer.new { name = "left" }
+                List(3) { UnindexedNativeIssue.new { this.reviewer = reviewer; scope = 1 }.xdId } to reviewer.xdId
+            }
+        }
+        var executions = 0
+        val cleanup = MigrationScript("deduplicate-issue-scope") {
+            executions++
+            val issues = rows("Issue").sortedBy { it.localId }
+            assertEquals(listOf(1, 1, 1), issues.map { it.value("scope", Int::class) })
+            issues.first().writeValue("scope", Int::class, 2)
+        }
+        val catalog = listOf(cleanup)
+        install(NativeIndexedIssue, Reviewer)
+
+        val ordinary = rejectStart(OPEN_EXISTING, catalog)
+        assertTrue(ordinary.message.orEmpty().contains("does not support pending migration work"), "$ordinary")
+        val prep = rejectStart(PREPARE_NATIVE_LINK_INDEX, catalog)
+        assertTrue(prep.message.orEmpty().contains("does not support pending scripts"), "$prep")
+        assertEquals(0, executions)
+
+        val wrongField = MigrationScript("rename-reviewer") {
+            rows("Issue").first().writeValue("scope", Int::class, 99)
+            rows("Reviewer").single().writeText("name", "unexpected")
+        }
+        val wrongFieldFailure = rejectStart(PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS, listOf(wrongField))
+        assertTrue(wrongFieldFailure.message.orEmpty().contains("Not an approved application field: Reviewer.name"),
+            "$wrongFieldFailure")
+
+        val buildFailed = assertIs<UniqueIndexViolationException>(
+            rejectStart(PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS, catalog),
+        )
+        assertEquals("Issue", buildFailed.type)
+        assertEquals("reviewer", buildFailed.propertyName)
+        assertEquals(nativeName, assertIs<RecordDuplicatedException>(buildFailed.cause).indexName)
+        assertEquals(1, executions)
+        readDisk { session ->
+            val state = ScalarMigrationScripts(catalog + wrongField).readState(session)
+            assertEquals(listOf("rename-reviewer"), state.pendingIds)
+            assertNull(state.relationshipReceipt)
+            assertNull(session.sharedContext.indexManager.getIndex(session, nativeName))
+        }
+        val unavailable = rejectStart(OPEN_EXISTING, catalog)
+        assertTrue(nativeName in unavailable.message.orEmpty(), "$unavailable")
+
+        install(UnindexedNativeIssue, Reviewer)
+        start(OPEN_EXISTING) { store ->
+            store.transactional {
+                val byId = UnindexedNativeIssue.all().toList().associateBy { it.xdId }
+                assertEquals(issueIds.toSet(), byId.keys)
+                assertEquals(listOf(2, 1, 1), issueIds.map { byId.getValue(it).scope })
+                assertTrue(byId.values.all { it.reviewer?.xdId == reviewerId && it.reviewer?.name == "left" })
+                byId.getValue(issueIds[1]).scope = 3
+            }
+        }
+
+        install(NativeIndexedIssue, Reviewer)
+        fun assertInstalled(store: TransientEntityStoreImpl) {
+            for ((scope, id) in listOf(2, 3, 1).zip(issueIds)) {
+                assertNativeHits(store, nativeName, "left", scope, setOf(id))
+            }
+            store.transactional {
+                assertEquals(issueIds.toSet(), NativeIndexedIssue.all().toList().mapTo(hashSetOf()) { it.xdId })
+                assertEquals(reviewerId, Reviewer.all().toList().single().xdId)
+            }
+        }
+        start(PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS, catalog) { assertInstalled(it) }
+        val installed = rejectStart(PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS, catalog + wrongField)
+        assertTrue(installed.message.orEmpty().contains("cleanup requires missing backing [$nativeName]"), "$installed")
+        start(OPEN_EXISTING, catalog) { assertInstalled(it) }
+        assertEquals(1, executions)
+        assertUnpublished()
     }
 
     @Test

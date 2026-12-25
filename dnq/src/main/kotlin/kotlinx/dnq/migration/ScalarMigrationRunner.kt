@@ -66,10 +66,15 @@ internal class ScalarMigrationRunner(
     private val footprint = required?.footprint ?: independent?.footprint
         ?: relationship?.let { RelationshipFootprint(it.edgeLabels, it.vertexFields) }
     private val retainedIntermediates = scripts.retainedIntermediates()
+    private val preparesIndexAfterScripts = mode == DiskStartupMode.PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS
+    private val preparesIndex = preparesIndexAfterScripts || mode == DiskStartupMode.PREPARE_NATIVE_LINK_INDEX
 
     init {
-        require(mode != DiskStartupMode.PREPARE_NATIVE_LINK_INDEX || nativeIndex != null) {
+        require(!preparesIndex || nativeIndex != null) {
             "Native link index preparation requires the supported [link, scope] declaration"
+        }
+        require(!preparesIndexAfterScripts || scripts.historicalLink == null && retainedIntermediates.isEmpty()) {
+            "Native-index cleanup accepts only ordinary scalar scripts"
         }
         require(independent == null || nativeIndex == null) { "Two-link startup does not support a native application index" }
         require(required == null || mode == DiskStartupMode.OPEN_EXISTING) {
@@ -103,7 +108,7 @@ internal class ScalarMigrationRunner(
     )
 
     fun prepareForRuntime(target: DiskMigrationTarget) {
-        if (target.mode == DiskStartupMode.PREPARE_NATIVE_LINK_INDEX) {
+        if (preparesIndex) {
             preparePopulatedNativeIndex(target, checkNotNull(nativeIndex))
             return
         }
@@ -151,9 +156,9 @@ internal class ScalarMigrationRunner(
     }
 
     private fun preparePopulatedNativeIndex(target: DiskMigrationTarget, index: FreshNativeLinkIndex) {
-        target.inTransaction(writable = false) { session ->
+        val hasPending = target.inTransaction(writable = false) { session ->
             val state = readHistory(target, session)
-            check(state.pendingIds.isEmpty() && state.relationshipReceipt == null) {
+            check(state.relationshipReceipt == null && (preparesIndexAfterScripts || state.pendingIds.isEmpty())) {
                 "${target.description}: native-index preparation does not support pending scripts or a relationship receipt"
             }
             val installed = checkNotNull(acquireOriginalRelationships(session))
@@ -161,9 +166,17 @@ internal class ScalarMigrationRunner(
             ScalarSchemaMigration.preflight(
                 runtimeDeclarations, session, installed.footprint, state.intermediates, requireUnchanged = true,
             )
+            val pending = state.pendingIds.isNotEmpty()
+            if (pending) index.requireMissingBeforeScripts(session)
+            pending
         }
-        // Nontransactional population is confined to this explicit launch. It verifies contents
-        // even on reuse; OPEN_EXISTING never reaches this path.
+        if (hasPending) {
+            target.inTransaction(writable = true) { session ->
+                scripts.runPending(session, mapOf(index.sourceClass to setOf(index.scopeProperty)))
+            }
+        }
+        // Cleanup and history commit before nontransactional population. A failed build never
+        // releases services; explicit retry sees the completed IDs and only builds or verifies.
         target.withSession(index::buildPopulated)
     }
 

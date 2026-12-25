@@ -27,7 +27,12 @@ import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 
-enum class DiskStartupMode { CREATE_ONLY, OPEN_EXISTING, PREPARE_NATIVE_LINK_INDEX }
+enum class DiskStartupMode {
+    CREATE_ONLY,
+    OPEN_EXISTING,
+    PREPARE_NATIVE_LINK_INDEX,
+    PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS,
+}
 
 /**
  * Deployment prerequisites, not properties that can be inferred by opening or scanning the store.
@@ -88,7 +93,8 @@ internal fun <T> withDiskMigrationTarget(
     val path = base.resolve(name)
     when (mode) {
         DiskStartupMode.CREATE_ONLY -> check(path.attributesOrNull() == null) { "$request: target already exists" }
-        DiskStartupMode.OPEN_EXISTING, DiskStartupMode.PREPARE_NATIVE_LINK_INDEX -> {
+        DiskStartupMode.OPEN_EXISTING, DiskStartupMode.PREPARE_NATIVE_LINK_INDEX,
+        DiskStartupMode.PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS -> {
             check(path.attributesOrNull()?.isDirectory == true && path.toRealPath() == path) {
                 "$request: exact DISK target is absent or not a real directory"
             }
