@@ -222,6 +222,22 @@ internal class YouTrackDbBoundRelationshipView private constructor(
         requireCurrent(session, version)
     }
 
+    /** Physical incoming edges from one concrete singleton end, including each member's outgoing bag. */
+    fun readIncomingFromSingletons(target: VertexEntityImpl, slot: LinkSlotId, sourceClass: String): List<Edge> {
+        val version = stamp()
+        val binding = bind(slot, sourceClass, type(target))
+        check(!checkNotNull(binding.outgoing.bounds).isMultiple) { "Expected a singleton end at $slot" }
+        val rows = incoming(target, binding)
+        for (edge in rows) {
+            val source = vertex(edge.source)
+            check(type(source) == sourceClass && checkedOutgoing(source, binding).singleOrNull() == edge) {
+                "Unproved incoming member at $slot for ${target.identity}: ${edge.rid}"
+            }
+        }
+        requireCurrent(session, version)
+        return rows
+    }
+
     /** The inverse direction can contain an orphan even when the edited end is empty. */
     fun checkReciprocal(owner: VertexEntityImpl, slot: LinkSlotId, edges: List<BoundRelationshipEdge>) {
         val reverse = incoming(owner, bind(slot, slot.host, type(owner)))

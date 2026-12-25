@@ -23,11 +23,13 @@ import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.id.RecordId
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINK
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINKBAG
+import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
 import jetbrains.exodus.query.metadata.*
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_n
+import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
 import jetbrains.exodus.query.metadata.AssociationEndType.UndirectedAssociationEnd
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.CLEAR
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.FAIL
@@ -155,6 +157,112 @@ class ExistingRelationshipMoveDiskTest {
                 assertEquals(listOf(oldMember), operations.linkedRows(oldProject, "issues"))
                 assertEquals(setOf(newMember, issue), operations.linkedRows(newProject, "issues").toSet())
                 assertPreserved(ids, before, snapshot())
+            }
+        }
+    }
+
+    @Test
+    fun directedRuntimeMovePreservesBothPhysicalEndsButExposesOnlyForwardRead() {
+        val reviewer = DeclarationPropertyId("Issue", "reviewer")
+        val declared = candidateCapture(listOf(
+            TypeDeclaration("Issue", false, emptyList(), NATURAL, endpoints = listOf(
+                EndpointDeclaration(reviewer, "reviewer", null, "Reviewer", null, null, _0_1,
+                    DirectedAssociationEnd, CLEAR, FAIL, NATURAL))),
+            TypeDeclaration("Reviewer", false, emptyList(), NATURAL),
+        ))
+        val directed = assertNotNull(ExistingRelationshipMove.select(declared, DNQ_RUNTIME))
+        val historical = assertNotNull(ExistingRelationshipMove.select(declared))
+        val edgeLabel = "reviewer_link"
+        assertEquals(setOf(edgeLabel), directed.edgeLabels)
+        assertEquals(setOf("Issue__reviewer_link"), historical.edgeLabels)
+        assertEquals(mapOf("Issue" to setOf("out_$edgeLabel"), "Reviewer" to setOf("in_$edgeLabel")), directed.vertexFields)
+        val params = params()
+        val ids = open(params, create = true) {
+            val init = begin()
+            schema.createVertexClass("Issue")
+            schema.createVertexClass("Reviewer")
+            directed.prepareNewStore(this)
+            init.commit()
+
+            val tx = begin()
+            val rows = (0..4).map { index ->
+                (newVertex(if (index < 3) "Issue" else "Reviewer") as VertexEntityImpl).apply {
+                    setProperty("marker", index)
+                }
+            }
+            rows[0].addEdge(rows[3], edgeLabel)
+            rows[1].addEdge(rows[3], edgeLabel)
+            rows[2].addEdge(rows[4], edgeLabel)
+            tx.commit()
+            rows.map { it.identity.key() }
+        }
+
+        fun DatabaseSessionEmbedded.snapshotDirected(): List<Map<Physical, Physical>> = ids.mapIndexed { index, id ->
+            val owner = load(id)
+            assertEquals(index, owner.getProperty<Int>("marker"))
+            val outgoing = index < 3
+            val field = if (outgoing) "out_$edgeLabel" else "in_$edgeLabel"
+            owner.bag(field)?.iterator()?.asSequence()?.associate { pair ->
+                val edge = activeTransaction.loadEdge(pair.primaryRid()) as EntityImpl
+                fun endpoint(name: String) = (edge.rawEntries.single { it.key == name }.value.value as RID).key()
+                val (source, target) = if (outgoing) id to pair.secondaryRid().key() else pair.secondaryRid().key() to id
+                assertEquals(source, endpoint("out"))
+                assertEquals(target, endpoint("in"))
+                pair.secondaryRid().key() to pair.primaryRid().key()
+            }.orEmpty()
+        }
+
+        fun assertMoved(before: List<Map<Physical, Physical>>, after: List<Map<Physical, Physical>>) {
+            val moved = ids[0]
+            val destination = ids[4]
+            val movedEdge = after[0].getValue(destination)
+            assertEquals(before.subList(1, 3), after.subList(1, 3))
+            assertEquals(before[3] - moved, after[3])
+            assertEquals(before[4] + (moved to movedEdge), after[4])
+            assertEquals(mapOf(destination to movedEdge), after[0])
+            assertNotEquals(before[0].getValue(ids[3]), movedEdge)
+        }
+
+        val (original, witness) = open(params) {
+            val (installed, before) = read {
+                assertFailsWith<IllegalStateException> { historical.acquireOriginal(this) }
+                directed.acquireOriginal(this) to snapshotDirected()
+            }
+            fun attempt(commit: Boolean): String {
+                val tx = begin()
+                val issue = load(ids[0])
+                val oldReviewer = load(ids[3])
+                val newReviewer = load(ids[4])
+                val operations = installed.open(this)
+                assertSame(oldReviewer, operations.linkedRow(issue, "reviewer"))
+                assertFailsWith<IllegalArgumentException> { operations.linkedRows(oldReviewer, "reviewer") }
+                assertEquals(0, tx.recordOperationsCount)
+
+                operations.moveExistingLink(issue, "reviewer", newReviewer)
+                assertSame(tx, activeTransaction)
+                assertSame(newReviewer, installed.open(this).linkedRow(issue, "reviewer"))
+                assertMoved(before, snapshotDirected())
+                val evidence = assertNotNull(operations.outcome).evidence
+                if (commit) tx.commit() else tx.rollback()
+                return evidence
+            }
+            val aborted = attempt(commit = false)
+            read {
+                assertEquals(before, snapshotDirected())
+                assertFailsWith<IllegalStateException> { installed.verifyPersistedOutcome(this, aborted) }
+            }
+            before to attempt(commit = true)
+        }
+
+        open(params) {
+            read {
+                val installed = directed.acquireOriginal(this)
+                installed.verifyPersistedOutcome(this, witness)
+                assertFailsWith<IllegalArgumentException> {
+                    installed.verifyPersistedOutcome(this, "1:${witness.substringAfter(':')}")
+                }
+                assertSame(load(ids[4]), installed.open(this).linkedRow(load(ids[0]), "reviewer"))
+                assertMoved(original, snapshotDirected())
             }
         }
     }
