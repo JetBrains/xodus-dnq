@@ -113,6 +113,8 @@ internal class ExistingRelationshipMove private constructor(
         private const val PREPARED_ASSIGNMENTS_RECEIPT = "1-prepared-assignments"
         private const val FINALIZED_REQUIRED_RECEIPT = "1-finalized-required-assignments"
         private const val OPERATION_LOCAL_RECEIPT = "1-operation-local-directed"
+        private const val TWO_DIRECTED_MOVES_RECEIPT = "1-two-directed-moves"
+        private const val COMPOUND_RADIX = 36
 
         /** The optional predecessor is an expected storage contract, not a second current declaration. */
         fun selectRequiredDirectedTightening(
@@ -351,14 +353,25 @@ internal class ExistingRelationshipMove private constructor(
         }
     }
 
+    internal interface OperationLocalScope {
+        val legacyInstalled: Installed?
+        fun open(session: DatabaseSessionEmbedded): OperationLocalAccess
+    }
+
+    internal interface OperationLocalAccess {
+        fun linkedRow(owner: String, name: String, targetType: String, source: VertexEntityImpl): VertexEntityImpl?
+        fun setLink(owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl)
+        fun finish(): Outcome?
+    }
+
     internal class OperationLocalOriginal internal constructor(
         private val selected: ExistingRelationshipMove,
         private val storage: Storage,
-        val legacyInstalled: Installed?,
-    ) {
+        override val legacyInstalled: Installed?,
+    ) : OperationLocalScope {
         val installed: Boolean get() = legacyInstalled != null
 
-        fun open(session: DatabaseSessionEmbedded): OperationLocalOperations {
+        override fun open(session: DatabaseSessionEmbedded): OperationLocalOperations {
             check(session.storage === storage) { "Wrong operation-local relationship target" }
             selected.requireCallerView(session)
             return OperationLocalOperations(selected, session, legacyInstalled)
@@ -378,7 +391,7 @@ internal class ExistingRelationshipMove private constructor(
         private val selected: ExistingRelationshipMove,
         private val session: DatabaseSessionEmbedded,
         private val installed: Installed?,
-    ) {
+    ) : OperationLocalAccess {
         private val tx = session.activeTransaction
         private val atomic = checkNotNull(tx.atomicOperation) { "Operation-local relationships require an owned writer" }
         private val expected = linkedMapOf<Physical, Physical>()
@@ -415,13 +428,13 @@ internal class ExistingRelationshipMove private constructor(
             operand(source, owner)
         }
 
-        fun linkedRow(owner: String, name: String, targetType: String, source: VertexEntityImpl): VertexEntityImpl? {
+        override fun linkedRow(owner: String, name: String, targetType: String, source: VertexEntityImpl): VertexEntityImpl? {
             bindIntent(owner, name, targetType, source)
             return view?.readOutgoing(source, selected.primary.use.end.slot)?.singleOrNull()?.target
                 ?: existing?.linkedRow(source, name)
         }
 
-        fun setLink(owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl) {
+        override fun setLink(owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl) {
             bindIntent(owner, name, targetType, source)
             operand(target, targetType)
             check(installed == null) { "Operation-local mutation requires a link newly created by this writer" }
@@ -453,7 +466,7 @@ internal class ExistingRelationshipMove private constructor(
             ).also { view = it }
         }
 
-        fun finish(): Outcome? {
+        override fun finish(): Outcome? {
             guard()
             val active = view
             if (active == null) {
@@ -595,19 +608,125 @@ internal class ExistingRelationshipMove private constructor(
                 second -> right
                 else -> null
             }
-            return IndependentInstalled(footprint, left, right, operation)
+            val ordered = if (first.primary.label < second.primary.label) listOf(left, right) else listOf(right, left)
+            return IndependentInstalled(footprint, ordered, operation, session.storage) {
+                first.Outcome(it, ::verifyOperationLocalReceipt)
+            }
+        }
+
+        fun isOperationLocalReceipt(evidence: String) = evidence.startsWith("$TWO_DIRECTED_MOVES_RECEIPT:")
+
+        fun verifyOperationLocalReceipt(session: DatabaseSessionEmbedded, evidence: String) {
+            check(granted == null) { "A compound receipt cannot use a catalog grant" }
+            require(evidence.length <= MAX_RECEIPT_LENGTH) { "Oversized compound relationship receipt" }
+            val parts = evidence.split(':')
+            require(parts.size == 14 && parts[0] == TWO_DIRECTED_MOVES_RECEIPT &&
+                parts.last().matches(Regex("[0-9a-f]{64}"))) { "Invalid compound relationship receipt" }
+            fun id(index: Int): Physical {
+                val collection = parts[index].toIntOrNull(COMPOUND_RADIX)
+                val position = parts[index + 1].toLongOrNull(COMPOUND_RADIX)
+                require(collection != null && collection >= 0 && collection.toString(COMPOUND_RADIX) == parts[index] &&
+                    position != null && position >= 0 && position.toString(COMPOUND_RADIX) == parts[index + 1]) {
+                    "Invalid physical identity in compound relationship receipt"
+                }
+                return Physical(collection, position)
+            }
+            val moves = listOf(Move(id(1), id(3), id(5)), Move(id(7), id(9), id(11)))
+            require(moves.all { it.source != it.former && it.source != it.destination && it.former != it.destination }) {
+                "Duplicate operand in compound relationship receipt"
+            }
+            acquireOriginal(session).verifyCompound(session, moves, parts.last())
         }
     }
 
     internal class IndependentInstalled internal constructor(
         val footprint: RelationshipFootprint,
-        private val first: Installed,
-        private val second: Installed,
+        private val ordered: List<Installed>,
         val operation: Installed?,
-    ) {
+        private val storage: Storage,
+        private val outcome: (String) -> Outcome,
+    ) : OperationLocalScope {
+        override val legacyInstalled: Installed? get() = null
+
+        override fun open(session: DatabaseSessionEmbedded): OperationLocalAccess {
+            check(operation == null && session.storage === storage) { "Compound local access requires its own ungranted writer" }
+            return CompoundMoveOperations(session, ordered, outcome)
+        }
+
         fun verifyPersisted(session: DatabaseSessionEmbedded) {
-            first.verifyPersisted(session)
-            second.verifyPersisted(session)
+            for (installed in ordered) installed.verifyPersisted(session)
+        }
+
+        internal fun verifyCompound(session: DatabaseSessionEmbedded, moves: List<Move>, expected: String) {
+            val actual = compoundWitness(ordered) { index, installed ->
+                installed.open(session).currentMoveMembership(moves[index])
+            }
+            check(actual == expected) { "Compound relationship receipt does not match both installed moves" }
+        }
+    }
+
+    private class CompoundMoveOperations(
+        private val session: DatabaseSessionEmbedded,
+        private val ordered: List<Installed>,
+        private val outcome: (String) -> Outcome,
+    ) : OperationLocalAccess {
+        private val tx = session.activeTransaction
+        private val atomic = checkNotNull(tx.atomicOperation) { "Compound local relationships require an owned writer" }
+        private val actors = arrayOfNulls<Operations>(2)
+        private val moves = arrayOfNulls<MoveProof>(2)
+        private var finished = false
+
+        private fun guard() {
+            check(!finished && session.activeTransactionOrNull === tx && tx.isActive && tx.atomicOperation === atomic &&
+                session.effectiveReadAtomicOperation === atomic && session.isActiveOnCurrentThread &&
+                session.txSchemaState == null && !tx.isCallBackProcessingInProgress && session.hooks.isEmpty()) {
+                "Compound local relationships lost the owned writer view"
+            }
+        }
+
+        private fun select(owner: String, name: String, targetType: String): Int {
+            guard()
+            val index = ordered.indexOfFirst { it.matchesHistoricalLink(owner, name, targetType) }
+            require(index >= 0) { "No exact declared installed link [$owner.$name]" }
+            return index
+        }
+
+        private fun actor(index: Int): Operations =
+            actors[index] ?: ordered[index].open(session).also { actors[index] = it }
+
+        override fun linkedRow(owner: String, name: String, targetType: String, source: VertexEntityImpl): VertexEntityImpl? =
+            actor(select(owner, name, targetType)).linkedRow(source, name)
+
+        override fun setLink(owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl) {
+            val index = select(owner, name, targetType)
+            check(moves[index] == null) { "Only one move per compound relationship is supported" }
+            moves[index] = actor(index).moveForCompound(source, name, target)
+        }
+
+        override fun finish(): Outcome? {
+            guard()
+            finished = true
+            if (moves.all { it == null }) return null
+            check(moves.all { it != null }) { "A compound attempt requires one move on each relationship" }
+            val digest = compoundWitness(ordered) { index, installed ->
+                installed.verifyCurrent(session)
+                val moved = checkNotNull(moves[index])
+                val actual = actor(index).currentMoveMembership(moved.operands)
+                check(actual == moved.membership) { "Pending compound relationship membership changed" }
+                actual
+            }
+            // Six Int/Long coordinate pairs take at most 126 characters; with kind and one digest this fits 256.
+            val receipt = buildString {
+                append(TWO_DIRECTED_MOVES_RECEIPT)
+                for (moved in moves) {
+                    val (source, former, destination) = checkNotNull(moved).operands
+                    for (id in listOf(source, former, destination)) append(':').append(id.collection.toString(COMPOUND_RADIX))
+                        .append(':').append(id.position.toString(COMPOUND_RADIX))
+                }
+                append(':').append(digest)
+            }
+            check(receipt.length <= MAX_RECEIPT_LENGTH) { "Oversized compound relationship receipt" }
+            return outcome(receipt)
         }
     }
 
@@ -634,8 +753,10 @@ internal class ExistingRelationshipMove private constructor(
         }
     }
 
-    private data class Move(val source: Physical, val former: Physical, val destination: Physical) {
-        fun digest(members: List<Members>, ownership: ParentLinks?) = witness {
+    internal data class MoveProof(val operands: Move, val membership: String)
+
+    internal data class Move(val source: Physical, val former: Physical, val destination: Physical) {
+        internal fun digest(members: List<Members>, ownership: ParentLinks?) = witness {
             physical(source)
             physical(former)
             physical(destination)
@@ -888,6 +1009,11 @@ internal class ExistingRelationshipMove private constructor(
         /** Projection of the three allowed flags from independently checked optional facts, not an installed observation. */
         internal fun expectedRequiredBindingWitness(outgoing: ExpectedLinkStorage): String = original.digest(outgoing)
 
+        internal fun addCompoundBindingWitness(output: DataOutputStream) {
+            output.writeUTF(primary.label)
+            output.writeUTF(original.digest())
+        }
+
         internal fun verifyOperationLocalBindingWitness(expected: String) {
             check(original.digest(allocatedEdge = primary.label) == expected) {
                 "Operation-local receipt does not match the installed relationship binding"
@@ -968,7 +1094,7 @@ internal class ExistingRelationshipMove private constructor(
         fun open(session: DatabaseSessionEmbedded): Operations = Operations(session, this)
     }
 
-    private data class Members(val outgoing: Map<Physical, Physical>, val incoming: Map<Physical, Physical>) {
+    internal data class Members(val outgoing: Map<Physical, Physical>, val incoming: Map<Physical, Physical>) {
         fun without(peer: Physical) = Members(outgoing - peer, incoming - peer)
         fun with(peer: Physical, out: Physical?, back: Physical?) = Members(
             if (out == null) outgoing else outgoing + (peer to out),
@@ -1152,9 +1278,14 @@ internal class ExistingRelationshipMove private constructor(
             return row
         }
 
-        internal fun verifyPersistedMove(source: Physical, former: Physical, destination: Physical, expected: String) {
+        internal fun currentMoveMembership(move: Move): String {
+            val (source, former, destination) = move
             val current = listOf(members(load(source), primary), targetMembers(load(former)), targetMembers(load(destination)))
-            check(Move(source, former, destination).digest(current, ownership) == expected) { "Persisted move membership differs" }
+            return move.digest(current, ownership)
+        }
+
+        internal fun verifyPersistedMove(source: Physical, former: Physical, destination: Physical, expected: String) {
+            check(currentMoveMembership(Move(source, former, destination)) == expected) { "Persisted move membership differs" }
         }
 
         internal fun verifyPersistedMembershipEdit(source: Physical, target: Physical, expected: String, added: Boolean) {
@@ -1297,13 +1428,25 @@ internal class ExistingRelationshipMove private constructor(
 
         /** If native application or readback fails, the caller must abort its transaction. */
         fun moveExistingLink(source: VertexEntityImpl, name: String, destination: VertexEntityImpl) {
+            val result = applyMove(source, name, destination) ?: return
+            val (from, old, to) = result.operands
+            outcome = Outcome(installed, installed.evidence(result.membership, from, old, to))
+        }
+
+        internal fun moveForCompound(source: VertexEntityImpl, name: String, destination: VertexEntityImpl): MoveProof {
+            check(exactStockDirected && !preparedContract && reciprocal == null &&
+                primary.use.end.declaration.cardinality == _0_1) { "Compound moves require an installed optional directed singleton" }
+            return checkNotNull(applyMove(source, name, destination))
+        }
+
+        private fun applyMove(source: VertexEntityImpl, name: String, destination: VertexEntityImpl): MoveProof? {
             require(!preparedContract) { "Prepared links accept only the checked assignment batch" }
             check(outcome == null) { "Only one existing relationship move is supported" }
             val direction = namedEnd(source, name, singletonCardinality)
             require(view.type(destination) == direction.use.target) { "Wrong destination type for [$name]" }
             if (replacementOnly) {
                 replaceOccupiedPair(source, direction, destination)
-                return
+                return null
             }
             val current = checked(source, primary)
             val former = requireNotNull(current.singleOrNull()?.target) { "A move requires an assigned source" }
@@ -1333,9 +1476,20 @@ internal class ExistingRelationshipMove private constructor(
             val destinationAfter = destinationBefore.with(from, reverse, forward)
             check(members(source, primary) == sourceAfter && targetMembers(former) == formerAfter &&
                 targetMembers(destination) == destinationAfter) { "Unexpected native move membership" }
-            val membership = Move(from, old, to).digest(listOf(sourceAfter, formerAfter, destinationAfter), ownership)
-            outcome = Outcome(installed, installed.evidence(membership, from, old, to))
+            val move = Move(from, old, to)
+            return MoveProof(move, move.digest(listOf(sourceAfter, formerAfter, destinationAfter), ownership))
         }
+    }
+}
+
+private inline fun compoundWitness(
+    ordered: List<ExistingRelationshipMove.Installed>,
+    membership: (Int, ExistingRelationshipMove.Installed) -> String,
+) = witness {
+    for ((index, installed) in ordered.withIndex()) {
+        installed.addCompoundBindingWitness(this)
+        // The per-move digest binds its decoded operands as well as both checked adjacency roles.
+        writeUTF(membership(index, installed))
     }
 }
 

@@ -1487,6 +1487,115 @@ class ExistingRelationshipMoveDiskTest {
     }
 
     @Test
+    fun twoLocalDirectedMovesCommitAndAbortWithOneExactDiskReceipt() = withPreparationHierarchy {
+        XdModel.registerNodes(Issue, Reviewer, Project)
+        val capture = XdModel.captureMigrationDeclarations()
+        val pair = assertNotNull(ExistingRelationshipMove.selectIndependentDirected(capture, grant = null))
+        val params = params()
+        val ids = open(params, create = true) {
+            val init = begin()
+            for (name in pair.footprint.vertexFields.keys) schema.createVertexClass(name)
+            pair.prepareNewStore(this)
+            for (label in pair.footprint.edgeLabels) {
+                schema.getClass(label).createIndex("${label}_in_out_unique", INDEX_TYPE.UNIQUE, "in", "out")
+            }
+            init.commit()
+
+            val tx = begin()
+            val rows = listOf("Issue", "Issue", "Reviewer", "Reviewer", "Project", "Project").map {
+                newVertex(it) as VertexEntityImpl
+            }
+            rows[0].addEdge(rows[2], "reviewer_link")
+            rows[1].addEdge(rows[3], "reviewer_link")
+            rows[0].addEdge(rows[4], "project_link")
+            rows[1].addEdge(rows[5], "project_link")
+            tx.commit()
+            rows.map { it.identity.key() }
+        }
+
+        fun DatabaseSessionEmbedded.bags(label: String, former: Int): List<Map<Physical, Physical>> =
+            listOf(0, 1, former, former + 1).map { index ->
+                val field = if (index < 2) "out_$label" else "in_$label"
+                load(ids[index]).bag(field)?.iterator()?.asSequence()?.associate {
+                    it.secondaryRid().key() to it.primaryRid().key()
+                }.orEmpty()
+            }
+
+        val baseline = open(params) { read { bags("reviewer_link", 2) to bags("project_link", 4) } }
+        fun assertMoved(label: String, former: Int, before: List<Map<Physical, Physical>>, after: List<Map<Physical, Physical>>) {
+            val source = ids[0]
+            val destination = ids[former + 1]
+            val edge = after[0].getValue(destination)
+            assertNotEquals(before[0].getValue(ids[former]), edge, label)
+            assertEquals(listOf(mapOf(destination to edge), before[1], before[2] - source, before[3] + (source to edge)), after, label)
+        }
+
+        fun attempt(commit: Boolean): ExistingRelationshipMove.Outcome = open(params) {
+            val original = read { pair.acquireOriginal(this) }
+            assertNull(original.legacyInstalled)
+            val tx = begin()
+            val operations = original.open(this)
+            val moving = load(ids[0])
+            assertSame(load(ids[2]), operations.linkedRow("Issue", "reviewer", "Reviewer", moving))
+            assertSame(load(ids[4]), operations.linkedRow("Issue", "project", "Project", moving))
+            assertFailsWith<IllegalArgumentException> { operations.setLink("Issue", "project", "Reviewer", moving, load(ids[3])) }
+            assertEquals(0, tx.recordOperationsCount)
+
+            fun reviewer() = operations.setLink("Issue", "reviewer", "Reviewer", moving, load(ids[3]))
+            fun project() = operations.setLink("Issue", "project", "Project", moving, load(ids[5]))
+            if (commit) {
+                reviewer()
+                project()
+            } else {
+                project()
+                reviewer()
+            }
+            assertSame(tx, activeTransaction)
+            assertSame(load(ids[3]), operations.linkedRow("Issue", "reviewer", "Reviewer", moving))
+            assertSame(load(ids[5]), operations.linkedRow("Issue", "project", "Project", moving))
+            assertMoved("reviewer_link", 2, baseline.first, bags("reviewer_link", 2))
+            assertMoved("project_link", 4, baseline.second, bags("project_link", 4))
+            val outcome = assertNotNull(operations.finish())
+            assertTrue(pair.isOperationLocalReceipt(outcome.evidence))
+            assertTrue(outcome.evidence.length <= ExistingRelationshipMove.MAX_RECEIPT_LENGTH)
+            if (commit) tx.commit() else tx.rollback()
+            outcome
+        }
+
+        val abandoned = attempt(commit = false)
+        open(params) {
+            read {
+                assertEquals(baseline, bags("reviewer_link", 2) to bags("project_link", 4))
+                assertFailsWith<IllegalStateException> { pair.verifyOperationLocalReceipt(this, abandoned.evidence) }
+            }
+        }
+        val committed = attempt(commit = true)
+        assertEquals(abandoned.evidence, committed.evidence)
+        val unchangedReviewer = open(params) {
+            val (installed, preserved) = read {
+                pair.verifyOperationLocalReceipt(this, committed.evidence)
+                assertMoved("reviewer_link", 2, baseline.first, bags("reviewer_link", 2))
+                assertMoved("project_link", 4, baseline.second, bags("project_link", 4))
+                val project = assertNotNull(ExistingRelationshipMove.selectIndependentDirected(capture,
+                    MigrationHistoricalDirectedLink("Issue", "project", "Project")))
+                assertNotNull(project.acquireOriginal(this).operation) to bags("reviewer_link", 2)
+            }
+            val tx = begin()
+            installed.open(this).moveExistingLink(load(ids[0]), "project", load(ids[4]))
+            tx.commit()
+            preserved
+        }
+        open(params) {
+            read {
+                assertEquals(unchangedReviewer, bags("reviewer_link", 2))
+                assertContains(assertFailsWith<IllegalStateException> {
+                    pair.verifyOperationLocalReceipt(this, committed.evidence)
+                }.message.orEmpty(), "does not match both installed moves")
+            }
+        }
+    }
+
+    @Test
     fun untypedInstalledEndpointIsRefusedInOriginalCommittedRead() {
         val params = params()
         open(params, create = true) {
