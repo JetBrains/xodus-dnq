@@ -58,6 +58,9 @@ interface MigrationRow {
     /** Moves an already attached row; both row handles must come from this script attempt. */
     fun moveExistingLink(name: String, target: MigrationRow)
 
-    /** Removes an existing reciprocal many-to-many member; both handles must come from this script attempt. */
+    /** Adds a member to a bound existing directed to-many end; both handles must come from this attempt. */
+    fun addExistingLink(name: String, target: MigrationRow)
+
+    /** Removes a member from a bound existing to-many end; both handles must come from this attempt. */
     fun removeExistingLink(name: String, target: MigrationRow)
 }

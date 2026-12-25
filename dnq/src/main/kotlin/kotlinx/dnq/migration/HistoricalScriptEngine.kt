@@ -381,6 +381,10 @@ internal class HistoricalScriptEngine(
                 moveExistingLink(vertex(), name, targetVertex(target))
             }
 
+            override fun addExistingLink(name: String, target: MigrationRow) = related {
+                addExistingLink(vertex(), name, targetVertex(target))
+            }
+
             override fun removeExistingLink(name: String, target: MigrationRow) = related {
                 removeExistingLink(vertex(), name, targetVertex(target))
             }
