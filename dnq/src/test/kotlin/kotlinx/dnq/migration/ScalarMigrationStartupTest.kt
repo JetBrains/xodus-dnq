@@ -518,6 +518,95 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun addsThenRemovesDifferentMembersOfADirectedCollectionAcrossReopens() = isolated {
+        install(DirectedWatchIssue, DirectedWatcher)
+        val before = mapOf("target" to setOf("remove", "keep"), "other" to setOf("untouched"))
+        val afterAdd = before + ("target" to setOf("remove", "keep", "add"))
+        val afterRemoval = before + ("target" to setOf("keep", "add"))
+        val endpoints = setOf("remove", "keep", "add", "untouched")
+
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                val watchersByName = endpoints.associateWith { id -> DirectedWatcher.new { name = id } }
+                val issues = before.map { (id, members) ->
+                    DirectedWatchIssue.new {
+                        name = id
+                        for (member in members) watchers.add(watchersByName.getValue(member))
+                    }
+                }
+                assertEquals(before, issues.associate { it.name to it.watchers.toList().map { row -> row.name }.toSet() })
+            }
+        }
+
+        fun assertMembership(store: TransientEntityStoreImpl, expected: Map<String, Set<String>>) = store.transactional {
+            assertEquals(expected, DirectedWatchIssue.all().toList().associate {
+                it.name to it.watchers.toList().map { watcher -> watcher.name }.toSet()
+            })
+            assertEquals(endpoints, DirectedWatcher.all().toList().map { it.name }.toSet())
+        }
+        start(OPEN_EXISTING) { assertMembership(it, before) }
+
+        val executions = mutableListOf<String>()
+        val injected = IllegalStateException("fail after observing the actual directed collection edit")
+        var failAfterObserving: String? = "observe-add"
+        fun observe(id: String, expected: Map<String, Set<String>>) = MigrationScript(id) {
+            executions += id
+            assertEquals(expected, rows("Issue").associate { issue ->
+                issue.requireText("name") to issue.linkedRows("watchers").map { it.requireText("name") }.toSet()
+            })
+            if (id == failAfterObserving) throw injected
+        }
+        fun checkHistory(catalog: List<MigrationScript>, pending: List<String>) = readDisk { session ->
+            val state = ScalarMigrationScripts(catalog).readState(session)
+            assertEquals(pending, state.pendingIds)
+            assertNull(state.relationshipReceipt)
+        }
+
+        val add = MigrationScript("add-watcher") {
+            executions += "add-watcher"
+            val issue = rows("Issue").single { it.requireText("name") == "target" }
+            val watcher = rows("Watcher").single { it.requireText("name") == "add" }
+            issue.addExistingLink("watchers", watcher)
+        }
+        val v2 = listOf(add, observe("observe-add", afterAdd))
+        val failedAdd = rejectStart(OPEN_EXISTING, v2)
+        assertTrue(generateSequence(failedAdd) { it.cause }.any { it === injected }, "The addition observer must see the pending edge")
+        checkHistory(v2, listOf("add-watcher", "observe-add"))
+        start(OPEN_EXISTING) { assertMembership(it, before) }
+
+        failAfterObserving = null
+        start(OPEN_EXISTING, v2) { assertMembership(it, afterAdd) }
+        checkHistory(v2, emptyList())
+        val additionRuns = listOf("add-watcher", "observe-add", "add-watcher", "observe-add")
+        assertEquals(additionRuns, executions)
+
+        // Start V3 only after V2 committed; the runner accepts one edit per attempt.
+        val remove = MigrationScript("remove-watcher") {
+            executions += "remove-watcher"
+            val issue = rows("Issue").single { it.requireText("name") == "target" }
+            val watcher = rows("Watcher").single { it.requireText("name") == "remove" }
+            issue.removeExistingLink("watchers", watcher)
+        }
+        val v3 = v2 + listOf(remove, observe("observe-remove", afterRemoval))
+        failAfterObserving = "observe-remove"
+        val failedRemoval = rejectStart(OPEN_EXISTING, v3)
+        assertTrue(generateSequence(failedRemoval) { it.cause }.any { it === injected }, "The removal observer must see the pending edit")
+        val removalRun = listOf("remove-watcher", "observe-remove")
+        assertEquals(additionRuns + removalRun, executions)
+        checkHistory(v3, removalRun)
+        start(OPEN_EXISTING, v2) { assertMembership(it, afterAdd) }
+
+        failAfterObserving = null
+        start(OPEN_EXISTING, v3) { assertMembership(it, afterRemoval) }
+        checkHistory(v3, emptyList())
+        val completedRuns = additionRuns + removalRun + removalRun
+        assertEquals(completedRuns, executions)
+        start(OPEN_EXISTING, v3) { assertMembership(it, afterRemoval) }
+        assertUnpublished()
+        assertEquals(completedRuns, executions, "Reopen must not replay either committed edit or observer")
+    }
+
+    @Test
     fun reopensACommittedMoveBeforeReadinessWasClearedWithoutReplayingIt() = isolated {
         seedRelationship()
         var executions = 0
@@ -733,6 +822,17 @@ class ScalarMigrationStartupTest {
         companion object : XdNaturalEntityType<Watcher>()
         var name by xdRequiredStringProp()
         val watchedIssues: XdMutableQuery<WatchedIssue> by xdLink0_N(WatchedIssue::watchers)
+    }
+
+    class DirectedWatchIssue(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<DirectedWatchIssue>("Issue")
+        var name by xdRequiredStringProp()
+        val watchers by xdLink0_N(DirectedWatcher)
+    }
+
+    class DirectedWatcher(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<DirectedWatcher>("Watcher")
+        var name by xdRequiredStringProp()
     }
 
     class RequiredProject(entity: Entity) : XdEntity(entity) {
