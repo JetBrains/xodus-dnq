@@ -692,6 +692,79 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun replacesTwoOccupiedOptionalPairsThenRollsBackAndRetries() = isolated {
+        install(ApprovalIssue, Approver)
+        val before = mapOf("moving" to "former", "displaced" to "destination", "untouched" to "stays") to
+            mapOf("former" to "moving", "destination" to "displaced", "stays" to "untouched")
+        val after = mapOf("moving" to "destination", "displaced" to null, "untouched" to "stays") to
+            mapOf("former" to null, "destination" to "moving", "stays" to "untouched")
+
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                for ((issueName, approverName) in before.first) {
+                    val assigned = Approver.new { name = approverName }
+                    ApprovalIssue.new { name = issueName; approver = assigned }
+                }
+            }
+        }
+
+        fun assertPairs(store: TransientEntityStoreImpl, replaced: Boolean) = store.transactional {
+            val issues = ApprovalIssue.all().toList().associate { it.name to it.approver?.name }
+            val approvers = Approver.all().toList().associate { it.name to it.issue?.name }
+            assertEquals(if (replaced) after else before, issues to approvers)
+        }
+        start(OPEN_EXISTING) { assertPairs(it, replaced = false) }
+
+        var moveRuns = 0
+        var observeRuns = 0
+        var failAfterObserving = true
+        val injected = IllegalStateException("fail after observing the new pair and both cleared former partners")
+        val replace = MigrationScript("replace-approver") {
+            moveRuns++
+            val issue = rows("Issue").single { it.requireText("name") == "moving" }
+            val approver = rows("Approver").single { it.requireText("name") == "destination" }
+            issue.moveExistingLink("approver", approver)
+        }
+        val observe = MigrationScript("observe-replacement") {
+            observeRuns++
+            val issues = rows("Issue").associate {
+                it.requireText("name") to it.linkedRow("approver")?.requireText("name")
+            }
+            val approvers = rows("Approver").associate {
+                it.requireText("name") to it.linkedRow("issue")?.requireText("name")
+            }
+            assertEquals(after, issues to approvers)
+            if (failAfterObserving) throw injected
+        }
+        val catalog = listOf(replace, observe)
+        val scripts = ScalarMigrationScripts(catalog)
+        val failed = rejectStart(OPEN_EXISTING, catalog)
+        assertTrue(generateSequence(failed) { it.cause }.any { it === injected }, "The later script must see the real replacement")
+        assertEquals(1, moveRuns)
+        assertEquals(1, observeRuns)
+        readDisk { session ->
+            val state = scripts.readState(session)
+            assertEquals(listOf("replace-approver", "observe-replacement"), state.pendingIds)
+            assertNull(state.relationshipReceipt)
+        }
+        start(OPEN_EXISTING) { assertPairs(it, replaced = false) }
+
+        failAfterObserving = false
+        start(OPEN_EXISTING, catalog) { assertPairs(it, replaced = true) }
+        readDisk { session ->
+            val state = scripts.readState(session)
+            assertEquals(emptyList(), state.pendingIds)
+            assertNull(state.relationshipReceipt)
+        }
+        assertEquals(2, moveRuns)
+        assertEquals(2, observeRuns)
+        start(OPEN_EXISTING, catalog) { assertPairs(it, replaced = true) }
+        assertUnpublished()
+        assertEquals(2, moveRuns, "Reopen must not repeat a successful replacement")
+        assertEquals(2, observeRuns, "Reopen must not repeat a successful observer")
+    }
+
+    @Test
     fun reopensACommittedMoveBeforeReadinessWasClearedWithoutReplayingIt() = isolated {
         seedRelationship()
         var executions = 0
@@ -918,6 +991,18 @@ class ScalarMigrationStartupTest {
     class DirectedWatcher(entity: Entity) : XdEntity(entity) {
         companion object : XdNaturalEntityType<DirectedWatcher>("Watcher")
         var name by xdRequiredStringProp()
+    }
+
+    class ApprovalIssue(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<ApprovalIssue>("Issue")
+        var name by xdRequiredStringProp()
+        var approver: Approver? by xdLink0_1(Approver::issue)
+    }
+
+    class Approver(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<Approver>()
+        var name by xdRequiredStringProp()
+        var issue: ApprovalIssue? by xdLink0_1(ApprovalIssue::approver)
     }
 
     class RequiredProject(entity: Entity) : XdEntity(entity) {
