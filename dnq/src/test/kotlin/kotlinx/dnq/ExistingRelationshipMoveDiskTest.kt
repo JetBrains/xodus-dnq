@@ -197,20 +197,7 @@ class ExistingRelationshipMoveDiskTest {
             rows.map { it.identity.key() }
         }
 
-        fun DatabaseSessionEmbedded.snapshotDirected(): List<Map<Physical, Physical>> = ids.mapIndexed { index, id ->
-            val owner = load(id)
-            assertEquals(index, owner.getProperty<Int>("marker"))
-            val outgoing = index < 3
-            val field = if (outgoing) "out_$edgeLabel" else "in_$edgeLabel"
-            owner.bag(field)?.iterator()?.asSequence()?.associate { pair ->
-                val edge = activeTransaction.loadEdge(pair.primaryRid()) as EntityImpl
-                fun endpoint(name: String) = (edge.rawEntries.single { it.key == name }.value.value as RID).key()
-                val (source, target) = if (outgoing) id to pair.secondaryRid().key() else pair.secondaryRid().key() to id
-                assertEquals(source, endpoint("out"))
-                assertEquals(target, endpoint("in"))
-                pair.secondaryRid().key() to pair.primaryRid().key()
-            }.orEmpty()
-        }
+        fun DatabaseSessionEmbedded.snapshotDirected() = snapshotDirected(ids, edgeLabel)
 
         fun assertMoved(before: List<Map<Physical, Physical>>, after: List<Map<Physical, Physical>>) {
             val moved = ids[0]
@@ -265,6 +252,145 @@ class ExistingRelationshipMoveDiskTest {
                 assertMoved(original, snapshotDirected())
             }
         }
+    }
+
+    @Test
+    fun directedCollectionAddsThenRemovesDifferentMembershipsInSeparateDiskAttempts() {
+        val watchers = DeclarationPropertyId("Issue", "watchers")
+        val declared = candidateCapture(listOf(
+            TypeDeclaration("Issue", false, emptyList(), NATURAL, endpoints = listOf(
+                EndpointDeclaration(watchers, "watchers", null, "Watcher", null, null, _0_n,
+                    DirectedAssociationEnd, CLEAR, FAIL, NATURAL))),
+            TypeDeclaration("Watcher", false, emptyList(), NATURAL),
+        ))
+        val directed = assertNotNull(ExistingRelationshipMove.select(declared, DNQ_RUNTIME))
+        val label = "watchers_link"
+        assertEquals(setOf(label), directed.edgeLabels)
+        val params = params()
+        val ids = open(params, create = true) {
+            val init = begin()
+            schema.createVertexClass("Issue")
+            schema.createVertexClass("Watcher")
+            directed.prepareNewStore(this)
+            init.commit()
+
+            val tx = begin()
+            val rows = (0..5).map { index ->
+                (newVertex(if (index < 3) "Issue" else "Watcher") as VertexEntityImpl).apply {
+                    setProperty("marker", index)
+                }
+            }
+            for ((from, to) in listOf(0 to 3, 0 to 4, 1 to 3, 2 to 5)) rows[from].addEdge(rows[to], label)
+            tx.commit()
+            rows.map { it.identity.key() }
+        }
+
+        val original = open(params) {
+            val (installed, original) = read { directed.acquireOriginal(this) to snapshotDirected(ids, label) }
+            for (fault in listOf("duplicate", "orphan", "wrong peer")) {
+                val tx = begin()
+                val issue = load(ids[0])
+                val source = load(ids[2])
+                val target = load(ids[if (fault == "duplicate") 4 else 5])
+                val member = original[2].getValue(ids[5])
+                val existing = RecordId(member.collection, member.position)
+                when (fault) {
+                    "duplicate" -> issue.addEdge(target, label)
+                    "orphan" -> assertTrue(source.bag("out_$label")!!.remove(existing))
+                    "wrong peer" -> {
+                        val incoming = target.bag("in_$label")!!
+                        assertTrue(incoming.remove(existing))
+                        incoming.add(existing, issue.identity)
+                    }
+                }
+                val operations = installed.open(this)
+                assertFailsWith<IllegalStateException> { operations.addExistingLink(issue, "watchers", target) }
+                assertNull(operations.outcome)
+                tx.rollback()
+            }
+            original
+        }
+
+        fun launch(
+            added: Boolean, before: List<Map<Physical, Physical>>, priorReceipt: String? = null,
+        ): Pair<List<Map<Physical, Physical>>, String> {
+            val targetIndex = if (added) 5 else 3
+            val sourceId = ids[0]
+            val targetId = ids[targetIndex]
+            fun assertEdited(after: List<Map<Physical, Physical>>) {
+                val expected = before.toMutableList()
+                if (added) {
+                    val edge = after[0].getValue(targetId)
+                    expected[0] = before[0] + (targetId to edge)
+                    expected[targetIndex] = before[targetIndex] + (sourceId to edge)
+                } else {
+                    expected[0] = before[0] - targetId
+                    expected[targetIndex] = before[targetIndex] - sourceId
+                }
+                assertEquals(expected, after)
+            }
+            fun DatabaseSessionEmbedded.assertRead(operations: ExistingRelationshipMove.Operations) {
+                val expected = if (added) before[0].keys + targetId else before[0].keys - targetId
+                assertEquals(expected, operations.linkedRows(load(sourceId), "watchers").map { it.identity.key() }.toSet())
+            }
+
+            val witness = open(params) {
+                val installed = read {
+                    assertEquals(before, snapshotDirected(ids, label))
+                    directed.acquireOriginal(this).also {
+                        if (priorReceipt != null) it.verifyPersistedOutcome(this, priorReceipt)
+                    }
+                }
+                fun attempt(commit: Boolean): String {
+                    val tx = begin()
+                    val issue = load(sourceId)
+                    val target = load(targetId)
+                    val operations = installed.open(this)
+                    operations.addExistingLink(issue, "watchers", load(ids[4]))
+                    assertNull(operations.outcome)
+                    assertFailsWith<IllegalArgumentException> { operations.linkedRows(target, "watchers") }
+                    assertFailsWith<IllegalArgumentException> {
+                        operations.removeExistingLink(load(ids[1]), "watchers", load(ids[4]))
+                    }
+                    assertEquals(0, tx.recordOperationsCount)
+
+                    if (added) operations.addExistingLink(issue, "watchers", target)
+                    else operations.removeExistingLink(issue, "watchers", target)
+                    assertSame(tx, activeTransaction)
+                    assertRead(installed.open(this))
+                    assertEdited(snapshotDirected(ids, label))
+                    assertFailsWith<IllegalStateException> {
+                        if (added) operations.removeExistingLink(issue, "watchers", load(ids[3]))
+                        else operations.addExistingLink(issue, "watchers", target)
+                    }
+                    val evidence = assertNotNull(operations.outcome).evidence
+                    if (commit) tx.commit() else tx.rollback()
+                    return evidence
+                }
+                val aborted = attempt(commit = false)
+                read {
+                    assertEquals(before, snapshotDirected(ids, label))
+                    assertFailsWith<IllegalStateException> { installed.verifyPersistedOutcome(this, aborted) }
+                }
+                attempt(commit = true)
+            }
+
+            return open(params) {
+                read {
+                    val installed = directed.acquireOriginal(this)
+                    installed.verifyPersistedOutcome(this, witness)
+                    val wrongKind = if (added) "1-directed-removal" else "1-directed-add"
+                    assertFailsWith<IllegalStateException> {
+                        installed.verifyPersistedOutcome(this, "$wrongKind:${witness.substringAfter(':')}")
+                    }
+                    assertRead(installed.open(this))
+                    snapshotDirected(ids, label).also(::assertEdited) to witness
+                }
+            }
+        }
+
+        val (afterAdd, addedReceipt) = launch(true, original)
+        launch(false, afterAdd, addedReceipt)
     }
 
     @Test
@@ -421,6 +547,22 @@ class ExistingRelationshipMoveDiskTest {
             }.orEmpty()
             if (index < issueCount) Bags(members("out_$outLabel"), members("in_$inLabel"))
             else Bags(members("out_$inLabel"), members("in_$outLabel"))
+        }
+
+    private fun DatabaseSessionEmbedded.snapshotDirected(ids: List<Physical>, edgeLabel: String): List<Map<Physical, Physical>> =
+        ids.mapIndexed { index, id ->
+            val owner = load(id)
+            assertEquals(index, owner.getProperty<Int>("marker"))
+            val outgoing = index < 3
+            val field = if (outgoing) "out_$edgeLabel" else "in_$edgeLabel"
+            owner.bag(field)?.iterator()?.asSequence()?.associate { pair ->
+                val edge = activeTransaction.loadEdge(pair.primaryRid()) as EntityImpl
+                fun endpoint(name: String) = (edge.rawEntries.single { it.key == name }.value.value as RID).key()
+                val (source, target) = if (outgoing) id to pair.secondaryRid().key() else pair.secondaryRid().key() to id
+                assertEquals(source, endpoint("out"))
+                assertEquals(target, endpoint("in"))
+                pair.secondaryRid().key() to pair.primaryRid().key()
+            }.orEmpty()
         }
 
     private fun DatabaseSessionEmbedded.load(id: Physical) =
