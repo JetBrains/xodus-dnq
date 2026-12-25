@@ -75,6 +75,20 @@ backfill=$(mktemp -d)
 
 The failed launch observes the pending assignments and then rolls them back. Retry links two issues to `core` and one to `web`, and leaves the unknown code unassigned. It refuses to guess if an issue's code matches more than one project. All original rows keep their identities and neither script runs on restart.
 
+## Add a project link from a local script descriptor
+
+V1 has Issues and Projects but no relationship. V2 declares optional `Issue.project`. Its script passes a local descriptor to `setLink`; it does not declare a grant or link preparation in the script catalog. The first call creates the exact layout in the script transaction.
+
+```sh
+first_use=$(mktemp -d)
+"$demo" project-first-use v1 "$first_use"
+"$demo" project-first-use fail "$first_use"
+"$demo" project-first-use v2 "$first_use"
+"$demo" project-first-use repeat "$first_use"
+```
+
+Abort removes both the new layout and its assignments. On retry a later script sees the pending assignments, and ordinary DNQ reads them after commit. Restart does not rerun either script.
+
 ## Make the backfilled project link required
 
 Continue with the completed optional backfill directory above. The first V3 launch fails because `ISSUE-00` is unassigned. `resolve` uses the ordinary optional V2 delegate to assign it to `web`. Then V3 can enforce exactly one project per issue without rerunning the backfill.
