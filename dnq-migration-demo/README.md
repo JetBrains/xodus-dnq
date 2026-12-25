@@ -75,6 +75,19 @@ backfill=$(mktemp -d)
 
 The failed launch observes the pending assignments and then rolls them back. Retry links two issues to `core` and one to `web`, and leaves the unknown code unassigned. It refuses to guess if an issue's code matches more than one project. All original rows keep their identities and neither script runs on restart.
 
+## Make the backfilled project link required
+
+Continue with the completed optional backfill directory above. The first V3 launch fails because `ISSUE-00` is unassigned. `resolve` uses the ordinary optional V2 delegate to assign it to `web`. Then V3 can enforce exactly one project per issue without rerunning the backfill.
+
+```sh
+"$demo" project-backfill v3 "$backfill"  # expected to fail until the missing assignment is resolved
+"$demo" project-backfill resolve "$backfill"
+"$demo" project-backfill v3 "$backfill"
+"$demo" project-backfill required-repeat "$backfill"
+```
+
+The required startup checks the existing assignments before tightening the stored constraint. Reopening V3 reads all projects through the required delegate.
+
 ## Many-to-many watcher membership changes
 
 Use a fresh dedicated directory. Both `Issue.watchers` and `Watcher.watchedIssues` are collections.

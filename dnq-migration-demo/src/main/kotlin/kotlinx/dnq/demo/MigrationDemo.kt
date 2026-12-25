@@ -93,6 +93,23 @@ fun main(args: Array<String>) {
         "project-backfill" -> Scenario.PROJECT_BACKFILL
         else -> Scenario.SCALAR
     }
+    if (scenario == Scenario.PROJECT_BACKFILL) {
+        val qualification = when (args.getOrNull(1)) {
+            "resolve" -> ProjectQualificationPhase.RESOLVE
+            "v3" -> ProjectQualificationPhase.REQUIRE
+            "required-repeat" -> ProjectQualificationPhase.REPEAT
+            else -> null
+        }
+        if (qualification != null) {
+            require(args.size == 3) { "Usage: dnq-migration-demo project-backfill <resolve|v3|required-repeat> <directory>" }
+            val base = demoDirectory(args[2])
+            withDemoLock(base) {
+                XdModel.registerNode(MigrationDemoSeed)
+                runProjectQualificationDemo(base, qualification)
+            }
+            return
+        }
+    }
     val isLeap = scenario == Scenario.LEAP || scenario == Scenario.REVIEWER_LEAP || scenario == Scenario.ROUTING_LEAP
     if (isLeap && args.getOrNull(1) == "compare") {
         require(args.size == 4) { "Usage: dnq-migration-demo ${args[0]} compare <direct-directory> <stepped-directory>" }
