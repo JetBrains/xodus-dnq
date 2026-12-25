@@ -147,4 +147,17 @@ stepped=$(mktemp -d)
 
 `fail` deliberately aborts the V3 script after it changes data. The direct path keeps both scripts pending; the stepped path preserves the already committed V2 data and completion. On retry the direct path runs both scripts, while the stepped path runs only V3. Each launch checks that the original row identities are retained. `compare` checks the same persisted values, constraints, and completed IDs across the two stores.
 
-These examples do not migrate application index definitions, erase data, or adopt databases populated before XD-1293.
+## Fresh BY VALUE reviewer index
+
+Use a fresh directory. This scenario starts with one native unique index over `(reviewer BY VALUE, scope)` and does not create a legacy reviewer helper.
+
+```sh
+reviews=$(mktemp -d)
+"$demo" by-value create "$reviews"
+"$demo" by-value clear "$reviews"
+"$demo" by-value open "$reviews"
+```
+
+`create` assigns reviewers through ordinary DNQ writes and rejects a duplicate reviewer/scope pair. `clear` removes the reviewer from `ISSUE-42`. `open` confirms that the former key stays empty and the other assignments remain queryable. Each launch reports the exact native index executed by the ordinary DNQ filter and compares the resulting entity IDs with an independent scan. The index includes nulls: at most one issue per scope can have no reviewer.
+
+These examples do not replace application index definitions in populated databases, erase data, or adopt databases populated before XD-1293.

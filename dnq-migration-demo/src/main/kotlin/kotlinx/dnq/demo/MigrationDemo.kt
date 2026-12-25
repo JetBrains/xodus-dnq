@@ -59,6 +59,22 @@ internal enum class DemoPhase(val title: String) {
 private enum class Scenario { SCALAR, ISSUE_PROJECT, REVIEWER, WATCHERS, LEAP, DIRECTED_WATCHERS, APPROVAL, REQUIRED_OWNER, FOLDER }
 
 fun main(args: Array<String>) {
+    if (args.firstOrNull() == "by-value") {
+        val usage = "Usage: dnq-migration-demo by-value <create|clear|open> <directory>"
+        require(args.size == 3) { usage }
+        val phase = when (args[1]) {
+            "create" -> IndexDemoPhase.CREATE
+            "clear" -> IndexDemoPhase.CLEAR
+            "open" -> IndexDemoPhase.OPEN
+            else -> throw IllegalArgumentException(usage)
+        }
+        val base = demoDirectory(args[2])
+        withDemoLock(base) {
+            XdModel.registerNode(MigrationDemoSeed)
+            runByValueIndexDemo(base, phase)
+        }
+        return
+    }
     val scenario = when (args.firstOrNull()) {
         "issue-project" -> Scenario.ISSUE_PROJECT
         "reviewer" -> Scenario.REVIEWER
