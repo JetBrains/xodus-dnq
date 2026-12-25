@@ -23,8 +23,15 @@ import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
+import kotlinx.dnq.query.XdMutableQuery
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.store.container.StaticStoreContainer
+import kotlinx.dnq.util.ExistingRelationshipMove
+import kotlinx.dnq.util.RelationshipLabelLayout.DNQ_RUNTIME
+import kotlinx.dnq.util.captureMigrationDeclarations
+import kotlinx.dnq.xdLink0_1
+import kotlinx.dnq.xdLink0_N
+import kotlinx.dnq.xdLink1
 import kotlinx.dnq.xdRequiredStringProp
 import org.junit.Rule
 import org.junit.Test
@@ -34,6 +41,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -158,6 +166,139 @@ class ScalarMigrationStartupTest {
         assertUnpublished()
     }
 
+    @Test
+    fun movesAnExistingRelationshipThenRollsBackRecoversAndRestarts() = isolated {
+        seedRelationship()
+        readDisk { session ->
+            for (edge in listOf("project_link", "issues_link")) {
+                assertTrue(session.schema.getClass(edge)?.isEdgeType == true, "Missing ordinary DNQ edge $edge")
+                session.activeTransaction.query("select count(*) as total from `$edge`").use { rows ->
+                    assertEquals(3L, rows.toList().single().getProperty<Number>("total")?.toLong(), edge)
+                }
+            }
+        }
+        start(OPEN_EXISTING) { assertNormalLinks(it, moved = false) }
+
+        var moveRuns = 0
+        var observeRuns = 0
+        var failAfterObserving = true
+        val injected = IllegalStateException("fail after observing the new relationship")
+        val move = MigrationScript("move-issue") {
+            moveRuns++
+            val issue = rows("Issue").single { it.requireText("name") == "move" }
+            val destination = rows("Project").single { it.requireText("name") == "right" }
+            issue.moveExistingLink("project", destination)
+        }
+        val observe = MigrationScript("observe-move") {
+            observeRuns++
+            val issue = rows("Issue").single { it.requireText("name") == "move" }
+            assertEquals("right", issue.linkedRow("project")?.requireText("name"))
+            val memberships = rows("Project").associate { project ->
+                project.requireText("name") to project.linkedRows("issues").map { it.requireText("name") }.toSet()
+            }
+            assertEquals(mapOf("left" to setOf("stay-left"), "right" to setOf("move", "stay-right")), memberships)
+            if (failAfterObserving) throw injected
+        }
+        val catalog = listOf(move, observe)
+        val failed = rejectStart(OPEN_EXISTING, catalog)
+        assertTrue(generateSequence(failed) { it.cause }.any { it === injected }, "Failure must follow the actual move and read")
+        assertEquals(1, moveRuns)
+        assertEquals(1, observeRuns)
+        readDisk { session ->
+            assertEquals(listOf("move-issue", "observe-move"), ScalarMigrationScripts(catalog).pendingIds(session))
+        }
+        start(OPEN_EXISTING) { assertNormalLinks(it, moved = false) }
+
+        failAfterObserving = false
+        start(OPEN_EXISTING, catalog) { assertNormalLinks(it, moved = true) }
+        readDisk { session ->
+            val state = ScalarMigrationScripts(catalog).readState(session)
+            assertEquals(emptyList(), state.pendingIds)
+            assertNull(state.relationshipReceipt)
+        }
+        assertEquals(2, moveRuns)
+        assertEquals(2, observeRuns)
+        start(OPEN_EXISTING, catalog) { assertNormalLinks(it, moved = true) }
+        assertUnpublished()
+        assertEquals(2, moveRuns, "Reopen must not run a successful move again")
+        assertEquals(2, observeRuns, "Reopen must not run a successful observer again")
+    }
+
+    @Test
+    fun reopensACommittedMoveBeforeReadinessWasClearedWithoutReplayingIt() = isolated {
+        seedRelationship()
+        var executions = 0
+        val catalog = listOf(MigrationScript("interrupted-move") {
+            executions++
+            val issue = rows("Issue").single { it.requireText("name") == "move" }
+            val right = rows("Project").single { it.requireText("name") == "right" }
+            issue.moveExistingLink("project", right)
+        })
+        val scripts = ScalarMigrationScripts(catalog)
+        val selected = assertNotNull(ExistingRelationshipMove.select(XdModel.captureMigrationDeclarations(), layout = DNQ_RUNTIME))
+
+        // Leave the actual script commit on disk, as an interruption would, without
+        // calling either readiness verification or the production clear operation.
+        withDiskMigrationTarget(base, NAME, USER, PASSWORD, OPEN_EXISTING, assurances) { target ->
+            val installed = target.withSession { session -> session.read { selected.acquireOriginal(session) } }
+            target.withSession { session ->
+                val tx = session.begin()
+                assertNotNull(scripts.runPending(session, emptyMap(), relationship = installed))
+                tx.commit()
+            }
+        }
+        readDisk { session ->
+            val state = scripts.readState(session)
+            assertEquals(emptyList(), state.pendingIds)
+            assertNotNull(state.relationshipReceipt)
+        }
+
+        start(OPEN_EXISTING, catalog) { assertNormalLinks(it, moved = true) }
+        assertEquals(1, executions)
+        readDisk { session ->
+            val state = scripts.readState(session)
+            assertEquals(emptyList(), state.pendingIds)
+            assertNull(state.relationshipReceipt)
+        }
+    }
+
+    private fun seedRelationship() {
+        install(Project, Issue)
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                val left = Project.new { name = "left" }
+                val right = Project.new { name = "right" }
+                val moving = Issue.new { name = "move"; project = left }
+                val stayLeft = Issue.new { name = "stay-left"; project = left }
+                val stayRight = Issue.new { name = "stay-right"; project = right }
+                assertEquals(listOf("left", "left", "right"), listOf(moving, stayLeft, stayRight).map { it.project?.name })
+                assertEquals(setOf("move", "stay-left"), left.issues.toList().map { it.name }.toSet())
+                assertEquals(setOf("stay-right"), right.issues.toList().map { it.name }.toSet())
+            }
+        }
+    }
+
+    private fun assertNormalLinks(store: TransientEntityStoreImpl, moved: Boolean) = store.transactional {
+        val destination = if (moved) "right" else "left"
+        assertEquals(
+            mapOf("move" to destination, "stay-left" to "left", "stay-right" to "right"),
+            Issue.all().toList().associate { it.name to it.project?.name },
+        )
+        assertEquals(
+            if (moved) mapOf("left" to setOf("stay-left"), "right" to setOf("move", "stay-right"))
+            else mapOf("left" to setOf("move", "stay-left"), "right" to setOf("stay-right")),
+            Project.all().toList().associate { project -> project.name to project.issues.toList().map { it.name }.toSet() },
+        )
+    }
+
+    @Test
+    fun refusesARequiredLinkBeforeCreatingStorage() = isolated {
+        install(RequiredProject, RequiredIssue)
+        val failure = rejectStart(CREATE_ONLY)
+        assertEquals("Expected exactly one optional singleton end", failure.message)
+        assertFalse(Files.exists(base.resolve(NAME)))
+    }
+
     private fun verifyRolledBack(catalog: List<MigrationScript>) = readDisk { session ->
         val display = session.schema.getClass("Person").getProperty("displayName")
         assertFalse(display.isMandatory || display.isNotNull)
@@ -188,16 +329,18 @@ class ScalarMigrationStartupTest {
 
     private fun readDisk(block: (DatabaseSessionEmbedded) -> Unit) =
         withDiskMigrationTarget(base, NAME, USER, PASSWORD, OPEN_EXISTING, assurances) { target ->
-            target.withSession { session ->
-                session.beginReadOnly()
-                val tx = session.activeTransaction
-                try { block(session) } finally { tx.rollback() }
-            }
+            target.withSession { session -> session.read { block(session) } }
         }
 
-    private fun install(type: XdNaturalEntityType<*>) {
+    private fun <T> DatabaseSessionEmbedded.read(block: () -> T): T {
+        beginReadOnly()
+        val tx = activeTransaction
+        return try { block() } finally { tx.rollback() }
+    }
+
+    private fun install(vararg types: XdNaturalEntityType<*>) {
         XdModel.hierarchy.clear()
-        XdModel.registerNode(type)
+        XdModel.registerNodes(*types)
     }
 
     private fun assertUnpublished() {
@@ -251,6 +394,28 @@ class ScalarMigrationStartupTest {
     class IndexedPerson(entity: Entity) : XdEntity(entity) {
         companion object : XdNaturalEntityType<IndexedPerson>("Person")
         var firstName by xdRequiredStringProp(indexed = true)
+    }
+
+    class Project(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<Project>()
+        var name by xdRequiredStringProp()
+        val issues: XdMutableQuery<Issue> by xdLink0_N(Issue::project)
+    }
+
+    class Issue(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<Issue>()
+        var name by xdRequiredStringProp()
+        var project: Project? by xdLink0_1(Project::issues)
+    }
+
+    class RequiredProject(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<RequiredProject>("Project")
+        val issues: XdMutableQuery<RequiredIssue> by xdLink0_N(RequiredIssue::project)
+    }
+
+    class RequiredIssue(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<RequiredIssue>("Issue")
+        var project: RequiredProject by xdLink1(RequiredProject::issues)
     }
 
     private companion object {

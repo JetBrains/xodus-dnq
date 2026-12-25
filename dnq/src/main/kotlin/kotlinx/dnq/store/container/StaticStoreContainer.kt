@@ -31,9 +31,8 @@ import kotlinx.dnq.migration.DiskStartupMode
 import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.migration.ScalarMigrationRunner
 import kotlinx.dnq.migration.ScalarMigrationScripts
-import kotlinx.dnq.migration.ScalarSchemaMigration
 import kotlinx.dnq.migration.withDiskMigrationTarget
-import kotlinx.dnq.util.captureModelDeclarations
+import kotlinx.dnq.util.captureMigrationDeclarations
 import kotlinx.dnq.util.initMetaData
 import java.io.Closeable
 import java.io.File
@@ -81,8 +80,9 @@ object StaticStoreContainer : StoreContainer {
      * migration readiness and successful DNQ runtime initialization. The store is closed and
      * unpublished when [services] returns or throws; stop services before leaving the block.
      *
-     * This opt-in scalar startup has automatic application indexing disabled and rejects model
-     * requests for unsupported schema, including explicit indexes and links. Complete model
+     * This opt-in startup has automatic application indexing disabled. It supports scalar
+     * migrations and an unchanged reciprocal optional-one/to-many relationship, but no
+     * application indexes or relationship schema changes on existing databases. Complete model
      * registration first and keep it stable. Entity-type initializers must not publish the store
      * or start services. The launcher must keep [assurances] true through startup and must not
      * initialize this container concurrently or recursively.
@@ -101,9 +101,8 @@ object StaticStoreContainer : StoreContainer {
             "XD-1293: static DNQ container is already in use"
         }
         val catalog = ScalarMigrationScripts(scripts)
-        val capture = XdModel.captureModelDeclarations()
-        ScalarSchemaMigration.validateTarget(capture)
-        val runner = ScalarMigrationRunner(capture, catalog)
+        val capture = XdModel.captureMigrationDeclarations()
+        val runner = ScalarMigrationRunner(capture, catalog, mode)
         return withDiskMigrationTarget(baseDirectory, databaseName, user, password, mode, assurances) { target ->
             runner.prepareForRuntime(target)
             val provider = target.openVerifiedRuntimeProvider()

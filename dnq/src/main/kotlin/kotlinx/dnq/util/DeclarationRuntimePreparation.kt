@@ -21,7 +21,7 @@ import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.CASCADE
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.CLEAR
 
 /** Prepares a fresh detached graph from completed, current declaration capture. */
-internal fun CompleteDeclarationCapture.prepareRuntimeModel(): ModelMetaDataImpl {
+internal fun CompleteDeclarationCapture.prepareRuntimeModel(includeAssociations: Boolean = true): ModelMetaDataImpl {
     val contexts = DeclarationSchemaContexts(this)
     contexts.requireClosedClasses()
     val validator = LinkValidator()
@@ -61,6 +61,7 @@ internal fun CompleteDeclarationCapture.prepareRuntimeModel(): ModelMetaDataImpl
                     }
                 })
             }
+            if (!includeAssociations) return@buildModel
             for ((_, first, second, selectingKind) in contexts.associations) {
                 val source = first.declaration
                 val target = second?.declaration

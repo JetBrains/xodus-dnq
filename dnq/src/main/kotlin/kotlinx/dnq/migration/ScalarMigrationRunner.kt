@@ -16,6 +16,7 @@
 package kotlinx.dnq.migration
 
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+import com.jetbrains.youtrackdb.internal.core.db.record.record.Edge
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
@@ -23,79 +24,148 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME as LOCAL_ID
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.localEntityIdSequenceName
 import jetbrains.exodus.entitystore.youtrackdb.requireClassId
+import jetbrains.exodus.query.metadata.DeferredIndex
 import jetbrains.exodus.query.metadata.applyIndices
 import jetbrains.exodus.query.metadata.applySchema
 import jetbrains.exodus.query.metadata.legacyIndexName
 import kotlinx.dnq.util.CompleteDeclarationCapture
+import kotlinx.dnq.util.ExistingRelationshipMove
+import kotlinx.dnq.util.RelationshipLabelLayout.DNQ_RUNTIME
 import kotlinx.dnq.util.prepareRuntimeModel
 
 /** Owns all migration transactions. The target and launcher custody outlive this runner. */
 internal class ScalarMigrationRunner(
     private val capture: CompleteDeclarationCapture,
     private val scripts: ScalarMigrationScripts,
+    mode: DiskStartupMode,
 ) {
     private val entityNames = capture.declarations.types.keys
+    private val relationship = ExistingRelationshipMove.select(capture, layout = DNQ_RUNTIME)
+
+    init {
+        ScalarSchemaMigration.validateTarget(capture, relationship)
+    }
+
+    private val bootstrap = if (mode == DiskStartupMode.CREATE_ONLY) capture.prepareRuntimeModel(includeAssociations = false)
+        else null
+
+    private data class Installed(
+        val scalars: ScalarSchemaMigration,
+        val relationship: ExistingRelationshipMove.Installed?,
+    )
 
     fun prepareForRuntime(target: DiskMigrationTarget) {
-        val plan = if (target.exclusivelyCreated) {
-            initialize(target)
-        } else {
-            val (pending, existing) = target.inTransaction(writable = false) { session ->
-                // No legacy adoption and no recovery from an unmarked physical create.
-                val pending = pendingIds(target, session)
-                verifyIdentity(session)
-                pending to ScalarSchemaMigration.preflight(capture, session)
-            }
-            if (existing.needsPreparation) {
-                target.inTransaction(writable = true, operation = existing::prepare)
-            }
-            if (pending.isNotEmpty() || existing.needsFinalization) {
-                target.inTransaction(writable = true) { session ->
-                    if (pending.isNotEmpty()) scripts.runPending(session, existing.writableFields)
-                    existing.finalizeSchema(session)
-                }
-            }
-            existing
-        }
+        val (installed, outcome) = if (target.exclusivelyCreated) initialize(target) to null else upgrade(target)
 
         // Even after a no-op preflight, readiness is from a newly opened, committed view.
-        target.inTransaction(writable = false) { session ->
-            check(pendingIds(target, session).isEmpty()) { "${target.description}: pending scripts after migration" }
-            plan.verifyPersisted(session)
-            verifyIdentity(session)
+        val receipt = target.inTransaction(writable = false) { session ->
+            val state = readHistory(target, session)
+            check(state.pendingIds.isEmpty()) { "${target.description}: pending scripts after migration" }
+            check(state.relationshipReceipt == outcome?.evidence) {
+                "${target.description}: unexpected persisted relationship verification receipt"
+            }
+            installed.scalars.verifyPersisted(session)
+            val obligation = state.relationshipReceipt
+            if (obligation == null) installed.relationship?.verifyPersisted(session)
+            else verifyReceipt(target, session, installed.relationship, obligation)
+            verifyRuntimeBackings(session)
+            obligation
+        }
+        if (receipt != null) {
+            clearReceipt(target, receipt)
+            target.inTransaction(writable = false) { session ->
+                val state = readHistory(target, session)
+                check(state.pendingIds.isEmpty() && state.relationshipReceipt == null) {
+                    "${target.description}: migration readiness did not persist"
+                }
+            }
         }
     }
 
-    private fun pendingIds(target: DiskMigrationTarget, session: DatabaseSessionEmbedded): List<String> =
+    private fun upgrade(target: DiskMigrationTarget): Pair<Installed, ExistingRelationshipMove.Outcome?> {
+        val (state, installed) = target.inTransaction(writable = false) { session ->
+            // No legacy adoption and no recovery from an unmarked physical create.
+            val state = readHistory(target, session)
+            val relation = relationship?.acquireOriginal(session)
+            state.relationshipReceipt?.let { verifyReceipt(target, session, relation, it) }
+            state to acquireInstalled(session, relation)
+        }
+        state.relationshipReceipt?.let { clearReceipt(target, it) }
+
+        val scalars = installed.scalars
+        if (scalars.needsPreparation) {
+            target.inTransaction(writable = true, operation = scalars::prepare)
+        }
+        val outcome = if (state.pendingIds.isNotEmpty() || scalars.needsFinalization) {
+            target.inTransaction(writable = true) { session ->
+                val moved = if (state.pendingIds.isEmpty()) null
+                else scripts.runPending(session, scalars.writableFields, relationship = installed.relationship)
+                scalars.finalizeSchema(session)
+                moved
+            }
+        } else null
+        return installed to outcome
+    }
+
+    private fun acquireInstalled(session: DatabaseSessionEmbedded, installed: ExistingRelationshipMove.Installed?): Installed {
+        verifyRuntimeBackings(session)
+        return Installed(ScalarSchemaMigration.preflight(capture, session, relationship), installed)
+    }
+
+    private fun readHistory(target: DiskMigrationTarget, session: DatabaseSessionEmbedded): ScalarMigrationScripts.HistoryState =
         try {
-            scripts.pendingIds(session)
+            scripts.readState(session)
         } catch (failure: RuntimeException) {
             throw IllegalStateException("${target.description}: ${failure.message}", failure)
         }
 
-    private fun initialize(target: DiskMigrationTarget) = run {
-        val model = capture.prepareRuntimeModel()
+    private fun verifyReceipt(
+        target: DiskMigrationTarget,
+        session: DatabaseSessionEmbedded,
+        installed: ExistingRelationshipMove.Installed?,
+        receipt: String,
+    ) {
+        checkNotNull(installed) { "${target.description}: relationship verification requires the installed binding" }
+        try {
+            installed.verifyPersistedOutcome(session, receipt)
+        } catch (failure: RuntimeException) {
+            throw IllegalStateException("${target.description}: persisted relationship verification failed: ${failure.message}", failure)
+        }
+    }
+
+    private fun clearReceipt(target: DiskMigrationTarget, receipt: String) {
+        target.inTransaction(writable = true) { session -> scripts.clearRelationshipVerification(session, receipt) }
+    }
+
+    private fun initialize(target: DiskMigrationTarget): Installed {
+        val model = checkNotNull(bootstrap) { "XD-1293: missing plan for exclusively created database" }
         val indices = target.inTransaction(writable = true) { session ->
             val result = session.applySchema(model, indexForEverySimpleProperty = false, useBatchedSequenceAcquisition = true)
-            // These are DNQ's mandatory local identity access paths, not application index migrations.
             check(result.indices.values.all { requests ->
                 requests.all { !it.unique && it.properties.size == 1 && LOCAL_ID in it.properties }
             }) {
-                "XD-1293: unsupported application index requested during scalar bootstrap"
+                "XD-1293: unsupported application index requested during bootstrap"
             }
+            // Normal DNQ's untyped link setup does not establish exact endpoint referents.
+            // Install only the selected typed pair, and only during proven-new bootstrap.
+            relationship?.prepareNewStore(session)
             result.indices
         }
-        target.inTransaction(writable = true) { session -> session.applyIndices(indices) }
-        val initial = target.inTransaction(writable = false) { session ->
-            verifyIdentity(session)
-            ScalarSchemaMigration.preflight(capture, session).also { it.verifyPersisted(session) }
+        target.inTransaction(writable = true) { session ->
+            val edgeIndices = relationship?.edgeLabels.orEmpty().associateWith { label ->
+                setOf(DeferredIndex(label, EDGE_KEYS, unique = true))
+            }
+            session.applyIndices(indices + edgeIndices)
         }
-        // Do not mark origin until committed V1 schema and identity infrastructure are verified.
+        val initial = target.inTransaction(writable = false) { session ->
+            acquireInstalled(session, relationship?.acquireOriginal(session)).also { it.scalars.verifyPersisted(session) }
+        }
+        // Do not mark origin until committed V1 schema and runtime backings are verified.
         target.inTransaction(writable = true, operation = scripts::initializeNewDatabase)
-        initial
+        return initial
     }
 
-    private fun verifyIdentity(session: DatabaseSessionEmbedded) {
+    private fun verifyRuntimeBackings(session: DatabaseSessionEmbedded) {
         val sequences = session.metadata.sequenceLibrary
         check(sequences.getSequence(CLASS_ID_SEQUENCE_NAME) != null) { "XD-1293: missing DNQ class ID sequence" }
         val classIds = HashSet<Int>(entityNames.size)
@@ -117,6 +187,21 @@ internal class ScalarMigrationRunner(
                 "XD-1293: missing or incompatible DNQ local ID index $indexName"
             }
         }
+        for (edge in relationship?.edgeLabels.orEmpty()) {
+            val indexName = legacyIndexName(edge, EDGE_KEYS, unique = true)
+            val index = session.sharedContext.indexManager.getIndex(session, indexName)
+            val definition = index?.definition
+            check(index?.type == SchemaClass.INDEX_TYPE.UNIQUE.name && definition?.className == edge &&
+                definition.properties == EDGE_FIELDS && definition.types.size == EDGE_FIELDS.size &&
+                definition.types.all { it == PropertyTypeInternal.LINK }) {
+                "XD-1293: missing or incompatible DNQ relationship index $indexName"
+            }
+        }
+    }
+
+    private companion object {
+        val EDGE_FIELDS = listOf(Edge.DIRECTION_IN, Edge.DIRECTION_OUT)
+        val EDGE_KEYS = EDGE_FIELDS.toSet()
     }
 }
 

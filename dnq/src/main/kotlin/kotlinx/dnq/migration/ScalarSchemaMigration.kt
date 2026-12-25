@@ -37,6 +37,7 @@ import jetbrains.exodus.query.metadata.compareYouTrackDbStoredScalars
 import jetbrains.exodus.query.metadata.youTrackDbEngineSchemaClasses
 import jetbrains.exodus.query.metadata.youTrackDbStoredScalarSchema
 import kotlinx.dnq.util.CompleteDeclarationCapture
+import kotlinx.dnq.util.ExistingRelationshipMove
 import kotlinx.dnq.util.expectedScalarOwnership
 import kotlinx.dnq.util.toStoredScalarTarget
 
@@ -48,6 +49,7 @@ import kotlinx.dnq.util.toStoredScalarTarget
  */
 internal class ScalarSchemaMigration private constructor(
     private val target: Map<String, ExpectedStoredScalarClass>,
+    private val relationship: ExistingRelationshipMove?,
     private val changes: Map<MigrationSlot, Change>,
     val writableFields: Map<String, Set<String>>,
 ) {
@@ -91,7 +93,7 @@ internal class ScalarSchemaMigration private constructor(
     /** Recheck metadata in a fresh committed view. Exact-schema restarts never enumerate records. */
     fun verifyPersisted(session: DatabaseSessionEmbedded) {
         session.checkCleanView()
-        val remaining = compare(session, target)
+        val remaining = compare(session, target, relationship)
         check(remaining.isEmpty()) { "Scalar schema changes not persisted: ${remaining.keys}" }
         if (needsFinalization) validateRequiredRows(session, changes.filterValues { it.required })
     }
@@ -109,15 +111,19 @@ internal class ScalarSchemaMigration private constructor(
 
     companion object {
         /** CREATE_ONLY callers use the same declaration gate before opening any storage. */
-        fun validateTarget(target: CompleteDeclarationCapture) {
-            projectTarget(target)
+        fun validateTarget(target: CompleteDeclarationCapture, relationship: ExistingRelationshipMove? = null) {
+            projectTarget(target, relationship)
         }
 
         /** Compare against a clean installed snapshot before schema, scripts or history can write. */
-        fun preflight(target: CompleteDeclarationCapture, session: DatabaseSessionEmbedded): ScalarSchemaMigration {
+        fun preflight(
+            target: CompleteDeclarationCapture,
+            session: DatabaseSessionEmbedded,
+            relationship: ExistingRelationshipMove? = null,
+        ): ScalarSchemaMigration {
             session.checkCleanView()
-            val desired = projectTarget(target)
-            val changes = compare(session, desired)
+            val desired = projectTarget(target, relationship)
+            val changes = compare(session, desired, relationship)
             val added = changes.filterValues { it.original == null }
             if (added.isNotEmpty()) visitAffectedRows(session, desired, added) { row, fields ->
                 // Case variants must not become ambiguous names after native property creation.
@@ -133,7 +139,7 @@ internal class ScalarSchemaMigration private constructor(
                     if (!schema.getClass(name).isAbstract) put(name, cls.lookups.keys)
                 }
             }
-            return ScalarSchemaMigration(desired, changes, writable)
+            return ScalarSchemaMigration(desired, relationship, changes, writable)
         }
 
         private const val HISTORY_CLASS = "DnqMigrationHistory"
@@ -155,11 +161,15 @@ internal class ScalarSchemaMigration private constructor(
             PropertyType.DOUBLE to ScalarType(setOf("double"), Double::class.javaObjectType),
         )
 
-        private fun projectTarget(capture: CompleteDeclarationCapture): Map<String, ExpectedStoredScalarClass> {
-            check(capture.links.isEmpty() && capture.declarations.types.values.none {
-                it.endpoints.isNotEmpty() || it.indexes.isNotEmpty()
-            } && capture.indexKeys.values.all { it.isEmpty() } && capture.inheritedScalarIndexes.values.all { it.isEmpty() }
-            ) { "Relationship and index declarations are outside scalar migration" }
+        private fun projectTarget(
+            capture: CompleteDeclarationCapture, relationship: ExistingRelationshipMove?,
+        ): Map<String, ExpectedStoredScalarClass> {
+            check(relationship != null || capture.links.isEmpty() &&
+                capture.declarations.types.values.none { it.endpoints.isNotEmpty() }
+            ) { "Relationship declarations require an eligible existing relationship" }
+            check(capture.declarations.types.values.none { it.indexes.isNotEmpty() } &&
+                capture.indexKeys.values.all { it.isEmpty() } && capture.inheritedScalarIndexes.values.all { it.isEmpty() }
+            ) { "Application index declarations are outside scalar migration" }
             val target = capture.expectedScalarOwnership().toStoredScalarTarget()
             val names = hashSetOf<String>()
             val requiredBySlot = hashMapOf<MigrationSlot, Boolean>()
@@ -193,12 +203,15 @@ internal class ScalarSchemaMigration private constructor(
         }
 
         private fun compare(
-            session: DatabaseSessionEmbedded, target: Map<String, ExpectedStoredScalarClass>
+            session: DatabaseSessionEmbedded,
+            target: Map<String, ExpectedStoredScalarClass>,
+            relationship: ExistingRelationshipMove?,
         ): Map<MigrationSlot, Change> {
             val schema = session.schema
             val stored = session.youTrackDbStoredScalarSchema(target.values.flatMapTo(hashSetOf()) { it.lookups.keys })
             val application = stored.classes.filterNot { cls ->
-                cls.name in youTrackDbEngineSchemaClasses || cls.name == HISTORY_CLASS &&
+                cls.name in youTrackDbEngineSchemaClasses || relationship?.edgeLabels?.contains(cls.name) == true ||
+                    cls.name == HISTORY_CLASS &&
                     schema.getClass(cls.name).let { !it.isVertexType && !it.isEdgeType }
             }
             val appNames = application.mapTo(hashSetOf()) { it.name }
@@ -212,8 +225,9 @@ internal class ScalarSchemaMigration private constructor(
                 check(cls.parents == listOf(SchemaClass.VERTEX_CLASS_NAME) + desired.parents &&
                     cls.ancestors.toSet() == desired.ancestors.toSet() + SchemaClass.VERTEX_CLASS_NAME &&
                     (!cls.abstract || desired.abstract)) { "Unsupported class shape: ${cls.name}" }
+                val relationshipFields = relationship?.vertexFields?.get(cls.name).orEmpty()
                 val extra = cls.effective.filter { (name, lookup) -> name != LOCAL_ID && name !in desired.lookups &&
-                    lookup != Lookup.Absent }
+                    name !in relationshipFields && lookup != Lookup.Absent }
                 check(extra.isEmpty()) { "Unsupported stored fields on ${cls.name}: ${extra.keys}" }
             }
 

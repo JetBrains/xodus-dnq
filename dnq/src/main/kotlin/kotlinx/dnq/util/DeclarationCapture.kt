@@ -18,6 +18,7 @@ package kotlinx.dnq.util
 import com.jetbrains.teamsys.dnq.database.PropertyConstraint
 import jetbrains.exodus.entitystore.constraints.inRange
 import jetbrains.exodus.entitystore.constraints.length
+import jetbrains.exodus.query.metadata.AssociationEndType.UndirectedAssociationEnd
 import jetbrains.exodus.query.metadata.ConstraintDeclaration
 import jetbrains.exodus.query.metadata.ConstraintImplementation
 import jetbrains.exodus.query.metadata.ConstraintKind
@@ -56,6 +57,7 @@ import java.util.Collections
 import java.util.IdentityHashMap
 import kotlin.reflect.KProperty1
 import kotlin.reflect.full.declaredMemberProperties
+import kotlin.reflect.jvm.javaGetter
 import kotlin.reflect.jvm.javaType
 
 internal class MissingDeclarationFact(declaration: String, label: String) :
@@ -239,6 +241,10 @@ internal fun XdModel.captureModelDeclarations(
     traversal: PluginTraversalFacts? = null, vararg facts: DeclarationFact<*>
 ): CompleteDeclarationCapture = TypeCapture(facts).captureModel(this, traversal)
 
+/** Startup can bind audited compiler references to exact ordinary registered opposite getters. */
+internal fun XdModel.captureMigrationDeclarations(): CompleteDeclarationCapture =
+    TypeCapture(emptyArray()).captureModel(this, traversal = null, bindRegisteredOpposites = true)
+
 internal fun projectLiveIndexDeclarations(
     nodes: Map<String, XdHierarchyNode>, autoIndex: Boolean, facts: Array<out DeclarationFact<*>>
 ): DeclarationIndexPlan = TypeCapture(facts).planLiveIndexes(nodes, autoIndex)
@@ -361,7 +367,9 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
         return planDeclarationIndexes(types, pins, indexLinkSlots, originalGetters, autoIndex)
     }
 
-    fun captureModel(model: XdModel, traversal: PluginTraversalFacts?): CompleteDeclarationCapture {
+    fun captureModel(
+        model: XdModel, traversal: PluginTraversalFacts?, bindRegisteredOpposites: Boolean = false,
+    ): CompleteDeclarationCapture {
         val names = IdentityHashMap<XdEntityType<*>, String>()
         val nodes = model.hierarchy.values.toSet()
         for ((name, node) in model.hierarchy) {
@@ -413,7 +421,11 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
                     identities.linkReceiver(slot.property, it, "$name::$key")
                 } else null
                 links[LinkSlotId(name, key)] = LinkProvenance(target.category(), origins.pluginOrdinals, declaringType)
-                captureEndpoint(node, name, key, slot, member, names[target], identities)
+                val targetName = names[target]
+                val registeredTarget = if (bindRegisteredOpposites && slot.delegate.endType == UndirectedAssociationEnd) {
+                    targetName?.let(model.hierarchy::get)
+                } else null
+                captureEndpoint(node, name, key, slot, member, targetName, identities, registeredTarget)
             }
             val declaration = capture(
                 node,
@@ -581,7 +593,8 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
 
     private fun captureEndpoint(
         node: XdHierarchyNode, host: String, key: String, slot: XdHierarchyNode.LinkProperty,
-        property: KProperty1<*, *>?, targetName: String?, identities: ModelIdentityChecks
+        property: KProperty1<*, *>?, targetName: String?, identities: ModelIdentityChecks,
+        registeredTarget: XdHierarchyNode?,
     ): EndpointDeclaration {
         val address = "$host::$key"
         val name = kotlinName(node, key, slot, property?.name)
@@ -592,11 +605,13 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
         val targetType = link.oppositeEntityType
         val target = fact(DeclarationFactKind.LINK_TARGET, node, slot, key, targetName ?: safeTypeName(targetType))
         identities.target(targetType, target, address)
-        // Preserve the raw reference for every end kind without resolving a reverse slot.
+        // Preserve raw identities. Startup can additionally bind a standard property reference
+        // to the very same JVM getter as an ordinary registered opposite, not just its name.
         val readable = link.usesGetter("getOppositeField", KProperty1::class.java, *oppositeFieldOwners)
         val reference = if (readable) link.oppositeField else null
         val known = if (readable && reference == null) OppositePropertyFact(null)
-            else reference?.let { identities.trustedLinks[it] }?.let(::OppositePropertyFact)
+            else reference?.let { identities.trustedLinks[it] ?: registeredTarget?.registeredOpposite(it, identities) }
+                ?.let(::OppositePropertyFact)
         val oppositeFact = fact(DeclarationFactKind.OPPOSITE_PROPERTY, node, slot, key, known)
         val opposite = oppositeFact.property
         if (!readable) {
@@ -610,6 +625,18 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
         return EndpointDeclaration(id, link.dbPropertyName ?: name, link.dbPropertyName,
             target, opposite, link.dbOppositePropertyName, link.cardinality, link.endType,
             link.onDelete.declaration(), link.onTargetDelete.declaration(), node.entityType.category())
+    }
+
+    private fun XdHierarchyNode.registeredOpposite(
+        reference: KProperty1<*, *>, identities: ModelIdentityChecks,
+    ): DeclarationPropertyId? {
+        val entityClass = entityType.javaClass.enclosingClass
+        val getter = RelationshipMemberSelection.memberGetter(reference, entityClass)
+        if (getter.declaringClass !== entityClass) return null
+        val slot = linkProperties.entries.singleOrNull { (key, slot) ->
+            hasRegisteredPropertyOrigin(key, slot) && slot.property.javaGetter == getter
+        }?.value ?: return null
+        return identities.trustedLinks[slot.property]
     }
 
     fun capture(

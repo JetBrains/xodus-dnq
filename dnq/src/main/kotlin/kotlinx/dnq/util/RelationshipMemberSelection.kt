@@ -74,7 +74,7 @@ internal class RelationshipMemberSelection private constructor(
             return RelationshipMemberSelection(capture, bindings)
         }
 
-        private fun memberGetter(reference: KProperty1<*, *>, source: Class<*>): Method {
+        internal fun memberGetter(reference: KProperty1<*, *>, source: Class<*>): Method {
             // Reject opaque implementations before inspecting their virtual metadata. Only ordinary
             // compiler-generated unbound property references are operands of this entry point.
             val type = reference.javaClass
