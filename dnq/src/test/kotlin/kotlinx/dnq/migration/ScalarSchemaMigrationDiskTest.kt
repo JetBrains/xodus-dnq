@@ -189,16 +189,154 @@ class ScalarSchemaMigrationDiskTest {
         }
     }
 
+    @Test
+    fun directAndSteppedRoutesKeepTheIntermediateAndFinalizeTheSameRequiredField() = withPreparationHierarchy {
+        val target = capture()
+        val v2 = target.keepingScalars("label", "memo")
+        val v3 = target.keepingScalars("label", "reference")
+        val field = MigrationIntermediateScalar("Ledger", "memo", String::class)
+        val produce = listOf(IntermediateScalarPlan(field, IntermediateScalarNeed.PRODUCE))
+        val consume = listOf(IntermediateScalarPlan(field, IntermediateScalarNeed.CONSUME))
+        val retain = listOf(IntermediateScalarPlan(field, IntermediateScalarNeed.RETAIN))
+        for (stepped in listOf(false, true)) {
+            val params = databaseParams()
+            open(params, create = true) { session ->
+                session.seed()
+                if (stepped) {
+                    val plan = session.read { ScalarSchemaMigration.preflight(v2, session, historical = produce) }
+                    assertTrue(plan.needsPreparation)
+                    assertFalse(plan.needsFinalization)
+                    assertEquals(setOf("label", "memo"), plan.writableFields.getValue("ChildLedger"))
+                    session.withTx(plan::prepare)
+                    session.withTx {
+                        for (row in session.rows()) row.setProperty("memo", row.label().uppercase())
+                    }
+                    session.read { plan.verifyPersisted(session) }
+                }
+            }
+            val plan = open(params) { session ->
+                val upgrade = session.read {
+                    ScalarSchemaMigration.preflight(v3, session, historical = if (stepped) consume else produce)
+                }
+                assertTrue(upgrade.needsPreparation && upgrade.needsFinalization)
+                val writes = upgrade.writableFields.getValue("ChildLedger")
+                assertEquals(if (stepped) setOf("label", "reference") else setOf("label", "reference", "memo"), writes)
+                session.withTx(upgrade::prepare)
+                session.withTx {
+                    session.assertSchema(required = false)
+                    for (row in session.rows()) {
+                        if (!stepped) row.setProperty("memo", row.label().uppercase())
+                        row.setProperty("reference", checkNotNull(row.getProperty<String>("memo")))
+                    }
+                    upgrade.finalizeSchema(session)
+                }
+                upgrade
+            }
+            open(params) { session ->
+                session.read {
+                    val loaded = session.stats.loadedRecords
+                    val unchanged = ScalarSchemaMigration.preflight(v3, session, historical = retain)
+                    assertFalse(unchanged.needsPreparation || unchanged.needsFinalization)
+                    assertEquals(setOf("label", "reference"), unchanged.writableFields.getValue("ChildLedger"))
+                    unchanged.verifyPersisted(session)
+                    assertEquals(loaded, session.stats.loadedRecords)
+                    plan.verifyPersisted(session)
+                    session.assertSchema(required = true)
+                    val names = mapOf<String, String?>("parent" to "PARENT", "child" to "CHILD")
+                    assertEquals(names, session.references())
+                    assertEquals(names, session.rows().associate { it.label() to it.getProperty<String>("memo") })
+                }
+            }
+        }
+    }
+
+    @Test
+    fun retentionOnlyOnFreshTargetDoesNotPrepareAnIntermediateField() = withPreparationHierarchy {
+        val v3 = capture().keepingScalars("label", "reference")
+        val retain = listOf(IntermediateScalarPlan(
+            MigrationIntermediateScalar("Ledger", "memo", String::class), IntermediateScalarNeed.RETAIN
+        ))
+        ScalarSchemaMigration.validateTarget(v3, historical = retain)
+        val params = databaseParams()
+        open(params, create = true) { session ->
+            session.seed()
+            // Install exactly the fresh target, without the intermediate field.
+            session.withTx {
+                val reference = session.schema.getClass("Ledger").createProperty("reference", STRING)
+                for (row in session.rows()) row.setProperty("reference", row.label())
+                reference.setMandatory(true).setNotNull(true)
+            }
+        }
+        open(params) { session ->
+            val plan = session.read {
+                val loaded = session.stats.loadedRecords
+                ScalarSchemaMigration.preflight(v3, session, historical = retain).also {
+                    assertEquals(loaded, session.stats.loadedRecords)
+                }
+            }
+            assertFalse(plan.needsPreparation || plan.needsFinalization)
+            session.withTx(plan::prepare)
+            session.read {
+                plan.verifyPersisted(session)
+                val root = session.schema.getClass("Ledger")
+                assertTrue(root.getProperty("reference").isMandatory)
+                assertNull(root.getProperty("memo"))
+            }
+        }
+    }
+
+    @Test
+    fun refusesMissingConsumerStorageAndUnapprovedOrIncompatibleIntermediateBeforePreparation() = withPreparationHierarchy {
+        val target = capture()
+        val v2 = target.keepingScalars("label", "memo")
+        val v3 = target.keepingScalars("label", "reference")
+        val field = MigrationIntermediateScalar("Ledger", "memo", String::class)
+        fun plan(need: IntermediateScalarNeed) = listOf(IntermediateScalarPlan(field, need))
+        fun incompatible(name: String) = listOf(IntermediateScalarPlan(
+            MigrationIntermediateScalar("Ledger", name, Int::class), IntermediateScalarNeed.PRODUCE
+        ))
+        for (name in listOf("memo", "Memo")) {
+            assertFailsWith<IllegalStateException> {
+                ScalarSchemaMigration.validateTarget(v2, historical = incompatible(name))
+            }
+        }
+        val params = databaseParams()
+        open(params, create = true) { session ->
+            session.seed()
+            fun rejects(historical: List<IntermediateScalarPlan>, message: String) = session.read {
+                val failure = assertFailsWith<IllegalStateException> {
+                    ScalarSchemaMigration.preflight(v3, session, historical = historical)
+                }
+                assertTrue(failure.message.orEmpty().contains(message), failure.toString())
+                assertNull(session.schema.getClass("Ledger").getProperty("reference"))
+            }
+            rejects(plan(IntermediateScalarNeed.CONSUME), "Missing required historical scalar")
+            session.withTx {
+                session.rows().single { it.label() == "child" }.setProperty("memo", 12)
+            }
+            rejects(plan(IntermediateScalarNeed.PRODUCE), "Undeclared scalar Ledger.memo already has storage")
+            session.withTx { session.schema.getClass("Ledger").createProperty("memo", INTEGER) }
+            rejects(plan(IntermediateScalarNeed.CONSUME), "Unsupported scalar change")
+            rejects(emptyList(), "Unsupported stored fields")
+            session.read {
+                assertEquals(INTEGER, session.schema.getClass("Ledger").getProperty("memo").type)
+                assertEquals(12, session.rows().single { it.label() == "child" }.getProperty<Int>("memo"))
+            }
+        }
+    }
+
     private fun capture(): CompleteDeclarationCapture {
         XdModel.registerNode(ChildLedger)
         return XdModel.captureModelDeclarations()
     }
 
-    private fun CompleteDeclarationCapture.onlyLabel() = copy(
+    private fun CompleteDeclarationCapture.onlyLabel() = keepingScalars("label")
+
+    private fun CompleteDeclarationCapture.keepingScalars(vararg names: String) = copy(
         declarations = declarations.copy(types = declarations.types.mapValues { (_, cls) ->
-            cls.copy(scalars = cls.scalars.filter { it.databaseName == "label" })
+            cls.copy(scalars = cls.scalars.filter { it.databaseName in names })
         }),
-        scalarInstallers = scalarInstallers.filterKeys { it.key == "label" },
+        scalarInstallers = scalarInstallers.filterKeys { it.key in names },
     )
 
     private fun DatabaseSessionEmbedded.seed() = withTx {
