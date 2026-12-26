@@ -82,13 +82,6 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
             .mapValues { it.value.toSet() }
     }
 
-    /** The combined routes reuse one optional backfill followed by its typed observer. */
-    val singlePreparedBackfillIds: List<String>? get() =
-        catalog.takeIf {
-            it.size == 2 && it[0].preparesOptionalDirectedLink && it[1].historicalLink == optionalDirectedLinkPreparation &&
-                intermediates.isEmpty()
-        }?.map { it.id }
-
     fun retainedIntermediates(): List<IntermediateScalarPlan> =
         intermediates.map { IntermediateScalarPlan(it.field, IntermediateScalarNeed.RETAIN) }
 

@@ -996,7 +996,7 @@ class ScalarMigrationStartupTest {
         occupyIndex(false)
         val runner = ScalarMigrationRunner(XdModel.captureMigrationDeclarations(), coldScripts, PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS)
         val receipt = withDiskMigrationTarget(base, cold, USER, PASSWORD, PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS, assurances) {
-            assertNotNull(runner.commitIndexCleanup(it)).receipt
+            assertNotNull(runner.commitIndexPredecessors(it)).receipt
         }
         rejectStart(OPEN_EXISTING, coldCatalog, cold)
         occupyIndex(true)
@@ -1077,7 +1077,7 @@ class ScalarMigrationStartupTest {
         val cold = "cold"
         val collision = "collision"
         val seeds = mapOf(retry to listOf(1, 1, 2), cold to listOf(5, 6), collision to listOf(7))
-        val attempt = listOf("backfill-indexed-reviewer", "observe-indexed-reviewer")
+        val attempt = listOf("backfill-indexed-reviewer", "observe-indexed-reviewer", "check-index-scopes")
         fun catalog(executions: MutableList<String>) = listOf(
             MigrationScript.addOptionalDirectedLink(attempt[0], link) {
                 executions += attempt[0]
@@ -1087,6 +1087,10 @@ class ScalarMigrationStartupTest {
             MigrationScript(attempt[1], historicalLink = link) {
                 executions += attempt[1]
                 for (issue in rows("Issue")) assertEquals("left", issue.linkedRow(link)?.requireText("name"))
+            },
+            MigrationScript(attempt[2]) {
+                executions += attempt[2]
+                for (issue in rows("Issue")) assertTrue(assertNotNull(issue.value("scope", Int::class)) > 0)
             },
         )
 
@@ -1157,7 +1161,7 @@ class ScalarMigrationStartupTest {
         val coldScripts = ScalarMigrationScripts(coldCatalog)
         val runner = ScalarMigrationRunner(XdModel.captureMigrationDeclarations(), coldScripts, PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS)
         val receipt = withDiskMigrationTarget(base, cold, USER, PASSWORD, PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS, assurances) {
-            assertNotNull(runner.commitIndexedBackfill(it)).receipt
+            assertNotNull(runner.commitIndexPredecessors(it)).receipt
         }
         rejectStart(OPEN_EXISTING, coldCatalog, cold)
         readDisk(cold) { session ->
@@ -1184,6 +1188,35 @@ class ScalarMigrationStartupTest {
         assertEquals(attempt, retryRuns)
         assertEquals(attempt, coldRuns)
         assertUnpublished()
+    }
+
+    @Test
+    fun indexesInstalledLinkAndScopeEditsTogetherAfterCommit() = isolated {
+        install(UnindexedNativeIssue, Reviewer)
+        val id = start(CREATE_ONLY) { store ->
+            store.transactional {
+                val kai = Reviewer.new { name = "Kai" }
+                Reviewer.new { name = "Sam" }
+                UnindexedNativeIssue.new { reviewer = kai; scope = 1 }
+                UnindexedNativeIssue.new { reviewer = kai; scope = 1 }.xdId
+            }
+        }
+        install(NativeIndexedIssue, Reviewer)
+        val scripts = listOf(MigrationScript("fix-both-components") {
+            val issue = rows("Issue").maxBy { it.localId }
+            val reviewer = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
+            assertEquals("Kai", issue.linkedRow(reviewer)?.requireText("name"))
+            issue.writeValue("scope", Int::class, 2)
+            issue.setLink(reviewer, rows("Reviewer").single { it.requireText("name") == "Sam" })
+        })
+        val index = "Issue_out_reviewer_link_scope_unique"
+        for (mode in listOf(PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS, OPEN_EXISTING)) {
+            start(mode, scripts) { store ->
+                assertNativeHits(store, index, "Sam", 2, setOf(id))
+                assertNativeHits(store, index, "Kai", 2, emptySet())
+                assertNativeHits(store, index, "Sam", 1, emptySet())
+            }
+        }
     }
 
     @Test
@@ -1649,16 +1682,16 @@ class ScalarMigrationStartupTest {
         class Catalog {
             val executions = mutableListOf<String>()
             var fail = true
-            val v2 = MigrationScript("route-v2", produces = queue, historicalLink = link) {
+            val v2 = MigrationScript("route-v2", produces = queue) {
                 executions += "route-v2"
                 val right = rows("Reviewer").single { it.requireText("name") == "right" }
                 for (issue in rows("Issue")) {
                     val key = issue.requireText("name")
-                    if (key == "moving") issue.moveExistingLink(link, right)
+                    if (key == "moving") issue.setLink(link, right)
                     issue.writeIntermediate(queue, queues.getValue(key))
                 }
             }
-            val v3 = MigrationScript("route-v3", consumes = queue, historicalLink = link) {
+            val v3 = MigrationScript("route-v3", consumes = queue) {
                 executions += "route-v3"
                 for (issue in rows("Issue")) {
                     val reviewer = checkNotNull(issue.linkedRow(link)).requireText("name")
@@ -2359,7 +2392,7 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
-    fun movesTwoOperationLocalLinksAtomicallyAndRecoversTheirCompoundReceipt() = isolated {
+    fun commitsInstalledLinkEditsWithHistoryWithoutASeparateReceipt() = isolated {
         val reviewer = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
         val project = MigrationHistoricalDirectedLink("Issue", "project", "Project")
         val before = mapOf("moving" to ("left" to "current"), "untouched" to ("right" to "other"))
@@ -2431,14 +2464,22 @@ class ScalarMigrationStartupTest {
 
         fail = false
         start(OPEN_EXISTING, catalog, trial) { assertOrdinary(trial, it, moved = true) }
-        val runner = ScalarMigrationRunner(XdModel.captureMigrationDeclarations(), scripts, OPEN_EXISTING)
-        val receipt = withDiskMigrationTarget(base, cold, USER, PASSWORD, OPEN_EXISTING, assurances) {
-            assertNotNull(runner.commitIndependentWrites(it)).receipt
+        // Stop immediately after the script transaction, without any readiness callback.
+        val capture = XdModel.captureMigrationDeclarations()
+        withDiskMigrationTarget(base, cold, USER, PASSWORD, OPEN_EXISTING, assurances) { target ->
+            val scope = target.withSession { session ->
+                session.read { ExistingRelationshipMove.acquireInstalledOperationLocal(capture, session) }
+            }
+            target.withSession { session ->
+                val tx = session.begin()
+                assertNull(scripts.runPending(session, emptyMap(), operationLocalLink = scope))
+                tx.commit()
+            }
         }
         readDisk(cold) { session ->
             val state = scripts.readState(session)
             assertEquals(emptyList(), state.pendingIds)
-            assertEquals(receipt, state.relationshipReceipt)
+            assertNull(state.relationshipReceipt)
         }
         assertEquals(attempt + attempt + attempt, executions)
         for (database in listOf(trial, cold)) {
@@ -2451,6 +2492,58 @@ class ScalarMigrationStartupTest {
         }
         assertEquals(attempt + attempt + attempt, executions)
         assertUnpublished()
+    }
+
+    @Test
+    fun editsOnlySelectedCurrentAndOmittedLinksAcrossRowsAndScripts() = isolated {
+        install(ThreeLinkIssue, Reviewer, IssueProject)
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                val kai = Reviewer.new { name = "Kai" }
+                val sam = Reviewer.new { name = "Sam" }
+                val core = IssueProject.new { name = "Core" }
+                ThreeLinkIssue.new { name = "first"; reviewer = kai; author = sam; project = core }
+                ThreeLinkIssue.new { name = "second"; author = kai }
+            }
+        }
+        install(DualLinkIssue, Reviewer, IssueProject)
+        val changes = listOf(
+            MigrationScript("move-author-and-reviewers") {
+                val author = MigrationHistoricalDirectedLink("Issue", "author", "Reviewer")
+                val reviewer = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
+                val sam = rows("Reviewer").single { it.requireText("name") == "Sam" }
+                for (issue in rows("Issue")) {
+                    if (issue.requireText("name") == "second") issue.setLink(author, sam)
+                    issue.setLink(reviewer, sam)
+                }
+            },
+            MigrationScript("resolve-reviewer-conflict") {
+                val reviewer = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
+                val first = rows("Issue").single { it.requireText("name") == "first" }
+                assertEquals("Sam", first.linkedRow(reviewer)?.requireText("name"))
+                first.setLink(reviewer, rows("Reviewer").single { it.requireText("name") == "Kai" })
+            },
+        )
+        start(OPEN_EXISTING, changes) { store ->
+            store.transactional {
+                val issues = DualLinkIssue.all().toList().associateBy { it.name }
+                assertEquals("Kai", issues.getValue("first").reviewer?.name)
+                assertEquals("Sam", issues.getValue("second").reviewer?.name)
+            }
+        }
+        val completed = changes.map { script -> MigrationScript(script.id) { error("Replayed ${script.id}") } }
+        start(OPEN_EXISTING, completed) { store ->
+            store.transactional { assertEquals(2, DualLinkIssue.all().toList().size) }
+        }
+        install(ThreeLinkIssue, Reviewer, IssueProject)
+        start(OPEN_EXISTING, completed) { store ->
+            store.transactional {
+                val issues = ThreeLinkIssue.all().toList().associateBy { it.name }
+                assertEquals("Sam", issues.getValue("second").author?.name)
+                assertEquals("Core", issues.getValue("first").project?.name)
+                assertNull(issues.getValue("second").project)
+            }
+        }
     }
 
     @Test
@@ -2883,6 +2976,14 @@ class ScalarMigrationStartupTest {
     class CodedProject(entity: Entity) : XdEntity(entity) {
         companion object : XdNaturalEntityType<CodedProject>("Project")
         var code by xdRequiredStringProp()
+    }
+
+    class ThreeLinkIssue(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<ThreeLinkIssue>("Issue")
+        var name by xdRequiredStringProp()
+        var author: Reviewer? by xdLink0_1(Reviewer)
+        var reviewer: Reviewer? by xdLink0_1(Reviewer)
+        var project: IssueProject? by xdLink0_1(IssueProject)
     }
 
     class DualLinkIssue(entity: Entity) : XdEntity(entity) {

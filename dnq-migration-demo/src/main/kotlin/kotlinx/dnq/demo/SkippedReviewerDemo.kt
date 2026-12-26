@@ -37,7 +37,6 @@ import java.util.Locale
 private const val ISSUE = "ISSUE-42"
 private const val KAI = "Kai"
 private const val SAM = "Sam"
-private val reviewerLink = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
 private val normalizedQueue = MigrationIntermediateScalar("Issue", "normalizedQueue", String::class)
 private val original = sortedMapOf("ISSUE-17" to KAI, ISSUE to KAI, "ISSUE-99" to SAM)
 private val reassigned = original + (ISSUE to SAM)
@@ -142,16 +141,18 @@ internal fun runSkippedReviewerDemo(base: Path, phase: DemoPhase, demo: Reviewer
     var moves = 0
     var copies = 0
     val deliberateFailure = if (phase == DemoPhase.FAIL) IllegalStateException("Demo V3 failure after writing ${demo.output}") else null
-    val reassign = MigrationScript(demo.producer, produces = demo.intermediate, historicalLink = reviewerLink) {
+    val reassign = MigrationScript(demo.producer, produces = demo.intermediate) {
+        val reviewerLink = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
         check(++moves == expectedMoves) { "Unexpected V2 execution" }
         val issue = rows("Issue").single { it.requireText("name") == ISSUE }
         check(issue.linkedRow(reviewerLink)?.requireText("name") == KAI)
-        issue.moveExistingLink(reviewerLink, rows("Reviewer").single { it.requireText("name") == SAM })
+        issue.setLink(reviewerLink, rows("Reviewer").single { it.requireText("name") == SAM })
         demo.intermediate?.let { field ->
             for (row in rows("Issue")) row.writeIntermediate(field, normalize(row.requireText("queue")))
         }
     }
-    val copy = MigrationScript(demo.consumer, consumes = demo.intermediate, historicalLink = reviewerLink) {
+    val copy = MigrationScript(demo.consumer, consumes = demo.intermediate) {
+        val reviewerLink = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
         check(++copies == expectedCopies) { "Unexpected V3 execution" }
         for (issue in rows("Issue")) {
             val reviewer = checkNotNull(issue.linkedRow(reviewerLink)) { "Missing reviewer on ${issue.requireText("name")}" }

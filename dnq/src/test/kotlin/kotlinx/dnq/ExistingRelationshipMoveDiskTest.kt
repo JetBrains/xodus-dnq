@@ -51,6 +51,11 @@ import kotlinx.dnq.util.RelationshipLabelLayout.HISTORICAL_QUALIFIED
 import kotlinx.dnq.util.RelationshipFootprint
 import kotlinx.dnq.util.bag
 import kotlinx.dnq.util.captureMigrationDeclarations
+import java.io.DataOutputStream
+import java.io.OutputStream
+import java.security.DigestOutputStream
+import java.security.MessageDigest
+import java.util.HexFormat
 import org.junit.Rule
 import org.junit.Test
 import kotlin.test.*
@@ -1487,7 +1492,7 @@ class ExistingRelationshipMoveDiskTest {
     }
 
     @Test
-    fun twoLocalDirectedMovesCommitAndAbortWithOneExactDiskReceipt() = withPreparationHierarchy {
+    fun oldCompoundReceiptStillChecksBothInstalledLinksOnDisk() = withPreparationHierarchy {
         XdModel.registerNodes(Issue, Reviewer, Project)
         val capture = XdModel.captureMigrationDeclarations()
         val pair = assertNotNull(ExistingRelationshipMove.selectIndependentDirected(capture, grant = null))
@@ -1530,50 +1535,41 @@ class ExistingRelationshipMoveDiskTest {
             assertEquals(listOf(mapOf(destination to edge), before[1], before[2] - source, before[3] + (source to edge)), after, label)
         }
 
-        fun attempt(commit: Boolean): ExistingRelationshipMove.Outcome = open(params) {
-            val original = read { pair.acquireOriginal(this) }
-            assertNull(original.legacyInstalled)
+        // A pre-upgrade compound receipt was the label-ordered combination of these same checked native move facts.
+        val labels = listOf("project", "reviewer")
+        val committed = open(params) {
+            val proofs = read {
+                labels.zip(listOf("Project", "Reviewer")).map { (name, type) ->
+                    val intent = MigrationHistoricalDirectedLink("Issue", name, type)
+                    val plan = assertNotNull(ExistingRelationshipMove.selectIndependentDirected(capture, intent))
+                    assertNotNull(plan.acquireOriginal(this).operation)
+                }
+            }
             val tx = begin()
-            val operations = original.open(this)
             val moving = load(ids[0])
-            assertSame(load(ids[2]), operations.linkedRow("Issue", "reviewer", "Reviewer", moving))
-            assertSame(load(ids[4]), operations.linkedRow("Issue", "project", "Project", moving))
-            assertFailsWith<IllegalArgumentException> { operations.setLink("Issue", "project", "Reviewer", moving, load(ids[3])) }
-            assertEquals(0, tx.recordOperationsCount)
-
-            fun reviewer() = operations.setLink("Issue", "reviewer", "Reviewer", moving, load(ids[3]))
-            fun project() = operations.setLink("Issue", "project", "Project", moving, load(ids[5]))
-            if (commit) {
-                reviewer()
-                project()
-            } else {
-                project()
-                reviewer()
+            val facts = proofs.mapIndexed { index, proof ->
+                proof.open(this).let { op ->
+                    op.moveExistingLink(moving, labels[index], load(ids[if (index == 0) 5 else 3]))
+                    assertNotNull(op.outcome).evidence.split(':')
+                }
             }
-            assertSame(tx, activeTransaction)
-            assertSame(load(ids[3]), operations.linkedRow("Issue", "reviewer", "Reviewer", moving))
-            assertSame(load(ids[5]), operations.linkedRow("Issue", "project", "Project", moving))
-            assertMoved("reviewer_link", 2, baseline.first, bags("reviewer_link", 2))
-            assertMoved("project_link", 4, baseline.second, bags("project_link", 4))
-            val outcome = assertNotNull(operations.finish())
-            assertTrue(pair.isOperationLocalReceipt(outcome.evidence))
-            assertTrue(outcome.evidence.length <= ExistingRelationshipMove.MAX_RECEIPT_LENGTH)
-            if (commit) tx.commit() else tx.rollback()
-            outcome
-        }
-
-        val abandoned = attempt(commit = false)
-        open(params) {
-            read {
-                assertEquals(baseline, bags("reviewer_link", 2) to bags("project_link", 4))
-                assertFailsWith<IllegalStateException> { pair.verifyOperationLocalReceipt(this, abandoned.evidence) }
+            val digest = MessageDigest.getInstance("SHA-256")
+            DataOutputStream(DigestOutputStream(OutputStream.nullOutputStream(), digest)).use { output ->
+                for ((name, parts) in labels.zip(facts)) {
+                    output.writeUTF("${name}_link")
+                    output.writeUTF(parts[7])
+                    output.writeUTF(parts[8])
+                }
             }
+            tx.commit()
+            (listOf("1-two-directed-moves") + facts.flatMap { parts ->
+                parts.subList(1, 7).map { it.toLong().toString(36) }
+            } + HexFormat.of().formatHex(digest.digest())).joinToString(":")
         }
-        val committed = attempt(commit = true)
-        assertEquals(abandoned.evidence, committed.evidence)
+        assertTrue(pair.isOperationLocalReceipt(committed))
         val unchangedReviewer = open(params) {
             val (installed, preserved) = read {
-                pair.verifyOperationLocalReceipt(this, committed.evidence)
+                pair.verifyOperationLocalReceipt(this, committed)
                 assertMoved("reviewer_link", 2, baseline.first, bags("reviewer_link", 2))
                 assertMoved("project_link", 4, baseline.second, bags("project_link", 4))
                 val project = assertNotNull(ExistingRelationshipMove.selectIndependentDirected(capture,
@@ -1589,9 +1585,124 @@ class ExistingRelationshipMoveDiskTest {
             read {
                 assertEquals(unchangedReviewer, bags("reviewer_link", 2))
                 assertContains(assertFailsWith<IllegalStateException> {
-                    pair.verifyOperationLocalReceipt(this, committed.evidence)
+                    pair.verifyOperationLocalReceipt(this, committed)
                 }.message.orEmpty(), "does not match both installed moves")
             }
+        }
+    }
+
+    @Test
+    fun installedLocalUsesOnlyRequestedLinksAcrossRowsAndVersionsOnDisk() {
+        val names = listOf("primaryProject", "backupProject", "unusedProject", "formerProject")
+        fun capture(count: Int) = candidateCapture(listOf(
+            TypeDeclaration("Issue", false, emptyList(), NATURAL, endpoints = names.take(count).map { name ->
+                EndpointDeclaration(DeclarationPropertyId("Issue", name), name, null,
+                    "Project", null, null, _0_1, DirectedAssociationEnd, CLEAR, FAIL, NATURAL)
+            }),
+            TypeDeclaration("Project", false, emptyList(), NATURAL),
+        ))
+        val original = assertNotNull(ExistingRelationshipMove.selectIndependentDirected(capture(4), null))
+        val current = capture(3)
+        val modeled = assertNotNull(ExistingRelationshipMove.selectIndependentDirected(current, null))
+        val params = params()
+        val ids = open(params, create = true) {
+            val init = begin()
+            schema.createVertexClass("Issue")
+            schema.createVertexClass("Project")
+            original.prepareNewStore(this)
+            for (label in original.footprint.edgeLabels) {
+                schema.getClass(label).createIndex("${label}_in_out_unique", INDEX_TYPE.UNIQUE, "in", "out")
+            }
+            init.commit()
+
+            val tx = begin()
+            val rows = listOf("Issue", "Issue", "Project", "Project", "Project").map { newVertex(it) as VertexEntityImpl }
+            for (name in names) rows[0].addEdge(rows[2], "${name}_link")
+            rows[1].addEdge(rows[3], "backupProject_link")
+            tx.commit()
+            rows.map { it.identity.key() }
+        }
+
+        fun DatabaseSessionEmbedded.members(name: String): List<Map<Physical, Physical>> = ids.mapIndexed { index, id ->
+            val field = "${if (index < 2) "out" else "in"}_${name}_link"
+            load(id).bag(field)?.iterator()?.asSequence()?.associate { it.secondaryRid().key() to it.primaryRid().key() }.orEmpty()
+        }
+
+        val baseline = open(params) { read { names.associateWith { members(it) } } }
+        fun attempt(commit: Boolean) = open(params) {
+            val scope = read {
+                modeled.acquireOriginal(this).verifyPersisted(this)
+                ExistingRelationshipMove.acquireInstalledOperationLocal(current, this)
+            }
+            assertNull(scope.legacyInstalled)
+            val tx = begin()
+            val op = scope.open(this)
+            val first = load(ids[0])
+            val second = load(ids[1])
+            val initial = load(ids[2])
+            val intermediate = load(ids[3])
+            val destination = load(ids[4])
+            first.setProperty("scalarMarker", "edited before the first local lookup")
+            fun linked(name: String, row: VertexEntityImpl) = op.linkedRow("Issue", name, "Project", row)
+            fun set(name: String, row: VertexEntityImpl, target: VertexEntityImpl) =
+                op.setLink("Issue", name, "Project", row, target)
+
+            assertSame(initial, linked("formerProject", first))
+            assertNull(linked("primaryProject", second))
+            assertFailsWith<IllegalArgumentException> { op.setLink("Issue", "primaryProject", "Issue", first, second) }
+            assertFailsWith<IllegalStateException> { set("missingProject", first, intermediate) }
+            assertNull(schema.getClass("missingProject_link"))
+            set("primaryProject", first, intermediate)
+            set("primaryProject", second, intermediate)
+            assertSame(intermediate, linked("primaryProject", second))
+            set("primaryProject", first, destination)
+            set("primaryProject", first, destination) // Exact no-op, not another native edit.
+            set("formerProject", first, destination)
+            set("backupProject", second, initial)
+            assertSame(destination, linked("formerProject", first))
+            assertSame(destination, linked("primaryProject", first))
+            assertSame(initial, linked("backupProject", second))
+            assertSame(initial, linked("unusedProject", first))
+            assertNull(op.finish())
+            assertSame(tx, activeTransaction)
+            if (commit) tx.commit() else tx.rollback()
+        }
+        attempt(commit = false)
+        open(params) {
+            read {
+                assertEquals(baseline, names.associateWith { members(it) })
+                assertNull(load(ids[0]).getProperty<String>("scalarMarker"))
+            }
+        }
+        attempt(commit = true)
+        open(params) {
+            val noCurrent = read {
+                fun requireMembers(name: String, first: Int, second: Int?) {
+                    val actual = members(name)
+                    val pairs = listOfNotNull(0 to first, second?.let { 1 to it })
+                    assertEquals(pairs.toMap().mapValues { ids[it.value] }, actual.take(2).mapIndexedNotNull { i, peers ->
+                        peers.keys.singleOrNull()?.let { i to it }
+                    }.toMap(), name)
+                    for (project in 2..4) {
+                        val sources = pairs.filter { (_, target) -> project == target }.map { (issue, _) ->
+                            ids[issue] to actual[issue].getValue(ids[project])
+                        }.toMap()
+                        assertEquals(sources, actual[project], name)
+                    }
+                }
+                requireMembers("primaryProject", 4, 3)
+                requireMembers("backupProject", 2, 2)
+                requireMembers("formerProject", 4, null)
+                assertEquals(baseline.getValue("unusedProject"), members("unusedProject"))
+                assertEquals("edited before the first local lookup", load(ids[0]).getProperty<String>("scalarMarker"))
+                ExistingRelationshipMove.acquireInstalledOperationLocal(capture(0), this)
+            }
+            val tx = begin()
+            val op = noCurrent.open(this)
+            assertSame(load(ids[4]), op.linkedRow("Issue", "formerProject", "Project", load(ids[0])))
+            op.setLink("Issue", "formerProject", "Project", load(ids[0]), load(ids[3]))
+            assertNull(op.finish())
+            tx.rollback()
         }
     }
 

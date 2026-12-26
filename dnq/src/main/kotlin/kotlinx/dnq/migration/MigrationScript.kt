@@ -84,7 +84,7 @@ interface MigrationRow {
     /** Reads the exact directed singleton; an operation-local read never creates storage. */
     fun linkedRow(link: MigrationHistoricalDirectedLink): MigrationRow?
 
-    /** Assigns a vacant row through the exact current operation-local directed link. */
+    /** Sets an exact directed singleton. Only a current model declaration can authorize creating storage. */
     fun setLink(link: MigrationHistoricalDirectedLink, target: MigrationRow)
 
     /** Reads the bound to-many end by its stored name; order is unspecified. */

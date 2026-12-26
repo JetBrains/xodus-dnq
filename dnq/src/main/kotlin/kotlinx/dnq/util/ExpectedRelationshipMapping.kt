@@ -64,6 +64,8 @@ internal class ExpectedRelationshipMapping private constructor(
     ) : this(capture.expectedRelationshipTarget(layout))
 
     val indexFields: Map<IndexFieldAddress, ExpectedLinkIndexField> get() = projection.indexFields
+
+    fun hasNoClaimOn(label: String): Boolean = projection.edges.keys.none { it.equals(label, ignoreCase = true) }
     val conflictedSlots: Set<LinkSlotId> by lazy {
         buildSet {
             for (edge in projection.edges.values) {

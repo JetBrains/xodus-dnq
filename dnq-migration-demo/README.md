@@ -73,7 +73,7 @@ moves=$(mktemp -d)
 "$demo" two-local-moves repeat "$moves"
 ```
 
-Abort restores both old assignments. The committed migration verifies both new assignments together, and restart reruns neither move.
+Abort restores both old assignments. The scripts check both assignments before committing them with their completion IDs. Restart reruns neither move.
 
 ## Add an optional project link to existing issues
 
@@ -249,7 +249,7 @@ omitted=$(mktemp -d)
 
 ## Skip V2: read a historical reviewer link
 
-V2 moves `ISSUE-42` from Kai to Sam. V3 no longer declares `Issue.reviewer`, but its migration reads the retained link to populate required `Issue.reviewerName`. The old relationship remains on disk.
+V2 moves `ISSUE-42` from Kai to Sam. V3 no longer declares `Issue.reviewer`, but its migration reads the retained link to populate required `Issue.reviewerName`. Both scripts define the link inside their bodies, with no advance declaration. The old relationship remains on disk even when neither script runs.
 
 ```sh
 direct=$(mktemp -d)
