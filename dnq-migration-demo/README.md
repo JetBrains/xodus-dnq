@@ -294,6 +294,25 @@ Run the same direct/stepped commands as above with two fresh directories and `ro
 
 V2 moves `ISSUE-42` to Sam and writes the optional `normalizedQueue` for every issue. V3 declares neither input, but reads both to populate required `routingLabel` (for example, `urgent / Sam`). After a failed V3 attempt, the direct store retains neither V2 data change; the stepped store retains both. Retry brings the stores to the same final state. Both historical inputs are retained as data, and restart does not rerun the scripts.
 
+## Schedule constraints and recover a partially built set of indexes
+
+`MIGRATE_EXISTING` authorizes nontransactional native index builds. It replaces both index preparation modes. DNQ chooses the order from the stored schema and current model, not the script list. `OPEN_EXISTING` can still run transactional migrations but never creates a missing application index.
+
+```sh
+scheduled=$(mktemp -d)
+"$demo" scheduled-indexes seed "$scheduled"
+"$demo" scheduled-indexes prepare "$scheduled"  # expected duplicate on the second index
+"$demo" scheduled-indexes open "$scheduled"     # expected refusal: project index missing
+"$demo" scheduled-indexes repair "$scheduled"
+"$demo" scheduled-indexes open "$scheduled"
+```
+
+The target adds required `project` and `scope` to existing issues. Scripts run before DNQ checks every issue and commits the stronger constraints with script completion. Two unique indexes follow outside that transaction: `(reviewer BY VALUE, scope)` succeeds, then `(project BY VALUE, scope)` fails on a duplicate.
+
+`repair` supplies a new script to split the duplicate. The original script stays complete. The launcher checks that the first index keeps its physical ID and that ordinary DNQ filters use both indexes after recovery. `open` reruns neither script.
+
+When a required scalar or directed link becomes optional, DNQ relaxes it before the scripts run, in their transaction. `writeText(name, null)` and `setLink(link, null)` can then clear the corresponding values. A later constraint failure rolls those edits and the relaxation back together.
+
 ## Fresh BY VALUE reviewer index
 
 Use a fresh directory. This scenario starts with one native unique index over `(reviewer BY VALUE, scope)` and does not create a legacy reviewer helper.

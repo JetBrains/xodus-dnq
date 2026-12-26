@@ -19,7 +19,9 @@ import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Edge
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.id.RecordId
+import com.jetbrains.youtrackdb.internal.core.index.CompositeIndexDefinition
 import com.jetbrains.youtrackdb.internal.core.index.IndexDefinitionFactory
+import com.jetbrains.youtrackdb.internal.core.index.PropertyLinkBagSecondaryIndexDefinition
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
@@ -60,6 +62,7 @@ internal class ExistingRelationshipMove private constructor(
     private val mapping: ExpectedRelationshipMapping,
     private val layout: RelationshipLabelLayout,
     private val exactStockDirected: Boolean = false,
+    private val admittedIndexes: Set<String> = emptySet(),
 ) {
     val historicalOnly: Boolean get() = mapping.historicalIntent != null
     private val directions = listOfNotNull(primary, reciprocal)
@@ -103,17 +106,17 @@ internal class ExistingRelationshipMove private constructor(
         primary.label, bags.single { it.role == OUTGOING }, bags.single { it.role == INCOMING }, ::stockField,
     )
 
-    private fun optionalPredecessor(): ExistingRelationshipMove {
+    private fun stockVariant(cardinality: AssociationEndCardinality): ExistingRelationshipMove {
         val use = primary.use
         val end = use.end.declaration
-        val optionalUse = use.copy(end = use.end.copy(declaration = end.copy(cardinality = _0_1)))
+        val adjusted = use.copy(end = use.end.copy(declaration = end.copy(cardinality = cardinality)))
         val label = primary.label
-        val edge = primary.edge.copy(uses = listOf(optionalUse), storage = optionalUse.requirements(label))
-        val optionalMapping = ExpectedRelationshipMapping(
+        val edge = primary.edge.copy(uses = listOf(adjusted), storage = adjusted.requirements(label))
+        val projected = ExpectedRelationshipMapping(
             ExpectedRelationshipTarget(mapOf(label to edge), emptyList(), emptyList(), emptyMap()),
         )
-        return ExistingRelationshipMove(capture, optionalMapping.select(end.property, use.end.slot),
-            null, optionalMapping, layout, exactStockDirected = true)
+        return ExistingRelationshipMove(capture, projected.select(end.property, use.end.slot),
+            null, projected, layout, exactStockDirected = true, admittedIndexes = admittedIndexes)
     }
 
     /** Metadata-only: a stored predecessor never serves as evidence of actual required coverage. */
@@ -121,13 +124,17 @@ internal class ExistingRelationshipMove private constructor(
         if (!exactStockDirected) return LocalLayout(this, acquireOriginal(session))
         val absent = session.schema.getClass(primary.label) == null
         if (absent) verifyStockDirectedFootprint(session, present = false)
-        if (requiredSingleton) {
-            val outgoing = bags.single { it.role == OUTGOING }
-            val field = session.schema.getClass(outgoing.owner).getProperty(outgoing.name)
-            if (absent || field != null && field.min == "0" && field.max == "1" && !field.isMandatory && !field.isNotNull) {
-                val optional = optionalPredecessor()
-                return LocalLayout(optional, if (absent) null else optional.acquireOriginal(session), this)
-            }
+        val outgoing = bags.single { it.role == OUTGOING }
+        val field = session.schema.getClass(outgoing.owner)?.getProperty(outgoing.name)
+        if (requiredSingleton && (absent ||
+                field != null && field.min == "0" && field.max == "1" && !field.isMandatory && !field.isNotNull)) {
+            val optional = stockVariant(_0_1)
+            return LocalLayout(optional, if (absent) null else optional.acquireOriginal(session), tightenTo = this)
+        }
+        if (!requiredSingleton && !absent &&
+            field != null && field.min == "1" && field.max == "1" && field.isMandatory && field.isNotNull) {
+            val required = stockVariant(_1)
+            return LocalLayout(this, required.acquireOriginal(session), relaxFrom = required)
         }
         return LocalLayout(this, if (absent) null else acquireOriginal(session))
     }
@@ -164,7 +171,7 @@ internal class ExistingRelationshipMove private constructor(
 
         private fun stockDirected(
             capture: CompleteDeclarationCapture, mapping: ExpectedRelationshipMapping, binding: ExpectedRelationshipBinding,
-            owner: String, target: String,
+            owner: String, target: String, admittedIndexes: Set<String> = emptySet(),
         ): ExistingRelationshipMove {
             require(!owner.equals(target, ignoreCase = true)) { "Stock directed endpoints must be distinct" }
             for (endpoint in listOf(owner, target)) {
@@ -174,7 +181,7 @@ internal class ExistingRelationshipMove private constructor(
                 }
             }
             return ExistingRelationshipMove(capture, binding, null, mapping, RelationshipLabelLayout.DNQ_RUNTIME,
-                exactStockDirected = true).also { it.requireUncontestedStockDeclarations() }
+                exactStockDirected = true, admittedIndexes = admittedIndexes).also { it.requireUncontestedStockDeclarations() }
         }
 
         private fun requireCommitted(session: DatabaseSessionEmbedded) {
@@ -184,9 +191,10 @@ internal class ExistingRelationshipMove private constructor(
             }
         }
 
-        private fun requireCallerView(session: DatabaseSessionEmbedded) {
+        private fun requireCallerView(session: DatabaseSessionEmbedded, owned: OwnedRelationshipSchema? = null) {
             val tx = session.activeTransaction
-            check(session.isActiveOnCurrentThread && tx.isActive && session.txSchemaState == null &&
+            check(session.isActiveOnCurrentThread && tx.isActive &&
+                (owned?.isCurrent(session) ?: (session.txSchemaState == null)) &&
                 session.effectiveReadAtomicOperation === tx.atomicOperation && !tx.isCallBackProcessingInProgress &&
                 session.hooks.isEmpty()) { "Relationship evidence requires the original unfiltered caller view" }
         }
@@ -204,7 +212,10 @@ internal class ExistingRelationshipMove private constructor(
             return selectGroup(capture, mapping, layout, bindings)
         }
 
-        fun selectOperationLocalGroups(capture: CompleteDeclarationCapture): OperationLocalGroups {
+        fun selectOperationLocalGroups(
+            capture: CompleteDeclarationCapture, admittedIndexes: Set<String> = emptySet(),
+        ): OperationLocalGroups {
+            val names = admittedIndexes.toSet()
             val layout = RelationshipLabelLayout.DNQ_RUNTIME
             val mapping = ExpectedRelationshipMapping(capture, layout)
             val bindings = selectBindings(capture, mapping, layout)
@@ -225,7 +236,7 @@ internal class ExistingRelationshipMove private constructor(
                         group.matchesDirectedSingleton(end.property.owner, end.databaseName, end.oppositeType, end.cardinality) &&
                         !end.oppositeType.equals(end.property.owner, ignoreCase = true) &&
                         end.databaseNameOverride == null && end.property.kotlinName == end.databaseName) {
-                        stockDirected(capture, mapping, group.primary, end.property.owner, end.oppositeType)
+                        stockDirected(capture, mapping, group.primary, end.property.owner, end.oppositeType, names)
                     } else group)
                 }
             }
@@ -352,7 +363,7 @@ internal class ExistingRelationshipMove private constructor(
     internal interface OperationLocalAccess {
         fun linkedRow(owner: String, name: String, targetType: String, source: VertexEntityImpl): VertexEntityImpl?
         fun linkedRows(owner: String, name: String, targetType: String, source: VertexEntityImpl): List<VertexEntityImpl>
-        fun setLink(owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl)
+        fun setLink(owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl?)
         fun addLink(owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl)
         fun removeLink(owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl)
         fun finish(): Outcome?
@@ -407,7 +418,7 @@ internal class ExistingRelationshipMove private constructor(
                     val parts = evidence.split(':')
                     require(parts.size >= 3 && plans.size > 1) { "Invalid legacy relationship receipt" }
                     val proved = plans.asSequence().filter { it.recognizesOldEditKind(kind) }.mapNotNull { plan ->
-                        plan.localLayout(session).takeIf { it.tightenTo == null }?.installed
+                        plan.localLayout(session).takeIf { it.tightenTo == null && it.relaxFrom == null }?.installed
                     }.singleOrNull { it.matchesBindingWitness(parts[parts.lastIndex - 1]) }
                     checkNotNull(proved) { "Legacy receipt has no unique installed relationship binding" }
                     proved.verifyPersistedOutcome(session, evidence)
@@ -445,7 +456,16 @@ internal class ExistingRelationshipMove private constructor(
         }
     }
 
-    internal data class LocalLayout(val plan: ExistingRelationshipMove, val installed: Installed?, val tightenTo: ExistingRelationshipMove? = null)
+    internal data class LocalLayout(
+        val plan: ExistingRelationshipMove, val installed: Installed?,
+        val tightenTo: ExistingRelationshipMove? = null, val relaxFrom: ExistingRelationshipMove? = null,
+    ) {
+        fun verifyWriterBinding(facts: BindingFacts) {
+            if (relaxFrom != null) {
+                checkNotNull(installed).verifyRelaxation(facts, plan.bags.single { it.role == OUTGOING })
+            } else installed?.verifyBinding(facts)
+        }
+    }
 
     internal class OperationLocalScope internal constructor(
         private val capture: CompleteDeclarationCapture,
@@ -455,16 +475,43 @@ internal class ExistingRelationshipMove private constructor(
         footprint: RelationshipFootprint,
     ) {
         val needsFinalization = bindings.any { it.tightenTo != null }
-        val legacyInstalled = bindings.singleOrNull()?.takeUnless { needsFinalization }?.installed
+        val needsRelaxation = bindings.any { it.relaxFrom != null }
+        val legacyInstalled = bindings.singleOrNull()?.takeUnless { needsFinalization || needsRelaxation }?.installed
+        private var preparedSchema: OwnedRelationshipSchema? = null
         val hasAbsent = bindings.any { it.installed == null }
         val installedFootprint = if (!hasAbsent) footprint else
             bindings.mapNotNull { (plan, installed) -> if (installed == null) null else plan }
                 .takeIf { it.isNotEmpty() }?.let(::relationshipFootprint)
 
+        /** Called before any writer DDL. Only the known scalar relaxation callback may run before link relaxation. */
+        fun prepareWriter(session: DatabaseSessionEmbedded, relaxScalars: ((DatabaseSessionEmbedded) -> Unit)? = null) {
+            check(session.storage === storage && preparedSchema == null) { "Wrong target or already prepared relationship writer" }
+            require(needsRelaxation || relaxScalars != null) { "No schema relaxation requested" }
+            requireCommitted(session)
+            requireCallerView(session)
+            val owned = OwnedRelationshipSchema(session)
+            if (relaxScalars != null) {
+                owned.applyKnownChanges { relaxScalars(session) }
+                requireCommitted(session)
+                requireCallerView(session, owned)
+            }
+            for (binding in bindings) {
+                val prior = binding.relaxFrom ?: continue
+                checkNotNull(binding.installed).verifyBinding(prior.observeBound(session))
+                val outgoing = binding.plan.bags.single { it.role == OUTGOING }
+                owned.applyKnownChanges { setOutgoingBounds(session, outgoing, required = false) }
+                requireCallerView(session, owned)
+                binding.verifyWriterBinding(binding.plan.observeBound(session))
+            }
+            preparedSchema = owned
+        }
+
         fun open(session: DatabaseSessionEmbedded): OperationLocalAccess {
             check(session.storage === storage) { "Wrong operation-local relationship target" }
-            requireCallerView(session)
-            return LocalOperations(capture, mapping, bindings, session)
+            val owned = preparedSchema
+            check(!needsRelaxation || owned != null) { "Relationship writer has not prepared required relaxation" }
+            requireCallerView(session, owned)
+            return LocalOperations(capture, mapping, bindings, session, owned ?: OwnedRelationshipSchema(session))
         }
     }
 
@@ -477,8 +524,8 @@ internal class ExistingRelationshipMove private constructor(
         private val mapping: ExpectedRelationshipMapping,
         layouts: List<LocalLayout>,
         private val session: DatabaseSessionEmbedded,
+        private val schema: OwnedRelationshipSchema,
     ) : OperationLocalAccess {
-        private val schema = OwnedRelationshipSchema(session)
         private val tx = session.activeTransaction
         private val original = layouts.associateBy { it.plan }
         private val current = buildMap {
@@ -545,7 +592,7 @@ internal class ExistingRelationshipMove private constructor(
                 schema.claimNewLayout(label).also { guard() }
             } else null
             val facts = plan.observeBound(session, layout)
-            installed?.verifyBinding(facts)
+            declared?.verifyWriterBinding(facts)
             return LocalBinding(plan, session, schema, layout, facts).also { active[plan] = it }
         }
 
@@ -555,11 +602,17 @@ internal class ExistingRelationshipMove private constructor(
             return bind(plan, write = false)?.read(source, end).orEmpty()
         }
 
-        private fun edit(link: LocalLink, source: VertexEntityImpl, target: VertexEntityImpl, operation: LocalEdit) {
+        private fun edit(link: LocalLink, source: VertexEntityImpl, target: VertexEntityImpl?, operation: LocalEdit) {
             val (plan, end) = resolve(link, multiple = operation != LocalEdit.SET)
             operand(source, link.owner)
-            operand(target, link.target)
-            checkNotNull(bind(plan, write = true)).edit(source, target, end, operation)
+            if (target == null) {
+                val declared = original[plan]
+                require(operation == LocalEdit.SET && end.use.end.declaration.cardinality == _0_1 &&
+                    (declared == null || declared.installed != null)) {
+                    "Clearing requires an installed optional singleton [${link.owner}.${link.name}]"
+                }
+            } else operand(target, link.target)
+            checkNotNull(bind(plan, write = target != null)).edit(source, target, end, operation)
         }
 
         override fun linkedRow(owner: String, name: String, targetType: String, source: VertexEntityImpl): VertexEntityImpl? =
@@ -568,7 +621,7 @@ internal class ExistingRelationshipMove private constructor(
         override fun linkedRows(owner: String, name: String, targetType: String, source: VertexEntityImpl): List<VertexEntityImpl> =
             read(LocalLink(owner, name, targetType), source, multiple = true).map { it.target }
 
-        override fun setLink(owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl) =
+        override fun setLink(owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl?) =
             edit(LocalLink(owner, name, targetType), source, target, LocalEdit.SET)
 
         override fun addLink(owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl) =
@@ -677,17 +730,17 @@ internal class ExistingRelationshipMove private constructor(
             property(CHILD_TO_PARENT_FIELD, roles?.childToParent)
         }
 
-        fun edit(source: VertexEntityImpl, target: VertexEntityImpl, end: ExpectedRelationshipBinding, operation: LocalEdit) {
+        fun edit(source: VertexEntityImpl, target: VertexEntityImpl?, end: ExpectedRelationshipBinding, operation: LocalEdit) {
             val current = read(source, end)
-            checkHelpers(target)
+            if (target != null) checkHelpers(target)
             val alreadyLinked = current.any { it.target === target }
             if (operation == LocalEdit.ADD && alreadyLinked || operation == LocalEdit.REMOVE && !alreadyLinked) return
 
             val slot = end.use.end.slot
             val edit = when (operation) {
                 LocalEdit.SET -> YouTrackDbRelationshipEditPlan.set(view, source, slot, target)
-                LocalEdit.ADD -> YouTrackDbRelationshipEditPlan.add(view, source, slot, target)
-                LocalEdit.REMOVE -> YouTrackDbRelationshipEditPlan.remove(view, source, slot, target)
+                LocalEdit.ADD -> YouTrackDbRelationshipEditPlan.add(view, source, slot, checkNotNull(target))
+                LocalEdit.REMOVE -> YouTrackDbRelationshipEditPlan.remove(view, source, slot, checkNotNull(target))
             }
             val changed = mutableMapOf<Adjacency, MutableMap<Physical, Physical>>()
             fun inspect(key: Adjacency): MutableMap<Physical, Physical> = changed.getOrPut(key) {
@@ -738,9 +791,8 @@ internal class ExistingRelationshipMove private constructor(
         fun tighten(required: ExistingRelationshipMove) {
             check(schema.isCurrent(session)) { "Required relationship tightening lost the owned schema" }
             val outgoing = required.bags.single { it.role == OUTGOING }
-            tightenOutgoing(session, outgoing)
-            schema.claimChanges()
-            check(required.observeBound(session, layout) == facts.withRequired(outgoing)) {
+            schema.applyKnownChanges { setOutgoingBounds(session, outgoing, required = true) }
+            check(required.observeBound(session, layout) == facts.withBounds(outgoing, required = true)) {
                 "Required relationship tightening changed more than its outgoing bounds"
             }
         }
@@ -766,11 +818,11 @@ internal class ExistingRelationshipMove private constructor(
     }
 
     internal data class BindingFacts(val schema: SchemaFacts, val collections: Map<String, Set<Int>>) {
-        fun withRequired(outgoing: ExpectedLinkStorage): BindingFacts {
+        fun withBounds(outgoing: ExpectedLinkStorage, required: Boolean): BindingFacts {
             val row = schema.classes.getValue(outgoing.owner)
-            fun tighten(fields: Map<String, Property>): Map<String, Property> = fields + (outgoing.name to
-                fields.getValue(outgoing.name).copy(min = "1", mandatory = true, notNull = true))
-            val bound = row.copy(declared = tighten(row.declared), effective = tighten(row.effective))
+            fun adjust(fields: Map<String, Property>): Map<String, Property> = fields + (outgoing.name to
+                fields.getValue(outgoing.name).copy(min = if (required) "1" else "0", mandatory = required, notNull = required))
+            val bound = row.copy(declared = adjust(row.declared), effective = adjust(row.effective))
             return copy(schema = schema.copy(classes = schema.classes + (outgoing.owner to bound)))
         }
 
@@ -893,12 +945,24 @@ internal class ExistingRelationshipMove private constructor(
         }
 
         val expectedIndex = legacyIndexName(label, edgeKeys, unique = true)
+        val outgoing = bags.single { it.role == OUTGOING }
         var found = false
         for (index in session.sharedContext.indexManager.getIndexes(session)) {
             val definition = index.definition
-            val competingField = definition?.properties.orEmpty().any { stockField(IndexDefinitionFactory.extractFieldName(it)) }
+            val fields = definition?.properties.orEmpty()
+            val competingField = fields.any { stockField(IndexDefinitionFactory.extractFieldName(it)) }
             if (!index.name.equals(expectedIndex, ignoreCase = true) &&
                 !definition?.className.equals(label, ignoreCase = true) && !competingField) continue
+            // The caller independently verifies the full native definition. Admission is limited to this exact bag.
+            if (present && index.name in admittedIndexes && !index.name.equals(expectedIndex, ignoreCase = true) &&
+                index.type == SchemaClass.INDEX_TYPE.UNIQUE.name && definition is CompositeIndexDefinition &&
+                definition.className == outgoing.owner && fields.size == 2 &&
+                IndexDefinitionFactory.extractFieldName(fields[0]) == outgoing.name &&
+                !stockField(IndexDefinitionFactory.extractFieldName(fields[1])) &&
+                definition.indexDefinitions.let { components ->
+                    components.size == 2 && components[0] is PropertyLinkBagSecondaryIndexDefinition &&
+                        components[1] !is PropertyLinkBagSecondaryIndexDefinition
+                }) continue
             check(present && !found && index.name == expectedIndex && index.type == SchemaClass.INDEX_TYPE.UNIQUE.name &&
                 definition?.className == label && definition.properties == edgeKeys && definition.types.size == edgeKeys.size &&
                 definition.types.all { it == PropertyTypeInternal.LINK }) { "Unexpected $scope relationship index [${index.name}]" }
@@ -1030,6 +1094,12 @@ internal class ExistingRelationshipMove private constructor(
 
         internal fun verifyBinding(current: BindingFacts) {
             check(current == original) { "Installed relationship binding changed since original preflight" }
+        }
+
+        internal fun verifyRelaxation(current: BindingFacts, outgoing: ExpectedLinkStorage) {
+            check(current == original.withBounds(outgoing, required = false)) {
+                "Relationship relaxation changed more than its outgoing bounds"
+            }
         }
 
         internal fun evidence(membership: String, vararg affected: Physical, added: Boolean = false): String = buildString {
@@ -1438,20 +1508,20 @@ private inline fun compoundWitness(
     }
 }
 
-private fun tightenOutgoing(session: DatabaseSessionEmbedded, outgoing: ExpectedLinkStorage) {
+private fun setOutgoingBounds(session: DatabaseSessionEmbedded, outgoing: ExpectedLinkStorage, required: Boolean) {
     val tx = session.activeTransaction
-    val atomic = checkNotNull(tx.atomicOperation) { "Required relationship tightening needs an owned writable transaction" }
+    val atomic = checkNotNull(tx.atomicOperation) { "Relationship bounds change needs an owned writable transaction" }
     fun requireCustody() {
         check(session.isActiveOnCurrentThread && session.activeTransactionOrNull === tx && tx.isActive &&
             tx.atomicOperation === atomic && session.effectiveReadAtomicOperation === atomic &&
-            !tx.isCallBackProcessingInProgress) { "Required relationship tightening lost the caller transaction" }
+            !tx.isCallBackProcessingInProgress) { "Relationship bounds change lost the caller transaction" }
     }
     val property = session.schema.getClass(outgoing.owner).getProperty(outgoing.name)
-    property.setMin("1")
+    property.setMin(if (required) "1" else "0")
     requireCustody()
-    property.setMandatory(true)
+    property.setMandatory(required)
     requireCustody()
-    property.setNotNull(true)
+    property.setNotNull(required)
     requireCustody()
 }
 

@@ -81,15 +81,13 @@ object StaticStoreContainer : StoreContainer {
      * migration readiness and successful DNQ runtime initialization. The store is closed and
      * unpublished when [services] returns or throws; stop services before leaving the block.
      *
-     * This opt-in startup has automatic application indexing disabled. A supported native
-     * composite is built on a new store or during explicit [DiskStartupMode.PREPARE_NATIVE_LINK_INDEX].
-     * Preparation requires an initialized existing store and verifies physical index contents before
-     * services. [DiskStartupMode.PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS] additionally allows ordinary
-     * scripts to edit the scope field and assign the optional link before building a missing native
-     * index. A first assignment can create the link in that transaction. Completed scripts stay committed if
-     * the build fails. [DiskStartupMode.OPEN_EXISTING] never provisions the index.
-     * The indexed scalar must already exist. Complete model registration first and
-     * keep it stable. Entity-type initializers must not publish the store or start services.
+     * [DiskStartupMode.OPEN_EXISTING] never creates an application index. Use
+     * [DiskStartupMode.MIGRATE_EXISTING] to authorize populated native index builds. The runner
+     * relaxes changed requirements before scripts, enforces final requirements before commit,
+     * and builds and verifies the requested indexes outside the transaction before services.
+     * A failed index build does not roll back completed scripts or earlier index builds.
+     * Register the complete model first and keep it stable. Entity-type initializers must not
+     * publish the store or start services.
      * The launcher must keep [assurances] true
      * through startup and must not initialize this container concurrently or recursively.
      */

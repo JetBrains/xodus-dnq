@@ -206,6 +206,19 @@ internal class PhysicalIndexView(
         return compare(actual)
     }
 
+    /** Check the catalog roster, without opening definitions of the planned keys or index entries. */
+    fun requireOnlyOwnedIndexes(owners: Set<String>, allowedNames: Set<String>) {
+        for ((name, indexes) in roster) {
+            if (name in allowedNames) continue
+            for (index in indexes) {
+                val owner = index.definition?.className
+                check(owner !in owners && allowedNames.none { it.equals(name, ignoreCase = true) }) {
+                    "Unexpected application index '$name' on [$owner]"
+                }
+            }
+        }
+    }
+
     fun requireAbsentCatalogName(name: String) {
         val failure = readEvidence<IndexDefinitionCheck?>({ it }) {
             val alias = roster.keys.firstOrNull { it != name && it.equals(name, ignoreCase = true) }

@@ -55,8 +55,8 @@ interface MigrationRow {
     /** Reads an exact to-one end; an operation-local read never creates storage. */
     fun linkedRow(link: MigrationHistoricalDirectedLink): MigrationRow?
 
-    /** Sets a to-one end and maintains its modeled inverse. A new directed link is checked for requiredness after all scripts. */
-    fun setLink(link: MigrationHistoricalDirectedLink, target: MigrationRow)
+    /** Set a to-one end and maintain its modeled inverse. Null clears an installed optional end. */
+    fun setLink(link: MigrationHistoricalDirectedLink, target: MigrationRow?)
 
     /** Reads the bound to-many end by its stored name; order is unspecified. */
     fun linkedRows(name: String): List<MigrationRow>

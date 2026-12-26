@@ -28,6 +28,7 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyTyp
 import jetbrains.exodus.database.exceptions.UniqueIndexViolationException
 import jetbrains.exodus.query.metadata.*
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
+import jetbrains.exodus.query.metadata.AssociationEndCardinality._1
 import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.CLEAR
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.FAIL
@@ -48,39 +49,64 @@ class FreshNativeLinkIndexDiskTest {
     private val bag = "out_reviewer_link"
     private val appIndex = "Issue_out_reviewer_link_scope_unique"
     private val edgeIndex = "reviewer_link_in_out_unique"
-    private val property = DeclarationPropertyId(source, "reviewer")
-    private val slot = LinkSlotId(source, "reviewer")
+    private val projectIndex = "Issue_out_project_link_scope_unique"
     private val link = IndexFieldDeclaration("reviewer", false)
     private val scope = IndexFieldDeclaration("scope", true)
 
-    private fun capture(fields: List<IndexFieldDeclaration> = listOf(link, scope)): CompleteDeclarationCapture {
-        val types = listOf(
-            TypeDeclaration(source, false, emptyList(), NATURAL,
-                scalars = listOf(ScalarDeclaration(DeclarationPropertyId(source, "scope"), "scope", PropertyType.PRIMITIVE,
-                    "Int", null, IndexingIntent.DEFAULT, REQUIRED)),
-                indexes = listOf(IndexDeclaration(source, fields)),
-                endpoints = listOf(EndpointDeclaration(property, "reviewer", "reviewer", target, null, null,
-                    _0_1, DirectedAssociationEnd, CLEAR, FAIL, NATURAL))),
-            TypeDeclaration(target, false, emptyList(), NATURAL),
-        ).associateBy { it.name }
-        return CompleteDeclarationCapture(ModelDeclarations(types), mapOf(slot to LinkProvenance(NATURAL, emptyList(), source)),
-            emptyList(), emptyList(), mapOf(ScalarSlotId(source, "scope") to null), types.mapValues { emptyList() },
-            mapOf(source to listOf(fields.map { it.databaseName }), target to emptyList()),
-            mapOf(IndexFieldAddress(source, 0, fields.indexOf(link)) to slot))
+    private fun capture(
+        fields: List<IndexFieldDeclaration> = listOf(link, scope),
+        extraLinks: Boolean = false,
+        projectIndexed: Boolean = extraLinks,
+        projectRequired: Boolean = true,
+    ): CompleteDeclarationCapture {
+        fun end(name: String, target: String, required: Boolean = false) =
+            EndpointDeclaration(DeclarationPropertyId(source, name), name, name, target, null, null,
+                if (required) _1 else _0_1, DirectedAssociationEnd, CLEAR, FAIL, NATURAL)
+        val ends = buildList {
+            add(end("reviewer", target))
+            if (extraLinks) {
+                add(end("project", "Project", projectRequired))
+                add(end("observer", target))
+            }
+        }
+        val indexes = buildList {
+            add(IndexDeclaration(source, fields))
+            if (projectIndexed) add(IndexDeclaration(source, listOf(IndexFieldDeclaration("project", false), scope)))
+        }
+        val types = (listOf(TypeDeclaration(source, false, emptyList(), NATURAL,
+            scalars = listOf(ScalarDeclaration(DeclarationPropertyId(source, "scope"), "scope", PropertyType.PRIMITIVE,
+                "Int", null, IndexingIntent.DEFAULT, REQUIRED)), indexes = indexes, endpoints = ends)) +
+            ends.map { it.oppositeType }.distinct().map { TypeDeclaration(it, false, emptyList(), NATURAL) }).associateBy { it.name }
+        val slots = ends.associate { LinkSlotId(source, it.databaseName) to LinkProvenance(NATURAL, emptyList(), source) }
+        val addresses = buildMap {
+            for ((ordinal, index) in indexes.withIndex()) for ((position, field) in index.fields.withIndex()) {
+                if (!field.isProperty) put(IndexFieldAddress(source, ordinal, position), LinkSlotId(source, field.databaseName))
+            }
+        }
+        return CompleteDeclarationCapture(ModelDeclarations(types), slots, emptyList(), emptyList(),
+            mapOf(ScalarSlotId(source, "scope") to null), types.mapValues { emptyList() },
+            types.mapValues { (_, type) -> type.indexes.map { it.fields.map(IndexFieldDeclaration::databaseName) } }, addresses)
     }
 
     private fun YouTrackDBImpl.session(block: DatabaseSessionEmbedded.() -> Unit) =
         open("candidate", "admin", "password").use(block)
 
-    private fun YouTrackDBImpl.setup(model: CompleteDeclarationCapture) {
+    private fun YouTrackDBImpl.setup(
+        model: CompleteDeclarationCapture,
+        scopeRequired: Boolean? = true,
+        links: Set<String> = model.links.keys.mapTo(hashSetOf()) { it.key },
+    ) {
         candidateWrite {
-            candidateClass(source, 1)
-            candidateClass(target, 2)
-            schema.getClass(source).createProperty("scope", INTEGER).setMandatory(true).setNotNull(true)
+            model.declarations.types.keys.forEachIndexed { index, name -> candidateClass(name, index + 1) }
+            if (scopeRequired != null) {
+                schema.getClass(source).createProperty("scope", INTEGER).setMandatory(scopeRequired).setNotNull(scopeRequired)
+            }
             val mapping = ExpectedRelationshipMapping(model, RelationshipLabelLayout.DNQ_RUNTIME)
-            YouTrackDbRelationshipSchemaPreparation(model, listOf(RelationshipSchemaSelection(property, slot)), mapping)
-                .prepareNewStore(this)
-            applyIndices(mapOf(label to setOf(DeferredIndex(label, setOf("in", "out"), unique = true))))
+            val selected = model.declarations.types.getValue(source).endpoints.filter { it.databaseName in links }
+                .map { RelationshipSchemaSelection(it.property, LinkSlotId(source, it.property.kotlinName)) }
+            YouTrackDbRelationshipSchemaPreparation(model, selected, mapping).prepareNewStore(this)
+            val labels = selected.map { mapping.select(it.declaration, it.slot).label }
+            applyIndices(labels.associateWith { setOf(DeferredIndex(it, setOf("in", "out"), unique = true)) })
         }
     }
 
@@ -88,7 +114,7 @@ class FreshNativeLinkIndexDiskTest {
 
     @Test fun buildsOrderedTargetRidAndIntegerKeysOwnedBySourceAndEnforcesUniqueness() {
         val model = capture()
-        val plan = assertNotNull(FreshNativeLinkIndex.select(model))
+        val plan = assertNotNull(NativeLinkIndexes.select(model))
         val store = RelationshipCandidateStore(folder.newFolder(), DISK)
         val identities = store.open {
             setup(model)
@@ -118,7 +144,7 @@ class FreshNativeLinkIndexDiskTest {
         store.open(create = false) {
             val (reviewer, linked, unlinked) = identities
             candidateRead {
-                plan.verifyInstalled(this)
+                plan.inspect(this, allowMissing = false)
                 val index = index(appIndex)
                 assertEquals(source, index.definition.className)
                 assertEquals(listOf("$bag by value", "scope"), index.definition.fieldsToIndex)
@@ -138,17 +164,17 @@ class FreshNativeLinkIndexDiskTest {
 
     @Test fun rejectsMissingAndWrongDefinitionsOnOpenAndPopulationBeforeBuild() {
         val model = capture()
-        val plan = assertNotNull(FreshNativeLinkIndex.select(model))
+        val plan = assertNotNull(NativeLinkIndexes.select(model))
         val store = RelationshipCandidateStore(folder.newFolder(), DISK)
         store.open { setup(model) }
         store.open(create = false) {
-            val missing = assertFailsWith<IllegalStateException> { candidateRead { plan.verifyInstalled(this) } }
+            val missing = assertFailsWith<IllegalStateException> { candidateRead { plan.inspect(this, allowMissing = false) } }
             assertContains(missing.message.orEmpty(), "CONFIRMED_MISSING")
             session {
                 val reversed = arrayOf("scope", "$bag by value")
                 schema.getClass(source).createIndex(appIndex, "UNIQUE", null, mapOf("ignoreNullValues" to false), *reversed)
             }
-            val wrongOrder = assertFailsWith<IllegalStateException> { candidateRead { plan.verifyInstalled(this) } }
+            val wrongOrder = assertFailsWith<IllegalStateException> { candidateRead { plan.inspect(this, allowMissing = false) } }
             assertContains(wrongOrder.message.orEmpty(), "INCOMPATIBLE")
             val wrongBuild = assertFailsWith<IllegalStateException> { session { plan.buildPopulated(this) } }
             assertContains(wrongBuild.message.orEmpty(), "INCOMPATIBLE")
@@ -163,7 +189,7 @@ class FreshNativeLinkIndexDiskTest {
 
     @Test fun populatedBuildVerifiesExistingEntriesAndRefusesAnIncompleteCompatibleBacking() {
         val model = capture()
-        val plan = assertNotNull(FreshNativeLinkIndex.select(model))
+        val plan = assertNotNull(NativeLinkIndexes.select(model))
         val store = RelationshipCandidateStore(folder.newFolder(), DISK)
         store.open {
             setup(model)
@@ -185,7 +211,7 @@ class FreshNativeLinkIndexDiskTest {
         store.open(create = false) {
             session { plan.buildPopulated(this) }
             candidateRead {
-                plan.verifyInstalled(this)
+                plan.inspect(this, allowMissing = false)
                 val reviewer = candidateRow(target, "reviewer").identity
                 val backing = index(appIndex)
                 assertEquals(indexId, backing.indexId)
@@ -215,7 +241,7 @@ class FreshNativeLinkIndexDiskTest {
 
     @Test fun populatedBuildAttributesExistingLinkedAndNullDuplicates() {
         val model = capture()
-        val plan = assertNotNull(FreshNativeLinkIndex.select(model))
+        val plan = assertNotNull(NativeLinkIndexes.select(model))
         for (linked in listOf(true, false)) {
             val store = RelationshipCandidateStore(folder.newFolder(), DISK)
             store.open {
@@ -248,7 +274,7 @@ class FreshNativeLinkIndexDiskTest {
 
     @Test fun populatedBuildRefusesOccupiedHelpersAndCompetingIndex() {
         val model = capture()
-        val plan = assertNotNull(FreshNativeLinkIndex.select(model))
+        val plan = assertNotNull(NativeLinkIndexes.select(model))
         for ((owner, helper) in listOf(source to "reviewer_targetEntityId", target to "reviewer_link_targetEntityId")) {
             RelationshipCandidateStore(folder.newFolder(), DISK).open {
                 setup(model)
@@ -278,14 +304,101 @@ class FreshNativeLinkIndexDiskTest {
         }
     }
 
+    @Test fun laterDuplicatePreservesFirstIndexAndRetryVerifiesBothInOrder() {
+        val model = capture(extraLinks = true)
+        val plan = assertNotNull(NativeLinkIndexes.select(model))
+        assertEquals(listOf(appIndex, projectIndex), plan.lookups.map { it.indexName })
+        assertEquals(listOf(IndexFieldAddress(source, 0, 0), IndexFieldAddress(source, 1, 0)), plan.linkAddresses.toList())
+        val store = RelationshipCandidateStore(folder.newFolder(), DISK)
+        store.open {
+            setup(model)
+            candidateWrite {
+                val project = candidateVertex("Project", 1, "project")
+                repeat(2) { i ->
+                    val reviewer = candidateVertex(target, i + 1L, "reviewer-$i")
+                    candidateVertex(source, i + 1L, "issue-$i").apply {
+                        setProperty("scope", 7)
+                        addEdge(reviewer, label)
+                        addEdge(project, "project_link")
+                        addEdge(reviewer, "observer_link")
+                    }
+                }
+            }
+        }
+        val firstId = store.open(create = false) {
+            val duplicate = assertFailsWith<UniqueIndexViolationException> { session { plan.buildPopulated(this) } }
+            assertEquals(source, duplicate.type)
+            assertEquals("project", duplicate.propertyName)
+            assertEquals(projectIndex, assertIs<RecordDuplicatedException>(duplicate.cause).indexName)
+            candidateRead {
+                assertEquals(setOf(appIndex), plan.inspect(this, allowMissing = true))
+                assertFalse(schema.indexExists(projectIndex))
+                index(appIndex).indexId
+            }
+        }
+        store.open(create = false) {
+            candidateWrite { candidateRow(source, "issue-1").setProperty("scope", 8) }
+            session { plan.buildPopulated(this) }
+            candidateRead {
+                assertEquals(listOf(appIndex, projectIndex), plan.inspect(this, allowMissing = false).toList())
+                assertEquals(firstId, index(appIndex).indexId)
+                val project = candidateRow("Project", "project").identity
+                for (i in 0..1) {
+                    val issue = candidateRow(source, "issue-$i").identity
+                    val reviewer = candidateRow(target, "reviewer-$i").identity
+                    assertEquals(listOf(issue), index(appIndex).getRids(this, CompositeKey(reviewer, 7 + i)).use { it.toList() })
+                    assertEquals(listOf(issue), index(projectIndex).getRids(this, CompositeKey(project, 7 + i)).use { it.toList() })
+                }
+            }
+        }
+    }
+
+    @Test fun catalogOnlyInspectionAllowsAbsentAndOptionalInputsButRefusesOccupiedName() {
+        val model = capture(extraLinks = true)
+        val plan = assertNotNull(NativeLinkIndexes.select(model))
+        RelationshipCandidateStore(folder.newFolder(), DISK).open {
+            setup(model, scopeRequired = null, links = emptySet())
+            candidateRead { assertTrue(plan.inspect(this, allowMissing = true).isEmpty()) }
+            candidateWrite { schema.getClass(source).createProperty("collision", INTEGER) }
+            session {
+                schema.getClass(source).createIndex(projectIndex, "UNIQUE", *arrayOf("collision"))
+            }
+            val occupied = assertFailsWith<IllegalStateException> { candidateRead { plan.inspect(this, allowMissing = true) } }
+            assertContains(occupied.message.orEmpty(), "Index '$projectIndex': INCOMPATIBLE. Planned index catalog name is occupied")
+        }
+        RelationshipCandidateStore(folder.newFolder(), DISK).open {
+            setup(capture(extraLinks = true, projectRequired = false), scopeRequired = false)
+            candidateRead { assertTrue(plan.inspect(this, allowMissing = true).isEmpty()) }
+            session {
+                val keys = arrayOf("out_project_link by value", "scope")
+                schema.getClass(source).createIndex(projectIndex, "UNIQUE", null, mapOf("ignoreNullValues" to false), *keys)
+            }
+            val occupied = assertFailsWith<IllegalStateException> { candidateRead { plan.inspect(this, allowMissing = true) } }
+            assertContains(occupied.message.orEmpty(), "Index '$projectIndex': INCOMPATIBLE. Planned index catalog name is occupied")
+        }
+    }
+
+    @Test fun missingLinkDoesNotHideAnInstalledCompatibleIndexOnTheSameOwner() {
+        val first = capture(extraLinks = true, projectIndexed = false)
+        val plan = assertNotNull(NativeLinkIndexes.select(capture(extraLinks = true)))
+        RelationshipCandidateStore(folder.newFolder(), DISK).open {
+            setup(first, links = setOf("reviewer", "observer"))
+            session { assertNotNull(NativeLinkIndexes.select(first)).buildNew(this) }
+            candidateRead { assertEquals(setOf(appIndex), plan.inspect(this, allowMissing = true)) }
+            candidateWrite { schema.getClass(source).createProperty("observer_targetEntityId", LINK) }
+            val helper = assertFailsWith<IllegalStateException> { candidateRead { plan.inspect(this, allowMissing = true) } }
+            assertContains(helper.message.orEmpty(), "Cannot exclude existing helper [Issue.observer_targetEntityId]")
+        }
+    }
+
     @Test fun rejectsLegacyHelperAndReversedDeclaration() {
-        assertFailsWith<IllegalArgumentException> { FreshNativeLinkIndex.select(capture(listOf(scope, link))) }
+        assertFailsWith<IllegalArgumentException> { NativeLinkIndexes.select(capture(listOf(scope, link))) }
         val model = capture()
-        val plan = assertNotNull(FreshNativeLinkIndex.select(model))
+        val plan = assertNotNull(NativeLinkIndexes.select(model))
         RelationshipCandidateStore(folder.newFolder(), DISK).open {
             setup(model)
             candidateWrite { schema.getClass(source).createProperty("reviewer_targetEntityId", LINK) }
-            val helper = assertFailsWith<IllegalStateException> { candidateRead { plan.verifyInstalled(this) } }
+            val helper = assertFailsWith<IllegalStateException> { candidateRead { plan.inspect(this, allowMissing = false) } }
             assertContains(helper.message.orEmpty(), "Cannot exclude existing helper [Issue.reviewer_targetEntityId]")
         }
     }

@@ -18,6 +18,7 @@ package kotlinx.dnq.util
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.edgeClassName
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
 import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
+import jetbrains.exodus.query.metadata.AssociationEndCardinality
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.CLEAR
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.FAIL
 import jetbrains.exodus.query.metadata.DeclarationPropertyId
@@ -107,6 +108,15 @@ internal class ExpectedRelationshipMapping private constructor(
             }
         }
     }
+
+    /** Alternate preflight view only; preserve names, owners, referents and index field identities. */
+    fun withOutgoingBounds(bounds: Map<String, AssociationEndCardinality>): ExpectedRelationshipMapping =
+        ExpectedRelationshipMapping(projection.copy(edges = projection.edges.mapValues { (label, edge) ->
+            val installed = bounds[label] ?: return@mapValues edge
+            edge.copy(storage = edge.storage.map { field ->
+                if (field.role == LinkStorageRole.OUTGOING) field.copy(bounds = installed) else field
+            })
+        }))
 
     fun select(declaration: DeclarationPropertyId, slot: LinkSlotId): ExpectedRelationshipBinding {
         val use = requireNotNull(uses[slot]) {

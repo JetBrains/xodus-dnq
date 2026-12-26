@@ -28,8 +28,7 @@ import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
-import kotlinx.dnq.migration.DiskStartupMode.PREPARE_NATIVE_LINK_INDEX
-import kotlinx.dnq.migration.DiskStartupMode.PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS
+import kotlinx.dnq.migration.DiskStartupMode.MIGRATE_EXISTING
 import kotlinx.dnq.migration.MigrationHistoricalDirectedLink
 import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.query.and
@@ -74,7 +73,7 @@ internal fun runByValueIndexDemo(base: Path, phase: IndexDemoPhase) {
     XdModel.registerNode(if (phase == IndexDemoPhase.SEED) UnindexedReview else IndexedReview)
     val mode = when (phase) {
         IndexDemoPhase.SEED, IndexDemoPhase.CREATE -> CREATE_ONLY
-        IndexDemoPhase.PREPARE -> PREPARE_NATIVE_LINK_INDEX
+        IndexDemoPhase.PREPARE -> MIGRATE_EXISTING
         else -> OPEN_EXISTING
     }
     val originalIds = if (mode == CREATE_ONLY) null else readSeededDemo(base, DATABASE, SEED_MARKER) { session ->
@@ -126,7 +125,7 @@ internal fun runByValueCleanupDemo(base: Path, phase: IndexRecoveryPhase) {
     })
     val mode = when (phase) {
         IndexRecoveryPhase.SEED -> CREATE_ONLY
-        IndexRecoveryPhase.PREPARE -> PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS
+        IndexRecoveryPhase.PREPARE -> MIGRATE_EXISTING
         else -> OPEN_EXISTING
     }
     withDemoStore(base, DATABASE, mode, scripts) { store ->
@@ -193,7 +192,7 @@ internal fun runByValueBackfillDemo(base: Path, phase: IndexRecoveryPhase, opera
     )
     val mode = when (phase) {
         IndexRecoveryPhase.SEED -> CREATE_ONLY
-        IndexRecoveryPhase.PREPARE -> PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS
+        IndexRecoveryPhase.PREPARE -> MIGRATE_EXISTING
         else -> OPEN_EXISTING
     }
     withDemoStore(base, DATABASE, mode, scripts) { store ->

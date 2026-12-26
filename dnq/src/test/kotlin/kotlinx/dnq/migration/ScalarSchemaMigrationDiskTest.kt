@@ -30,6 +30,7 @@ import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import jetbrains.exodus.entitystore.Entity
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
 import jetbrains.exodus.entitystore.youtrackdb.withTx
+import jetbrains.exodus.query.metadata.DeclarationRequirement
 import kotlinx.dnq.PreparationNoStore
 import kotlinx.dnq.XdEntity
 import kotlinx.dnq.XdModel
@@ -111,6 +112,134 @@ class ScalarSchemaMigrationDiskTest {
             }
             assertFailsWith<ValidationException> {
                 session.withTx { it.newVertex("ChildLedger").setProperty("label", "invalid") }
+            }
+        }
+    }
+
+    @Test
+    fun relaxesOnlyTheModeledSlotAndRollsBackOnFailedStrengthening() = withPreparationHierarchy {
+        val capture = capture()
+        val target = capture.copy(declarations = capture.declarations.copy(types = capture.declarations.types.mapValues { (_, cls) ->
+            cls.copy(scalars = cls.scalars.map {
+                when (it.databaseName) {
+                    "label" -> it.copy(requirement = DeclarationRequirement.OPTIONAL)
+                    "memo" -> it.copy(requirement = DeclarationRequirement.REQUIRED)
+                    else -> it
+                }
+            })
+        }))
+        val params = databaseParams()
+        fun DatabaseSessionEmbedded.flags(field: String) = schema.getClass("ChildLedger").getProperty(field).let {
+            it.isMandatory to it.isNotNull
+        }
+        val strict = true to true
+        val optional = false to false
+        open(params, create = true) { session ->
+            session.seed()
+            session.withTx {
+                val memo = session.schema.getClass("Ledger").createProperty("memo", STRING)
+                for (row in session.rows()) row.setProperty("memo", row.label())
+                memo.setMandatory(true).setNotNull(true)
+            }
+            session.read {
+                val before = session.stats.loadedRecords
+                val onlyRelax = ScalarSchemaMigration.preflight(target.keepingScalars("label", "memo"), session)
+                assertTrue(onlyRelax.needsRelaxation)
+                assertFalse(onlyRelax.needsPreparation || onlyRelax.needsFinalization)
+                assertEquals(before, session.stats.loadedRecords)
+                assertEquals(strict, session.flags("label"))
+            }
+            val plan = session.read { ScalarSchemaMigration.preflight(target, session) }
+            assertTrue(plan.needsPreparation && plan.needsRelaxation && plan.needsFinalization)
+            assertEquals(setOf("label", "reference", "memo"), plan.writableFields.getValue("ChildLedger"))
+            session.withTx(plan::prepare)
+
+            val failure = assertFailsWith<IllegalStateException> {
+                session.withTx {
+                    assertEquals(strict, session.flags("label"))
+                    assertEquals(optional, session.flags("reference"))
+                    plan.relaxSchema(session)
+                    assertEquals(optional, session.flags("label"))
+                    assertEquals(strict, session.flags("memo"))
+                    val parent = session.rows().single { it.label() == "parent" }
+                    parent.removeProperty<String>("label")
+                    parent.setProperty("reference", "PARENT")
+                    try {
+                        plan.finalizeSchema(session)
+                    } catch (failure: IllegalStateException) {
+                        assertEquals(optional, session.flags("reference"))
+                        throw failure
+                    }
+                }
+            }
+            assertTrue(failure.message.orEmpty().startsWith("Required scalar Ledger.reference missing"), failure.toString())
+        }
+        val retry = open(params) { session ->
+            val plan = session.read {
+                assertEquals(strict, session.flags("label"))
+                assertEquals(strict, session.flags("memo"))
+                assertEquals(optional, session.flags("reference"))
+                assertEquals(mapOf<String, String?>("parent" to null, "child" to null), session.references())
+                ScalarSchemaMigration.preflight(target, session)
+            }
+            assertFalse(plan.needsPreparation)
+            assertTrue(plan.needsRelaxation && plan.needsFinalization)
+            val requiredFailure = assertFailsWith<ValidationException> {
+                session.withTx {
+                    plan.relaxSchema(session)
+                    val child = session.rows().single { it.label() == "child" }
+                    child.removeProperty<String>("label")
+                    child.removeProperty<String>("memo")
+                }
+            }
+            assertTrue(requiredFailure.message.orEmpty().contains(".memo"), requiredFailure.toString())
+            session.withTx {
+                plan.relaxSchema(session)
+                for (row in session.rows()) {
+                    val label = row.label()
+                    row.removeProperty<String>("label")
+                    row.setProperty("reference", label.uppercase())
+                }
+                plan.finalizeSchema(session)
+            }
+            plan
+        }
+        open(params) { session ->
+            session.read {
+                val before = session.stats.loadedRecords
+                val unchanged = ScalarSchemaMigration.preflight(target, session)
+                assertFalse(unchanged.needsPreparation || unchanged.needsRelaxation || unchanged.needsFinalization)
+                unchanged.verifyPersisted(session)
+                assertEquals(before, session.stats.loadedRecords)
+                retry.verifyPersisted(session)
+                assertEquals(optional, session.flags("label"))
+                assertEquals(strict, session.flags("reference"))
+                assertEquals(strict, session.flags("memo"))
+                assertEquals(mapOf<String, String?>("parent" to "PARENT", "child" to "CHILD"),
+                    session.rows().associate {
+                        assertNull(it.getProperty<String>("label"))
+                        checkNotNull(it.getProperty<String>("memo")) to it.getProperty<String>("reference")
+                    })
+            }
+        }
+    }
+
+    @Test
+    fun historicalRetentionCannotAuthorizeWeakeningAnInstalledRequirement() = withPreparationHierarchy {
+        val target = capture().keepingScalars("memo")
+        val historical = listOf(IntermediateScalarPlan(
+            MigrationIntermediateScalar("Ledger", "label", String::class), IntermediateScalarNeed.RETAIN
+        ))
+        open(databaseParams(), create = true) { session ->
+            session.seed()
+            session.read {
+                val failure = assertFailsWith<IllegalStateException> {
+                    ScalarSchemaMigration.preflight(target, session, historical = historical)
+                }
+                assertTrue(failure.message.orEmpty().contains("Cannot weaken historical scalar requirement"), failure.toString())
+                val label = session.schema.getClass("Ledger").getProperty("label")
+                assertTrue(label.isMandatory && label.isNotNull)
+                assertNull(session.schema.getClass("Ledger").getProperty("memo"))
             }
         }
     }

@@ -104,7 +104,8 @@ internal class DeclarationIndexPhases(
     private val plan: DeclarationIndexPlan,
     private val expected: NativeLinkIndexAdapter,
     private val reader: NativeIndexPhaseEvidence,
-    private val separatelyManagedNames: Set<String>
+    private val separatelyManagedNames: Set<String>,
+    private val inspectCatalog: ((DatabaseSessionEmbedded, PhysicalIndexView) -> Unit)? = null,
 ) {
     constructor(
         capture: CompleteDeclarationCapture,
@@ -116,8 +117,22 @@ internal class DeclarationIndexPhases(
 
     private val modeled = lowerIndexDefinitionsForComparison(plan.model)
 
-    fun compare(session: DatabaseSessionEmbedded): List<DeclarationIndexCheck> =
-        session.compareDeclarationIndexDefinitions(plan, expected, reader, separatelyManagedNames, modeled)
+    /** Compare only ready declarations inside an existing catalog view. The others have no definition evidence. */
+    fun compareReadyNative(
+        session: DatabaseSessionEmbedded,
+        view: PhysicalIndexView,
+        notReady: Set<ModelIndexDefinition>,
+        bindingReader: NativeLinkBindingReader,
+    ): List<DeclarationIndexCheck> {
+        val ready = if (notReady.isEmpty()) plan else DeclarationIndexPlan(
+            plan.model.copy(required = plan.model.required.filterNot { it in notReady },
+                coverage = plan.model.coverage.filterNot { it.backing in notReady }),
+            plan.indexLinkSlots,
+        )
+        val indexes = if (notReady.isEmpty()) modeled else modeled.filterNot { it.backing in notReady }
+        return DeclarationIndexComparison(session, view, indexes)
+            .compare(ready, expected, bindingReader, separatelyManagedNames)
+    }
 
     fun build(
         session: DatabaseSessionEmbedded,
@@ -126,6 +141,7 @@ internal class DeclarationIndexPhases(
         requireEmpty: Boolean = false,
     ) {
         session.buildVerifiedIndexPhase(selected, requiredInstalled, { view ->
+            inspectCatalog?.invoke(session, view)
             DeclarationIndexComparison(session, view, modeled).phase(plan, expected, reader, separatelyManagedNames, requireEmpty)
         }) { declaration, failure ->
             val fields = declaration.fields.map { it.field.databaseName }

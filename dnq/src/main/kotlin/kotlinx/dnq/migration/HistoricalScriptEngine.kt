@@ -412,9 +412,9 @@ internal class HistoricalScriptEngine(
                 operationLocalOperations().linkedRow(link.owner, link.name, link.target, source)?.let(::NativeRow)
             }
 
-            override fun setLink(link: MigrationHistoricalDirectedLink, target: MigrationRow) = withRelationship {
+            override fun setLink(link: MigrationHistoricalDirectedLink, target: MigrationRow?) = withRelationship {
                 val source = operationLocalSource(link.owner, link.name)
-                val destination = operationLocalTarget(link.owner, link.name, link.target, target)
+                val destination = target?.let { operationLocalTarget(link.owner, link.name, link.target, it) }
                 operationLocalOperations().setLink(link.owner, link.name, link.target, source, destination)
             }
 

@@ -18,7 +18,7 @@ package kotlinx.dnq.util
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.id.RecordId
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.linkTargetEntityIdPropertyName
+import jetbrains.exodus.query.metadata.AssociationEndCardinality
 import jetbrains.exodus.query.metadata.CommittedIndexView
 import jetbrains.exodus.query.metadata.IndexBagField
 import jetbrains.exodus.query.metadata.NativeIndexComponent.LinkBagByValue
@@ -46,7 +46,7 @@ internal fun CompleteDeclarationCapture.nativeIndexPhases(
 internal class YouTrackDbIndexEvidence(
     private val capture: CompleteDeclarationCapture,
     private val mapping: ExpectedRelationshipMapping,
-    private val stockIndexNames: Set<String>? = null,
+    private val stock: StockNativeIndexScope? = null,
 ) : NativeIndexPhaseEvidence {
     private val binder = YouTrackDbRelationshipOperationBinding(capture, mapping)
     // An empty requiredHelpers set isn't proof of B's native-only writer scope. Every occurrence
@@ -69,9 +69,25 @@ internal class YouTrackDbIndexEvidence(
 
     override fun readVerified(
         session: DatabaseSessionEmbedded, requests: Map<IndexFieldAddress, NativeLinkBindingRequest>
+    ): NativeLinkBindingEvidence = readBindings(session, requests, claims.keys, binder)
+
+    /** For startup inspection only: verify a selected set against exact target or installed singleton bounds. */
+    fun inspectingBindings(installedBounds: Map<String, AssociationEndCardinality>): NativeLinkBindingReader {
+        val inspecting = if (installedBounds.isEmpty()) binder
+            else YouTrackDbRelationshipOperationBinding(capture, mapping.withOutgoingBounds(installedBounds))
+        return NativeLinkBindingReader { session, requests ->
+            readBindings(session, requests, requests.keys.intersect(claims.keys), inspecting)
+        }
+    }
+
+    private fun readBindings(
+        session: DatabaseSessionEmbedded,
+        requests: Map<IndexFieldAddress, NativeLinkBindingRequest>,
+        required: Set<IndexFieldAddress>,
+        binder: YouTrackDbRelationshipOperationBinding,
     ): NativeLinkBindingEvidence {
-        if (requests.keys != claims.keys) {
-            val address = requests.keys.firstOrNull { it !in claims } ?: claims.keys.first { it !in requests }
+        if (requests.keys != required) {
+            val address = requests.keys.firstOrNull { it !in required } ?: required.first { it !in requests }
             return Rejected(address, null, UNVERIFIABLE, "Incomplete native-only writer scope")
         }
         val contexts = mutableMapOf<LinkSlotId, MutableMap<String, Prepared>>()
@@ -115,14 +131,11 @@ internal class YouTrackDbIndexEvidence(
                     return Rejected(address, null, UNVERIFIABLE, "Missing native-only source [$source] for $slot")
                 }
             }
-            val names = helperNames(claim.helper.name, binding.expected.label)
-            for (endpoint in helperClasses(address.owner, binding.targetVertexClass)) {
-                val context = endpoint.takeIf { it in request.sourceClasses }
-                val installed = session.schema.getClass(endpoint)
-                    ?: return Rejected(address, context, UNVERIFIABLE, "Missing helper exclusion class [$endpoint]")
-                val helper = names.firstOrNull(installed::existsProperty)
-                if (helper != null) {
-                    return Rejected(address, context, CONFLICT, "Cannot exclude existing helper [$endpoint.$helper]")
+            if (stock == null) for (source in sourcesByOwner.getValue(address.owner)) {
+                val installed = session.schema.getClass(source)
+                    ?: return Rejected(address, source, UNVERIFIABLE, "Missing helper exclusion class [$source]")
+                if (installed.existsProperty(claim.helper.name)) {
+                    return Rejected(address, source, CONFLICT, "Cannot exclude existing helper [$source.${claim.helper.name}]")
                 }
             }
             verified[address] = VerifiedNativeLinkBinding(slot, request.sourceClasses, binding.outgoing.owner,
@@ -137,17 +150,8 @@ internal class YouTrackDbIndexEvidence(
         requireEmpty: Boolean,
     ): CheckedIndexMembership {
         val origin = CommittedIndexView(session)
-        val bySlot = requests.values.associateBy { it.slot }
-        val selected = bySlot.keys.map { selections.getValue(it) }
-        if (!requireEmpty && stockIndexNames != null) {
-            val edgeClasses = requests.values.mapTo(hashSetOf()) { it.edgeClass }
-            for (index in session.sharedContext.indexManager.getIndexes(session)) {
-                val owner = index.definition?.className
-                check(index.name in stockIndexNames || owner !in capture.declarations.types && owner !in edgeClasses) {
-                    "Unexpected application index '${index.name}' on [$owner]"
-                }
-            }
-        }
+        val slots = requests.values.mapTo(linkedSetOf()) { it.slot }
+        val selected = slots.map { selections.getValue(it) }
         // One batch checks both stored IDs in both directions against independently enumerated
         // endpoints. A link can cover more classes than its index (for example a sibling).
         val inventory = YouTrackDbRelationshipMembership(capture, selected, mapping).verify(session).inventory
@@ -158,13 +162,12 @@ internal class YouTrackDbIndexEvidence(
         }
         // Include all occurrences of each selected writer slot, even indexes due later.
         val excluded = mutableMapOf<String, MutableMap<String, IndexFieldAddress>>()
-        for ((address, claim) in claims) {
-            val binding = bySlot[claim.link] ?: continue
-            val names = helperNames(checkNotNull(claim.helper).name, binding.edgeClass)
-            for (endpoint in helperClasses(address.owner, binding.targetVertexClass)) {
-                check(endpoint in inventory.completedVertexExtents) { "Missing helper exclusion extent for $endpoint at $address" }
-                val fields = excluded.getOrPut(endpoint) { mutableMapOf() }
-                for (name in names) fields[name] = address
+        if (stock == null) for ((address, claim) in claims) {
+            if (claim.link !in slots) continue
+            val helper = checkNotNull(claim.helper).name
+            for (source in sourcesByOwner.getValue(address.owner)) {
+                check(source in inventory.completedVertexExtents) { "Missing helper exclusion extent for $source at $address" }
+                excluded.getOrPut(source) { mutableMapOf() }[helper] = address
             }
         }
         val bags = mutableMapOf<IndexBagField, MutableMap<RID, VerifiedIndexBag>>()
@@ -189,6 +192,7 @@ internal class YouTrackDbIndexEvidence(
         }
         val byClass = bags.entries.groupBy { it.key.sourceClass }
         for (row in inventory.vertices) {
+            stock?.requireNoOccupiedHelper(row)
             excluded[row.concrete]?.forEach { (name, address) ->
                 check(name !in row.fields) { "Occupied helper [${row.concrete}.$name] on ${row.id} at $address" }
             }
@@ -208,14 +212,6 @@ internal class YouTrackDbIndexEvidence(
             }
         }
         return CheckedIndexMembership(requests, VerifiedIndexMembership(origin, bags))
-    }
-
-    private fun helperNames(logical: String, edgeClass: String): List<String> =
-        if (stockIndexNames == null) listOf(logical) else listOf(logical, linkTargetEntityIdPropertyName(edgeClass))
-
-    private fun helperClasses(owner: String, target: String): List<String> {
-        val sources = sourcesByOwner.getValue(owner)
-        return if (stockIndexNames == null || target in sources) sources else sources + target
     }
 
     private fun Physical.rid(): RID = RecordId(collection, position)

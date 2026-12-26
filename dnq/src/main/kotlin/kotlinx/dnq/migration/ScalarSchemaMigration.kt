@@ -24,6 +24,7 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaClassInterna
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.IGNORED_SUFFIXES
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME as LOCAL_ID
@@ -67,7 +68,9 @@ internal class ScalarSchemaMigration private constructor(
         val historical: Map<MigrationSlot, HistoricalSlot>,
     )
 
-    private data class Change(val type: PropertyType, val original: Property?, val required: Boolean)
+    private data class Change(val type: PropertyType, val original: Property?, val required: Boolean) {
+        val relaxesRequirement: Boolean get() = original != null && !required
+    }
     private data class Comparison(
         val changes: Map<MigrationSlot, Change>,
         val absentRetained: Set<MigrationSlot>,
@@ -75,6 +78,7 @@ internal class ScalarSchemaMigration private constructor(
     )
 
     val needsPreparation: Boolean get() = original.changes.values.any { it.original == null }
+    val needsRelaxation: Boolean get() = original.changes.values.any { it.relaxesRequirement }
     val needsFinalization: Boolean get() = original.changes.values.any { it.required }
 
     /** May commit independently. New fields start optional, including fields required by the target. */
@@ -91,6 +95,22 @@ internal class ScalarSchemaMigration private constructor(
         }
     }
 
+    /** The caller supplies its owned writer after compatible preparation, before scripts and completion IDs. */
+    fun relaxSchema(session: DatabaseSessionEmbedded) {
+        if (!needsRelaxation) return
+        session.checkCleanView()
+        for ((slot, change) in original.changes) {
+            if (!change.relaxesRequirement) continue
+            val installed = checkNotNull(change.original)
+            val property = changedProperty(session, slot, change.type)
+            check(property.isMandatory == installed.mandatory && property.isNotNull == installed.notNull) {
+                "Changed installed scalar requirements: ${slot.owner}.${slot.name}"
+            }
+            if (installed.mandatory) property.setMandatory(false)
+            if (installed.notNull) property.setNotNull(false)
+        }
+    }
+
     /** Run after scripts, in their transaction. All affected rows must pass before any tightening. */
     fun finalizeSchema(session: DatabaseSessionEmbedded) {
         if (!needsFinalization) return
@@ -98,15 +118,20 @@ internal class ScalarSchemaMigration private constructor(
         val required = original.changes.filterValues { it.required }
         validateRequiredRows(session, required)
         for ((slot, change) in required) {
-            val property = checkNotNull(session.schema.getClass(slot.owner)?.getProperty(slot.name)) {
-                "Missing prepared scalar ${slot.owner}.${slot.name}"
-            }
-            check(property.ownerClass.name == slot.owner && property.name == slot.name && property.type == change.type) {
-                "Changed prepared scalar ${slot.owner}.${slot.name}"
-            }
+            val property = changedProperty(session, slot, change.type)
             if (!property.isMandatory) property.setMandatory(true)
             if (!property.isNotNull) property.setNotNull(true)
         }
+    }
+
+    private fun changedProperty(session: DatabaseSessionEmbedded, slot: MigrationSlot, type: PropertyType): SchemaProperty {
+        val property = checkNotNull(session.schema.getClass(slot.owner)?.getProperty(slot.name)) {
+            "Missing changed scalar ${slot.owner}.${slot.name}"
+        }
+        check(property.ownerClass.name == slot.owner && property.name == slot.name && property.type == type) {
+            "Changed scalar slot ${slot.owner}.${slot.name}"
+        }
+        return property
     }
 
     /** Recheck metadata in a fresh committed view. Exact-schema restarts never enumerate records. */
@@ -382,8 +407,11 @@ internal class ScalarSchemaMigration private constructor(
                                 "target ${slot.owner}:$type)"
                         }
                         if (finding.differences.isNotEmpty()) {
-                            check(expected.mandatory == true) { "Cannot weaken scalar requirement: $path" }
-                            put(slot, Change(type, actual, true))
+                            val required = expected.mandatory == true
+                            // Intermediate plans attest an already-optional historical layout;
+                            // they do not authorize a requirement change.
+                            check(required || historical == null) { "Cannot weaken historical scalar requirement: $path" }
+                            put(slot, Change(type, actual, required))
                         }
                     }
                 }

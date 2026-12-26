@@ -29,17 +29,18 @@ class YTDBPersistentEntityStore(
     private val currentTransaction = ThreadLocal<YTDBStoreTransaction>()
 
     @Volatile
-    internal var nativeLinkIndexLookup: NativeLinkIndexLookup? = null
+    internal var nativeLinkIndexLookups: NativeLinkIndexLookups? = null
         private set
 
-    /** Startup publishes the compatible native backing before exposing this store to queries. */
-    fun admitNativeLinkIndexLookup(lookup: NativeLinkIndexLookup) {
-        check(nativeLinkIndexLookup == null) { "A native link lookup is already admitted" }
-        nativeLinkIndexLookup = lookup
+    /** Startup publishes all verified native backings together before exposing this store to queries. */
+    @Synchronized
+    fun admitNativeLinkIndexLookups(lookups: List<NativeLinkIndexLookup>) {
+        check(nativeLinkIndexLookups == null) { "Native link lookups are already admitted" }
+        nativeLinkIndexLookups = NativeLinkIndexLookups(lookups)
     }
 
     fun admittedNativeLinkIndex(indexName: String): NativeLinkIndexLookup? =
-        nativeLinkIndexLookup?.takeIf { it.indexName == indexName }
+        nativeLinkIndexLookups?.byName(indexName)
 
     override val statistics: YTDBStatistics = YTDBStatisticsImpl(this, databaseProvider)
 

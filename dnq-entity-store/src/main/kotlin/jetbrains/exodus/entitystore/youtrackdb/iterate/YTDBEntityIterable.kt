@@ -244,7 +244,7 @@ class YTDBEntityIterableImpl private constructor(
                 } ?: iterator(traversal(false, transaction))
             }.asEntityIterator()
         }
-        val nativeLookup = (oStore as? YTDBPersistentEntityStore)?.nativeLinkIndexLookup
+        val nativeLookup = (oStore as? YTDBPersistentEntityStore)?.nativeLinkIndexLookups
             ?.match(query, linkTargets)
         if (nativeLookup != null) {
             return FirstPullVertices(oStore) { transaction ->

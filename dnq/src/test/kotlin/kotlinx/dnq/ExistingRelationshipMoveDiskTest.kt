@@ -21,6 +21,8 @@ import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.id.RecordId
+import com.jetbrains.youtrackdb.internal.core.index.CompositeKey
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.INTEGER
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass.INDEX_TYPE
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINK
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINKBAG
@@ -1355,6 +1357,225 @@ class ExistingRelationshipMoveDiskTest {
     }
 
     @Test
+    fun weakeningAndClearingUseOnlyThePreparedDiskWriter() {
+        fun capture(bounds: AssociationEndCardinality) = candidateCapture(listOf(
+            TypeDeclaration("Issue", false, emptyList(), NATURAL,
+                endpoints = listOf("project" to bounds, "locked" to _1).map { (name, cardinality) ->
+                    EndpointDeclaration(DeclarationPropertyId("Issue", name), name, null, "Project", null, null,
+                        cardinality, DirectedAssociationEnd, CLEAR, FAIL, NATURAL)
+                }),
+            TypeDeclaration("Project", false, emptyList(), NATURAL),
+        ))
+        val before = ExistingRelationshipMove.selectOperationLocalGroups(capture(_1))
+        val desired = ExistingRelationshipMove.selectOperationLocalGroups(capture(_0_1))
+        val params = params()
+        val ids = open(params, create = true) {
+            val init = begin()
+            val issue = schema.createVertexClass("Issue")
+            schema.createVertexClass("Project")
+            issue.createProperty("scope", INTEGER).apply {
+                setMandatory(true)
+                setNotNull(true)
+            }
+            before.prepareNewStore(this)
+            for (label in before.footprint.edgeLabels) {
+                schema.getClass(label).createIndex("${label}_in_out_unique", INDEX_TYPE.UNIQUE, "in", "out")
+            }
+            init.commit()
+
+            val tx = begin()
+            val source = newVertex("Issue") as VertexEntityImpl
+            val target = newVertex("Project") as VertexEntityImpl
+            source.setProperty("scope", 3)
+            source.addEdge(target, "project_link")
+            source.addEdge(target, "locked_link")
+            tx.commit()
+            listOf(source.identity.key(), target.identity.key())
+        }
+
+        val required = listOf("1", "1", true, true)
+        val optional = listOf("0", "1", false, false)
+        val lockedEdge = open(params) {
+            read { load(ids[0]).bag("out_locked_link")!!.iterator().next().primaryRid().key() }
+        }
+
+        fun attempt(commit: Boolean) = open(params) {
+            val scope = read { desired.acquireOriginal(this) }
+            assertTrue(scope.needsRelaxation)
+            assertFalse(scope.needsFinalization || scope.hasAbsent)
+            assertNull(scope.legacyInstalled)
+
+            val unauthenticated = begin()
+            assertFailsWith<IllegalStateException> { scope.open(this) }
+            schema.getClass("Issue").getProperty("scope").setMandatory(false)
+            assertFailsWith<IllegalStateException> { scope.prepareWriter(this) }
+            unauthenticated.rollback()
+
+            val tx = begin()
+            val source = load(ids[0])
+            val target = load(ids[1])
+            scope.prepareWriter(this) { owner ->
+                assertSame(this, owner)
+                assertEquals(required, projectBounds())
+                owner.schema.getClass("Issue").getProperty("scope").apply {
+                    setMandatory(false)
+                    setNotNull(false)
+                }
+            }
+            assertEquals(optional, projectBounds())
+            assertEquals(required, projectBounds("locked"))
+            assertFailsWith<IllegalStateException> { scope.prepareWriter(this) }
+            val operations = scope.open(this)
+            assertSame(target, operations.linkedRow("Issue", "project", "Project", source))
+            assertFailsWith<IllegalArgumentException> { operations.setLink("Issue", "locked", "Project", source, null) }
+
+            source.removeProperty<Int>("scope")
+            operations.setLink("Issue", "project", "Project", source, null)
+            assertNull(operations.linkedRow("Issue", "project", "Project", source))
+            assertSame(target, operations.linkedRow("Issue", "locked", "Project", source))
+            assertNull(operations.finish())
+            assertSame(tx, activeTransaction)
+            if (commit) tx.commit() else tx.rollback()
+
+            val later = begin()
+            assertFailsWith<IllegalStateException> { scope.open(this) }
+            later.rollback()
+        }
+        fun DatabaseSessionEmbedded.verify(relaxed: Boolean) {
+            val source = load(ids[0])
+            val target = load(ids[1])
+            assertEquals(if (relaxed) optional else required, projectBounds())
+            assertEquals(required, projectBounds("locked"))
+            assertEquals(!relaxed, desired.acquireOriginal(this).needsRelaxation)
+            val scalar = schema.getClass("Issue").getProperty("scope")
+            assertEquals(!relaxed, scalar.isMandatory)
+            assertEquals(!relaxed, scalar.isNotNull)
+            assertEquals(if (relaxed) null else 3, source.getProperty<Int>("scope"))
+            assertEquals(lockedEdge, source.bag("out_locked_link")!!.iterator().next().primaryRid().key())
+            val fwd = source.bag("out_project_link")?.iterator()?.asSequence()?.singleOrNull()
+            val back = target.bag("in_project_link")?.iterator()?.asSequence()?.singleOrNull()
+            if (relaxed) {
+                assertNull(fwd)
+                assertNull(back)
+            } else {
+                assertEquals(target.identity, assertNotNull(fwd).secondaryRid())
+                assertEquals(source.identity, assertNotNull(back).secondaryRid())
+                assertEquals(fwd.primaryRid(), back.primaryRid())
+            }
+        }
+
+        attempt(commit = false)
+        open(params) { read { verify(relaxed = false) } }
+        attempt(commit = true)
+        open(params) { read { verify(relaxed = true) } }
+    }
+
+    @Test
+    fun exactAdmittedByValueBackingTracksTypedDiskEdits() = withPreparationHierarchy {
+        XdModel.registerNodes(BackfillIssue, Project)
+        val capture = XdModel.captureMigrationDeclarations()
+        val plain = ExistingRelationshipMove.selectOperationLocalGroups(capture)
+        val name = "Issue_projectScope"
+        val admitted = ExistingRelationshipMove.selectOperationLocalGroups(capture, setOf(name))
+        val requiredCapture = capture.copy(declarations = ModelDeclarations(capture.declarations.types.mapValues { (_, type) ->
+            type.copy(endpoints = type.endpoints.map { it.copy(cardinality = _1) })
+        }))
+        val required = ExistingRelationshipMove.selectOperationLocalGroups(requiredCapture, setOf(name))
+        val params = params()
+        val ids = open(params, create = true) {
+            val init = begin()
+            schema.createVertexClass("Issue").createProperty("scope", INTEGER).apply {
+                setMandatory(true)
+                setNotNull(true)
+            }
+            schema.createVertexClass("Project").createProperty("scope", INTEGER)
+            plain.prepareNewStore(this)
+            schema.getClass("project_link").createIndex("project_link_in_out_unique", INDEX_TYPE.UNIQUE, "in", "out")
+            schema.getClass("Issue").createIndex(name, INDEX_TYPE.UNIQUE, "out_project_link by value", "scope")
+            init.commit()
+
+            val tx = begin()
+            val issue = newVertex("Issue") as VertexEntityImpl
+            val first = newVertex("Project") as VertexEntityImpl
+            val second = newVertex("Project") as VertexEntityImpl
+            issue.setProperty("scope", 1)
+            first.setProperty("scope", 1)
+            second.setProperty("scope", 2)
+            issue.addEdge(first, "project_link")
+            tx.commit()
+            listOf(issue, first, second).map { it.identity.key() }
+        }
+
+        fun DatabaseSessionEmbedded.lookup(target: Physical, value: Int): List<Physical> {
+            val index = assertNotNull(sharedContext.indexManager.getIndex(this, name))
+            assertEquals(listOf("out_project_link by value", "scope"), index.definition.fieldsToIndex)
+            return index.getRids(this, CompositeKey(RecordId(target.collection, target.position), value))
+                .use { rids -> rids.map { it.key() }.toList() }
+        }
+
+        open(params) {
+            val scope = read {
+                for (groups in listOf(plain, ExistingRelationshipMove.selectOperationLocalGroups(capture, setOf(name.lowercase())))) {
+                    assertContains(assertFailsWith<IllegalStateException> { groups.acquireOriginal(this) }.message.orEmpty(), name)
+                }
+                assertEquals(listOf(ids[0]), lookup(ids[1], 1))
+                admitted.acquireOriginal(this)
+            }
+            val tx = begin()
+            assertFalse(scope.needsRelaxation)
+            scope.prepareWriter(this) { owner ->
+                owner.schema.getClass("Issue").getProperty("scope").apply {
+                    setMandatory(false)
+                    setNotNull(false)
+                }
+            }
+            val source = load(ids[0])
+            val op = scope.open(this)
+            source.setProperty("scope", 2)
+            op.setLink("Issue", "project", "Project", source, load(ids[2]))
+            assertNull(op.finish())
+            tx.commit()
+        }
+        open(params) {
+            val transition = read {
+                assertFalse(admitted.acquireOriginal(this).hasAbsent)
+                assertTrue(lookup(ids[1], 1).isEmpty())
+                assertTrue(lookup(ids[1], 2).isEmpty())
+                assertEquals(listOf(ids[0]), lookup(ids[2], 2))
+                required.acquireOriginal(this).also { assertTrue(it.needsFinalization) }
+            }
+            val tx = begin()
+            assertNull(transition.open(this).finish())
+            tx.commit()
+        }
+        open(params) {
+            val transition = read {
+                assertFalse(required.acquireOriginal(this).needsFinalization)
+                assertEquals(listOf(ids[0]), lookup(ids[2], 2))
+                admitted.acquireOriginal(this).also { assertTrue(it.needsRelaxation) }
+            }
+            val tx = begin()
+            transition.prepareWriter(this)
+            val operation = transition.open(this)
+            operation.setLink("Issue", "project", "Project", load(ids[0]), null)
+            assertNull(operation.finish())
+            tx.commit()
+        }
+        open(params) {
+            read {
+                assertFalse(admitted.acquireOriginal(this).needsRelaxation)
+                assertTrue(lookup(ids[2], 2).isEmpty())
+            }
+            val wrong = "Project_incomingScope"
+            schema.getClass("Project").createIndex(wrong, INDEX_TYPE.UNIQUE, "in_project_link by value", "scope")
+            read {
+                val evenIfNamed = ExistingRelationshipMove.selectOperationLocalGroups(capture, setOf(name, wrong))
+                assertContains(assertFailsWith<IllegalStateException> { evenIfNamed.acquireOriginal(this) }.message.orEmpty(), wrong)
+            }
+        }
+    }
+
+    @Test
     fun operationLocalFirstSetCreatesAndPopulatesOnlyItsOwnedDiskLayout() = withPreparationHierarchy {
         XdModel.registerNodes(BackfillIssue, Project)
         val selected = ExistingRelationshipMove.selectOperationLocalGroups(XdModel.captureMigrationDeclarations())
@@ -1385,6 +1606,7 @@ class ExistingRelationshipMoveDiskTest {
             val tx = begin()
             val operations = original.open(this)
             assertNull(operations.linkedRow("Issue", "project", "Project", load(ids[0])))
+            assertFailsWith<IllegalArgumentException> { operations.setLink("Issue", "project", "Project", load(ids[0]), null) }
             assertFailsWith<IllegalArgumentException> {
                 operations.setLink("Issue", "Project", "Project", load(ids[0]), load(ids[3]))
             }
@@ -1410,6 +1632,7 @@ class ExistingRelationshipMoveDiskTest {
             assertNull(operations.linkedRow("Issue", "project", "Project", first))
             operations.setLink("Issue", "project", "Project", first, project)
             operations.setLink("Issue", "project", "Project", second, project)
+            assertFailsWith<IllegalArgumentException> { operations.setLink("Issue", "project", "Project", first, null) }
             assertSame(tx, activeTransaction)
             assertSame(project, operations.linkedRow("Issue", "project", "Project", first))
             assertSame(project, operations.linkedRow("Issue", "project", "Project", second))

@@ -31,7 +31,7 @@ import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinQuery
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinQueryCollector
 import jetbrains.exodus.entitystore.youtrackdb.iterate.YTDBEntityIterator
 
-/** Startup-verified binding for one `[optional directed link, required Integer]` unique index. */
+/** Startup-verified binding for one `[directed singleton link, required Integer]` unique index. */
 data class NativeLinkIndexLookup(
     val indexName: String,
     val sourceClass: String,
@@ -41,20 +41,7 @@ data class NativeLinkIndexLookup(
     val targetClass: String,
     val scopeProperty: String,
 ) {
-    internal fun match(query: GremlinQuery, targets: Map<RID, YTDBEntityId>): Read? {
-        val labeled = query as? GremlinQuery.Labeled ?: return null
-        if (labeled.label != sourceClass) return null
-        val and = (labeled.inner as? GremlinQuery.Where)?.block as? GremlinBlock.And ?: return null
-        if (and.operands.size != 2) return null
-        val (left, right) = and.operands
-        val link = (left as? GremlinBlock.HasLinkTo) ?: (right as? GremlinBlock.HasLinkTo) ?: return null
-        val scope = (if (link === left) right else left) as? GremlinBlock.PropEqual ?: return null
-        if (link.linkName != linkName || scope.property != scopeProperty) return null
-        val value = scope.value as? Int ?: return null
-        val target = targets[link.rid] ?: return null
-        if (target.asOId() != link.rid || !link.rid.isPersistent || target.getTypeNameOrNull() != targetClass) return null
-        return Read(target, value)
-    }
+    private val fieldsToIndex = listOf("$outgoingBag by value", scopeProperty)
 
     internal inner class Read(private val target: YTDBEntityId, private val scope: Int) {
         /** Null declines to the unchanged Gremlin traversal; an empty iterator is an index miss. */
@@ -87,7 +74,7 @@ data class NativeLinkIndexLookup(
             val definition = index.definition as? CompositeIndexDefinition ?: return null
             if (index.name != indexName || index.indexId < 0 || index.isRebuilding || !index.isUnique ||
                 !index.canBeUsedInEqualityOperators() || !definition.isAutomatic || definition.className != sourceClass ||
-                definition.isNullValuesIgnored || definition.fieldsToIndex != listOf("$outgoingBag by value", scopeProperty)
+                definition.isNullValuesIgnored || definition.fieldsToIndex != fieldsToIndex
             ) return null
             val components = definition.indexDefinitions
             val types = definition.types
@@ -118,5 +105,45 @@ data class NativeLinkIndexLookup(
             if (GremlinQueryCollector.enabled) GremlinQueryCollector.record("NativeLinkIndex($indexName)")
             return if (entity == null) YTDBEntityIterator.EMPTY else YTDBEntityIterator(listOf(entity).iterator())
         }
+    }
+}
+
+/** An admission snapshot, with exact-name attribution and allocation-free shape selection. */
+internal class NativeLinkIndexLookups(lookups: List<NativeLinkIndexLookup>) {
+    private val names: Map<String, NativeLinkIndexLookup>
+    private val shapes: Map<String, Map<String, Map<String, NativeLinkIndexLookup>>>
+
+    init {
+        val byName = HashMap<String, NativeLinkIndexLookup>()
+        val bySource = HashMap<String, MutableMap<String, MutableMap<String, NativeLinkIndexLookup>>>()
+        for (lookup in lookups) {
+            require(byName.putIfAbsent(lookup.indexName, lookup) == null) {
+                "Duplicate native link index name: ${lookup.indexName}"
+            }
+            val byLink = bySource.getOrPut(lookup.sourceClass) { HashMap() }
+            val byScope = byLink.getOrPut(lookup.linkName) { HashMap() }
+            require(byScope.putIfAbsent(lookup.scopeProperty, lookup) == null) {
+                "Ambiguous native link index query: ${lookup.sourceClass}[${lookup.linkName}, ${lookup.scopeProperty}]"
+            }
+        }
+        names = byName
+        shapes = bySource
+    }
+
+    fun byName(indexName: String): NativeLinkIndexLookup? = names[indexName]
+
+    fun match(query: GremlinQuery, targets: Map<RID, YTDBEntityId>): NativeLinkIndexLookup.Read? {
+        val labeled = query as? GremlinQuery.Labeled ?: return null
+        val byLink = shapes[labeled.label] ?: return null
+        val and = (labeled.inner as? GremlinQuery.Where)?.block as? GremlinBlock.And ?: return null
+        if (and.operands.size != 2) return null
+        val (left, right) = and.operands
+        val link = (left as? GremlinBlock.HasLinkTo) ?: (right as? GremlinBlock.HasLinkTo) ?: return null
+        val scope = (if (link === left) right else left) as? GremlinBlock.PropEqual ?: return null
+        val value = scope.value as? Int ?: return null
+        val lookup = byLink[link.linkName]?.get(scope.property) ?: return null
+        val target = targets[link.rid] ?: return null
+        if (target.asOId() != link.rid || !link.rid.isPersistent || target.getTypeNameOrNull() != lookup.targetClass) return null
+        return lookup.Read(target, value)
     }
 }

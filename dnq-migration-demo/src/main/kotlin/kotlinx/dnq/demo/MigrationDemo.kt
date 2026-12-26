@@ -63,7 +63,8 @@ private enum class Scenario {
 
 fun main(args: Array<String>) {
     val command = args.firstOrNull()
-    if (command == "by-value-after-scripts" || command == "by-value-backfill" || command == "by-value-first-use") {
+    if (command == "by-value-after-scripts" || command == "by-value-backfill" ||
+        command == "by-value-first-use" || command == "scheduled-indexes") {
         val usage = "Usage: dnq-migration-demo $command <seed|prepare|repair|open> <directory>"
         require(args.size == 3) { usage }
         val phase = when (args[1]) {
@@ -79,6 +80,7 @@ fun main(args: Array<String>) {
             when (command) {
                 "by-value-backfill" -> runByValueBackfillDemo(base, phase)
                 "by-value-first-use" -> runByValueBackfillDemo(base, phase, operationLocal = true)
+                "scheduled-indexes" -> runScheduledIndexesDemo(base, phase)
                 else -> runByValueCleanupDemo(base, phase)
             }
         }

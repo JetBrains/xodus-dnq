@@ -29,9 +29,10 @@ import java.nio.file.attribute.BasicFileAttributes
 
 enum class DiskStartupMode {
     CREATE_ONLY,
+    /** Allow transactional migrations, but never provision a missing application index. */
     OPEN_EXISTING,
-    PREPARE_NATIVE_LINK_INDEX,
-    PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS,
+    /** Additionally authorize nontransactional index creation and content verification before services. */
+    MIGRATE_EXISTING,
 }
 
 /**
@@ -93,8 +94,7 @@ internal fun <T> withDiskMigrationTarget(
     val path = base.resolve(name)
     when (mode) {
         DiskStartupMode.CREATE_ONLY -> check(path.attributesOrNull() == null) { "$request: target already exists" }
-        DiskStartupMode.OPEN_EXISTING, DiskStartupMode.PREPARE_NATIVE_LINK_INDEX,
-        DiskStartupMode.PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS -> {
+        DiskStartupMode.OPEN_EXISTING, DiskStartupMode.MIGRATE_EXISTING -> {
             check(path.attributesOrNull()?.isDirectory == true && path.toRealPath() == path) {
                 "$request: exact DISK target is absent or not a real directory"
             }
