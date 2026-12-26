@@ -319,6 +319,48 @@ class OModelMetaDataTest : OTestMixin {
     }
 
     @Test
+    fun `re-registering a base association restores descendant uniqueness without constraining siblings`() {
+        val model = preparedYTDBModel(youTrackDb.provider) {
+            entity("Base") { property("code", "int", required = true) }
+            entity("Middle", "Base")
+            entity("Child", "Middle") {
+                index(IndexedField("owner", false), IndexedField("code", true))
+            }
+            entity("Sibling", "Base")
+            entity("Target")
+            association("Base", "owner", "Target", AssociationEndCardinality._0_1)
+        }
+        val name = "Child_code_out_owner_link_unique"
+        youTrackDb.withSession { assertTrue(it.schema.indexExists(name)) }
+        model.removeAssociation("Base", "owner")
+        youTrackDb.withSession { assertFalse(it.schema.indexExists(name)) }
+        model.association("Base", "owner", "Target", AssociationEndCardinality._0_1)
+
+        youTrackDb.withTxSession { session ->
+            val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, name))
+            assertEquals("Child", index.definition.className)
+            assertEquals(listOf("out_owner_link by value", "code"), index.definition.fieldsToIndex)
+        }
+        val targetId = youTrackDb.withStoreTx { tx ->
+            val target = tx.newEntity("Target")
+            for (type in listOf("Child", "Sibling")) {
+                val row = tx.newEntity(type)
+                row.setProperty("code", 7)
+                row.addLink("owner", target)
+            }
+            target.id
+        }
+        val duplicate = assertFailsWith<RecordDuplicatedException> {
+            youTrackDb.withStoreTx { tx ->
+                val row = tx.newEntity("Child")
+                row.setProperty("code", 7)
+                row.addLink("owner", tx.getEntity(targetId))
+            }
+        }
+        assertEquals(name, duplicate.indexName)
+    }
+
+    @Test
     fun `skip schema application does not publish native indexes`() {
         preparedYTDBModel(youTrackDb.provider) {
             entity("Source")

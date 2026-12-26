@@ -370,7 +370,7 @@ internal fun DatabaseSessionEmbedded.addAssociation(
     val link = association.toLinkMetadata(outEntityMetadata.type)
     return addAssociation(
         link,
-        outEntityMetadata.getIndicesContainingLink(link.name),
+        outEntityMetadata.getIndicesContainingLink(link.name, includeDescendants = true),
         applyLinkCardinality
     )
 }
@@ -444,8 +444,18 @@ internal fun AssociationEndMetaData.toLinkMetadata(outClassName: String): LinkMe
         cardinality = cardinality
     )
 
-private fun EntityMetaData.getIndicesContainingLink(linkName: String): List<Index> {
-    return indexes.filter { index -> index.fields.any { field -> !field.isProperty && field.name == linkName } }
+private fun EntityMetaData.getIndicesContainingLink(
+    linkName: String, includeDescendants: Boolean = false
+): List<Index> = buildList {
+    fun collect(candidates: Set<Index>) {
+        candidates.filterTo(this) { index -> index.fields.any { !it.isProperty && it.name == linkName } }
+    }
+
+    collect(indexes)
+    // Startup visits every type. A dynamic addition dispatches only once for the whole subtree.
+    if (includeDescendants) for (subtype in allSubTypes) {
+        collect(checkNotNull(modelMetaData.getEntityMetaData(subtype)).ownIndexes)
+    }
 }
 
 /** Lowers a modeled link index without consulting schema or assuming its associations exist yet. */
