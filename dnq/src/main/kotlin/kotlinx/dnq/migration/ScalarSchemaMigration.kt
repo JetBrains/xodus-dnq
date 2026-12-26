@@ -15,6 +15,7 @@
  */
 package kotlinx.dnq.migration
 
+import com.jetbrains.teamsys.dnq.database.ConstraintsUtil.isEmptyPrimitiveProperty
 import com.jetbrains.youtrackdb.internal.core.collate.CaseInsensitiveCollate
 import com.jetbrains.youtrackdb.internal.core.collate.DefaultCollate
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
@@ -151,9 +152,9 @@ internal class ScalarSchemaMigration private constructor(
     private fun validateRequiredRows(session: DatabaseSessionEmbedded, required: Map<MigrationSlot, Change>) {
         visitAffectedRows(session, target.classes, required) { row, fields ->
             for ((slot, change) in fields) {
-                val entry = row.rawEntries.firstOrNull { it.key == slot.name && it.value.exists() }?.value
-                check(entry?.value?.javaClass == scalarTypes.getValue(change.type).javaClass) {
-                    "Required scalar ${slot.owner}.${slot.name} missing, null or wrong type at ${row.identity}"
+                val value = row.rawEntries.firstOrNull { it.key == slot.name && it.value.exists() }?.value?.value
+                check(value?.javaClass == scalarTypes.getValue(change.type).javaClass && !isEmptyPrimitiveProperty(value)) {
+                    "Required scalar ${slot.owner}.${slot.name} missing, null, empty or wrong type at ${row.identity}"
                 }
             }
         }

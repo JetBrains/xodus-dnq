@@ -142,6 +142,88 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun rejectsEmptyNewRequiredStringButAllowsRepairWithinTheSameAttempt() = isolated {
+        install(PersonV1)
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                PersonV1.new { firstName = "Dana"; lastName = "Lee" }
+                PersonV1.new { firstName = "Morgan"; lastName = "Day" }
+            }
+        }
+
+        install(PersonV2)
+        var fills = 0
+        val fill = MigrationScript("display") {
+            for (row in rows("Person")) {
+                row.writeText("displayName", if (row.requireText("firstName") == "Dana") "" else "Morgan Day")
+            }
+            fills++
+        }
+        rejectStart(OPEN_EXISTING, listOf(fill))
+        assertEquals(1, fills)
+        verifyRolledBack(listOf(fill))
+
+        val repair = MigrationScript("repair-display") {
+            val dana = rows("Person").single { it.requireText("firstName") == "Dana" }
+            assertEquals("", dana.text("displayName"))
+            dana.writeText("displayName", "Dana Lee")
+        }
+        val catalog = listOf(fill, repair)
+        start(OPEN_EXISTING, catalog) { store ->
+            assertEquals(mapOf("Dana" to "Dana Lee", "Morgan" to "Morgan Day"), store.transactional {
+                PersonV2.all().toList().associate { it.firstName to it.displayName }
+            })
+        }
+        assertEquals(2, fills)
+        readDisk { session ->
+            assertTrue(ScalarMigrationScripts(catalog).pendingIds(session).isEmpty())
+            val display = session.schema.getClass("Person").getProperty("displayName")
+            assertTrue(display.isMandatory && display.isNotNull)
+        }
+    }
+
+    @Test
+    fun rejectsEmptyUnchangedRequiredStringButAcceptsSpaceAndOptionalEmptyString() = isolated {
+        install(PersonWithNormalizedName)
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                PersonWithNormalizedName.new { firstName = "Dana"; lastName = "Lee"; normalizedName = "before" }
+            }
+        }
+        var edits = 0
+        val edit = MigrationScript("edit-person-names") {
+            val row = rows("Person").single()
+            row.writeText("normalizedName", "")
+            row.writeValue("firstName", String::class, "")
+            row.writeText("lastName", "")
+            row.writeText("lastName", "Liu")
+            edits++
+        }
+        fun names(scripts: List<MigrationScript>) = start(OPEN_EXISTING, scripts) { store ->
+            store.transactional {
+                PersonWithNormalizedName.all().toList().single().let { Triple(it.firstName, it.lastName, it.normalizedName) }
+            }
+        }
+
+        rejectStart(OPEN_EXISTING, listOf(edit))
+        assertEquals(1, edits)
+        assertEquals(Triple("Dana", "Lee", "before"), names(emptyList()))
+        readDisk { session ->
+            assertEquals(listOf(edit.id), ScalarMigrationScripts(listOf(edit)).pendingIds(session))
+        }
+
+        val repair = MigrationScript("repair-first-name") {
+            val row = rows("Person").single()
+            assertEquals("", row.text("firstName"))
+            row.writeText("firstName", " ")
+        }
+        val catalog = listOf(edit, repair)
+        assertEquals(Triple(" ", "Liu", ""), names(catalog))
+        assertEquals(2, edits)
+        readDisk { session -> assertTrue(ScalarMigrationScripts(catalog).pendingIds(session).isEmpty()) }
+    }
+
+    @Test
     fun skippedAndSteppedUpgradesPreserveIdentityAndRetryOnlyPendingWork() = isolated {
         install(PersonV1)
         val people = mapOf("Dana" to "Lee", "Morgan" to "Day")

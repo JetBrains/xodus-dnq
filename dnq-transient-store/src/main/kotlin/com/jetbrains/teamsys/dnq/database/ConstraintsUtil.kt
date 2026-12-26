@@ -715,9 +715,9 @@ object ConstraintsUtil: KLogging() {
 
     private fun isPropertyUndefined(entity: TransientEntity, name: String, type: PropertyType): Boolean {
         return when (type) {
-            PropertyType.PRIMITIVE -> entity.getProperty(name).isEmptyPrimitiveProperty()
+            PropertyType.PRIMITIVE -> isEmptyPrimitiveProperty(entity.getProperty(name))
             PropertyType.BLOB -> entity.getBlob(name) == null
-            PropertyType.TEXT -> entity.getBlobString(name).isEmptyPrimitiveProperty()
+            PropertyType.TEXT -> isEmptyPrimitiveProperty(entity.getBlobString(name))
             else -> throw IllegalArgumentException("Unknown property type: $name")
         }
     }
@@ -731,8 +731,7 @@ object ConstraintsUtil: KLogging() {
         }
     }
 
-    private fun Comparable<*>?.isEmptyPrimitiveProperty(): Boolean {
-        return this == null || this == ""
-    }
+    @JvmStatic
+    fun isEmptyPrimitiveProperty(value: Any?): Boolean = value == null || value == ""
 
 }

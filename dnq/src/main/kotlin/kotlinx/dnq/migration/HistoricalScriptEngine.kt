@@ -15,6 +15,7 @@
  */
 package kotlinx.dnq.migration
 
+import com.jetbrains.teamsys.dnq.database.ConstraintsUtil.isEmptyPrimitiveProperty
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.iterator.RecordIteratorCollection
@@ -167,6 +168,8 @@ internal class HistoricalScriptEngine(
         private val targets = mutableMapOf<String, MutableMap<String, ValueType>>()
         // Only ownership and shape are in memory. The actual values live on the native records.
         private val pending = mutableMapOf<RID, MutableMap<String, ValueType>>()
+        // Track only unresolved violations, not every row touched by a backfill.
+        private val undefinedRequired = mutableMapOf<RID, MutableSet<String>>()
 
         fun invalidate(cause: Throwable): Throwable = failure ?: cause.also { failure = it }
 
@@ -317,6 +320,11 @@ internal class HistoricalScriptEngine(
         fun complete() {
             checkActive()
             check(pending.isEmpty()) { "Unresolved temporary value: ${pending.values.first().keys.first()}" }
+            check(undefinedRequired.isEmpty()) {
+                val (id, fields) = undefinedRequired.entries.first()
+                val row = native.loadVertex(id) as VertexEntityImpl
+                "Required scalar ${row.schemaClassName}.${fields.first()} missing or empty at $id"
+            }
             validateTargets(final = true)
             checkActive()
         }
@@ -603,8 +611,21 @@ internal class HistoricalScriptEngine(
                 requireWritable(name, intermediate)
                 val shape = ValueType(type)
                 val slot = destination(name, shape)
-                val next = writableValue(name, type, value) ?: return clear(name)
-                change(name, slot, shape, next) { row.setProperty(slot, next, scalarType(type)) }
+                val next = writableValue(name, type, value)
+                if (next == null) clear(name)
+                else change(name, slot, shape, next) { row.setProperty(slot, next, scalarType(type)) }
+
+                // Relaxation already ran. Newly required fields are still optional here and
+                // get full coverage in finalizeSchema. A later script may repair this write.
+                if (activeScript == null || intermediate) return
+                if (isEmptyPrimitiveProperty(next)) {
+                    if (storedClass(checkNotNull(row.schemaClassName)).getProperty(name)?.isMandatory == true) {
+                        undefinedRequired.getOrPut(row.identity) { mutableSetOf() }.add(name)
+                    }
+                } else if (undefinedRequired.isNotEmpty()) {
+                    val fields = undefinedRequired[row.identity] ?: return
+                    if (fields.remove(name) && fields.isEmpty()) undefinedRequired.remove(row.identity)
+                }
             }
 
             override fun writeValues(name: String, type: KClass<*>, values: Set<*>?) {
