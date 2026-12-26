@@ -215,8 +215,11 @@ internal class HistoricalScriptEngine(
         }
 
         fun relationshipOutcome(): ExistingRelationshipMove.Outcome? {
-            val local = operationLocalOperations ?: return relationshipOperations?.outcome
-            return withRelationship { local.finish() }
+            val local = operationLocalOperations
+            if (local != null) return withRelationship { local.finish() }
+            // An empty loop can skip every first-use write. Never mark such a catalog complete.
+            check(operationLocalLink?.hasAbsent != true) { "Scripts did not create missing relationship storage" }
+            return relationshipOperations?.outcome
         }
 
         private fun relationshipVertex(handle: MigrationRow): VertexEntityImpl {
@@ -445,26 +448,48 @@ internal class HistoricalScriptEngine(
             override fun linkedRow(link: MigrationHistoricalDirectedLink): Row? {
                 if (operationLocalLink == null) return related(link) { linkedRow(vertex(), link.name)?.let(::NativeRow) }
                 return withRelationship {
-                    val source = operationLocalSource(link)
+                    val source = operationLocalSource(link.owner, link.name)
                     operationLocalOperations().linkedRow(link.owner, link.name, link.target, source)?.let(::NativeRow)
                 }
             }
 
             override fun setLink(link: MigrationHistoricalDirectedLink, target: MigrationRow) = withRelationship {
-                val source = operationLocalSource(link)
-                val destination = relationshipVertex(target)
-                require(destination.schemaClassName == link.target) { "Wrong target type for ${link.owner}.${link.name}" }
+                val source = operationLocalSource(link.owner, link.name)
+                val destination = operationLocalTarget(link.owner, link.name, link.target, target)
                 operationLocalOperations().setLink(link.owner, link.name, link.target, source, destination)
             }
 
-            private fun operationLocalSource(link: MigrationHistoricalDirectedLink): VertexEntityImpl {
+            private fun operationLocalSource(owner: String, name: String): VertexEntityImpl {
                 val source = vertex()
-                require(source.schemaClassName == link.owner) { "Wrong source type for ${link.owner}.${link.name}" }
+                require(source.schemaClassName == owner) { "Wrong source type for $owner.$name" }
                 return source
+            }
+
+            private fun operationLocalTarget(owner: String, name: String, targetType: String, target: MigrationRow): VertexEntityImpl {
+                val destination = relationshipVertex(target)
+                require(destination.schemaClassName == targetType) { "Wrong target type for $owner.$name" }
+                return destination
             }
 
             override fun linkedRows(name: String): List<Row> = related {
                 linkedRows(vertex(), name).map(::NativeRow)
+            }
+
+            override fun linkedRows(link: MigrationLinkCollection): List<Row> = withRelationship {
+                val source = operationLocalSource(link.owner, link.name)
+                operationLocalOperations().linkedRows(link.owner, link.name, link.target, source).map(::NativeRow)
+            }
+
+            override fun addLink(link: MigrationLinkCollection, target: MigrationRow) = withRelationship {
+                val source = operationLocalSource(link.owner, link.name)
+                val destination = operationLocalTarget(link.owner, link.name, link.target, target)
+                operationLocalOperations().addLink(link.owner, link.name, link.target, source, destination)
+            }
+
+            override fun removeLink(link: MigrationLinkCollection, target: MigrationRow) = withRelationship {
+                val source = operationLocalSource(link.owner, link.name)
+                val destination = operationLocalTarget(link.owner, link.name, link.target, target)
+                operationLocalOperations().removeLink(link.owner, link.name, link.target, source, destination)
             }
 
             override fun moveExistingLink(name: String, target: MigrationRow) = related {

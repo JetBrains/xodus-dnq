@@ -2128,6 +2128,219 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun mixesInstalledAndFirstUseLinksAcrossDirectAndSteppedUpgrades() = isolated {
+        data class Links(val reviewer: String?, val project: String?, val watchers: Set<String>) {
+            fun summary() = "${reviewer ?: "-"}|${project ?: "-"}|${watchers.sorted().joinToString(",")}"
+        }
+        val reviewer = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
+        val project = MigrationHistoricalDirectedLink("Issue", "project", "Project")
+        val watchers = MigrationLinkCollection("Issue", "watchers", "Watcher")
+        val original = mapOf(
+            "moving" to Links("left", null, setOf("keep")),
+            "untouched" to Links("right", null, setOf("add", "stay")),
+        )
+        val changed = original + ("moving" to Links("right", "launch", setOf("keep", "add")))
+        val direct = "mixed-direct"
+        val stepped = "mixed-stepped"
+        val reversed = "mixed-reversed"
+        val writes = "move-reviewer-create-project-add-watcher"
+        val summarize = "summarize-routing"
+        val allIds = listOf(writes, summarize)
+        install(MixedRoutingIssueV1, Reviewer, IssueProject, DirectedWatcher)
+        val identities = listOf(direct, stepped, reversed).associateWith { database ->
+            start(CREATE_ONLY, databaseName = database) { store ->
+                store.transactional {
+                    val left = Reviewer.new { name = "left" }
+                    val right = Reviewer.new { name = "right" }
+                    val launch = IssueProject.new { name = "launch" }
+                    val keep = DirectedWatcher.new { name = "keep" }
+                    val add = DirectedWatcher.new { name = "add" }
+                    val stay = DirectedWatcher.new { name = "stay" }
+                    val moving = MixedRoutingIssueV1.new { name = "moving"; this.reviewer = left; this.watchers.add(keep) }
+                    val untouched = MixedRoutingIssueV1.new {
+                        name = "untouched"
+                        this.reviewer = right
+                        this.watchers.add(add)
+                        this.watchers.add(stay)
+                    }
+                    mapOf(
+                        "Issue" to mapOf("moving" to moving.xdId, "untouched" to untouched.xdId),
+                        "Reviewer" to mapOf("left" to left.xdId, "right" to right.xdId),
+                        "Project" to mapOf("launch" to launch.xdId),
+                        "Watcher" to mapOf("keep" to keep.xdId, "add" to add.xdId, "stay" to stay.xdId),
+                    )
+                }
+            }
+        }
+
+        val injected = IllegalStateException("after observing and writing all mixed routing state")
+        var abort = true
+        fun catalog(executions: MutableList<String>, createFirst: Boolean = false) = listOf(
+            MigrationScript(writes) {
+                executions += writes
+                val issue = rows("Issue").single { it.requireText("name") == "moving" }
+                fun setProject() {
+                    assertNull(issue.linkedRow(project))
+                    issue.setLink(project, rows("Project").single { it.requireText("name") == "launch" })
+                }
+                if (createFirst) setProject()
+                val next = rows("Reviewer").single { it.requireText("name") == "right" }
+                issue.setLink(reviewer, next)
+                if (!createFirst) setProject()
+                issue.addLink(watchers, rows("Watcher").single { it.requireText("name") == "add" })
+            },
+            MigrationScript(summarize) {
+                executions += summarize
+                val actual = rows("Issue").associate { issue ->
+                    val links = Links(
+                        issue.linkedRow(reviewer)?.requireText("name"),
+                        issue.linkedRow(project)?.requireText("name"),
+                        issue.linkedRows(watchers).map { it.requireText("name") }.toSet(),
+                    )
+                    issue.writeText("routingSummary", links.summary())
+                    issue.requireText("name") to links
+                }
+                assertEquals(changed, actual)
+                if (abort) throw injected
+            },
+        )
+
+        val directRuns = mutableListOf<String>()
+        val steppedRuns = mutableListOf<String>()
+        val reversedRuns = mutableListOf<String>()
+        val directCatalog = catalog(directRuns)
+        val steppedCatalog = catalog(steppedRuns)
+        val reversedCatalog = catalog(reversedRuns, createFirst = true)
+        install(MixedRoutingIssueV2, Reviewer, IssueProject, DirectedWatcher)
+        start(OPEN_EXISTING, steppedCatalog.take(1), stepped) { store ->
+            store.transactional {
+                assertEquals(changed, MixedRoutingIssueV2.all().toList().associate {
+                    it.name to Links(it.reviewer?.name, it.project?.name, it.watchers.toList().map { row -> row.name }.toSet())
+                })
+            }
+        }
+        assertEquals(listOf(writes), steppedRuns)
+
+        fun assertFailed(database: String, catalog: List<MigrationScript>, pending: List<String>, links: Map<String, Links>) =
+            readDisk(database) { session ->
+                val state = ScalarMigrationScripts(catalog).readState(session)
+                assertEquals(pending, state.pendingIds)
+                assertNull(state.relationshipReceipt)
+                val hasProject = links == changed
+                val edge = "project_link"
+                assertEquals(hasProject, session.schema.getClass(edge) != null)
+                assertEquals(hasProject, session.schema.getClass("Issue").getProperty("out_$edge") != null)
+                assertEquals(hasProject, session.schema.getClass("Project").getProperty("in_$edge") != null)
+                assertEquals(hasProject, session.schema.indexExists("${edge}_in_out_unique"))
+                val tx = session.activeTransaction
+                fun vertices(type: String) = tx.query("select from $type").use { rows ->
+                    rows.entityStream().iterator().asSequence().map { it as EntityImpl }.toList()
+                }
+                fun names(type: String): Map<RID, String> = vertices(type).associate {
+                    it.identity to assertNotNull(it.getProperty<String>("name"))
+                }
+                val reviewers = names("Reviewer")
+                val projects = names("Project")
+                val members = names("Watcher")
+                fun targets(issue: EntityImpl, field: String, names: Map<RID, String>): Set<String> {
+                    val bag = issue.rawEntries.singleOrNull { it.key == field && it.value.exists() }?.value?.value as? LinkBag
+                    return bag?.iterator()?.asSequence()?.map { names.getValue(it.secondaryRid()) }?.toSet().orEmpty()
+                }
+                assertEquals(links, vertices("Issue").associate { issue ->
+                    assertNull(issue.getProperty<String>("routingSummary"))
+                    assertNotNull(issue.getProperty<String>("name")) to Links(
+                        targets(issue, "out_reviewer_link", reviewers).singleOrNull(),
+                        targets(issue, "out_project_link", projects).singleOrNull(),
+                        targets(issue, "out_watchers_link", members),
+                    )
+                })
+            }
+
+        install(MixedRoutingIssueV3, Reviewer, IssueProject, DirectedWatcher)
+        for ((database, scripts) in listOf(direct to directCatalog, stepped to steppedCatalog)) {
+            val failure = rejectStart(OPEN_EXISTING, scripts, database)
+            assertTrue(generateSequence(failure) { it.cause }.any { it === injected }, "$failure")
+        }
+        assertFailed(direct, directCatalog, allIds, original)
+        assertFailed(stepped, steppedCatalog, listOf(summarize), changed)
+        assertEquals(allIds, directRuns)
+        assertEquals(allIds, steppedRuns)
+
+        abort = false
+        for ((database, scripts) in listOf(direct to directCatalog, stepped to steppedCatalog, reversed to reversedCatalog)) {
+            repeat(2) {
+                start(OPEN_EXISTING, scripts, database) { store ->
+                    store.transactional {
+                        val issues = MixedRoutingIssueV3.all().toList()
+                        assertEquals(changed, issues.associate {
+                            it.name to Links(it.reviewer?.name, it.project?.name, it.watchers.toList().map { row -> row.name }.toSet())
+                        })
+                        assertEquals(changed.mapValues { it.value.summary() }, issues.associate { it.name to it.routingSummary })
+                        val originalIds = identities.getValue(database)
+                        assertEquals(originalIds.getValue("Issue"), issues.associate { it.name to it.xdId })
+                        assertEquals(originalIds.getValue("Reviewer"), Reviewer.all().toList().associate { it.name to it.xdId })
+                        assertEquals(originalIds.getValue("Project"), IssueProject.all().toList().associate { it.name to it.xdId })
+                        assertEquals(originalIds.getValue("Watcher"), DirectedWatcher.all().toList().associate { it.name to it.xdId })
+                    }
+                }
+            }
+            readDisk(database) { session ->
+                val state = ScalarMigrationScripts(scripts).readState(session)
+                assertTrue(state.pendingIds.isEmpty())
+                assertNull(state.relationshipReceipt)
+                val summary = session.schema.getClass("Issue").getProperty("routingSummary")
+                assertTrue(summary.isMandatory && summary.isNotNull)
+            }
+        }
+        assertEquals(allIds + allIds, directRuns)
+        assertEquals(allIds + summarize, steppedRuns)
+        assertEquals(allIds, reversedRuns)
+        assertUnpublished()
+    }
+
+    @Test
+    fun updatesRequiredAndReciprocalRelationshipsInOneScript() = isolated {
+        install(TeamIssue, TeamWatcher, Owner)
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                val kai = Owner.new { name = "Kai" }
+                Owner.new { name = "Sam" }
+                val ada = TeamWatcher.new { name = "Ada" }
+                TeamWatcher.new { name = "Cam" }
+                TeamIssue.new { name = "move"; owner = kai; watchers.add(ada) }
+                TeamIssue.new { name = "keep"; owner = kai; watchers.add(ada) }
+            }
+        }
+        val catalog = listOf(MigrationScript("change-team") {
+            val owner = MigrationHistoricalDirectedLink("Issue", "owner", "Owner")
+            val watchers = MigrationLinkCollection("Issue", "watchers", "Watcher")
+            val watched = MigrationLinkCollection("Watcher", "watchedIssues", "Issue")
+            val moving = rows("Issue").single { it.requireText("name") == "move" }
+            val ada = rows("Watcher").single { it.requireText("name") == "Ada" }
+            val cam = rows("Watcher").single { it.requireText("name") == "Cam" }
+            moving.addLink(watchers, cam)
+            moving.setLink(owner, rows("Owner").single { it.requireText("name") == "Sam" })
+            ada.removeLink(watched, moving)
+            assertEquals("move", cam.linkedRows(watched).single().requireText("name"))
+            assertEquals("keep", ada.linkedRows(watched).single().requireText("name"))
+            assertEquals("Cam", moving.linkedRows(watchers).single().requireText("name"))
+            assertEquals("Sam", moving.linkedRow(owner)?.requireText("name"))
+        })
+        repeat(2) {
+            start(OPEN_EXISTING, catalog) { store ->
+                store.transactional {
+                    val issues = TeamIssue.all().toList()
+                    assertEquals(mapOf("move" to "Sam", "keep" to "Kai"), issues.associate { it.name to it.owner.name })
+                    assertEquals(mapOf("move" to "Cam", "keep" to "Ada"),
+                        issues.associate { it.name to it.watchers.toList().single().name })
+                    assertEquals(mapOf("Cam" to "move", "Ada" to "keep"),
+                        TeamWatcher.all().toList().associate { it.name to it.watchedIssues.toList().single().name })
+                }
+            }
+        }
+    }
+
+    @Test
     fun createsOperationLocalProjectLinkOnlyOnWriteAndRollsItBackWithScripts() = isolated {
         val link = MigrationHistoricalDirectedLink("Issue", "project", "Project")
         val expected = mapOf("alpha" to "a", "beta" to "b", "unmatched" to null)
@@ -2200,6 +2413,12 @@ class ScalarMigrationStartupTest {
             assertNull(session.schema.getClass("Project").getProperty("in_project_link"))
         }
         rejectStart(OPEN_EXISTING, databaseName = trial)
+        val unused = listOf(MigrationScript("no-project-match") {
+            val project = rows("Project").first()
+            for (issue in rows("Issue").filter { it.requireText("name") == "nonexistent" }) issue.setLink(link, project)
+        })
+        rejectStart(OPEN_EXISTING, unused, trial)
+        assertAbsent(trial, unused)
         var looked = false
         val readOnly = listOf(MigrationScript("look-at-uninstalled-project") {
             assertNull(rows("Issue").first().linkedRow(link))
@@ -2261,7 +2480,7 @@ class ScalarMigrationStartupTest {
         assertEquals(attempt + attempt, executions)
 
         // Leave the actual operation-local commit on disk, without executing readiness.
-        val local = assertNotNull(ExistingRelationshipMove.selectOperationLocal(XdModel.captureMigrationDeclarations()))
+        val local = ExistingRelationshipMove.selectOperationLocalGroups(XdModel.captureMigrationDeclarations())
         val scripts = ScalarMigrationScripts(catalog)
         val receipt = withDiskMigrationTarget(base, cold, USER, PASSWORD, OPEN_EXISTING, assurances) { target ->
             val original = target.withSession { session -> session.read { local.acquireOriginal(session) } }
@@ -2274,7 +2493,7 @@ class ScalarMigrationStartupTest {
                 outcome.evidence
             }
         }
-        assertTrue(local.isReceipt(receipt))
+        assertTrue(local.isOperationLocalReceipt(receipt))
         readDisk(cold) { session ->
             val state = scripts.readState(session)
             assertTrue(state.pendingIds.isEmpty())
@@ -2468,7 +2687,7 @@ class ScalarMigrationStartupTest {
         val capture = XdModel.captureMigrationDeclarations()
         withDiskMigrationTarget(base, cold, USER, PASSWORD, OPEN_EXISTING, assurances) { target ->
             val scope = target.withSession { session ->
-                session.read { ExistingRelationshipMove.acquireInstalledOperationLocal(capture, session) }
+                session.read { ExistingRelationshipMove.selectOperationLocalGroups(capture).acquireOriginal(session) }
             }
             target.withSession { session ->
                 val tx = session.begin()
@@ -2851,6 +3070,19 @@ class ScalarMigrationStartupTest {
         val watchedIssues: XdMutableQuery<WatchedIssue> by xdLink0_N(WatchedIssue::watchers)
     }
 
+    class TeamIssue(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<TeamIssue>("Issue")
+        var name by xdRequiredStringProp()
+        var owner: Owner by xdLink1(Owner)
+        val watchers: XdMutableQuery<TeamWatcher> by xdLink0_N(TeamWatcher::watchedIssues)
+    }
+
+    class TeamWatcher(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<TeamWatcher>("Watcher")
+        var name by xdRequiredStringProp()
+        val watchedIssues: XdMutableQuery<TeamIssue> by xdLink0_N(TeamIssue::watchers)
+    }
+
     class DirectedWatchIssue(entity: Entity) : XdEntity(entity) {
         companion object : XdNaturalEntityType<DirectedWatchIssue>("Issue")
         var name by xdRequiredStringProp()
@@ -2951,6 +3183,30 @@ class ScalarMigrationStartupTest {
         companion object : XdNaturalEntityType<RoutedHistoricalIssueV3>("Issue")
         var name by xdRequiredStringProp()
         var routingLabel by xdRequiredStringProp()
+    }
+
+    class MixedRoutingIssueV1(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<MixedRoutingIssueV1>("Issue")
+        var name by xdRequiredStringProp()
+        var reviewer: Reviewer? by xdLink0_1(Reviewer)
+        val watchers by xdLink0_N(DirectedWatcher)
+    }
+
+    class MixedRoutingIssueV2(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<MixedRoutingIssueV2>("Issue")
+        var name by xdRequiredStringProp()
+        var reviewer: Reviewer? by xdLink0_1(Reviewer)
+        var project: IssueProject? by xdLink0_1(IssueProject)
+        val watchers by xdLink0_N(DirectedWatcher)
+    }
+
+    class MixedRoutingIssueV3(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<MixedRoutingIssueV3>("Issue")
+        var name by xdRequiredStringProp()
+        var routingSummary by xdRequiredStringProp()
+        var reviewer: Reviewer? by xdLink0_1(Reviewer)
+        var project: IssueProject? by xdLink0_1(IssueProject)
+        val watchers by xdLink0_N(DirectedWatcher)
     }
 
     class ProjectCodeIssueV1(entity: Entity) : XdEntity(entity) {

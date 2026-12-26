@@ -58,7 +58,6 @@ import kotlinx.dnq.util.toStoredScalarTarget
 internal class ScalarSchemaMigration private constructor(
     private val target: StorageTarget,
     private val relationship: RelationshipFootprint?,
-    private val storedRelationship: RelationshipFootprint?,
     private val original: Comparison,
     val writableFields: Map<String, Set<String>>,
 ) {
@@ -113,7 +112,8 @@ internal class ScalarSchemaMigration private constructor(
     /** Recheck metadata in a fresh committed view. Exact-schema restarts never enumerate records. */
     fun verifyPersisted(session: DatabaseSessionEmbedded) {
         session.checkCleanView()
-        val current = compare(session, target, relationship, storedRelationship, original.absentRetained)
+        // At readiness the runner has bound the complete target, including layouts created by scripts.
+        val current = compare(session, target, relationship, relationship, original.absentRetained)
         check(current.changes.isEmpty()) { "Scalar schema changes not persisted: ${current.changes.keys}" }
         check(current.retainedRelationships == original.retainedRelationships) {
             "Retained relationship schema changed during scalar migration"
@@ -189,7 +189,7 @@ internal class ScalarSchemaMigration private constructor(
                     })
                 }
             }
-            return ScalarSchemaMigration(desired, relationship, storedRelationship, original, writable)
+            return ScalarSchemaMigration(desired, relationship, original, writable)
         }
 
         private const val HISTORY_CLASS = "DnqMigrationHistory"

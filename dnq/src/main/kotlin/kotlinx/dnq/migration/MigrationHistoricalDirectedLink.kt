@@ -16,7 +16,8 @@
 package kotlinx.dnq.migration
 
 /**
- * Exact stored names for an existing directed optional singleton in the stock DNQ layout.
- * The descriptor states script intent; it neither installs a link nor establishes storage identity.
+ * Exact stored names for a to-one end. For a current end the model supplies its cardinality
+ * and inverse. An omitted end must already have the stock optional directed layout.
+ * The descriptor alone never authorizes schema creation.
  */
 data class MigrationHistoricalDirectedLink(val owner: String, val name: String, val target: String)

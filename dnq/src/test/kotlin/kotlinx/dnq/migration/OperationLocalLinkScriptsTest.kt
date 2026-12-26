@@ -57,7 +57,7 @@ class OperationLocalLinkScriptsTest {
 
     @Test
     fun ordinaryScriptsUseOnlyTheSelectedRelationshipPathAndObservePendingAssignments() {
-        val selected = assertNotNull(ExistingRelationshipMove.selectOperationLocal(capture))
+        val selected = ExistingRelationshipMove.selectOperationLocalGroups(capture)
         val store = RelationshipCandidateStore(disk.newFolder(), DISK)
         store.open {
             candidateWrite {
@@ -71,19 +71,16 @@ class OperationLocalLinkScriptsTest {
             }
         }
         val readOnly = ScalarMigrationScripts(listOf(MigrationScript("read-only") { assertNull(issue("a").linkedRow(project)) }))
-        val refused = IllegalStateException("No layout materialized")
-        assertSame(refused, assertFailsWith<IllegalStateException> {
-            store.open(create = false) {
-                val original = candidateRead { selected.acquireOriginal(this) }
-                candidateWrite {
-                    readOnly.runPending(this, emptyMap(), operationLocalLink = original, finalizeOutcome = { outcome ->
-                        assertNull(outcome)
-                        assertNull(schema.getClass(LABEL))
-                        throw refused
-                    })
-                }
+        store.open(create = false) {
+            val original = candidateRead { selected.acquireOriginal(this) }
+            assertFailsWith<IllegalStateException> {
+                candidateWrite { readOnly.runPending(this, emptyMap(), operationLocalLink = original) }
             }
-        })
+            candidateRead {
+                assertNull(schema.getClass(LABEL))
+                assertEquals(listOf("read-only"), readOnly.pendingIds(this))
+            }
+        }
         var saved: MigrationRow? = null
         val set = MigrationScript("assign-projects") {
             assertNull(issue("a").linkedRow(project))

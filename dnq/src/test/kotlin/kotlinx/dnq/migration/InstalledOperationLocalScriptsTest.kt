@@ -80,6 +80,7 @@ class InstalledOperationLocalScriptsTest {
         XdModel.registerNode(Issue)
         XdModel.registerNode(Project)
         val desired = XdModel.captureModelDeclarations()
+        val groups = ExistingRelationshipMove.selectOperationLocalGroups(desired)
         val seedLink = assertNotNull(ExistingRelationshipMove.select(installed, DNQ_RUNTIME))
         val store = RelationshipCandidateStore(disk.newFolder(), DISK)
         store.open {
@@ -118,7 +119,7 @@ class InstalledOperationLocalScriptsTest {
         val aborted = assertFails {
             store.open(create = false) {
                 val (scope, plan) = candidateRead {
-                    ExistingRelationshipMove.acquireInstalledOperationLocal(desired, this) to
+                    groups.acquireOriginal(this) to
                         ScalarSchemaMigration.preflight(desired, this, historical = scripts.readState(this).intermediates)
                 }
                 candidateWrite { plan.prepare(this) }
@@ -135,7 +136,7 @@ class InstalledOperationLocalScriptsTest {
                 val state = scripts.readState(this)
                 assertEquals(ids, state.pendingIds)
                 assertNull(state.relationshipReceipt)
-                ExistingRelationshipMove.acquireInstalledOperationLocal(desired, this) to
+                groups.acquireOriginal(this) to
                     ScalarSchemaMigration.preflight(desired, this, historical = state.intermediates)
             }
             candidateWrite {

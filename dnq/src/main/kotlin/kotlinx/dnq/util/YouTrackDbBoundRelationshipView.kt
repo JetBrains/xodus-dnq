@@ -39,6 +39,7 @@ internal class YouTrackDbBoundRelationshipView private constructor(
     selections: List<RelationshipSchemaSelection>, nativeIndexes: Set<IndexFieldAddress>, extentOpens: ExtentOpens?,
     mapping: ExpectedRelationshipMapping,
     newLayout: OwnedNewRelationshipLayout?,
+    ownedSchema: OwnedRelationshipSchema?,
 ) {
     companion object {
         fun prepare(
@@ -46,12 +47,9 @@ internal class YouTrackDbBoundRelationshipView private constructor(
             selections: List<RelationshipSchemaSelection>, nativeIndexes: Set<IndexFieldAddress> = emptySet(),
             extentOpens: ExtentOpens? = null,
             mapping: ExpectedRelationshipMapping = ExpectedRelationshipMapping(capture),
-        ) = YouTrackDbBoundRelationshipView(session, capture, selections, nativeIndexes, extentOpens, mapping, null)
-
-        fun prepareOwnedNew(
-            session: DatabaseSessionEmbedded, capture: CompleteDeclarationCapture, selection: RelationshipSchemaSelection,
-            mapping: ExpectedRelationshipMapping, layout: OwnedNewRelationshipLayout,
-        ) = YouTrackDbBoundRelationshipView(session, capture, listOf(selection), emptySet(), null, mapping, layout)
+            ownedSchema: OwnedRelationshipSchema? = null,
+            newLayout: OwnedNewRelationshipLayout? = null,
+        ) = YouTrackDbBoundRelationshipView(session, capture, selections, nativeIndexes, extentOpens, mapping, newLayout, ownedSchema)
     }
 
     val contexts = DeclarationSchemaContexts(capture)
@@ -92,7 +90,7 @@ internal class YouTrackDbBoundRelationshipView private constructor(
             labels.add(expected.label)
         }
         require(nativeIndexes.all { mapping.indexFields[it]?.link in selected }) { "Unknown native relationship index scope" }
-        endpoints = YouTrackDbRelationshipEndpoints(session, labels, extentOpens, newLayout)
+        endpoints = YouTrackDbRelationshipEndpoints(session, labels, extentOpens, newLayout, ownedSchema)
     }
 
     fun stamp() = endpoints.stamp()

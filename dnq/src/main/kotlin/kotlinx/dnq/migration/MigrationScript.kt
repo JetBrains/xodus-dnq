@@ -81,14 +81,23 @@ interface MigrationRow {
     /** Reads the bound optional-one end by its stored name in the current script attempt. */
     fun linkedRow(name: String): MigrationRow?
 
-    /** Reads the exact directed singleton; an operation-local read never creates storage. */
+    /** Reads an exact to-one end; an operation-local read never creates storage. */
     fun linkedRow(link: MigrationHistoricalDirectedLink): MigrationRow?
 
-    /** Sets an exact directed singleton. Only a current model declaration can authorize creating storage. */
+    /** Sets a to-one end, maintaining its modeled inverse. Only a current optional directed link can be created. */
     fun setLink(link: MigrationHistoricalDirectedLink, target: MigrationRow)
 
     /** Reads the bound to-many end by its stored name; order is unspecified. */
     fun linkedRows(name: String): List<MigrationRow>
+
+    /** Reads an exact installed collection declared in the current model; order is unspecified. */
+    fun linkedRows(link: MigrationLinkCollection): List<MigrationRow>
+
+    /** Adds a member to the exact current collection through operation-local access. */
+    fun addLink(link: MigrationLinkCollection, target: MigrationRow)
+
+    /** Removes a member from the exact current collection through operation-local access. */
+    fun removeLink(link: MigrationLinkCollection, target: MigrationRow)
 
     /** Moves an already attached row; both row handles must come from this script attempt. */
     fun moveExistingLink(name: String, target: MigrationRow)

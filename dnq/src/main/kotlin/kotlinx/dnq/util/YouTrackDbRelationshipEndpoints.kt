@@ -22,16 +22,29 @@ import com.jetbrains.youtrackdb.internal.core.record.RecordAbstract
 import com.jetbrains.youtrackdb.internal.core.record.impl.EdgeEntityImpl
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader
 
-/** Capability for the one empty stock extent created by the current writer. */
-internal class OwnedNewRelationshipLayout(private val session: DatabaseSessionEmbedded, val label: String) {
+/** Only layout changes made by the operation-local writer are admitted into its endpoint views. */
+internal class OwnedRelationshipSchema(private val session: DatabaseSessionEmbedded) {
     private val tx = session.activeTransaction
     private val atomic = checkNotNull(tx.atomicOperation)
-    private val schemaState = checkNotNull(session.txSchemaState) { "Expected transaction-local relationship schema" }
+    private var schemaState = session.txSchemaState
+
+    fun ownsTransaction(candidate: DatabaseSessionEmbedded): Boolean =
+        candidate === session && session.activeTransactionOrNull === tx && tx.isActive &&
+            tx.atomicOperation === atomic && session.effectiveReadAtomicOperation === atomic
 
     fun isCurrent(candidate: DatabaseSessionEmbedded): Boolean =
-        candidate === session && session.activeTransactionOrNull === tx && tx.isActive &&
-            tx.atomicOperation === atomic && session.effectiveReadAtomicOperation === atomic &&
-            session.txSchemaState === schemaState
+        ownsTransaction(candidate) && session.txSchemaState === schemaState
+
+    fun claimNewLayout(label: String): OwnedNewRelationshipLayout {
+        check(ownsTransaction(session)) { "New relationship schema lost the owned writer" }
+        schemaState = checkNotNull(session.txSchemaState) { "Expected transaction-local relationship schema" }
+        return OwnedNewRelationshipLayout(this, label)
+    }
+}
+
+/** Capability for a previously absent stock extent created by the current writer. */
+internal class OwnedNewRelationshipLayout(private val owner: OwnedRelationshipSchema, val label: String) {
+    fun isCurrent(candidate: DatabaseSessionEmbedded): Boolean = owner.isCurrent(candidate)
 
     /** A provisional coordinate is valid only when both actual local ownership views identify the new edge. */
     fun ownsCollection(candidate: DatabaseSessionEmbedded, id: Int): Boolean {
@@ -51,6 +64,7 @@ internal class YouTrackDbRelationshipEndpoints(
     private val session: DatabaseSessionEmbedded, labels: Set<String>,
     extentOpens: YouTrackDbRelationshipEvidenceReader.ExtentOpens?,
     private val newLayout: OwnedNewRelationshipLayout? = null,
+    private val ownedSchema: OwnedRelationshipSchema? = null,
 ) {
     data class Edge(val rid: RID, val source: RID, val target: RID)
 
@@ -114,7 +128,7 @@ internal class YouTrackDbRelationshipEndpoints(
 
     fun guard() {
         check(session.isActiveOnCurrentThread && session.activeTransactionOrNull === tx && tx.isActive &&
-            (if (newLayout == null) session.txSchemaState == null else newLayout.isCurrent(session)) &&
+            (ownedSchema?.isCurrent(session) ?: (session.txSchemaState == null)) &&
             session.effectiveReadAtomicOperation === tx.atomicOperation && !tx.isCallBackProcessingInProgress &&
             session.hooks.isEmpty()) { "Relationship operation requires the original active caller view" }
         if (Thread.currentThread().isInterrupted) throw InterruptedException("Relationship operation interrupted")

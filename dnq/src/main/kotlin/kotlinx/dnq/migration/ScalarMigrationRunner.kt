@@ -66,23 +66,27 @@ internal class ScalarMigrationRunner(
     private val addition = if (nativeIndex == null && backfill != null && required == null) {
         ExistingRelationshipMove.selectPreparedDirected(runtimeDeclarations, backfill.owner, backfill.name, backfill.target)
     } else null
-    private val independent = if (required == null && addition == null && indexedBackfill == null) {
+    // Ordinary scripts and bootstrap use the same model groups, regardless of which ends already exist.
+    private val groups = if (nativeIndex == null && scripts.historicalLink == null) {
+        ExistingRelationshipMove.selectOperationLocalGroups(runtimeDeclarations)
+    } else null
+    private val independent = if (groups == null && required == null && addition == null && indexedBackfill == null) {
         ExistingRelationshipMove.selectIndependentDirected(runtimeDeclarations, scripts.historicalLink)
     } else null
     private val relationship = addition ?: if (indexedBackfill != null) {
         ExistingRelationshipMove.select(runtimeDeclarations, layout = DNQ_RUNTIME)
-    } else if (required == null && independent == null) {
+    } else if (groups == null && required == null && independent == null) {
         scripts.historicalLink?.let { link ->
             require(nativeIndex == null) { "Historical relationships are not supported with the native application index" }
             ExistingRelationshipMove.selectHistoricalDirected(runtimeDeclarations, link.owner, link.name, link.target)
         } ?: ExistingRelationshipMove.select(runtimeDeclarations, layout = DNQ_RUNTIME)
     } else null
-    private val footprint = required?.footprint ?: independent?.footprint
+    private val footprint = groups?.footprint ?: required?.footprint ?: independent?.footprint
         ?: relationship?.let { RelationshipFootprint(it.edgeLabels, it.vertexFields) }
     private val retainedIntermediates = scripts.retainedIntermediates()
-    private val localScripts = scripts.historicalLink == null &&
-        (mode == DiskStartupMode.OPEN_EXISTING && nativeIndex == null || preparesIndexAfterScripts)
-    private val operationLocal = if (localScripts) ExistingRelationshipMove.selectOperationLocal(runtimeDeclarations) else null
+    private val indexedLocal = if (preparesIndexAfterScripts && scripts.historicalLink == null) {
+        ExistingRelationshipMove.selectOperationLocalGroups(runtimeDeclarations)
+    } else null
 
     init {
         require(!preparesIndex || nativeIndex != null) {
@@ -106,9 +110,10 @@ internal class ScalarMigrationRunner(
     } else null
 
     private data class Relationships(
-        val footprint: RelationshipFootprint,
+        val footprint: RelationshipFootprint?,
         val operation: ExistingRelationshipMove.Installed?,
         val independent: ExistingRelationshipMove.IndependentInstalled? = null,
+        val local: ExistingRelationshipMove.OperationLocalScope? = null,
     )
 
     private data class Installed(
@@ -120,12 +125,6 @@ internal class ScalarMigrationRunner(
         val installed: Installed,
         val outcome: ExistingRelationshipMove.Outcome? = null,
         val recheckRelationship: Boolean,
-    )
-
-    private data class UpgradePreflight(
-        val state: ScalarMigrationScripts.HistoryState,
-        val installed: Installed,
-        val operationLocal: ExistingRelationshipMove.OperationLocalScope?,
     )
 
     fun prepareForRuntime(target: DiskMigrationTarget) {
@@ -142,7 +141,8 @@ internal class ScalarMigrationRunner(
             return
         }
         val (installed, outcome, recheckRelationship) = if (target.exclusivelyCreated) {
-            Prepared(initialize(target), recheckRelationship = addition == null && independent == null && relationship?.historicalOnly != true)
+            Prepared(initialize(target), recheckRelationship = groups == null && addition == null &&
+                independent == null && relationship?.historicalOnly != true)
         } else upgrade(target)
 
         // Even after a no-op preflight, readiness is from a newly opened, committed view.
@@ -153,18 +153,11 @@ internal class ScalarMigrationRunner(
                 "${target.description}: unexpected persisted relationship verification receipt"
             }
             val obligation = state.relationshipReceipt
-            val relations = installed.relationships
-            if (relations == null && obligation != null && operationLocal?.isReceipt(obligation) == true) {
-                verifyReceipt(target, session, null, obligation)
-                val proved = operationLocal.footprint
-                ScalarSchemaMigration.preflight(
-                    runtimeDeclarations, session, proved, state.intermediates, requireUnchanged = true,
-                )
-            } else {
-                installed.scalars.verifyPersisted(session)
-                if (obligation != null) verifyReceipt(target, session, relations?.operation, obligation)
-            }
-            if (recheckRelationship) {
+            val relations = if (groups != null && recheckRelationship) acquireOriginalRelationships(session)
+                else installed.relationships
+            installed.scalars.verifyPersisted(session)
+            if (obligation != null) verifyReceipt(target, session, relations?.operation, obligation)
+            if (groups == null && recheckRelationship) {
                 when {
                     relations?.independent != null -> relations.independent.verifyPersisted(session)
                     obligation == null && relations?.operation != null -> relations.operation.verifyPersisted(session)
@@ -193,7 +186,7 @@ internal class ScalarMigrationRunner(
     }
 
     private sealed interface IndexPredecessor {
-        class Scripts(val links: ExistingRelationshipMove.OperationLocalScope, val createLink: Boolean) : IndexPredecessor
+        class Scripts(val links: ExistingRelationshipMove.OperationLocalScope) : IndexPredecessor
         class PreparedBatch(val installed: ExistingRelationshipMove.Installed?) : IndexPredecessor
         class Committed(val receipt: String) : IndexPredecessor
         data object Ready : IndexPredecessor
@@ -234,16 +227,10 @@ internal class ScalarMigrationRunner(
                     }
                     IndexPredecessor.PreparedBatch(indexedBackfill.acquirePreparedOrAbsent(session))
                 }
-                else -> {
-                    val original = checkNotNull(operationLocal).acquireOriginal(session)
-                    val links = if (original.installed) {
-                        ExistingRelationshipMove.acquireInstalledOperationLocal(runtimeDeclarations, session)
-                    } else original
-                    IndexPredecessor.Scripts(links, createLink = !original.installed)
-                }
+                else -> IndexPredecessor.Scripts(checkNotNull(indexedLocal).acquireOriginal(session))
             }
             val absent = when (next) {
-                is IndexPredecessor.Scripts -> next.createLink
+                is IndexPredecessor.Scripts -> next.links.hasAbsent
                 is IndexPredecessor.PreparedBatch -> next.installed == null
                 else -> false
             }
@@ -277,15 +264,11 @@ internal class ScalarMigrationRunner(
             is IndexPredecessor.Scripts -> target.inTransaction(writable = true) { session ->
                 scripts.runPending(
                     session, mapOf(index.sourceClass to setOf(index.scopeProperty)), operationLocalLink = action.links,
-                    finalizeOutcome = if (action.createLink) ::requireCreatedLink else null,
                 )
             }
         }
         return outcome?.let { RelationshipReadiness(it.evidence, it::verifyPersisted) }
     }
-
-    private fun requireCreatedLink(outcome: ExistingRelationshipMove.Outcome?) =
-        checkNotNull(outcome) { "Pending scripts did not create the current link" }
 
     internal class RelationshipReadiness(
         val receipt: String,
@@ -380,50 +363,29 @@ internal class ScalarMigrationRunner(
     }
 
     private fun upgrade(target: DiskMigrationTarget): Prepared {
-        val (state, original, local) = target.inTransaction(writable = false) { session ->
+        val (state, original) = target.inTransaction(writable = false) { session ->
             // No legacy adoption and no recovery from an unmarked physical create.
             val state = readHistory(target, session)
             check(nativeIndex == null || state.pendingIds.isEmpty() && state.relationshipReceipt == null) {
                 "${target.description}: native-index startup does not support pending migration work"
             }
             val receipt = state.relationshipReceipt
-            val localReceipt = receipt != null && operationLocal?.isReceipt(receipt) == true
-            val pendingLocal = localScripts && state.pendingIds.isNotEmpty() && receipt == null &&
-                (operationLocal != null || relationship == null)
-            val original = if (pendingLocal) operationLocal?.acquireOriginal(session) else null
-            val absent = original?.installed == false
-            val relations = when {
-                state.optionalDirectedLinkPreparationPending -> acquirePreparedRelationship(session)
-                original != null -> original.legacyInstalled?.let {
-                    Relationships(checkNotNull(operationLocal).footprint, it)
-                }
-                localReceipt -> {
-                    check(state.pendingIds.isEmpty()) {
-                        "${target.description}: operation-local link readiness requires the completed catalog"
-                    }
-                    Relationships(checkNotNull(operationLocal).footprint, null)
-                }
-                else -> acquireOriginalRelationships(session)
-            }
+            val relations = if (state.optionalDirectedLinkPreparationPending) acquirePreparedRelationship(session)
+                else acquireOriginalRelationships(session, allowAbsent = state.pendingIds.isNotEmpty() && receipt == null)
             check(!state.historicalLinkPending || state.optionalDirectedLinkPreparationPending || relations?.operation != null) {
                 "${target.description}: pending scripts require installed historical link ${scripts.historicalLink?.name}"
             }
             if (receipt != null) {
-                if (independent?.isOperationLocalReceipt(receipt) == true) {
-                    check(state.pendingIds.isEmpty()) { "${target.description}: outstanding compound relationship verification" }
-                    independent.verifyOperationLocalReceipt(session, receipt)
-                } else verifyReceipt(target, session, relations?.operation, receipt)
+                check(groups?.isOperationLocalReceipt(receipt) != true || state.pendingIds.isEmpty()) {
+                    "${target.description}: outstanding relationship verification requires the completed catalog"
+                }
+                verifyReceipt(target, session, relations?.operation, receipt)
             }
-            val installed = acquireInstalled(session, relations, state.intermediates, localAbsent = absent)
-            val permission = when {
-                !pendingLocal -> null
-                absent -> original
-                else -> ExistingRelationshipMove.acquireInstalledOperationLocal(runtimeDeclarations, session, relations?.operation)
-            }
+            val installed = acquireInstalled(session, relations, state.intermediates)
             check(nativeIndex == null || !installed.scalars.needsPreparation && !installed.scalars.needsFinalization) {
                 "${target.description}: native-index startup does not reconcile scalar schema changes"
             }
-            UpgradePreflight(state, installed, permission)
+            state to installed
         }
         state.relationshipReceipt?.let { clearReceipt(target, it) }
 
@@ -438,6 +400,7 @@ internal class ScalarMigrationRunner(
             }
         } else original
         val scalars = installed.scalars
+        val local = installed.relationships?.local
         val needsAttempt = state.pendingIds.isNotEmpty() || scalars.needsFinalization
         if (scalars.needsPreparation) {
             target.inTransaction(writable = true, operation = scalars::prepare)
@@ -448,8 +411,6 @@ internal class ScalarMigrationRunner(
                     scripts.runPending(
                         session, scalars.writableFields, relationship = installed.relationships?.operation,
                         operationLocalLink = local,
-                        finalizeOutcome = if (local is ExistingRelationshipMove.OperationLocalOriginal && !local.installed)
-                            ::requireCreatedLink else null,
                     )
                 }
                 scalars.finalizeSchema(session)
@@ -457,9 +418,8 @@ internal class ScalarMigrationRunner(
             }
         } else null
         // Under the same launcher custody a verified footprint cannot change between read-only views.
-        val verifiedLocalReceipt = state.relationshipReceipt?.let { operationLocal?.isReceipt(it) } == true
-        val recheck = !verifiedLocalReceipt && (independent == null && scripts.historicalLink == null ||
-            scalars.needsPreparation || needsAttempt || state.relationshipReceipt != null)
+        val recheck = if (local != null) local.hasAbsent else independent == null && scripts.historicalLink == null ||
+            scalars.needsPreparation || needsAttempt || state.relationshipReceipt != null
         return Prepared(installed, outcome, recheckRelationship = recheck)
     }
 
@@ -475,7 +435,14 @@ internal class ScalarMigrationRunner(
         }
     }
 
-    private fun acquireOriginalRelationships(session: DatabaseSessionEmbedded): Relationships? {
+    private fun acquireOriginalRelationships(
+        session: DatabaseSessionEmbedded, allowAbsent: Boolean = false,
+    ): Relationships? {
+        groups?.let {
+            val original = it.acquireOriginal(session)
+            check(allowAbsent || !original.hasAbsent) { "Missing current relationship storage" }
+            return Relationships(original.installedFootprint, original.legacyInstalled, local = original)
+        }
         independent?.let {
             val installed = it.acquireOriginal(session)
             return Relationships(installed.footprint, installed.operation, installed)
@@ -490,15 +457,14 @@ internal class ScalarMigrationRunner(
         session: DatabaseSessionEmbedded,
         installed: Relationships?,
         historical: List<IntermediateScalarPlan>,
-        localAbsent: Boolean = false,
     ): Installed {
         verifyRuntimeBackings(session, installed?.footprint)
         nativeIndex?.verifyInstalled(session)
         // A catalog claim is not permission to ignore an arbitrary edge or BAG declaration.
         val proved = installed?.footprint
         val scalars = ScalarSchemaMigration.preflight(
-            runtimeDeclarations, session, if (addition != null || localAbsent) footprint else proved, historical,
-            storedRelationship = proved, requireUnchanged = addition != null || localAbsent,
+            runtimeDeclarations, session, if (addition != null || groups != null) footprint else proved, historical,
+            storedRelationship = proved, requireUnchanged = addition != null,
         )
         return Installed(scalars, installed)
     }
@@ -516,11 +482,14 @@ internal class ScalarMigrationRunner(
         installed: ExistingRelationshipMove.Installed?,
         receipt: String,
     ) {
-        val local = operationLocal?.takeIf { it.isReceipt(receipt) }
-        check(local != null || installed != null) { "${target.description}: relationship verification requires the installed binding" }
         try {
-            if (local != null) local.verifyReceipt(session, receipt)
-            else checkNotNull(installed).verifyPersistedOutcome(session, receipt)
+            when {
+                groups?.isOperationLocalReceipt(receipt) == true -> groups.verifyOperationLocalReceipt(session, receipt)
+                indexedLocal?.isOperationLocalReceipt(receipt) == true -> indexedLocal.verifyOperationLocalReceipt(session, receipt)
+                else -> checkNotNull(installed) {
+                    "${target.description}: relationship verification requires the installed binding"
+                }.verifyPersistedOutcome(session, receipt)
+            }
         } catch (failure: RuntimeException) {
             throw IllegalStateException("${target.description}: persisted relationship verification failed: ${failure.message}", failure)
         }
@@ -541,13 +510,15 @@ internal class ScalarMigrationRunner(
                 "XD-1293: unsupported application index requested during bootstrap"
             }
             // Normal DNQ's untyped link setup does not establish exact endpoint referents.
-            // Install only the selected typed pair, and only during proven-new bootstrap.
-            if (independent != null) independent.prepareNewStore(session)
-            else modeledRelationship?.prepareNewStore(session)
+            when {
+                groups != null -> groups.prepareNewStore(session)
+                independent != null -> independent.prepareNewStore(session)
+                else -> modeledRelationship?.prepareNewStore(session)
+            }
             result.indices
         }
         target.inTransaction(writable = true) { session ->
-            val edgeLabels = independent?.footprint?.edgeLabels ?: modeledRelationship?.edgeLabels.orEmpty()
+            val edgeLabels = groups?.footprint?.edgeLabels ?: independent?.footprint?.edgeLabels ?: modeledRelationship?.edgeLabels.orEmpty()
             session.applyIndices(indices + edgeIndices(edgeLabels))
         }
         nativeIndex?.let { target.withSession(it::buildNew) }

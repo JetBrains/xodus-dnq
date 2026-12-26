@@ -75,6 +75,26 @@ moves=$(mktemp -d)
 
 Abort restores both old assignments. The scripts check both assignments before committing them with their completion IDs. Restart reruns neither move.
 
+## Combine existing and new relationships in one upgrade
+
+V1 has a reviewer and watchers but no project link. A single V2 script reassigns the reviewer, creates and assigns the project link, then adds and removes watchers. A V3 script reads all three relationships and writes a required summary. Neither script declares its relationships in advance.
+
+```sh
+direct=$(mktemp -d)
+stepped=$(mktemp -d)
+"$demo" mixed-links v1 "$direct"
+"$demo" mixed-links v1 "$stepped"
+"$demo" mixed-links v2 "$stepped"
+for store in "$direct" "$stepped"; do
+    "$demo" mixed-links fail "$store"
+    "$demo" mixed-links v3 "$store"
+    "$demo" mixed-links repeat "$store"
+done
+"$demo" mixed-links compare "$direct" "$stepped"
+```
+
+The failed direct upgrade restores the original reviewer and watchers, removes the uncommitted project layout and leaves both scripts pending. The failed stepped upgrade preserves V2 and retries only the summary. Both routes finish with `Sam / Core / Ada, Cam` for `ISSUE-42`. The other issue keeps its original assignments. Repeat launches execute neither script.
+
 ## Add an optional project link to existing issues
 
 Use a fresh directory. V1 contains Issues with `projectCode` and Projects with `code`, but no relationship. V2 installs optional `Issue.project` and links the existing rows by exact code.
