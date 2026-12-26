@@ -38,29 +38,14 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
 
     private val intermediates: List<Intermediate>
     private val managedFields: Map<String, Set<String>>
-    val historicalLink: MigrationHistoricalDirectedLink?
-    val optionalDirectedLinkPreparation: MigrationHistoricalDirectedLink?
 
     init {
         val ids = HashSet<String>()
-        var link: MigrationHistoricalDirectedLink? = null
-        var preparation: MigrationHistoricalDirectedLink? = null
         val producers = linkedMapOf<Pair<String, String>, Intermediate>()
         fun MigrationIntermediateScalar<*>.key() = owner.lowercase() to name.lowercase()
         for (script in catalog) {
             require(script.id.isNotBlank()) { "Migration script IDs must not be blank" }
             require(ids.add(script.id)) { "Duplicate migration script ID: ${script.id}" }
-            script.historicalLink?.let { claim ->
-                require(claim.owner.isNotBlank() && claim.name.isNotBlank() && claim.target.isNotBlank()) {
-                    "Blank historical relationship name in script ${script.id}"
-                }
-                require(link == null || link == claim) { "Conflicting historical relationships in migration catalog" }
-                if (script.preparesOptionalDirectedLink) {
-                    require(link == null) { "Optional link preparation must be the first and only preparation grant" }
-                    preparation = claim
-                }
-                link = claim
-            }
             script.consumes?.let { field ->
                 val claim = producers[field.key()]
                 require(claim != null && claim.field == field) {
@@ -75,8 +60,6 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
                 }
             }
         }
-        historicalLink = link
-        optionalDirectedLinkPreparation = preparation
         intermediates = producers.values.toList()
         managedFields = intermediates.groupBy({ it.field.owner.lowercase() }, { it.field.name.lowercase() })
             .mapValues { it.value.toSet() }
@@ -102,8 +85,6 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
         val pendingIds: List<String>,
         val relationshipReceipt: String?,
         val intermediates: List<IntermediateScalarPlan>,
-        val historicalLinkPending: Boolean,
-        val optionalDirectedLinkPreparationPending: Boolean,
     )
 
     fun readState(session: DatabaseSessionEmbedded): HistoryState {
@@ -117,17 +98,8 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
             }
             IntermediateScalarPlan(it.field, need)
         }
-        var historicalLinkPending = false
-        var optionalDirectedLinkPreparationPending = false
-        val pendingIds = catalog.mapNotNull { script ->
-            if (script.id in completed) null
-            else {
-                if (script.historicalLink != null) historicalLinkPending = true
-                if (script.preparesOptionalDirectedLink) optionalDirectedLinkPreparationPending = true
-                script.id
-            }
-        }
-        return HistoryState(pendingIds, record.relationshipReceipt(), plan, historicalLinkPending, optionalDirectedLinkPreparationPending)
+        val pendingIds = catalog.mapNotNull { script -> script.id.takeUnless { it in completed } }
+        return HistoryState(pendingIds, record.relationshipReceipt(), plan)
     }
 
     fun pendingIds(session: DatabaseSessionEmbedded): List<String> = readState(session).pendingIds
@@ -146,35 +118,18 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
         relationship: ExistingRelationshipMove.Installed? = null,
         reportFailure: (String) -> Unit = {},
         operationLocalLink: ExistingRelationshipMove.OperationLocalScope? = null,
-        finalizeOutcome: ((ExistingRelationshipMove.Outcome?) -> ExistingRelationshipMove.Outcome)? = null,
     ): ExistingRelationshipMove.Outcome? {
         val record = session.readHistory(writable = true)
         check(record.relationshipReceipt() == null) { "An existing relationship receipt must be verified before running migrations" }
         val completed = record.completedIds()
         val pending = catalog.filterNot { it.id in completed }
-        if (pending.isEmpty()) return null
-        val claim = historicalLink
-        if (operationLocalLink != null) {
-            check(claim == null) { "Operation-local access cannot share a catalog with historical relationship grants" }
-            check(relationship == null || relationship === operationLocalLink.legacyInstalled) {
-                "Legacy relationship access must use the exact fallback from the operation-local scope"
-            }
+        if (pending.isEmpty() && !operationLocalLink.requiresFinish()) return null
+        check(operationLocalLink == null || relationship == null || relationship === operationLocalLink.legacyInstalled) {
+            "Legacy relationship access must use the exact fallback from the operation-local scope"
         }
-        if (claim != null && pending.any { it.historicalLink != null }) {
-            val matchesPrepared = optionalDirectedLinkPreparation != null &&
-                relationship?.matchesPreparedLink(claim.owner, claim.name, claim.target) == true
-            val matches = if (pending.any { it.preparesOptionalDirectedLink }) matchesPrepared
-            else matchesPrepared || relationship?.matchesHistoricalLink(claim.owner, claim.name, claim.target) == true
-            check(matches) { "No exact binding for ${claim.owner}.${claim.name} -> ${claim.target}" }
-        }
-        val scriptOutcome = HistoricalScriptEngine().run(
-            session, writableFields, pending, managedFields, relationship, claim,
-            preparedLinkScope = optionalDirectedLinkPreparation != null,
-            operationLocalLink = operationLocalLink,
-        ) {
+        val outcome = HistoricalScriptEngine().run(session, writableFields, pending, managedFields, relationship, operationLocalLink) {
             reportFailure(pending[it - 1].id)
         }
-        val outcome = if (finalizeOutcome == null) scriptOutcome else finalizeOutcome(scriptOutcome)
         if (outcome != null) record.setProperty(RELATIONSHIP_RECEIPT, requireReceipt(outcome.evidence))
         for (script in pending) completed.add(script.id)
         return outcome

@@ -28,8 +28,6 @@ import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.MigrationHistoricalDirectedLink
-import kotlinx.dnq.migration.MigrationRow
-import kotlinx.dnq.migration.MigrationRows
 import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink0_1
@@ -37,14 +35,13 @@ import kotlinx.dnq.xdLink1
 import kotlinx.dnq.xdRequiredStringProp
 import java.nio.file.Path
 
-private const val BACKFILL = "backfill-project-by-code"
+private const val BACKFILL_ID = "backfill-project-by-code"
 private const val OBSERVE = "check-project-backfill"
 private const val FIRST_USE = "set-project-link-at-first-use"
 private const val OBSERVE_FIRST_USE = "check-project-first-use"
 private const val UNMATCHED = "ISSUE-00"
 private const val RESOLVED_PROJECT = "web"
-private val projectLink = MigrationHistoricalDirectedLink("Issue", "project", "Project")
-private val completedScripts = setOf(BACKFILL, OBSERVE)
+private val completedScripts = setOf(BACKFILL_ID, OBSERVE)
 private val completedFirstUse = setOf(FIRST_USE, OBSERVE_FIRST_USE)
 private val projectCodes = setOf("core", RESOLVED_PROJECT)
 
@@ -54,6 +51,8 @@ private enum class ProjectFixture(val database: String, firstCode: String) {
     LEAP("required-project-leap", RESOLVED_PROJECT);
 
     val fingerprint = "xd-1293-$database-demo"
+    val assignId get() = if (this == FIRST_USE_LINK) FIRST_USE else BACKFILL_ID
+    val observeId get() = if (this == FIRST_USE_LINK) OBSERVE_FIRST_USE else OBSERVE
     val completion get() = if (this == FIRST_USE_LINK) completedFirstUse else completedScripts
     val issueCodes = sortedMapOf(UNMATCHED to firstCode, "ISSUE-17" to "core", "ISSUE-42" to "core", "ISSUE-99" to RESOLVED_PROJECT)
     val backfilled = issueCodes.mapValues { (_, code) -> code.takeIf(projectCodes::contains) }
@@ -85,11 +84,7 @@ private fun runProjectBackfillDemo(base: Path, phase: DemoPhase, fixture: Projec
         check(++observations == expectedRuns) { "Unexpected observer execution" }
         if (injected != null) throw injected
     }
-    val scripts = when {
-        create -> emptyList()
-        firstUse -> firstUseProjectScripts(fixture.backfilled, onBackfill, onReadback)
-        else -> projectBackfillScripts(fixture.backfilled, onBackfill, onReadback)
-    }
+    val scripts = if (create) emptyList() else projectBackfillScripts(fixture, onBackfill, onReadback)
 
     if (injected != null) {
         expectProjectBackfillFailure(base, fixture, scripts, injected)
@@ -115,7 +110,7 @@ private fun runProjectBackfillDemo(base: Path, phase: DemoPhase, fixture: Projec
     check(after.links == if (success) fixture.backfilled else fixture.unassigned) { "Unexpected persisted project assignments: ${after.links}" }
     check(after.completed == if (success) fixture.completion else emptySet()) { "Unexpected persisted backfill history" }
     if (success) check(after.bounds == ProjectBounds.OPTIONAL) { "Optional project layout was not installed" }
-    if (create || firstUse && injected != null) check(!after.prepared) { "Unexpected persisted project layout" }
+    if (!success) check(!after.prepared) { "Unexpected persisted project layout" }
     val title = if (firstUse) "Project first use" else "Project backfill"
     println("$title ${phase.title}: prepared=${after.prepared}; completed=${after.completed.sorted()}; backfill executions=$executions; observer executions=$observations")
     for ((issue, project) in after.links.toSortedMap()) {
@@ -131,44 +126,26 @@ private fun expectProjectBackfillFailure(base: Path, fixture: ProjectFixture, sc
 }
 
 private fun projectBackfillScripts(
-    expected: Map<String, String?>, onBackfill: () -> Unit, onReadback: () -> Unit,
+    fixture: ProjectFixture, onBackfill: () -> Unit, onReadback: () -> Unit,
 ): List<MigrationScript> = listOf(
-    MigrationScript.addOptionalDirectedLink(BACKFILL, projectLink) {
-        onBackfill()
-        assignPreparedLink(projectLink, projectAssignments())
-    },
-    MigrationScript(OBSERVE, historicalLink = projectLink) {
-        val actual = rows("Issue").associate { it.requireText("name") to it.linkedRow(projectLink)?.requireText("code") }
-        check(actual == expected) { "Unexpected assignments inside the migration: $actual" }
-        onReadback()
-    },
-)
-
-private fun firstUseProjectScripts(
-    expected: Map<String, String?>, onBackfill: () -> Unit, onReadback: () -> Unit,
-): List<MigrationScript> = listOf(
-    MigrationScript(FIRST_USE) {
+    MigrationScript(fixture.assignId) {
         onBackfill()
         val project = MigrationHistoricalDirectedLink("Issue", "project", "Project")
-        for ((issue, target) in projectAssignments()) issue.setLink(project, target)
+        val byCode = rows("Project").groupBy { it.requireText("code") }
+        for (issue in rows("Issue")) {
+            val code = issue.requireText("projectCode")
+            val candidates = byCode[code].orEmpty()
+            check(candidates.size <= 1) { "Ambiguous project code [$code] on ${issue.requireText("name")}" }
+            candidates.singleOrNull()?.let { issue.setLink(project, it) }
+        }
     },
-    MigrationScript(OBSERVE_FIRST_USE) {
+    MigrationScript(fixture.observeId) {
         val project = MigrationHistoricalDirectedLink("Issue", "project", "Project")
         val actual = rows("Issue").associate { it.requireText("name") to it.linkedRow(project)?.requireText("code") }
-        check(actual == expected) { "Unexpected assignments inside the migration: $actual" }
+        check(actual == fixture.backfilled) { "Unexpected assignments inside the migration: $actual" }
         onReadback()
     },
 )
-
-private fun MigrationRows.projectAssignments(): List<Pair<MigrationRow, MigrationRow>> {
-    val byCode = rows("Project").groupBy { it.requireText("code") }
-    return rows("Issue").mapNotNull { issue ->
-        val code = issue.requireText("projectCode")
-        val matches = byCode[code].orEmpty()
-        check(matches.size <= 1) { "Ambiguous project code [$code] on ${issue.requireText("name")}" }
-        matches.singleOrNull()?.let { issue to it }
-    }
-}
 
 internal enum class ProjectQualificationPhase { RESOLVE, REQUIRE, REPEAT }
 
@@ -185,7 +162,7 @@ internal fun runProjectQualificationDemo(base: Path, phase: ProjectQualification
     XdModel.registerNode(BackfillProject)
     XdModel.registerNode(if (resolve) BackfilledProjectIssue else RequiredBackfilledProjectIssue)
     val scripts = projectBackfillScripts(
-        fixture.backfilled,
+        fixture,
         onBackfill = { error("Replayed completed project backfill") },
         onReadback = { error("Replayed completed project readback") },
     )
@@ -227,7 +204,7 @@ internal fun runRequiredProjectLeapDemo(base: Path, phase: DemoPhase) {
     var backfills = 0
     var observations = 0
     val scripts = projectBackfillScripts(
-        fixture.backfilled,
+        fixture,
         onBackfill = { check(++backfills == expectedRuns) { "Unexpected project leap backfill" } },
         onReadback = {
             check(++observations == expectedRuns) { "Unexpected project leap observer" }
@@ -241,8 +218,8 @@ internal fun runRequiredProjectLeapDemo(base: Path, phase: DemoPhase) {
     after.checkIdentity(before)
     check(backfills == expectedRuns && observations == expectedRuns) { "Unexpected project leap executions" }
     if (injected != null) {
-        check(after.bounds == ProjectBounds.OPTIONAL && after.links == fixture.unassigned && after.completed.isEmpty()) {
-            "Direct failure left assignment, required bounds or script history"
+        check(!after.prepared && after.links == fixture.unassigned && after.completed.isEmpty()) {
+            "Direct failure left project storage, assignments or script history"
         }
     } else after.checkRequired(fixture)
     val title = if (phase == DemoPhase.REPEAT) "V3 repeat" else phase.title

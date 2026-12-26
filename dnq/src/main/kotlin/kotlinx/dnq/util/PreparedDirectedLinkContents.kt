@@ -33,9 +33,12 @@ internal class PreparedDirectedLinkContents(
 ) {
     private class Seen(val edge: Edge, var outgoing: Boolean = false, var incoming: Boolean = false)
 
-    fun requireAbsent(session: DatabaseSessionEmbedded) {
+    fun requireAbsent(session: DatabaseSessionEmbedded, requireEmptySources: Boolean = false) {
         for (field in listOf(outgoing, incoming)) {
             visitFields(session, field) { vertex, _, present ->
+                check(!requireEmptySources || field != outgoing) {
+                    "Scripts did not create missing relationship storage [${field.owner}.${field.name}] for ${vertex.identity}"
+                }
                 check(!present) { "Relationship storage [${field.name}] exists on ${vertex.identity} before link preparation" }
             }
         }

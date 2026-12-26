@@ -39,7 +39,6 @@ import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.Phys
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.Property
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.SchemaFacts
 import jetbrains.exodus.query.metadata.legacyIndexName
-import kotlinx.dnq.migration.MigrationHistoricalDirectedLink
 import kotlinx.dnq.util.LinkStorageRole.INCOMING
 import kotlinx.dnq.util.LinkStorageRole.OUTGOING
 import java.io.DataOutputStream
@@ -61,8 +60,6 @@ internal class ExistingRelationshipMove private constructor(
     private val mapping: ExpectedRelationshipMapping,
     private val layout: RelationshipLabelLayout,
     private val exactStockDirected: Boolean = false,
-    private val preparedContract: Boolean = false,
-    private val directRequiredPreparation: Boolean = false,
 ) {
     val historicalOnly: Boolean get() = mapping.historicalIntent != null
     private val directions = listOfNotNull(primary, reciprocal)
@@ -101,15 +98,39 @@ internal class ExistingRelationshipMove private constructor(
         }
     }
     private val classes = fields.keys
-    private val preparedContents = if (preparedContract) directedContents() else null
 
     private fun directedContents() = PreparedDirectedLinkContents(
         primary.label, bags.single { it.role == OUTGOING }, bags.single { it.role == INCOMING }, ::stockField,
     )
 
-    private fun preparedStockVariant() = ExistingRelationshipMove(
-        capture, primary, null, mapping, layout, exactStockDirected = true, preparedContract = true,
-    )
+    private fun optionalPredecessor(): ExistingRelationshipMove {
+        val use = primary.use
+        val end = use.end.declaration
+        val optionalUse = use.copy(end = use.end.copy(declaration = end.copy(cardinality = _0_1)))
+        val label = primary.label
+        val edge = primary.edge.copy(uses = listOf(optionalUse), storage = optionalUse.requirements(label))
+        val optionalMapping = ExpectedRelationshipMapping(
+            ExpectedRelationshipTarget(mapOf(label to edge), emptyList(), emptyList(), emptyMap()),
+        )
+        return ExistingRelationshipMove(capture, optionalMapping.select(end.property, use.end.slot),
+            null, optionalMapping, layout, exactStockDirected = true)
+    }
+
+    /** Metadata-only: a stored predecessor never serves as evidence of actual required coverage. */
+    private fun localLayout(session: DatabaseSessionEmbedded): LocalLayout {
+        if (!exactStockDirected) return LocalLayout(this, acquireOriginal(session))
+        val absent = session.schema.getClass(primary.label) == null
+        if (absent) verifyStockDirectedFootprint(session, present = false)
+        if (requiredSingleton) {
+            val outgoing = bags.single { it.role == OUTGOING }
+            val field = session.schema.getClass(outgoing.owner).getProperty(outgoing.name)
+            if (absent || field != null && field.min == "0" && field.max == "1" && !field.isMandatory && !field.isNotNull) {
+                val optional = optionalPredecessor()
+                return LocalLayout(optional, if (absent) null else optional.acquireOriginal(session), this)
+            }
+        }
+        return LocalLayout(this, if (absent) null else acquireOriginal(session))
+    }
 
     companion object {
         const val MAX_RECEIPT_LENGTH = 256
@@ -119,49 +140,6 @@ internal class ExistingRelationshipMove private constructor(
         private const val OPERATION_LOCAL_RECEIPT = "1-operation-local-directed"
         private const val TWO_DIRECTED_MOVES_RECEIPT = "1-two-directed-moves"
         private const val COMPOUND_RADIX = 36
-
-        /** The optional predecessor is an expected storage contract, not a second current declaration. */
-        fun selectRequiredDirectedTightening(
-            capture: CompleteDeclarationCapture, owner: String, name: String, target: String,
-        ): RequiredDirectedTightening? {
-            val layout = RelationshipLabelLayout.DNQ_RUNTIME
-            val current = requireNotNull(select(capture, layout)) { "Missing current declaration for link tightening" }
-            val end = current.primary.use.end.declaration
-            require(!owner.equals(target, ignoreCase = true) && end.databaseNameOverride == null &&
-                end.property.kotlinName == name && current.matchesDirectedSingleton(owner, name, target, end.cardinality) &&
-                (end.cardinality == _0_1 || end.cardinality == _1)) {
-                "Tightening requires the exact current stock directed singleton"
-            }
-            current.requireUncontestedStockDeclarations()
-            if (end.cardinality == _0_1) return null
-
-            val required = ExistingRelationshipMove(capture, current.primary, null, current.mapping, layout,
-                exactStockDirected = true)
-            val use = current.primary.use
-            val optionalUse = use.copy(end = use.end.copy(declaration = end.copy(cardinality = _0_1)))
-            val label = current.primary.label
-            val optionalEdge = current.primary.edge.copy(uses = listOf(optionalUse), storage = optionalUse.requirements(label))
-            val optionalMapping = ExpectedRelationshipMapping(
-                ExpectedRelationshipTarget(mapOf(label to optionalEdge), emptyList(), emptyList(), emptyMap()),
-            )
-            val optional = ExistingRelationshipMove(capture,
-                optionalMapping.select(end.property, use.end.slot), null, optionalMapping, layout, exactStockDirected = true)
-            return RequiredDirectedTightening(optional, required)
-        }
-
-        fun selectPreparedDirected(
-            capture: CompleteDeclarationCapture, owner: String, name: String, target: String,
-        ): ExistingRelationshipMove {
-            val layout = RelationshipLabelLayout.DNQ_RUNTIME
-            val current = requireNotNull(select(capture, layout)) { "Missing current declaration for prepared link" }
-            val end = current.primary.use.end.declaration
-            require(!owner.equals(target, ignoreCase = true) && current.matchesDirectedSingleton(owner, name, target) &&
-                end.databaseNameOverride == null && end.property.kotlinName == name) {
-                "Preparation requires the exact current stock optional directed singleton"
-            }
-            return ExistingRelationshipMove(capture, current.primary, null, current.mapping, layout,
-                exactStockDirected = true, preparedContract = true).also { it.requireUncontestedStockDeclarations() }
-        }
 
         fun selectHistoricalDirected(
             capture: CompleteDeclarationCapture, owner: String, name: String, target: String,
@@ -182,51 +160,6 @@ internal class ExistingRelationshipMove private constructor(
             }
             selected.requireUncontestedStockDeclarations()
             return selected
-        }
-
-        /** Explicit historical catalogs and recovery of old two-move receipts. */
-        fun selectIndependentDirected(
-            capture: CompleteDeclarationCapture, grant: MigrationHistoricalDirectedLink?,
-        ): IndependentDirected? {
-            val ends = capture.declarations.types.values.flatMap { it.endpoints }
-            if (ends.size < 2 || ends.any { it.endType != DirectedAssociationEnd }) return null
-            val layout = RelationshipLabelLayout.DNQ_RUNTIME
-            val mapping = ExpectedRelationshipMapping(capture, layout)
-            val plans = ends.map { end ->
-                selectCurrentStockDirected(capture, mapping, end.property.owner, end.databaseName, end.oppositeType)
-            }.sortedBy { it.primary.label }
-            require(capture.links.keys == plans.mapTo(hashSetOf()) { it.primary.use.end.slot } &&
-                plans.map { it.primary.label.lowercase() }.toSet().size == plans.size) {
-                "Competing independent directed relationship labels"
-            }
-            val operation = grant?.let {
-                requireNotNull(plans.singleOrNull { plan -> plan.matchesDirectedSingleton(it.owner, it.name, it.target) }) {
-                    "Directed relationship grant does not match exactly one current end"
-                }
-            }
-            return IndependentDirected(plans, operation)
-        }
-
-        private fun selectCurrentStockDirected(
-            capture: CompleteDeclarationCapture, mapping: ExpectedRelationshipMapping,
-            owner: String, name: String, target: String,
-        ): ExistingRelationshipMove {
-            val end = requireNotNull(capture.declarations.types[owner]?.endpoints?.singleOrNull { it.databaseName == name }) {
-                "No exact declared installed link [$owner.$name]"
-            }
-            require(end.endType == DirectedAssociationEnd && end.cardinality == _0_1 && end.oppositeType == target &&
-                end.registrationCategory == NATURAL && end.property.owner == owner && end.property.kotlinName == name &&
-                end.databaseNameOverride == null && end.oppositeProperty == null && end.oppositeDatabaseNameOverride == null &&
-                end.installedExtension == null) { "Not an exact stock optional directed link [$owner.$name -> $target]" }
-            val slot = LinkSlotId(owner, name)
-            val binding = mapping.select(end.property, slot)
-            val origin = requireNotNull(binding.use.provenance) { "Missing runtime relationship origin for $slot" }
-            require(binding.edge.uses.size == 1 && binding.use.effectiveSources == setOf(owner) &&
-                binding.indexFields.isEmpty() && origin.declaringType == owner &&
-                origin.delegateTargetCategory == NATURAL && origin.installedPluginOrdinals.isEmpty()) {
-                "Unsupported stock directed binding at $slot"
-            }
-            return stockDirected(capture, mapping, binding, owner, target)
         }
 
         private fun stockDirected(
@@ -288,7 +221,8 @@ internal class ExistingRelationshipMove private constructor(
                     }
                     val group = selectGroup(capture, mapping, layout, listOfNotNull(binding, opposite))
                     val end = group.primary.use.end.declaration
-                    add(if (group.matchesDirectedSingleton(end.property.owner, end.databaseName, end.oppositeType) &&
+                    add(if ((end.cardinality == _0_1 || end.cardinality == _1) &&
+                        group.matchesDirectedSingleton(end.property.owner, end.databaseName, end.oppositeType, end.cardinality) &&
                         !end.oppositeType.equals(end.property.owner, ignoreCase = true) &&
                         end.databaseNameOverride == null && end.property.kotlinName == end.databaseName) {
                         stockDirected(capture, mapping, group.primary, end.property.owner, end.oppositeType)
@@ -391,14 +325,28 @@ internal class ExistingRelationshipMove private constructor(
         }
     }
 
-    private fun verifyFirstUseReceipt(session: DatabaseSessionEmbedded, evidence: String) {
-        require(evidence.length <= MAX_RECEIPT_LENGTH) { "Oversized operation-local relationship receipt" }
+    private fun verifyFinalizedReceipt(session: DatabaseSessionEmbedded, evidence: String) {
+        require(evidence.length <= MAX_RECEIPT_LENGTH) { "Oversized required transition receipt" }
         val parts = evidence.split(':')
-        require(parts.size == 3 && parts[0] == OPERATION_LOCAL_RECEIPT &&
-            parts[2].matches(Regex("[0-9a-f]{64}"))) { "Invalid operation-local relationship receipt" }
+        require(parts.size == 3 && parts[0] == FINALIZED_REQUIRED_RECEIPT &&
+            parts[2].matches(Regex("[0-9a-f]{64}"))) { "Invalid required transition receipt" }
         val installed = acquireOriginal(session)
-        installed.verifyOperationLocalBindingWitness(parts[1])
-        installed.open(session).verifyPreparedAssignments(parts[2])
+        installed.verifyBindingWitness(parts[1])
+        installed.open(session).verifyRequiredMembershipWitness(directedContents(), parts[2])
+    }
+
+    private fun verifyFirstUseReceipt(session: DatabaseSessionEmbedded, evidence: String) =
+        verifyOptionalAssignmentsReceipt(session, evidence, firstUse = true)
+
+    private fun verifyOptionalAssignmentsReceipt(session: DatabaseSessionEmbedded, evidence: String, firstUse: Boolean) {
+        require(evidence.length <= MAX_RECEIPT_LENGTH) { "Oversized optional relationship receipt" }
+        val parts = evidence.split(':')
+        val kind = if (firstUse) OPERATION_LOCAL_RECEIPT else PREPARED_ASSIGNMENTS_RECEIPT
+        require(parts.size == 3 && parts[0] == kind &&
+            parts[2].matches(Regex("[0-9a-f]{64}"))) { "Invalid optional relationship receipt" }
+        val installed = acquireOriginal(session)
+        if (firstUse) installed.verifyOperationLocalBindingWitness(parts[1]) else installed.verifyBindingWitness(parts[1])
+        installed.open(session).verifyPreparedAssignments(directedContents(), parts[2])
     }
 
     internal interface OperationLocalAccess {
@@ -426,168 +374,56 @@ internal class ExistingRelationshipMove private constructor(
         fun acquireOriginal(session: DatabaseSessionEmbedded): OperationLocalScope {
             requireCommitted(session)
             requireCallerView(session)
-            val bindings = plans.associateWith { plan ->
-                if (plan.exactStockDirected && session.schema.getClass(plan.primary.label) == null) {
-                    plan.verifyStockDirectedFootprint(session, present = false)
-                    null
-                } else plan.acquireOriginal(session)
-            }
-            return OperationLocalScope(capture, mapping, bindings, session.storage, footprint)
+            return OperationLocalScope(capture, mapping, plans.map { it.localLayout(session) }, session.storage, footprint)
         }
 
-        fun isOperationLocalReceipt(evidence: String): Boolean =
-            evidence.startsWith("$OPERATION_LOCAL_RECEIPT:") || evidence.startsWith("$TWO_DIRECTED_MOVES_RECEIPT:")
+        fun isOperationLocalReceipt(evidence: String): Boolean {
+            val kind = evidence.substringBefore(':')
+            return kind == OPERATION_LOCAL_RECEIPT || kind == TWO_DIRECTED_MOVES_RECEIPT ||
+                kind == PREPARED_ASSIGNMENTS_RECEIPT || kind == FINALIZED_REQUIRED_RECEIPT ||
+                plans.size > 1 && plans.any { it.recognizesOldEditKind(kind) }
+        }
 
         fun verifyOperationLocalReceipt(session: DatabaseSessionEmbedded, evidence: String) {
-            if (evidence.startsWith("$OPERATION_LOCAL_RECEIPT:")) {
-                val plan = plans.singleOrNull()
-                require(plan != null && plan.exactStockDirected) { "Existing first-use receipt requires one stock directed end" }
-                plan.preparedStockVariant().verifyFirstUseReceipt(session, evidence)
-            } else {
-                val old = requireNotNull(selectIndependentDirected(capture, grant = null)) {
-                    "Existing compound receipt requires its two stock directed ends"
-                }
-                old.verifyOperationLocalReceipt(session, evidence)
-            }
-        }
-    }
-
-    internal class OperationLocalScope internal constructor(
-        private val capture: CompleteDeclarationCapture,
-        private val mapping: ExpectedRelationshipMapping,
-        private val bindings: Map<ExistingRelationshipMove, Installed?>,
-        private val storage: Storage,
-        footprint: RelationshipFootprint,
-    ) {
-        val legacyInstalled = bindings.values.singleOrNull()
-        val hasAbsent = bindings.values.any { it == null }
-        val installedFootprint = if (!hasAbsent) footprint else
-            bindings.filterValues { it != null }.keys.takeIf { it.isNotEmpty() }?.let(::relationshipFootprint)
-
-        fun open(session: DatabaseSessionEmbedded): OperationLocalAccess {
-            check(session.storage === storage) { "Wrong operation-local relationship target" }
-            requireCallerView(session)
-            return LocalOperations(capture, mapping, bindings, session)
-        }
-    }
-
-    internal class RequiredDirectedTightening internal constructor(
-        private val optional: ExistingRelationshipMove,
-        private val required: ExistingRelationshipMove,
-    ) {
-        private val outgoing = required.bags.single { it.role == OUTGOING }
-        private val contents = optional.directedContents()
-        private val prepared by lazy {
-            ExistingRelationshipMove(optional.capture, optional.primary, null, optional.mapping, optional.layout,
-                exactStockDirected = true, preparedContract = true, directRequiredPreparation = true)
-        }
-        val footprint = RelationshipFootprint(required.edgeLabels, required.vertexFields)
-
-        /** The direct attempt starts from the same exact, empty optional backing as ordinary backfill. */
-        fun prepareAbsentLink(session: DatabaseSessionEmbedded) = prepared.prepareAbsentLink(session)
-
-        fun acquirePreparedOrAbsent(session: DatabaseSessionEmbedded): Installed? = prepared.acquirePreparedOrAbsent(session)
-
-        /** After scripts and before the runner writes the receipt or completion IDs, still in its writer. */
-        fun finalizePrepared(session: DatabaseSessionEmbedded, outcome: Outcome?): Outcome {
-            val proof = checkNotNull(outcome?.pendingRequired) { "Missing pending required assignment coverage" }
-            val receipt = proof.seal(session, prepared, outgoing)
-            return required.Outcome(receipt, ::verifyFinalizedReceipt)
-        }
-
-        /** Check observed final metadata and every physical membership in the fresh committed view. */
-        fun verifyFinalizedReceipt(session: DatabaseSessionEmbedded, evidence: String) {
-            require(evidence.length <= MAX_RECEIPT_LENGTH) { "Oversized required transition receipt" }
-            val parts = evidence.split(':')
-            require(parts.size == 3 && parts[0] == FINALIZED_REQUIRED_RECEIPT &&
-                parts[2].matches(Regex("[0-9a-f]{64}"))) { "Invalid required transition receipt" }
-            val installed = verifyRequired(session)
-            installed.verifyBindingWitness(parts[1])
-            installed.open(session).verifyRequiredMembershipWitness(contents, parts[2])
-        }
-
-        /** Null is exact required metadata; a non-null proof covers every current source under launcher custody. */
-        fun acquireOriginal(session: DatabaseSessionEmbedded): OptionalCoverage? {
             requireCommitted(session)
             requireCallerView(session)
-            val field = session.schema.getClass(outgoing.owner)?.getProperty(outgoing.name)
-            if (field == null || field.min != "0" || field.max != "1" || field.isMandatory || field.isNotNull) {
-                verifyRequired(session)
-                return null
+            require(evidence.length <= MAX_RECEIPT_LENGTH) { "Oversized operation-local relationship receipt" }
+            val kind = evidence.substringBefore(':')
+            when (kind) {
+                OPERATION_LOCAL_RECEIPT, PREPARED_ASSIGNMENTS_RECEIPT, FINALIZED_REQUIRED_RECEIPT -> {
+                    val plan = plans.singleOrNull()
+                    require(plan != null && plan.exactStockDirected &&
+                        plan.requiredSingleton == (kind == FINALIZED_REQUIRED_RECEIPT)) {
+                        "Existing relationship receipt requires its exact stock directed bounds"
+                    }
+                    when (kind) {
+                        OPERATION_LOCAL_RECEIPT -> plan.verifyFirstUseReceipt(session, evidence)
+                        PREPARED_ASSIGNMENTS_RECEIPT -> plan.verifyOptionalAssignmentsReceipt(session, evidence, firstUse = false)
+                        else -> plan.verifyFinalizedReceipt(session, evidence)
+                    }
+                }
+                TWO_DIRECTED_MOVES_RECEIPT -> verifyCompoundReceipt(session, evidence)
+                else -> {
+                    val parts = evidence.split(':')
+                    require(parts.size >= 3 && plans.size > 1) { "Invalid legacy relationship receipt" }
+                    val proved = plans.asSequence().filter { it.recognizesOldEditKind(kind) }.mapNotNull { plan ->
+                        plan.localLayout(session).takeIf { it.tightenTo == null }?.installed
+                    }.singleOrNull { it.matchesBindingWitness(parts[parts.lastIndex - 1]) }
+                    checkNotNull(proved) { "Legacy receipt has no unique installed relationship binding" }
+                    proved.verifyPersistedOutcome(session, evidence)
+                }
             }
-            val original = optional.acquireOriginal(session)
-            original.open(session).requireCoverage(contents)
-            return OptionalCoverage(session.storage, original, outgoing)
         }
 
-        /** Exact typed and stock index metadata only, in the caller's committed view. */
-        fun verifyRequired(session: DatabaseSessionEmbedded): Installed = required.acquireOriginal(session)
-    }
-
-    internal class OptionalCoverage internal constructor(
-        private val storage: Storage,
-        private val original: Installed,
-        private val outgoing: ExpectedLinkStorage,
-    ) {
-        private var consumed = false
-
-        /** Only the launcher may carry this proof from its original read into the owned schema transaction. */
-        fun tighten(session: DatabaseSessionEmbedded) {
-            check(session.storage === storage && !consumed) { "Wrong target or spent relationship coverage" }
-            original.verifyPersisted(session)
-            consumed = true
-            tightenOutgoing(session, outgoing)
-        }
-    }
-
-    /** Short-lived owned-writer evidence; the finalized receipt retains no transaction handles. */
-    internal class PendingRequiredAssignments internal constructor(
-        private val owner: ExistingRelationshipMove,
-        private val installed: Installed,
-        private val view: YouTrackDbBoundRelationshipView,
-        private val coveredStamp: Long,
-        private val membershipWitness: String,
-    ) {
-        private var consumed = false
-
-        fun seal(session: DatabaseSessionEmbedded, expected: ExistingRelationshipMove, outgoing: ExpectedLinkStorage): String {
-            check(owner === expected && !consumed) { "Wrong or spent pending required assignment proof" }
-            view.requireCurrent(session, coveredStamp)
-            installed.verifyCurrent(session)
-            val requiredWitness = installed.expectedRequiredBindingWitness(outgoing)
-            consumed = true
-            tightenOutgoing(session, outgoing)
-            return "$FINALIZED_REQUIRED_RECEIPT:$requiredWitness:$membershipWitness"
-        }
-    }
-
-    internal class IndependentDirected internal constructor(
-        private val plans: List<ExistingRelationshipMove>,
-        private val granted: ExistingRelationshipMove?,
-    ) {
-        val footprint = relationshipFootprint(plans)
-
-        /** Current declarations share typed preparation, never a descriptor-driven bootstrap. */
-        fun prepareNewStore(session: DatabaseSessionEmbedded) {
-            val first = plans.first()
-            YouTrackDbRelationshipSchemaPreparation(first.capture, plans.flatMap { it.selections }, first.mapping)
-                .prepareNewStore(session)
-        }
-
-        fun acquireOriginal(session: DatabaseSessionEmbedded): IndependentInstalled {
-            val ordered = plans.map { it.acquireOriginal(session) }
-            val operation = granted?.let { ordered[plans.indexOf(it)] }
-            return IndependentInstalled(footprint, ordered, operation)
-        }
-
-        fun isOperationLocalReceipt(evidence: String) = evidence.startsWith("$TWO_DIRECTED_MOVES_RECEIPT:")
-
-        fun verifyOperationLocalReceipt(session: DatabaseSessionEmbedded, evidence: String) {
-            check(granted == null && plans.size == 2) { "A legacy compound receipt requires exactly its two ungranted bindings" }
-            require(evidence.length <= MAX_RECEIPT_LENGTH) { "Oversized compound relationship receipt" }
+        /** Only interrupted migrations from the former two-move writer use this encoding. */
+        private fun verifyCompoundReceipt(session: DatabaseSessionEmbedded, evidence: String) {
+            check(plans.size == 2 && plans.all { it.exactStockDirected && !it.requiredSingleton }) {
+                "A legacy compound receipt requires exactly its two optional directed bindings"
+            }
             val parts = evidence.split(':')
-            require(parts.size == 14 && parts[0] == TWO_DIRECTED_MOVES_RECEIPT &&
-                parts.last().matches(Regex("[0-9a-f]{64}"))) { "Invalid compound relationship receipt" }
+            require(parts.size == 14 && parts.last().matches(Regex("[0-9a-f]{64}"))) {
+                "Invalid compound relationship receipt"
+            }
             fun id(index: Int): Physical {
                 val collection = parts[index].toIntOrNull(COMPOUND_RADIX)
                 val position = parts[index + 1].toLongOrNull(COMPOUND_RADIX)
@@ -601,25 +437,34 @@ internal class ExistingRelationshipMove private constructor(
             require(moves.all { it.source != it.former && it.source != it.destination && it.former != it.destination }) {
                 "Duplicate operand in compound relationship receipt"
             }
-            acquireOriginal(session).verifyCompound(session, moves, parts.last())
-        }
-    }
-
-    internal class IndependentInstalled internal constructor(
-        val footprint: RelationshipFootprint,
-        private val ordered: List<Installed>,
-        val operation: Installed?,
-    ) {
-
-        fun verifyPersisted(session: DatabaseSessionEmbedded) {
-            for (installed in ordered) installed.verifyPersisted(session)
-        }
-
-        internal fun verifyCompound(session: DatabaseSessionEmbedded, moves: List<Move>, expected: String) {
+            val ordered = plans.sortedBy { it.primary.label }.map { it.acquireOriginal(session) }
             val actual = compoundWitness(ordered) { index, installed ->
                 installed.open(session).currentMoveMembership(moves[index])
             }
-            check(actual == expected) { "Compound relationship receipt does not match both installed moves" }
+            check(actual == parts.last()) { "Compound relationship receipt does not match both installed moves" }
+        }
+    }
+
+    internal data class LocalLayout(val plan: ExistingRelationshipMove, val installed: Installed?, val tightenTo: ExistingRelationshipMove? = null)
+
+    internal class OperationLocalScope internal constructor(
+        private val capture: CompleteDeclarationCapture,
+        private val mapping: ExpectedRelationshipMapping,
+        private val bindings: List<LocalLayout>,
+        private val storage: Storage,
+        footprint: RelationshipFootprint,
+    ) {
+        val needsFinalization = bindings.any { it.tightenTo != null }
+        val legacyInstalled = bindings.singleOrNull()?.takeUnless { needsFinalization }?.installed
+        val hasAbsent = bindings.any { it.installed == null }
+        val installedFootprint = if (!hasAbsent) footprint else
+            bindings.mapNotNull { (plan, installed) -> if (installed == null) null else plan }
+                .takeIf { it.isNotEmpty() }?.let(::relationshipFootprint)
+
+        fun open(session: DatabaseSessionEmbedded): OperationLocalAccess {
+            check(session.storage === storage) { "Wrong operation-local relationship target" }
+            requireCallerView(session)
+            return LocalOperations(capture, mapping, bindings, session)
         }
     }
 
@@ -630,13 +475,14 @@ internal class ExistingRelationshipMove private constructor(
     private class LocalOperations(
         private val capture: CompleteDeclarationCapture,
         private val mapping: ExpectedRelationshipMapping,
-        private val original: Map<ExistingRelationshipMove, Installed?>,
+        layouts: List<LocalLayout>,
         private val session: DatabaseSessionEmbedded,
     ) : OperationLocalAccess {
         private val schema = OwnedRelationshipSchema(session)
         private val tx = session.activeTransaction
+        private val original = layouts.associateBy { it.plan }
         private val current = buildMap {
-            for (plan in original.keys) for (binding in plan.directions) {
+            for ((plan) in layouts) for (binding in plan.directions) {
                 val end = binding.use.end.declaration
                 if (end.databaseName == end.property.kotlinName && end.databaseNameOverride == null) {
                     put(LocalLink(binding.use.source, end.databaseName, binding.use.target), LocalEnd(plan, binding))
@@ -682,13 +528,14 @@ internal class ExistingRelationshipMove private constructor(
             }
         }
 
-        private fun bind(plan: ExistingRelationshipMove, write: Boolean): LocalBinding? {
+        private fun bind(plan: ExistingRelationshipMove, write: Boolean, onlyIfEmpty: Boolean = false): LocalBinding? {
             active[plan]?.let { return it }
-            val installed = original[plan]
-            val absent = installed == null && plan in original
+            val declared = original[plan]
+            val installed = declared?.installed
+            val absent = declared != null && installed == null
             val layout = if (absent) {
                 plan.verifyStockDirectedFootprint(session, present = false)
-                plan.directedContents().requireAbsent(session)
+                plan.directedContents().requireAbsent(session, requireEmptySources = onlyIfEmpty)
                 if (!write) return null
                 val label = plan.primary.label
                 plan.prepareNewStore(session)
@@ -732,16 +579,21 @@ internal class ExistingRelationshipMove private constructor(
 
         override fun finish(): Outcome? {
             guard()
-            finished = true
-            check(original.all { (plan, installed) -> installed != null || plan in active }) {
-                "Operation-local scripts did not install all required current relationship layouts"
+            for ((plan, installed, tightenTo) in original.values) {
+                if (installed == null || tightenTo != null) bind(plan, write = true, onlyIfEmpty = true)
             }
-            // Only the original unary first-use path leaves its existing receipt kind.
-            val unary = original.keys.singleOrNull()?.let(active::get)
+            finished = true
+            // Verify every edited graph and every tightening candidate before changing required bounds.
             var receipt: Outcome? = null
-            for (binding in active.values) {
-                val assignments = binding.verifyPending()
-                if (assignments != null && binding === unary) receipt = binding.firstUseReceipt(assignments)
+            for ((plan, binding) in active) {
+                val required = original[plan]?.tightenTo != null
+                val assignments = binding.verifyPending(required)
+                if (!required && original.keys.singleOrNull() === plan && !assignments.isNullOrEmpty()) {
+                    receipt = binding.firstUseReceipt(assignments)
+                }
+            }
+            for ((plan, _, tightenTo) in original.values) {
+                if (tightenTo != null) active.getValue(plan).tighten(tightenTo)
             }
             return receipt
         }
@@ -750,7 +602,7 @@ internal class ExistingRelationshipMove private constructor(
     /** In-memory expectations for edited adjacencies, derived from the exact native plan and checked on readback. */
     private class LocalBinding(
         private val plan: ExistingRelationshipMove, private val session: DatabaseSessionEmbedded,
-        schema: OwnedRelationshipSchema, private val layout: OwnedNewRelationshipLayout?, private val facts: BindingFacts,
+        private val schema: OwnedRelationshipSchema, private val layout: OwnedNewRelationshipLayout?, private val facts: BindingFacts,
     ) {
         private val view = YouTrackDbBoundRelationshipView.prepare(
             session, plan.capture, plan.selections, mapping = plan.mapping, ownedSchema = schema, newLayout = layout,
@@ -874,15 +726,27 @@ internal class ExistingRelationshipMove private constructor(
             expected.putAll(changed)
         }
 
-        fun verifyPending(): Map<Physical, Physical>? {
+        fun verifyPending(required: Boolean): Map<Physical, Physical>? {
             check(plan.observeBound(session, layout) == facts) { "Relationship layout changed within the owned writer" }
             for ((key, peers) in expected) check(membership(key) == peers) { "Pending physical membership changed" }
             for ((child, roles) in expectedParents) verifyParent(child, roles)
-            return if (layout == null) null else firstUseAssignments()
+            if (layout != null) return firstUseAssignments(required)
+            if (required) plan.directedContents().requireCoverage(view)
+            return null
         }
 
-        private fun firstUseAssignments(): Map<Physical, Physical> {
-            val assignments = plan.directedContents().read(view)
+        fun tighten(required: ExistingRelationshipMove) {
+            check(schema.isCurrent(session)) { "Required relationship tightening lost the owned schema" }
+            val outgoing = required.bags.single { it.role == OUTGOING }
+            tightenOutgoing(session, outgoing)
+            schema.claimChanges()
+            check(required.observeBound(session, layout) == facts.withRequired(outgoing)) {
+                "Required relationship tightening changed more than its outgoing bounds"
+            }
+        }
+
+        private fun firstUseAssignments(required: Boolean): Map<Physical, Physical> {
+            val assignments = plan.directedContents().read(view, required)
             var sources = 0
             for ((adjacency, peers) in expected) if (adjacency.outgoing) {
                 sources++
@@ -890,19 +754,27 @@ internal class ExistingRelationshipMove private constructor(
                     "Unexpected operation-local relationship membership in new extent"
                 }
             }
-            check(sources > 0 && sources == assignments.size) { "Unexpected assignments in new extent" }
+            check(sources == assignments.size) { "Unexpected assignments in new extent" }
             return assignments
         }
 
         fun firstUseReceipt(assignments: Map<Physical, Physical>): Outcome {
             val receipt = "$OPERATION_LOCAL_RECEIPT:${facts.digest(allocatedEdge = plan.primary.label)}:" +
                 assignmentWitness(assignments)
-            return plan.Outcome(receipt, plan.preparedStockVariant()::verifyFirstUseReceipt)
+            return plan.Outcome(receipt, plan::verifyFirstUseReceipt)
         }
     }
 
     internal data class BindingFacts(val schema: SchemaFacts, val collections: Map<String, Set<Int>>) {
-        fun digest(tightened: ExpectedLinkStorage? = null, allocatedEdge: String? = null) = witness {
+        fun withRequired(outgoing: ExpectedLinkStorage): BindingFacts {
+            val row = schema.classes.getValue(outgoing.owner)
+            fun tighten(fields: Map<String, Property>): Map<String, Property> = fields + (outgoing.name to
+                fields.getValue(outgoing.name).copy(min = "1", mandatory = true, notNull = true))
+            val bound = row.copy(declared = tighten(row.declared), effective = tighten(row.effective))
+            return copy(schema = schema.copy(classes = schema.classes + (outgoing.owner to bound)))
+        }
+
+        fun digest(allocatedEdge: String? = null) = witness {
             for ((owner, ids) in collections.toSortedMap()) {
                 writeUTF(owner)
                 writeInt(ids.size)
@@ -917,9 +789,8 @@ internal class ExistingRelationshipMove private constructor(
                 writeBoolean(name in schema.abstractClasses)
                 writeInt(cls.bases.size)
                 for (base in cls.bases.sorted()) writeUTF(base)
-                val field = tightened?.takeIf { it.owner == name }?.name
-                properties(cls.declared, field)
-                properties(cls.effective, field)
+                properties(cls.declared)
+                properties(cls.effective)
             }
         }
     }
@@ -981,6 +852,9 @@ internal class ExistingRelationshipMove private constructor(
         return layout == RelationshipLabelLayout.DNQ_RUNTIME && reciprocal == null && end.endType == DirectedAssociationEnd &&
             end.cardinality == cardinality && primary.use.source == owner && end.databaseName == name && primary.use.target == target
     }
+
+    private fun recognizesOldEditKind(kind: String): Boolean =
+        kind == receiptKind || collectionOnly && kind == additionReceiptKind
 
     private fun stockField(name: String): Boolean =
         bags.any { name.equals(it.name, ignoreCase = true) } || helpers.any { name.equals(it, ignoreCase = true) }
@@ -1106,29 +980,6 @@ internal class ExistingRelationshipMove private constructor(
         YouTrackDbRelationshipSchemaPreparation(capture, selections, mapping).prepareNewStore(session)
     }
 
-    /** The runner owns the schema transaction, including creation of the stock edge index before commit. */
-    fun prepareAbsentLink(session: DatabaseSessionEmbedded) {
-        val contents = checkNotNull(preparedContents) { "Link creation requires explicit preparation intent" }
-        requireCommitted(session)
-        requireCallerView(session)
-        verifyStockDirectedFootprint(session, present = false)
-        contents.requireAbsent(session)
-        prepareNewStore(session)
-    }
-
-    /** In the original committed pending view, prove no layout or a fully installed, empty layout. */
-    fun acquirePreparedOrAbsent(session: DatabaseSessionEmbedded): Installed? {
-        val contents = checkNotNull(preparedContents) { "Expected an explicit prepared link selection" }
-        requireCommitted(session)
-        requireCallerView(session)
-        if (session.schema.getClass(primary.label) == null) {
-            verifyStockDirectedFootprint(session, present = false)
-            contents.requireAbsent(session)
-            return null
-        }
-        return Installed(session, preparedPending = true).also { it.open(session).requireEmptyPreparedLink() }
-    }
-
     /** The runner owns launcher exclusion and calls this before any preparation or script. */
     fun acquireOriginal(session: DatabaseSessionEmbedded): Installed = Installed(session)
 
@@ -1142,31 +993,20 @@ internal class ExistingRelationshipMove private constructor(
         return null
     }
 
-    inner class Installed internal constructor(session: DatabaseSessionEmbedded, private val preparedPending: Boolean = false) {
+    inner class Installed internal constructor(session: DatabaseSessionEmbedded) {
         private val original = run {
             requireCommitted(session)
             observe(session)
         }
 
         fun matchesHistoricalLink(owner: String, name: String, target: String): Boolean =
-            exactStockDirected && !preparedContract && this@ExistingRelationshipMove.matchesDirectedSingleton(owner, name, target)
+            exactStockDirected && this@ExistingRelationshipMove.matchesDirectedSingleton(owner, name, target)
 
-        fun matchesPreparedLink(owner: String, name: String, target: String): Boolean =
-            preparedContract && this@ExistingRelationshipMove.matchesDirectedSingleton(owner, name, target)
-
-        internal fun requirePreparedPending() {
-            check(preparedContract && preparedPending) { "Prepared assignment requires original empty evidence" }
-        }
-
-        internal fun assignmentEvidence(membershipWitness: String): String =
-            "$PREPARED_ASSIGNMENTS_RECEIPT:${original.digest()}:$membershipWitness"
-
-        /** Projection of the three allowed flags from independently checked optional facts, not an installed observation. */
-        internal fun expectedRequiredBindingWitness(outgoing: ExpectedLinkStorage): String = original.digest(outgoing)
+        internal val bindingWitness: String get() = original.digest()
 
         internal fun addCompoundBindingWitness(output: DataOutputStream) {
             output.writeUTF(primary.label)
-            output.writeUTF(original.digest())
+            output.writeUTF(bindingWitness)
         }
 
         internal fun verifyOperationLocalBindingWitness(expected: String) {
@@ -1175,8 +1015,10 @@ internal class ExistingRelationshipMove private constructor(
             }
         }
 
+        internal fun matchesBindingWitness(expected: String): Boolean = bindingWitness == expected
+
         internal fun verifyBindingWitness(expected: String) {
-            check(original.digest() == expected) { "Receipt does not match the installed relationship binding" }
+            check(matchesBindingWitness(expected)) { "Receipt does not match the installed relationship binding" }
         }
 
         fun verifyPersisted(session: DatabaseSessionEmbedded) {
@@ -1201,13 +1043,6 @@ internal class ExistingRelationshipMove private constructor(
             requireCommitted(session)
             require(evidence.length <= MAX_RECEIPT_LENGTH) { "Oversized existing relationship receipt" }
             val parts = evidence.split(':')
-            if (preparedContract) {
-                require(parts.size == 3 && parts[0] == PREPARED_ASSIGNMENTS_RECEIPT &&
-                    parts[2].matches(Regex("[0-9a-f]{64}"))) { "Invalid prepared assignments receipt" }
-                check(parts[1] == original.digest()) { "Prepared receipt does not match the installed binding" }
-                open(session).verifyPreparedAssignments(parts[2])
-                return
-            }
             val expectedSize = when {
                 collectionOnly -> 7
                 replacementOnly -> 11
@@ -1277,14 +1112,11 @@ internal class ExistingRelationshipMove private constructor(
         }
     }
 
-    /** Bounded receipt; a direct batch also carries an owned-writer proof until finalization. */
     inner class Outcome internal constructor(
         val evidence: String,
         private val verify: (DatabaseSessionEmbedded, String) -> Unit,
-        internal val pendingRequired: PendingRequiredAssignments? = null,
     ) {
-        internal constructor(installed: Installed, evidence: String, pendingRequired: PendingRequiredAssignments? = null) :
-            this(evidence, installed::verifyPersistedOutcome, pendingRequired)
+        internal constructor(installed: Installed, evidence: String) : this(evidence, installed::verifyPersistedOutcome)
 
         fun verifyPersisted(session: DatabaseSessionEmbedded) = verify(session, evidence)
     }
@@ -1296,44 +1128,13 @@ internal class ExistingRelationshipMove private constructor(
         }
         var outcome: Outcome? = null
             private set
-        private var assignedPreparedLink = false
 
-        internal fun requireCoverage(contents: PreparedDirectedLinkContents) = contents.requireCoverage(view)
-
-        internal fun requireEmptyPreparedLink() {
-            val contents = checkNotNull(preparedContents)
-            check(contents.read(view).isEmpty()) { "Prepared relationship must be initially empty" }
-        }
-
-        internal fun verifyPreparedAssignments(expected: String) {
-            val contents = checkNotNull(preparedContents)
+        internal fun verifyPreparedAssignments(contents: PreparedDirectedLinkContents, expected: String) {
             check(assignmentWitness(contents.read(view)) == expected) { "Persisted prepared membership differs" }
         }
 
         internal fun verifyRequiredMembershipWitness(contents: PreparedDirectedLinkContents, expected: String) {
             check(assignmentWitness(contents.read(view, required = true)) == expected) { "Finalized required membership differs" }
-        }
-
-        /** One caller-owned batch, including an explicit checked empty batch. */
-        fun assignPreparedLink(name: String, assignments: List<Pair<VertexEntityImpl, VertexEntityImpl>>) {
-            installed.requirePreparedPending()
-            require(name == primary.use.end.declaration.databaseName) { "Wrong prepared link [$name]" }
-            check(!assignedPreparedLink && outcome == null) { "Only one prepared assignment batch is supported" }
-            requireCommitted(session)
-            requireEmptyPreparedLink()
-            val plan = YouTrackDbRelationshipEditPlan.assignVacantDirected(view, primary.use.end.slot, assignments)
-            assignedPreparedLink = true
-            if (plan.additions.isEmpty() && !directRequiredPreparation) return
-            val expected = plan.additions.associate { it.source.identity.key() to it.target.identity.key() }
-            if (plan.additions.isNotEmpty()) YouTrackDbRelationshipWriter(session).apply(plan)
-            val actual = checkNotNull(preparedContents).read(view, required = directRequiredPreparation)
-            check(actual == expected) { "Pending prepared membership differs from the assignment batch" }
-            check(actual.isNotEmpty()) { "Direct required transition requires existing source assignments" }
-            val membershipWitness = assignmentWitness(actual)
-            val pending = if (directRequiredPreparation) {
-                PendingRequiredAssignments(this@ExistingRelationshipMove, installed, view, view.stamp(), membershipWitness)
-            } else null
-            outcome = Outcome(installed, installed.assignmentEvidence(membershipWitness), pending)
         }
 
         private fun opposite(binding: ExpectedRelationshipBinding) = if (binding === primary) reciprocal else primary
@@ -1585,7 +1386,6 @@ internal class ExistingRelationshipMove private constructor(
 
         /** If native application or readback fails, the caller must abort its transaction. */
         fun moveExistingLink(source: VertexEntityImpl, name: String, destination: VertexEntityImpl) {
-            require(!preparedContract) { "Prepared links accept only the checked assignment batch" }
             check(outcome == null) { "Only one existing relationship move is supported" }
             val direction = namedEnd(source, name, singletonCardinality)
             require(view.type(destination) == direction.use.target) { "Wrong destination type for [$name]" }
@@ -1677,7 +1477,7 @@ private fun DataOutputStream.physical(id: Physical) {
     writeLong(id.position)
 }
 
-private fun DataOutputStream.properties(properties: Map<String, Property>, tightened: String?) {
+private fun DataOutputStream.properties(properties: Map<String, Property>) {
     fun nullable(value: String?) {
         writeBoolean(value != null)
         if (value != null) writeUTF(value)
@@ -1689,10 +1489,9 @@ private fun DataOutputStream.properties(properties: Map<String, Property>, tight
         writeUTF(field.type.name)
         nullable(field.linkedType?.name)
         nullable(field.linkedClass)
-        val required = name == tightened
-        nullable(if (required) "1" else field.min)
+        nullable(field.min)
         nullable(field.max)
-        writeBoolean(required || field.mandatory)
-        writeBoolean(required || field.notNull)
+        writeBoolean(field.mandatory)
+        writeBoolean(field.notNull)
     }
 }

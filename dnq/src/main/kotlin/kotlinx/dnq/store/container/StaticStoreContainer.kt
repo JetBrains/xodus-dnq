@@ -86,7 +86,7 @@ object StaticStoreContainer : StoreContainer {
      * Preparation requires an initialized existing store and verifies physical index contents before
      * services. [DiskStartupMode.PREPARE_NATIVE_LINK_INDEX_AFTER_SCRIPTS] additionally allows ordinary
      * scripts to edit the scope field and assign the optional link before building a missing native
-     * index. A link can also be added by a prepared backfill. Completed scripts stay committed if
+     * index. A first assignment can create the link in that transaction. Completed scripts stay committed if
      * the build fails. [DiskStartupMode.OPEN_EXISTING] never provisions the index.
      * The indexed scalar must already exist. Complete model registration first and
      * keep it stable. Entity-type initializers must not publish the store or start services.

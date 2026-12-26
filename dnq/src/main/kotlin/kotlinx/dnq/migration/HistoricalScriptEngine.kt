@@ -84,8 +84,7 @@ internal class HistoricalScriptEngine(
         check(transaction.getStore().getCurrentTransaction() === transaction) { "Not the caller's current transaction" }
         run(
             transaction.activeYtdbSession(), writableFields, scripts, reportFailure, transaction,
-            managedFields = emptyMap(), relationship = null, historicalLink = null, preparedLinkScope = false,
-            operationLocalLink = null,
+            managedFields = emptyMap(), relationship = null, operationLocalLink = null,
         ) { script -> script(this) }
     }
 
@@ -95,14 +94,11 @@ internal class HistoricalScriptEngine(
         scripts: List<MigrationScript>,
         managedFields: Map<String, Set<String>>,
         relationship: ExistingRelationshipMove.Installed?,
-        historicalLink: MigrationHistoricalDirectedLink?,
-        preparedLinkScope: Boolean,
         operationLocalLink: ExistingRelationshipMove.OperationLocalScope?,
         reportFailure: (position: Int) -> Unit,
-    ) = run(
-        session, writableFields, scripts, reportFailure, null, managedFields, relationship, historicalLink,
-        preparedLinkScope, operationLocalLink,
-    ) { script -> execute(script) }
+    ) = run(session, writableFields, scripts, reportFailure, null, managedFields, relationship, operationLocalLink) { script ->
+        execute(script)
+    }
 
     private inline fun <S> run(
         session: DatabaseSessionEmbedded,
@@ -112,16 +108,14 @@ internal class HistoricalScriptEngine(
         owner: YTDBStoreTransactionImpl?,
         managedFields: Map<String, Set<String>>,
         relationship: ExistingRelationshipMove.Installed?,
-        historicalLink: MigrationHistoricalDirectedLink?,
-        preparedLinkScope: Boolean,
         operationLocalLink: ExistingRelationshipMove.OperationLocalScope?,
         invoke: Run.(S) -> Unit,
     ): ExistingRelationshipMove.Outcome? {
-        if (scripts.isEmpty() && targets.isEmpty()) return null
+        if (scripts.isEmpty() && targets.isEmpty() && !operationLocalLink.requiresFinish()) return null
         check(executingRun.get() == null) { "Historical script runs cannot overlap on one thread" }
         val run = Run(
             session, owner, writableFields.mapValues { it.value.toSet() }, undeclaredFields,
-            creation, afterNativeWrite, managedFields, relationship, historicalLink, preparedLinkScope, operationLocalLink,
+            creation, afterNativeWrite, managedFields, relationship, operationLocalLink,
         )
         executingRun.set(run)
         try {
@@ -159,8 +153,6 @@ internal class HistoricalScriptEngine(
         private val afterNativeWrite: () -> Unit,
         private val managedFields: Map<String, Set<String>>,
         private val relationship: ExistingRelationshipMove.Installed?,
-        private val historicalLink: MigrationHistoricalDirectedLink?,
-        private val preparedLinkScope: Boolean,
         private val operationLocalLink: ExistingRelationshipMove.OperationLocalScope?,
     ) : Scope {
         private val allocation = creation?.Allocation(session, ::checkActive)
@@ -172,7 +164,6 @@ internal class HistoricalScriptEngine(
         private val thread = Thread.currentThread()
         private var failure: Throwable? = null
         private var activeScript: MigrationScript? = null
-        private var preparedBatchSubmitted = false
         private val targets = mutableMapOf<String, MutableMap<String, ValueType>>()
         // Only ownership and shape are in memory. The actual values live on the native records.
         private val pending = mutableMapOf<RID, MutableMap<String, ValueType>>()
@@ -183,44 +174,15 @@ internal class HistoricalScriptEngine(
             activeScript = script
             try {
                 script.body(this)
-                check(!script.preparesOptionalDirectedLink || preparedBatchSubmitted) {
-                    "Optional link preparation script ${script.id} did not submit its assignment batch"
-                }
             } finally {
                 activeScript = null
             }
         }
 
-        override fun assignPreparedLink(
-            link: MigrationHistoricalDirectedLink,
-            assignments: List<Pair<MigrationRow, MigrationRow>>,
-        ) = withRelationship {
-            val script = activeScript
-            require(script?.preparesOptionalDirectedLink == true && script.historicalLink == link) {
-                "No preparation grant for ${link.owner}.${link.name} in this script"
-            }
-            check(!preparedBatchSubmitted) { "A prepared link accepts only one assignment batch" }
-            preparedBatchSubmitted = true
-            val endpoints = assignments.map { (source, target) ->
-                val from = relationshipVertex(source)
-                val destination = relationshipVertex(target)
-                require(from.schemaClassName == link.owner && destination.schemaClassName == link.target) {
-                    "Wrong assignment endpoint types for ${link.owner}.${link.name} -> ${link.target}"
-                }
-                from to destination
-            }
-            // A script-supplied list can run code while being traversed.
-            checkActive()
-            relationshipOperations().assignPreparedLink(link.name, endpoints)
-        }
-
-        fun relationshipOutcome(): ExistingRelationshipMove.Outcome? {
-            val local = operationLocalOperations
-            if (local != null) return withRelationship { local.finish() }
-            // An empty loop can skip every first-use write. Never mark such a catalog complete.
-            check(operationLocalLink?.hasAbsent != true) { "Scripts did not create missing relationship storage" }
-            return relationshipOperations?.outcome
-        }
+        fun relationshipOutcome(): ExistingRelationshipMove.Outcome? =
+            if (operationLocalOperations != null || operationLocalLink.requiresFinish()) {
+                withRelationship { operationLocalOperations().finish() }
+            } else relationshipOperations?.outcome
 
         private fun relationshipVertex(handle: MigrationRow): VertexEntityImpl {
             require(handle is NativeRow) { "Relationship endpoint belongs to another script attempt" }
@@ -445,12 +407,9 @@ internal class HistoricalScriptEngine(
                 linkedRow(vertex(), name)?.let(::NativeRow)
             }
 
-            override fun linkedRow(link: MigrationHistoricalDirectedLink): Row? {
-                if (operationLocalLink == null) return related(link) { linkedRow(vertex(), link.name)?.let(::NativeRow) }
-                return withRelationship {
-                    val source = operationLocalSource(link.owner, link.name)
-                    operationLocalOperations().linkedRow(link.owner, link.name, link.target, source)?.let(::NativeRow)
-                }
+            override fun linkedRow(link: MigrationHistoricalDirectedLink): Row? = withRelationship {
+                val source = operationLocalSource(link.owner, link.name)
+                operationLocalOperations().linkedRow(link.owner, link.name, link.target, source)?.let(::NativeRow)
             }
 
             override fun setLink(link: MigrationHistoricalDirectedLink, target: MigrationRow) = withRelationship {
@@ -496,13 +455,6 @@ internal class HistoricalScriptEngine(
                 moveExistingLink(vertex(), name, relationshipVertex(target))
             }
 
-            override fun moveExistingLink(link: MigrationHistoricalDirectedLink, target: MigrationRow) = related(link) {
-                require(!preparedLinkScope) { "Moving assignments is not allowed in a prepared link scope" }
-                val destination = relationshipVertex(target)
-                require(destination.schemaClassName == link.target) { "Wrong target type for ${link.owner}.${link.name}" }
-                moveExistingLink(vertex(), link.name, destination)
-            }
-
             override fun addExistingLink(name: String, target: MigrationRow) = related {
                 addExistingLink(vertex(), name, relationshipVertex(target))
             }
@@ -518,19 +470,8 @@ internal class HistoricalScriptEngine(
 
             private fun vertex() = checkNotNull(row as? VertexEntityImpl) { "Relationship endpoint is not a vertex" }
 
-            private inline fun <T> related(
-                claim: MigrationHistoricalDirectedLink? = null,
-                operation: ExistingRelationshipMove.Operations.() -> T,
-            ): T = withRelationship {
-                if (claim == null) {
-                    require(historicalLink == null) { "Use the declared descriptor for historical relationship access" }
-                } else {
-                    require(claim == activeScript?.historicalLink && row.schemaClassName == claim.owner) {
-                        "Not a declared historical relationship for this script and row: ${claim.owner}.${claim.name}"
-                    }
-                }
-                relationshipOperations().operation()
-            }
+            private inline fun <T> related(operation: ExistingRelationshipMove.Operations.() -> T): T =
+                withRelationship { relationshipOperations().operation() }
 
             override val localId: Long get() = read {
                 row.field(LOCAL_ID)?.value as? Long ?: error("No stored DNQ local identity")
@@ -865,3 +806,6 @@ internal class HistoricalScriptEngine(
         }
     }
 }
+
+internal fun ExistingRelationshipMove.OperationLocalScope?.requiresFinish(): Boolean =
+    this != null && (hasAbsent || needsFinalization)

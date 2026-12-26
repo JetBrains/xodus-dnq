@@ -18,47 +18,18 @@ package kotlinx.dnq.migration
 import kotlin.reflect.KClass
 
 /** A migration with a stable identifier. Never reuse an identifier for a different transformation. */
-class MigrationScript private constructor(
+class MigrationScript(
     val id: String,
-    internal val produces: MigrationIntermediateScalar<*>?,
-    internal val consumes: MigrationIntermediateScalar<*>?,
-    internal val historicalLink: MigrationHistoricalDirectedLink?,
-    internal val preparesOptionalDirectedLink: Boolean,
+    internal val produces: MigrationIntermediateScalar<*>? = null,
+    internal val consumes: MigrationIntermediateScalar<*>? = null,
     internal val body: MigrationRows.() -> Unit,
 ) {
-    constructor(
-        id: String,
-        produces: MigrationIntermediateScalar<*>? = null,
-        consumes: MigrationIntermediateScalar<*>? = null,
-        historicalLink: MigrationHistoricalDirectedLink? = null,
-        body: MigrationRows.() -> Unit,
-    ) : this(id, produces, consumes, historicalLink, false, body)
-
-    constructor(id: String, body: MigrationRows.() -> Unit) : this(id, null, null, null, body)
-
-    constructor(
-        id: String,
-        produces: MigrationIntermediateScalar<*>?,
-        consumes: MigrationIntermediateScalar<*>?,
-        body: MigrationRows.() -> Unit,
-    ) : this(id, produces, consumes, null, body)
-
-    companion object {
-        /** Opts into verified preparation of a new optional directed singleton before script execution. */
-        fun addOptionalDirectedLink(
-            id: String,
-            link: MigrationHistoricalDirectedLink,
-            body: MigrationRows.() -> Unit,
-        ): MigrationScript = MigrationScript(id, null, null, link, true, body)
-    }
+    constructor(id: String, body: MigrationRows.() -> Unit) : this(id, null, null, body)
 }
 
 interface MigrationRows {
     /** Reads by stored class name, independently of the current Kotlin model. */
     fun rows(type: String, includeDescendants: Boolean = true): Iterable<MigrationRow>
-
-    /** Submits the preparation script's one batch of existing source-to-target rows. */
-    fun assignPreparedLink(link: MigrationHistoricalDirectedLink, assignments: List<Pair<MigrationRow, MigrationRow>>)
 }
 
 interface MigrationRow {
@@ -84,7 +55,7 @@ interface MigrationRow {
     /** Reads an exact to-one end; an operation-local read never creates storage. */
     fun linkedRow(link: MigrationHistoricalDirectedLink): MigrationRow?
 
-    /** Sets a to-one end, maintaining its modeled inverse. Only a current optional directed link can be created. */
+    /** Sets a to-one end and maintains its modeled inverse. A new directed link is checked for requiredness after all scripts. */
     fun setLink(link: MigrationHistoricalDirectedLink, target: MigrationRow)
 
     /** Reads the bound to-many end by its stored name; order is unspecified. */
@@ -101,9 +72,6 @@ interface MigrationRow {
 
     /** Moves an already attached row; both row handles must come from this script attempt. */
     fun moveExistingLink(name: String, target: MigrationRow)
-
-    /** Moves an existing assignment on the exact historical singleton declared by this script. */
-    fun moveExistingLink(link: MigrationHistoricalDirectedLink, target: MigrationRow)
 
     /** Adds a member to a bound existing directed to-many end; both handles must come from this attempt. */
     fun addExistingLink(name: String, target: MigrationRow)

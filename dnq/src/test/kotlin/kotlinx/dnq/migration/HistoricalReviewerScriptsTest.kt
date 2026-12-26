@@ -36,17 +36,15 @@ import kotlinx.dnq.candidateRow
 import kotlinx.dnq.candidateVertex
 import kotlinx.dnq.candidateWrite
 import kotlinx.dnq.util.ExistingRelationshipMove
-import kotlinx.dnq.util.RelationshipLabelLayout.DNQ_RUNTIME
 import kotlinx.dnq.util.bag
 import org.junit.Rule
 import org.junit.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
-import kotlin.test.assertTrue
 import kotlin.test.fail
 
 class HistoricalReviewerScriptsTest {
@@ -63,12 +61,12 @@ class HistoricalReviewerScriptsTest {
     @Test
     fun laterScriptReadsMovedHistoricalReviewerAndCallerRollsBackOnFailure() {
         val store = store()
-        val selection = assertNotNull(ExistingRelationshipMove.selectHistoricalDirected(retained, ISSUE, reviewer.name, REVIEWER))
-        val move = MigrationScript("move-reviewer", historicalLink = reviewer) {
-            issue().moveExistingLink(reviewer, rows(REVIEWER).single { it.requireText("marker") == "new" })
+        val groups = ExistingRelationshipMove.selectOperationLocalGroups(retained)
+        val move = MigrationScript("move-reviewer") {
+            issue().setLink(reviewer, rows(REVIEWER).single { it.requireText("marker") == "new" })
         }
         val failure = IllegalStateException("consumer rejected derived name")
-        fun read(abort: Boolean) = MigrationScript("derive-reviewer-name", historicalLink = reviewer) {
+        fun read(abort: Boolean) = MigrationScript("derive-reviewer-name") {
             val row = issue()
             val value = assertNotNull(row.linkedRow(reviewer)).requireText("marker")
             assertEquals("new", value)
@@ -76,27 +74,24 @@ class HistoricalReviewerScriptsTest {
             if (abort) throw failure
         }
         val scripts = ScalarMigrationScripts(listOf(move, read(false)))
-        assertEquals(reviewer, scripts.historicalLink)
         assertSame(failure, assertFailsWith<IllegalStateException> {
             store.open(create = false) {
-                val installed = candidateRead { selection.acquireOriginal(this) }
-                candidateWrite { ScalarMigrationScripts(listOf(move, read(true))).runPending(this, writes, installed) }
+                val scope = candidateRead { groups.acquireOriginal(this) }
+                candidateWrite { ScalarMigrationScripts(listOf(move, read(true))).runPending(this, writes, operationLocalLink = scope) }
             }
         })
-        val receipt = store.open(create = false) {
-            val installed = candidateRead {
+        store.open(create = false) {
+            val scope = candidateRead {
                 assertPersisted("old", reviewerName = null)
                 val state = scripts.readState(this)
                 assertEquals(listOf("move-reviewer", "derive-reviewer-name"), state.pendingIds)
-                assertTrue(state.historicalLinkPending)
                 assertNull(state.relationshipReceipt)
-                selection.acquireOriginal(this)
+                groups.acquireOriginal(this)
             }
             candidateWrite {
                 val tx = activeTransaction
-                val outcome = assertNotNull(scripts.runPending(this, writes, installed))
+                assertNull(scripts.runPending(this, writes, operationLocalLink = scope))
                 assertSame(tx, activeTransaction)
-                outcome.evidence
             }
         }
         store.open(create = false) {
@@ -104,66 +99,56 @@ class HistoricalReviewerScriptsTest {
                 assertPersisted("new", reviewerName = "new")
                 val state = scripts.readState(this)
                 assertEquals(emptyList(), state.pendingIds)
-                assertFalse(state.historicalLinkPending)
-                assertEquals(receipt, state.relationshipReceipt)
-                selection.acquireOriginal(this).verifyPersistedOutcome(this, receipt)
+                assertNull(state.relationshipReceipt)
             }
-            candidateWrite { scripts.clearRelationshipVerification(this, receipt) }
         }
         val replay = ScalarMigrationScripts(listOf("move-reviewer", "derive-reviewer-name").map { id ->
-            MigrationScript(id, historicalLink = reviewer) { fail("Script $id replayed") }
+            MigrationScript(id) { fail("Script $id replayed") }
         })
         store.open(create = false) { candidateWrite { assertNull(replay.runPending(this, emptyMap())) } }
     }
 
     @Test
-    fun historicalAccessNeedsExactBindingAndThisScriptsGrant() {
+    fun historicalAccessNeedsExactDescriptorAndRejectsLegacyNames() {
         val store = store()
-        val selection = assertNotNull(ExistingRelationshipMove.selectHistoricalDirected(current, ISSUE, reviewer.name, REVIEWER))
-        val granted = MigrationScript("granted", historicalLink = reviewer) { fail("Started an unbound or failed batch") }
-        var caught: Throwable? = null
-        fun reject(operation: MigrationRows.() -> Unit): MigrationRows.() -> Unit = {
-            caught = assertFailsWith<IllegalArgumentException> { operation(this) }
-        }
-        val catalogs = listOf(
-            listOf(MigrationScript("plain", body = reject { issue().linkedRow(reviewer) }), granted),
-            listOf(MigrationScript("name", historicalLink = reviewer, body = reject { issue().linkedRow(reviewer.name) })),
-            listOf(MigrationScript("alias", historicalLink = reviewer, body = reject { issue().linkedRow(reviewer.copy(name = "Reviewer")) })),
-            listOf(MigrationScript("owner", historicalLink = reviewer, body = reject { rows(REVIEWER).first().linkedRow(reviewer) })),
-            listOf(MigrationScript("target", historicalLink = reviewer, body = reject { issue().moveExistingLink(reviewer, issue()) })),
-        ).map(::ScalarMigrationScripts)
+        val groups = ExistingRelationshipMove.selectOperationLocalGroups(retained)
+        val unbound = ScalarMigrationScripts(listOf(MigrationScript("unbound") { issue().linkedRow(reviewer) }))
+        val operations: List<MigrationRows.() -> Unit> = listOf(
+            { issue().linkedRow(reviewer.name) },
+            { issue().linkedRow(reviewer.copy(name = "different")) },
+            { rows(REVIEWER).first().linkedRow(reviewer) },
+            { issue().setLink(reviewer, issue()) },
+        )
         store.open(create = false) {
-            candidateWrite {
-                assertFailsWith<IllegalStateException> { ScalarMigrationScripts(listOf(granted)).runPending(this, emptyMap()) }
-            }
-            val installed = candidateRead { selection.acquireOriginal(this) }
-            for (scripts in catalogs) {
-                val failure = assertFailsWith<IllegalArgumentException> {
-                    candidateWrite { scripts.runPending(this, emptyMap(), installed) }
+            assertFailsWith<IllegalStateException> { candidateWrite { unbound.runPending(this, emptyMap()) } }
+            for ((index, operation) in operations.withIndex()) {
+                var caught: Throwable? = null
+                val scripts = ScalarMigrationScripts(listOf(MigrationScript("wrong-operation-$index") {
+                    caught = assertFails { operation(this) }
+                }))
+                val scope = candidateRead { groups.acquireOriginal(this) }
+                val failure = assertFails {
+                    candidateWrite { scripts.runPending(this, emptyMap(), operationLocalLink = scope) }
                 }
-                assertSame(assertNotNull(caught), failure)
+                assertSame(caught ?: throw failure, failure)
             }
             candidateRead { assertPersisted("old", reviewerName = null) }
-        }
-        assertFailsWith<IllegalArgumentException> {
-            ScalarMigrationScripts(listOf(granted, MigrationScript("competing", historicalLink = reviewer.copy(target = "Alias")) {}))
         }
     }
 
     @Test
-    fun initiallySkippedClaimStaysRetainedWithoutCreatingStorage() {
-        val skipped = MigrationScript("skipped", historicalLink = reviewer) { fail("Fresh schema ran skipped script") }
+    fun initiallySkippedHistoricalScriptDoesNotCreateStorage() {
+        val skipped = MigrationScript("skipped") { fail("Fresh schema ran skipped script") }
         val store = store(installLink = false, initial = ScalarMigrationScripts(listOf(skipped)))
         val later = MigrationScript("unrelated") { issue().writeText(REVIEWER_NAME, "ordinary scalar") }
         val scripts = ScalarMigrationScripts(listOf(skipped, later))
-        assertEquals(reviewer, scripts.historicalLink)
+        val groups = ExistingRelationshipMove.selectOperationLocalGroups(retained)
         store.open(create = false) {
-            candidateRead {
-                val state = scripts.readState(this)
-                assertEquals(listOf("unrelated"), state.pendingIds)
-                assertFalse(state.historicalLinkPending)
+            val scope = candidateRead {
+                assertEquals(listOf("unrelated"), scripts.pendingIds(this))
+                groups.acquireOriginal(this)
             }
-            candidateWrite { assertNull(scripts.runPending(this, writes)) }
+            candidateWrite { assertNull(scripts.runPending(this, writes, operationLocalLink = scope)) }
             candidateRead {
                 assertNull(schema.getClass(LABEL))
                 assertNull(schema.getClass(ISSUE).getProperty("out_$LABEL"))
@@ -180,7 +165,7 @@ class HistoricalReviewerScriptsTest {
                     candidateClass(ISSUE, 1)
                     candidateClass(REVIEWER, 2)
                     schema.getClass(ISSUE).createProperty(REVIEWER_NAME, PropertyType.STRING)
-                    if (installLink) assertNotNull(ExistingRelationshipMove.select(current, DNQ_RUNTIME)).prepareNewStore(this)
+                    if (installLink) ExistingRelationshipMove.selectOperationLocalGroups(current).prepareNewStore(this)
                     initial.initializeNewDatabase(this)
                 }
                 if (installLink) candidateWrite {

@@ -16,7 +16,6 @@
 package kotlinx.dnq.migration
 
 import com.jetbrains.youtrackdb.api.DatabaseType.DISK
-import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass.INDEX_TYPE.UNIQUE
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
 import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.CLEAR
@@ -37,10 +36,10 @@ import kotlinx.dnq.util.bag
 import org.junit.Rule
 import org.junit.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
-import kotlin.test.assertNull
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -56,99 +55,102 @@ class PreparedLinkScriptsTest {
     ))
 
     @Test
-    fun explicitPreparationIsUniqueAndPrecedesAnyObserver() {
-        fun prepare(id: String) = MigrationScript.addOptionalDirectedLink(id, project) {}
-        val observe = MigrationScript(OBSERVE, historicalLink = project) {}
-        assertNull(ScalarMigrationScripts(listOf(observe)).optionalDirectedLinkPreparation)
-        assertEquals(project, ScalarMigrationScripts(listOf(prepare(PREPARE), observe)).optionalDirectedLinkPreparation)
-        assertFailsWith<IllegalArgumentException> { ScalarMigrationScripts(listOf(prepare(PREPARE), prepare("another"))) }
-        assertFailsWith<IllegalArgumentException> { ScalarMigrationScripts(listOf(observe, prepare(PREPARE))) }
+    fun emptySourceInstallsTheCurrentLayoutAtCompletionWithoutATypedCall() {
+        val groups = ExistingRelationshipMove.selectOperationLocalGroups(capture)
+        val store = store(emptySource = true)
+        val scripts = ScalarMigrationScripts(listOf(MigrationScript("empty-owner") {
+            assertTrue(rows(project.owner).none())
+        }))
+        store.open(create = false) {
+            val scope = candidateRead {
+                assertNull(schema.getClass(LABEL))
+                groups.acquireOriginal(this)
+            }
+            candidateWrite { assertNull(scripts.runPending(this, emptyMap(), operationLocalLink = scope)) }
+        }
+        store.open(create = false) {
+            candidateRead {
+                assertNotNull(schema.getClass(LABEL))
+                assertNotNull(schema.getClass(project.owner).getProperty("out_$LABEL"))
+                assertNotNull(schema.getClass(project.target).getProperty("in_$LABEL"))
+                assertEquals(emptyList(), scripts.pendingIds(this))
+            }
+        }
     }
 
     @Test
-    fun onlyThePreparerCanSubmitOneBatchAndAnObserverReadsItsPendingAssignments() {
-        val selected = assertNotNull(ExistingRelationshipMove.selectPreparedDirected(capture, project.owner, project.name, project.target))
-        val store = RelationshipCandidateStore(disk.newFolder(), DISK)
-        store.open {
-            candidateWrite {
-                candidateClass(project.owner, 1)
-                candidateClass(project.target, 2)
-                for ((index, marker) in listOf("a", "b", "unmatched").withIndex()) candidateVertex(project.owner, index.toLong(), marker)
-                candidateVertex(project.target, 1, "p")
-                ScalarMigrationScripts(emptyList()).initializeNewDatabase(this)
-            }
-            candidateRead { assertNull(selected.acquirePreparedOrAbsent(this)) }
-            candidateWrite {
-                selected.prepareAbsentLink(this)
-                schema.getClass(LABEL).createIndex("${LABEL}_in_out_unique", UNIQUE, "in", "out")
-            }
-        }
-
+    fun firstUseAssignsExistingIssuesAndCaughtRefusalRestoresAbsence() {
+        val groups = ExistingRelationshipMove.selectOperationLocalGroups(capture)
+        val store = store()
         var oldHandle: MigrationRow? = null
-        val prepare = MigrationScript.addOptionalDirectedLink(PREPARE, project) {
+        val assign = MigrationScript(ASSIGN) {
             val a = issue("a")
-            oldHandle = a
             val target = rows(project.target).single()
-            assignPreparedLink(project, listOf(a to target, issue("b") to target))
+            oldHandle = target
+            a.setLink(project, target)
+            issue("b").setLink(project, target)
         }
         fun MigrationRows.assertAssignments() {
             assertEquals("p", assertNotNull(issue("a").linkedRow(project)).requireText("marker"))
             assertEquals("p", assertNotNull(issue("b").linkedRow(project)).requireText("marker"))
             assertNull(issue("unmatched").linkedRow(project))
         }
-        val observe = MigrationScript(OBSERVE, historicalLink = project) { assertAssignments() }
+        val observe = MigrationScript(OBSERVE) { assertAssignments() }
         var caught: Throwable? = null
-        val unauthorized = MigrationScript(OBSERVE, historicalLink = project) {
+        val wrongDescriptor = MigrationScript(OBSERVE) {
             assertAssignments()
-            caught = assertFailsWith<IllegalArgumentException> { assignPreparedLink(project, emptyList()) }
+            caught = assertFails { issue("a").linkedRow(project.copy(name = "different")) }
         }
-        val scripts = ScalarMigrationScripts(listOf(prepare, observe))
-        val receipt = store.open(create = false) {
-            val installed = candidateRead {
-                val state = scripts.readState(this)
-                assertEquals(listOf(PREPARE, OBSERVE), state.pendingIds)
-                assertTrue(state.optionalDirectedLinkPreparationPending)
-                assertNotNull(selected.acquirePreparedOrAbsent(this))
+        val scripts = ScalarMigrationScripts(listOf(assign, observe))
+        val outcome = store.open(create = false) {
+            val original = candidateRead { groups.acquireOriginal(this) }
+            val failure = assertFails {
+                candidateWrite {
+                    ScalarMigrationScripts(listOf(assign, wrongDescriptor)).runPending(this, emptyMap(), operationLocalLink = original)
+                }
             }
-            val failure = assertFailsWith<IllegalArgumentException> {
-                candidateWrite { ScalarMigrationScripts(listOf(prepare, unauthorized)).runPending(this, emptyMap(), installed) }
-            }
-            assertSame(assertNotNull(caught), failure)
-            val stale = assertNotNull(oldHandle)
-            val bad = MigrationScript.addOptionalDirectedLink(PREPARE, project) {
-                assignPreparedLink(project, listOf(stale to rows(project.target).single()))
+            assertSame(caught ?: throw failure, failure)
+            val foreign = assertNotNull(oldHandle)
+            val bad = MigrationScript(ASSIGN) { issue("a").setLink(project, foreign) }
+            val absent = candidateRead {
+                assertNull(schema.getClass(LABEL))
+                assertEquals(listOf(ASSIGN, OBSERVE), scripts.pendingIds(this))
+                assertNull(scripts.readState(this).relationshipReceipt)
+                groups.acquireOriginal(this)
             }
             assertFailsWith<IllegalArgumentException> {
-                candidateWrite { ScalarMigrationScripts(listOf(bad)).runPending(this, emptyMap(), installed) }
-            }
-            val repeated = MigrationScript.addOptionalDirectedLink(PREPARE, project) {
-                assignPreparedLink(project, emptyList())
-                assignPreparedLink(project, emptyList())
-            }
-            assertFailsWith<IllegalStateException> {
-                candidateWrite { ScalarMigrationScripts(listOf(repeated)).runPending(this, emptyMap(), installed) }
-            }
-            val empty = candidateRead {
-                val state = scripts.readState(this)
-                assertEquals(listOf(PREPARE, OBSERVE), state.pendingIds)
-                assertNull(state.relationshipReceipt)
-                assertNotNull(selected.acquirePreparedOrAbsent(this))
+                candidateWrite { ScalarMigrationScripts(listOf(bad)).runPending(this, emptyMap(), operationLocalLink = absent) }
             }
             candidateWrite {
                 val tx = activeTransaction
-                val outcome = assertNotNull(scripts.runPending(this, emptyMap(), empty))
+                val result = assertNotNull(scripts.runPending(this, emptyMap(), operationLocalLink = absent))
                 assertSame(tx, activeTransaction)
-                assertFalse(scripts.readState(this).optionalDirectedLinkPreparationPending)
-                outcome.evidence
+                result
             }
         }
         store.open(create = false) {
             candidateRead {
                 val state = scripts.readState(this)
                 assertEquals(emptyList(), state.pendingIds)
-                assertEquals(receipt, state.relationshipReceipt)
+                assertEquals(outcome.evidence, state.relationshipReceipt)
                 assertEquals(2, assertNotNull(candidateRow(project.target, "p").bag("in_$LABEL")).iterator().asSequence().count())
-                selected.acquireOriginal(this).verifyPersistedOutcome(this, receipt)
+                outcome.verifyPersisted(this)
+            }
+        }
+    }
+
+    private fun store(emptySource: Boolean = false) = RelationshipCandidateStore(disk.newFolder(), DISK).also { store ->
+        store.open {
+            candidateWrite {
+                candidateClass(project.owner, 1)
+                candidateClass(project.target, 2)
+                if (!emptySource) {
+                    for ((index, marker) in listOf("a", "b", "unmatched").withIndex()) {
+                        candidateVertex(project.owner, index.toLong(), marker)
+                    }
+                }
+                candidateVertex(project.target, 1, "p")
+                ScalarMigrationScripts(emptyList()).initializeNewDatabase(this)
             }
         }
     }
@@ -156,7 +158,7 @@ class PreparedLinkScriptsTest {
     private fun MigrationRows.issue(marker: String) = rows(project.owner).single { it.requireText("marker") == marker }
 
     private companion object {
-        const val PREPARE = "prepare-project"
+        const val ASSIGN = "prepare-project"
         const val OBSERVE = "observe-project"
         const val LABEL = "project_link"
     }

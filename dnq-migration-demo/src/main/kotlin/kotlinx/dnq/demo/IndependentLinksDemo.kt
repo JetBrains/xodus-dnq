@@ -41,7 +41,6 @@ private const val KAI = "Kai"
 private const val SAM = "Sam"
 private const val CORE = "Core"
 private const val WEB = "Web"
-private val reviewerLink = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
 private data class Assignments(val reviewer: String?, val project: String?)
 private val seeded = sortedMapOf(
     "ISSUE-00" to Assignments(null, WEB),
@@ -100,14 +99,16 @@ internal fun runIndependentLinksDemo(base: Path, phase: DemoPhase, moveBoth: Boo
             },
         )
         else -> listOf(
-            MigrationScript(MOVE, historicalLink = reviewerLink) {
+            MigrationScript(MOVE) {
                 check(++moves == expectedRuns) { "Unexpected execution of '$MOVE'" }
+                val reviewerLink = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
                 val issue = rows("Issue").single { it.requireText("name") == ISSUE }
                 check(issue.linkedRow(reviewerLink)?.requireText("name") == KAI)
-                issue.moveExistingLink(reviewerLink, rows("Reviewer").single { it.requireText("name") == SAM })
+                issue.setLink(reviewerLink, rows("Reviewer").single { it.requireText("name") == SAM })
             },
-            MigrationScript(OBSERVE, historicalLink = reviewerLink) {
+            MigrationScript(OBSERVE) {
                 check(++observations == expectedRuns) { "Unexpected execution of '$OBSERVE'" }
+                val reviewerLink = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
                 val actual = rows("Issue").associate { it.requireText("name") to it.linkedRow(reviewerLink)?.requireText("name") }
                 check(actual == migrated.mapValues { it.value.reviewer }) { "Unexpected reviewer assignments in the migration: $actual" }
                 if (injected != null) throw injected

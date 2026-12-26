@@ -35,9 +35,13 @@ internal class OwnedRelationshipSchema(private val session: DatabaseSessionEmbed
     fun isCurrent(candidate: DatabaseSessionEmbedded): Boolean =
         ownsTransaction(candidate) && session.txSchemaState === schemaState
 
-    fun claimNewLayout(label: String): OwnedNewRelationshipLayout {
-        check(ownsTransaction(session)) { "New relationship schema lost the owned writer" }
+    fun claimChanges() {
+        check(ownsTransaction(session)) { "Relationship schema change lost the owned writer" }
         schemaState = checkNotNull(session.txSchemaState) { "Expected transaction-local relationship schema" }
+    }
+
+    fun claimNewLayout(label: String): OwnedNewRelationshipLayout {
+        claimChanges()
         return OwnedNewRelationshipLayout(this, label)
     }
 }

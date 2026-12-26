@@ -49,7 +49,7 @@ reviews=$(mktemp -d)
 
 ## Independent reviewer and project links
 
-Use a fresh directory. Both versions declare `Issue.reviewer` and `Issue.project` as independent optional directed links. The migration scripts are granted only `reviewer`.
+Use a fresh directory. Both versions declare `Issue.reviewer` and `Issue.project` as independent optional directed links. The scripts use only a local `reviewer` descriptor.
 
 ```sh
 links=$(mktemp -d)
@@ -107,7 +107,7 @@ backfill=$(mktemp -d)
 "$demo" project-backfill repeat "$backfill"
 ```
 
-The failed launch observes the pending assignments and then rolls them back. Retry links two issues to `core` and one to `web`, and leaves the unknown code unassigned. It refuses to guess if an issue's code matches more than one project. All original rows keep their identities and neither script runs on restart.
+The failed launch rolls back the new relationship layout and assignments together. Retry links two issues to `core` and one to `web`, and leaves the unknown code unassigned. It refuses to guess if an issue's code matches more than one project. All original rows keep their identities and neither script runs on restart.
 
 ## Add a project link from a local script descriptor
 
@@ -154,7 +154,7 @@ stepped=$(mktemp -d)
 "$demo" required-project-leap compare "$direct" "$stepped"
 ```
 
-The failed direct attempt leaves only compatible empty optional preparation and no completed scripts. Both success routes enforce exactly one project per issue without changing row identities. Restart runs neither script.
+Both routes use the same ordinary `setLink` script. The V3 model requires the project; the script does not predeclare that requirement. DNQ checks every issue after all scripts run, then enforces the constraint in their transaction. The failed direct attempt leaves no project layout, assignments or completed scripts. Both success routes preserve row identities. Restart runs neither script.
 
 ## Many-to-many watcher membership changes
 
