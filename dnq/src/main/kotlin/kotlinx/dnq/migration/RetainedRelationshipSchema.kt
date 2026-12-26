@@ -24,7 +24,6 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyTyp
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.edgeClassName
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.linkTargetEntityIdPropertyName
 import jetbrains.exodus.query.metadata.YouTrackDbStoredScalarSchema
 import jetbrains.exodus.query.metadata.YouTrackDbStoredScalarSchema.Lookup
 import jetbrains.exodus.query.metadata.legacyIndexName
@@ -70,7 +69,6 @@ internal data class RetainedRelationshipSchema(
 
             val labels = hashSetOf<String>()
             val bags = linkedMapOf<String, Bag>()
-            val competingFieldNames = hashSetOf<String>()
             val indexes = linkedMapOf<String, String>()
             val layouts = linkedMapOf<String, EdgeLayout>()
             for (edge in candidates) {
@@ -98,10 +96,7 @@ internal data class RetainedRelationshipSchema(
                     check(key !in reservedFields && bags.putIfAbsent(key, bag) == null) {
                         "Competing retained relationship BAG [${bag.owner}.${bag.name}]"
                     }
-                    competingFieldNames += key
                 }
-                competingFieldNames += linkTargetEntityIdPropertyName(label).lowercase()
-                competingFieldNames += linkTargetEntityIdPropertyName(stem).lowercase()
                 indexes[legacyIndexName(label, endpoints, unique = true).lowercase()] = label
                 layouts[label] = EdgeLayout(source, destination, edge.collectionIds.toSet(), null, null)
             }
@@ -112,8 +107,8 @@ internal data class RetainedRelationshipSchema(
                 check(labelKey !in labels || cls.name in layouts) { "Competing retained relationship edge [${cls.name}]" }
                 for (field in cls.declaredProperties) {
                     val key = field.name.lowercase()
-                    if (key !in competingFieldNames && field.linkedClass?.name?.lowercase() !in labels) continue
                     val bag = bags[key]
+                    if (bag == null && field.linkedClass?.name?.lowercase() !in labels) continue
                     check(bag != null && cls.name == bag.owner && field.ownerClass.name == bag.owner &&
                         field.name == bag.name && field.type == PropertyType.LINKBAG && field.linkedClass?.name == bag.label &&
                         field.plain() && (if (bag.outgoing) (field.min == null || field.min == "0") &&
@@ -132,7 +127,7 @@ internal data class RetainedRelationshipSchema(
                 val label = indexes[index.name.lowercase()]
                 if (label == null && definition?.className?.lowercase() !in labels &&
                     definition?.fieldsToIndex.orEmpty().none {
-                        IndexDefinitionFactory.extractFieldName(it).lowercase() in competingFieldNames
+                        IndexDefinitionFactory.extractFieldName(it).lowercase() in bags
                     }
                 ) continue
                 check(label != null && index.name == legacyIndexName(label, endpoints, unique = true) &&

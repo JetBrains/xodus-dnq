@@ -146,7 +146,19 @@ class PropertyNameConversionMigrationTest {
     @Test fun `renamed name cannot reach local entity id`() = refuse("localEntityId")
     @Test fun `renamed name cannot reach blob size suffix`() = refuse("_payload_blob_size")
     @Test fun `renamed name cannot reach string hash suffix`() = refuse("_payload_string_blob_hash")
-    @Test fun `renamed name cannot reach link target suffix`() = refuse("next_targetEntityId")
+
+    @Test
+    fun `mapped ordinary property with a link target suffix remains visible`() {
+        source.withTx { it.newEntity("Item").setProperty("first", 17) }
+        val destination = "next_targetEntityId"
+        val stats = copy { destination }
+        check(stats) { destination }
+        target.withStoreTx {
+            val item = it.getAll("Item").single()
+            assertEquals(setOf(destination), item.propertyNames.toSet())
+            assertEquals(17, item.getProperty(destination))
+        }
+    }
 
     @Test
     fun `checker refuses renamed collisions before identity filtering can hide them`() {
@@ -158,7 +170,7 @@ class PropertyNameConversionMigrationTest {
         }
         val stats = copy()
         for (destination in listOf("payload", "localEntityId", "_payload_blob_size",
-            "_payload_string_blob_hash", "next_targetEntityId", "existing")) {
+            "_payload_string_blob_hash", "existing")) {
             val failure = assertFailsWith<IllegalArgumentException> {
                 check(stats) { if (it == "first") destination else it }
             }

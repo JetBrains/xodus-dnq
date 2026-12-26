@@ -23,7 +23,6 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.Schema
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
 import com.jetbrains.youtrackdb.internal.core.metadata.sequence.DBSequence
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity
 import jetbrains.exodus.entitystore.youtrackdb.testutil.InMemoryYouTrackDB
 import jetbrains.exodus.entitystore.youtrackdb.withTx
 import org.junit.Rule
@@ -95,15 +94,6 @@ class YouTrackDbStoredSchemaTest {
             assertKind(StoredSchemaKind.UNRESOLVED, p.classification)
             assertEquals(p, noncanonical.effectiveProperties.getValue(name))
         }
-    }
-
-    @Test
-    fun `literal link names agree with writer naming helpers`() {
-        assertEquals("owner_link", YTDBVertexEntity.edgeClassName("owner"))
-        assertEquals("owner_targetEntityId", YTDBVertexEntity.linkTargetEntityIdPropertyName("owner"))
-        assertEquals("Country_Region_link", YTDBVertexEntity.edgeClassName("Country/Region"))
-        assertEquals("Country/Region_targetEntityId",
-            YTDBVertexEntity.linkTargetEntityIdPropertyName("Country/Region"))
     }
 
     @Test
@@ -184,31 +174,32 @@ class YouTrackDbStoredSchemaTest {
     }
 
     @Test
-    fun `normal and indexed links include helpers without outgoing adjacency`() {
+    fun `native indexed adjacency is infrastructure but a user link bag is application data`() {
+        val userField = "owner_targetEntityId"
         db.withSession { s ->
             val a = s.createVertexClass("A")
             val b = s.createVertexClass("B")
             s.createEdgeClass("owner_link").createProperty("payload", EngineType.STRING)
             a.createProperty("out_owner_link", EngineType.LINKBAG)
             b.createProperty("in_owner_link", EngineType.LINKBAG)
-            a.createProperty("owner_targetEntityId", EngineType.LINKBAG)
-            s.createEdgeClass("indexOnly_link")
-            a.createProperty("indexOnly_targetEntityId", EngineType.LINKBAG)
-            a.createIndex("literalIndexedLink", "NOTUNIQUE", "indexOnly_targetEntityId")
+            a.createProperty(userField, EngineType.LINKBAG, b)
+            a.createIndex("literalIndexedLink", "NOTUNIQUE", "out_owner_link by value")
             s.createEdgeClass("NoAdjacency")
         }
         val evidence = db.withSession { it.youTrackDbStoredSchema() }
-        for (name in listOf("V", "E", "owner_link", "indexOnly_link", "NoAdjacency")) {
+        for (name in listOf("V", "E", "owner_link", "NoAdjacency")) {
             assertKind(StoredSchemaKind.INFRASTRUCTURE, evidence.classes.getValue(name).classification)
         }
-        for ((owner, name) in listOf("A" to "out_owner_link", "B" to "in_owner_link",
-            "A" to "owner_targetEntityId", "A" to "indexOnly_targetEntityId")) {
+        for ((owner, name) in listOf("A" to "out_owner_link", "B" to "in_owner_link")) {
             val p = evidence.classes.getValue(owner).declaredProperties.getValue(name)
             assertKind(StoredSchemaKind.INFRASTRUCTURE, p.classification)
             assertNull(p.linkedClass)
             assertEquals(EngineType.LINKBAG, p.type)
         }
-        assertFalse("out_indexOnly_link" in evidence.classes.getValue("A").effectiveProperties)
+        val userBag = evidence.classes.getValue("A").declaredProperties.getValue(userField)
+        assertKind(StoredSchemaKind.APPLICATION, userBag.classification)
+        assertEquals(EngineType.LINKBAG, userBag.type)
+        assertEquals("B", userBag.linkedClass)
         assertKind(StoredSchemaKind.APPLICATION,
             evidence.classes.getValue("owner_link").declaredProperties.getValue("payload").classification)
     }
@@ -247,10 +238,8 @@ class YouTrackDbStoredSchemaTest {
             s.schema.createClass("OApplication")
             s.schema.createClass("ApplicationChild", s.schema.getClass("OUser"))
             s.createEdgeClass("real_link")
-            a.createProperty("owner_targetEntityId", EngineType.STRING)
             a.createProperty("out_real_link", EngineType.STRING)
             a.createProperty("out_missing_link", EngineType.LINKBAG)
-            a.createProperty("orphan_targetEntityId", EngineType.LINKBAG)
             a.createProperty("in_real_link", EngineType.LINKBAG, s.schema.getClass("Invoice_link"))
             a.createProperty("suffix_blob_size", EngineType.LONG)
         }
@@ -259,53 +248,28 @@ class YouTrackDbStoredSchemaTest {
             assertKind(StoredSchemaKind.APPLICATION, evidence.classes.getValue(name).classification)
         }
         val props = evidence.classes.getValue("Invoice_link").declaredProperties
-        assertEquals(6, props.size)
-        for (name in listOf("owner_targetEntityId", "out_real_link", "suffix_blob_size")) {
+        assertEquals(4, props.size)
+        for (name in listOf("out_real_link", "suffix_blob_size")) {
             assertKind(StoredSchemaKind.APPLICATION, props.getValue(name).classification)
         }
-        for (name in listOf("out_missing_link", "orphan_targetEntityId", "in_real_link")) {
+        for (name in listOf("out_missing_link", "in_real_link")) {
             assertKind(StoredSchemaKind.UNRESOLVED, props.getValue(name).classification)
         }
     }
 
     @Test
-    fun `raw slash helper and sanitized edge names distinguish collisions`() {
-        db.withSession { s ->
-            val a = s.createVertexClass("A")
-            s.createEdgeClass("Country_Region_link")
-            a.createProperty("Country/Region_targetEntityId", EngineType.LINKBAG)
-            a.createProperty("out_Country_Region_link", EngineType.LINKBAG)
+    fun `adjacency resolves a modeled edge label with a prefix and slash`() {
+        preparedYTDBModel(db.provider) {
+            entity("A")
+            entity("B")
+            association("A", "out_Country/Region", "B", AssociationEndCardinality._0_n)
         }
-        val first = db.withSession { it.youTrackDbStoredSchema() }
-        assertKind(StoredSchemaKind.INFRASTRUCTURE,
-            first.classes.getValue("A").declaredProperties.getValue("Country/Region_targetEntityId").classification)
-        db.withSession { s ->
-            s.schema.getClass("A").createProperty("Country_Region_targetEntityId", EngineType.LINKBAG)
+        val evidence = db.withSession { it.youTrackDbStoredSchema() }
+        assertKind(StoredSchemaKind.INFRASTRUCTURE, evidence.classes.getValue("out_Country_Region_link").classification)
+        for ((owner, property) in listOf("A" to "out_out_Country_Region_link", "B" to "in_out_Country_Region_link")) {
+            val adjacency = evidence.classes.getValue(owner).declaredProperties.getValue(property)
+            assertKind(StoredSchemaKind.INFRASTRUCTURE, adjacency.classification)
         }
-        val ambiguous = db.withSession { it.youTrackDbStoredSchema() }.classes.getValue("A")
-        for (name in listOf("Country/Region_targetEntityId", "Country_Region_targetEntityId")) {
-            val classification = ambiguous.declaredProperties.getValue(name).classification
-            assertKind(StoredSchemaKind.UNRESOLVED, classification)
-            assertTrue(classification.reason.contains("Ambiguous"))
-        }
-        assertKind(StoredSchemaKind.INFRASTRUCTURE,
-            ambiguous.declaredProperties.getValue("out_Country_Region_link").classification)
-    }
-
-    @Test
-    fun `raw link prefix does not choose adjacency and dual structures stay unresolved`() {
-        db.withSession { s ->
-            val a = s.createVertexClass("A")
-            s.createEdgeClass("out_owner_link")
-            a.createProperty("out_owner_targetEntityId", EngineType.LINKBAG)
-        }
-        val first = db.withSession { it.youTrackDbStoredSchema() }
-        assertKind(StoredSchemaKind.INFRASTRUCTURE,
-            first.classes.getValue("A").declaredProperties.getValue("out_owner_targetEntityId").classification)
-        db.withSession { it.createEdgeClass("owner_targetEntityId") }
-        val ambiguous = db.withSession { it.youTrackDbStoredSchema() }
-        assertKind(StoredSchemaKind.UNRESOLVED,
-            ambiguous.classes.getValue("A").declaredProperties.getValue("out_owner_targetEntityId").classification)
     }
 
     @Test

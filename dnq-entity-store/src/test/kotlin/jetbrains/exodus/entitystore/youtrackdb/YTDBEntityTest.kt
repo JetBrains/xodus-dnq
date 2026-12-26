@@ -25,7 +25,6 @@ import io.mockk.mockk
 import jetbrains.exodus.entitystore.Entity
 import jetbrains.exodus.entitystore.EntityRemovedInDatabaseException
 import jetbrains.exodus.entitystore.PersistentEntityId
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.linkTargetEntityIdPropertyName
 import jetbrains.exodus.entitystore.youtrackdb.iterate.YTDBVertexEntityIterable
 import jetbrains.exodus.entitystore.youtrackdb.testutil.*
 import jetbrains.exodus.entitystore.youtrackdb.testutil.Issues.Links.IN_PROJECT
@@ -779,7 +778,6 @@ class YTDBEntityTest : OTestMixin {
             val source = session.schema.getClass(Issues.CLASS)!!
             source.createIndex(linkIndexName(linkName), "NOTUNIQUE", null,
                 mapOf("ignoreNullValues" to true), *arrayOf("${outgoingBag(linkName)} by value"))
-            assertFalse(source.existsProperty(linkTargetEntityIdPropertyName(linkName)))
         }
     }
 

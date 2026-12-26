@@ -84,7 +84,7 @@ internal fun runByValueIndexDemo(base: Path, phase: IndexDemoPhase) {
         when (phase) {
             IndexDemoPhase.SEED -> {
                 store.checkUnindexedIssues(seeded)
-                println("Seeded ${seeded.size} issues with no native reviewer index or reviewer helper")
+                println("Seeded ${seeded.size} issues without a reviewer index")
                 return@withDemoStore
             }
             IndexDemoPhase.CREATE, IndexDemoPhase.PREPARE -> store.checkDuplicateReviewer()
@@ -241,7 +241,6 @@ private fun TransientEntityStoreImpl.checkUnindexedIssues(expected: Map<String, 
         "Unexpected unindexed Issue assignments"
     }
     val session = (persistentStore.currentTransaction as YTDBStoreTransactionImpl).activeYtdbSession()
-    session.checkNoReviewerHelper()
     check(session.reviewerBackings().isEmpty()) { "Unexpected reviewer index in the unindexed store" }
 }
 
@@ -266,13 +265,6 @@ private fun DatabaseSessionEmbedded.issueIds(): Map<String, String> = activeTran
     }
 }
 
-private fun DatabaseSessionEmbedded.checkNoReviewerHelper() {
-    val issue = checkNotNull(schema.getClass("Issue"))
-    check(issue.getProperty("reviewer_targetEntityId") == null && issue.getProperty("reviewer_link_targetEntityId") == null) {
-        "Unexpected legacy reviewer helper"
-    }
-}
-
 private fun DatabaseSessionEmbedded.reviewerBackings() =
     sharedContext.indexManager.getClassInvolvedIndexes(this, "Issue", setOf(OUTGOING, "scope"))
         .filter { it.definition.className == "Issue" && it.definition.fieldsToIndex == listOf("$OUTGOING by value", "scope") }
@@ -289,10 +281,9 @@ private fun TransientEntityStoreImpl.checkReviewerQueries(
         check(session.issueIds() == originalIds) { "A populated Issue identity changed during index preparation" }
         println("Preserved ${originalIds.size} populated Issue identities")
     }
-    session.checkNoReviewerHelper()
     val index = session.reviewerBackings().single()
     check(index.type == "UNIQUE" && !index.definition.isNullValuesIgnored) { "Unexpected reviewer index definition" }
-    println("${index.name}: UNIQUE ($OUTGOING BY VALUE, scope), no reviewer helper")
+    println("${index.name}: UNIQUE ($OUTGOING BY VALUE, scope)")
 
     val reviewers = IndexedReviewer.all().toList().sortedBy { it.name }
     val route = "NativeLinkIndex(${index.name})"

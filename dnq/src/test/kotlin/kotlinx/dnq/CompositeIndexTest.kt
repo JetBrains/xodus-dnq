@@ -61,6 +61,30 @@ class CompositeIndexTest : DBTest() {
         }
     }
 
+    class Assignment(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<Assignment>() {
+            override val nonUniqueCompositeIndices = listOf(listOf(Assignment::service))
+        }
+        var service by xdLink0_1(Service)
+        var reference by xdRequiredStringProp(unique = true, dbName = "service_targetEntityId")
+    }
+
+    @Test
+    fun `a scalar with the former target suffix is independent of the indexed link`() {
+        val assignment = transactional { Assignment.new { service = Service.new(); reference = "ref" } }
+        transactional { assignment.service = null }
+        transactional {
+            assertThat(assignment.reference).isEqualTo("ref")
+            assertThat(assignment.entity.propertyNames).contains("service_targetEntityId")
+        }
+        val failure = assertFailsWith<ConstraintsValidationException> {
+            transactional { Assignment.new { reference = "ref" } }
+        }
+        val duplicate = failure.causes.single() as UniqueIndexViolationException
+        assertThat(duplicate.type).isEqualTo("Assignment")
+        assertThat(duplicate.propertyName).isEqualTo("service_targetEntityId")
+    }
+
     abstract class IndexedBase(entity: Entity) : XdEntity(entity) {
         companion object : XdNaturalEntityType<IndexedBase>() {
             override val compositeIndices = listOf(listOf(IndexedBase::optionalCode))
@@ -89,7 +113,7 @@ class CompositeIndexTest : DBTest() {
 
     override fun registerEntityTypes() {
         super.registerEntityTypes()
-        XdModel.registerNodes(Service, BaseRole, DefaultRole, Role, IndexedBase, IndexedChild)
+        XdModel.registerNodes(Service, BaseRole, DefaultRole, Role, IndexedBase, IndexedChild, Assignment)
     }
 
     @Test

@@ -210,16 +210,16 @@ class DeclarationIndexPlanningTest {
                 val source = it.request.owner to it.declaredIndexPosition
                 visited += source
                 when (source) {
-                    "Child" to 1 -> mapOf(0 to "peer_helper")
-                    "Child" to 2 -> mapOf(1 to "peer_helper")
-                    "Child" to 3 -> mapOf(1 to "ancestor_helper")
-                    else -> error("Unexpected helper lookup for $source")
+                    "Child" to 1 -> mapOf(0 to "out_peer_link")
+                    "Child" to 2 -> mapOf(1 to "out_peer_link")
+                    "Child" to 3 -> mapOf(1 to "out_ancestor_link")
+                    else -> error("Unexpected outgoing bag lookup for $source")
                 }
             }
             assertEquals(listOf<Pair<String, Int?>>("Child" to 1, "Child" to 2, "Child" to 3), visited)
             assertEquals(
-                listOf<List<String?>>(listOf("peer_helper", "pin_db", "local_db"), listOf("defaultInt", "peer_helper"),
-                    listOf("defaultInt", "ancestor_helper")),
+                listOf<List<String?>>(listOf("out_peer_link", "pin_db", "local_db"), listOf("defaultInt", "out_peer_link"),
+                    listOf("defaultInt", "out_ancestor_link")),
                 physical.filter { it.backing in listOf(linkFirst, scalarFirst, inheritedLinkIndex) }.map { it.keys }
             )
             assertEquals("Root", physical.first().backing.owner)
@@ -229,8 +229,8 @@ class DeclarationIndexPlanningTest {
             val fromSlots = plan.lowerPhysicalIndexes { address, slot ->
                 lookups += address to slot
                 when (slot) {
-                    LinkSlotId("Child", "peer") -> "peer_helper"
-                    LinkSlotId("Root", "inheritedPeer") -> "ancestor_helper"
+                    LinkSlotId("Child", "peer") -> "out_peer_link"
+                    LinkSlotId("Root", "inheritedPeer") -> "out_ancestor_link"
                     else -> error("Unexpected link slot $slot")
                 }
             }

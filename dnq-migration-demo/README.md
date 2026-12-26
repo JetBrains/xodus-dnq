@@ -315,7 +315,7 @@ When a required scalar or directed link becomes optional, DNQ relaxes it before 
 
 ## Fresh BY VALUE reviewer index
 
-Use a fresh directory. This scenario starts with one native unique index over `(reviewer BY VALUE, scope)` and does not create a legacy reviewer helper.
+Use a fresh directory. This scenario starts with one native unique index over `(reviewer BY VALUE, scope)`.
 
 ```sh
 reviews=$(mktemp -d)

@@ -59,7 +59,7 @@ Xodus used integer `(typeId, localEntityId)` pairs as entity IDs. The YTDB backe
 
 ## Link Storage Convention
 
-Links are stored as YouTrackDB graph edges. Edge class name = `<linkName>_link` (`YTDBVertexEntity.edgeClassName()`). When a link carries a target's legacy `PersistentEntityId`, it is stored in a property `<linkName>_link_targetEntityId` on the edge.
+Links are stored as YouTrackDB graph edges. The edge class name is `<linkName>_link` (`YTDBVertexEntity.edgeClassName()`). Relationship indexes use `BY VALUE` on the outgoing link bag to index the target record ID directly.
 
 ## YouTrackDB Dependency
 
@@ -332,8 +332,8 @@ val mapPropertyName: (String) -> String = { name ->
 
 Checks are per entity, not global or type-wide. Two distinct ordinary source names must not
 reach one target name, including another unchanged name. A renamed output must not reach a
-blob name on that entity, `localEntityId`, or a name ending in `_targetEntityId`, `_blob_size`
-or `_string_blob_hash`. Unchanged same-name property/blob behavior keeps blob precedence.
+blob name on that entity, `localEntityId`, or a name ending in `_blob_size` or `_string_blob_hash`.
+Unchanged same-name property/blob behavior keeps blob precedence.
 Names may be reused across entities. Engine name restrictions still apply.
 
 The checker reads original source names and mapped target names. It retains identity filtering

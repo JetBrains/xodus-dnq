@@ -48,7 +48,6 @@ class YouTrackDbNativeIndexPhaseTest {
     private val selections = listOf(RelationshipSchemaSelection(property, slot))
     private val label = "Origin__local_link"
     private val out = "out_$label"
-    private val helper = "local_targetEntityId"
     private val scalar = "Sub_rank_unique"
     private val solo = "Sub_${out}_unique"
     private val mixed = "Sub_${out}_zScope_unique"
@@ -436,13 +435,12 @@ class YouTrackDbNativeIndexPhaseTest {
     @Test fun incompleteOrConflictingLaterStorageBlocksEarlierScalarCreation() {
         val model = capture(listOf("zScope", "back"))
         val address = IndexFieldAddress("Sub", 1, 1)
-        for (error in listOf("REFERENT", "UnknownChild", "Empty", "Empty.$helper", "Missing registered link slot")) {
+        for (error in listOf("REFERENT", "UnknownChild", "Empty", "Missing registered link slot")) {
             RelationshipCandidateStore(folder.newFolder()).open {
                 candidateWrite {
                     setup(if (error == "REFERENT") capture(listOf("zScope", "back"), target = "TargetChild") else model)
                     if (error == "UnknownChild") candidateClass(error, 10, "Sub")
                     if (error == "Empty") schema.getClass("Empty").createProperty(out, LINKBAG, schema.getClass(label))
-                    if (error == "Empty.$helper") schema.getClass("Empty").createProperty(helper, LINKBAG, schema.getClass("Target"))
                 }
                 val current = if (error == "Missing registered link slot")
                     model.copy(indexLinkSlots = mapOf(address to LinkSlotId("Sub", "back"))) else model
@@ -453,29 +451,6 @@ class YouTrackDbNativeIndexPhaseTest {
                     assertContains(failure.message.orEmpty(), error)
                     assertFalse(schema.indexExists(scalar))
                 }
-            }
-        }
-    }
-
-    @Test fun rawHelperPresenceOnZeroEdgeSourceBlocksNativeOnlyBuildAndReuse() {
-        val model = capture(listOf("back"))
-        val indexes = model.nativeIndexPhases(false, emptySet())
-        val due = setOf(scalar, solo)
-        for (reuse in listOf(false, true)) RelationshipCandidateStore(folder.newFolder()).open {
-            seed(model)
-            candidateWrite { candidateRow("Sibling", "sibling").setPropertyInternal(helper, null) }
-            if (reuse) phase { indexes.build(this, due, emptySet()) }
-            candidateWrite { candidateRow("Sub", "missing").setPropertyInternal(helper, if (reuse) LinkBag(this) else null) }
-            phase {
-                val failure = assertFailsWith<IllegalStateException> { indexes.build(this, due, emptySet()) }
-                assertContains(failure.message.orEmpty(), "Occupied helper [Sub.$helper]")
-                assertContains(failure.message.orEmpty(), IndexFieldAddress("Sub", 1, 0).toString())
-                assertEquals(reuse, schema.indexExists(scalar))
-                assertEquals(reuse, schema.indexExists(solo))
-            }
-            candidateRead {
-                val raw = candidateRow("Sub", "missing").rawEntries.single { it.key == helper && it.value.exists() }.value
-                if (reuse) assertFalse(assertIs<LinkBag>(raw.value).iterator().hasNext()) else assertNull(raw.value)
             }
         }
     }

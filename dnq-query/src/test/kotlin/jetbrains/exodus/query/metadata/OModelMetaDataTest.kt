@@ -25,7 +25,6 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import jetbrains.exodus.entitystore.PersistentEntityId
 
 import jetbrains.exodus.entitystore.youtrackdb.*
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.linkTargetEntityIdPropertyName
 import jetbrains.exodus.entitystore.youtrackdb.testutil.InMemoryYouTrackDB
 import jetbrains.exodus.entitystore.youtrackdb.testutil.OTestMixin
 import org.junit.Assert
@@ -277,7 +276,6 @@ class OModelMetaDataTest : OTestMixin {
             val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, "Source_${bag}_unique"))
             assertEquals(listOf("$bag by value"), index.definition.fieldsToIndex)
             assertEquals(listOf(sourceId), index.getRids(session, targetId).use { it.toList() })
-            assertFalse(session.schema.getClass("Source").existsProperty(linkTargetEntityIdPropertyName("owner")))
         }
     }
 
@@ -314,7 +312,6 @@ class OModelMetaDataTest : OTestMixin {
         youTrackDb.withTxSession { session ->
             val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, name))
             assertEquals(listOf(sourceId), index.getRids(session, targetId).use { it.toList() })
-            assertFalse(session.schema.getClass("Source").existsProperty(linkTargetEntityIdPropertyName(link)))
         }
 
         model.removeAssociation("Source", link)

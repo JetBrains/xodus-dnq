@@ -1673,9 +1673,8 @@ class ExistingRelationshipMoveDiskTest {
             assertFailsWith<IllegalArgumentException> { operations.linkedRows(child, "watchers", targetType, source) }
             assertFailsWith<IllegalArgumentException> { operations.linkedRows(child, "observed", targetType, other) }
             assertFailsWith<IllegalArgumentException> { operations.setLink(child, "picked", targetType, source, other) }
-            source.setProperty("OBSERVED_targetEntityId", "not a native bag")
-            assertFailsWith<IllegalStateException> { operations.linkedRows(child, "observed", targetType, source) }
-            source.removeProperty<String>("OBSERVED_targetEntityId")
+            source.setProperty("OBSERVED_targetEntityId", "application value")
+            assertEquals(listOf(old), operations.linkedRows(child, "observed", targetType, source))
             assertEquals(setOf(source, other), operations.linkedRows(leaf, "subscribed", issueOwner, old).toSet())
             operations.addLink(child, "observed", targetType, source, destination)
             operations.removeLink(leaf, "subscribed", issueOwner, old, source)
@@ -1697,6 +1696,7 @@ class ExistingRelationshipMoveDiskTest {
                 assertTrue(lookup(unique, load(ids[2]).identity).isEmpty())
                 assertEquals(listOf(ids[0]), lookup(unique, load(ids[3]).identity))
                 val (source, other, old, destination) = ids.map { load(it) }
+                assertEquals("application value", source.getProperty<String>("OBSERVED_targetEntityId"))
                 assertEquals(other.identity, old.bag("out_subscribed_link")!!.iterator().asSequence().single().secondaryRid())
                 assertEquals(old.identity, source.bag("out_child_pick_link")!!.iterator().asSequence().single().secondaryRid())
                 val forward = source.bag("out_observed_link")!!.iterator().asSequence().single()

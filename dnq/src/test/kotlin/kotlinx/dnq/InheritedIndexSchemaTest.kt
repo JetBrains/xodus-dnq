@@ -1430,7 +1430,6 @@ class InheritedIndexSchemaTest {
                 val fields = schema.getValue("Back")
                 assertTrue("out_a_link" in fields && "in_a_link" in fields)
                 assertFalse("out_${rejected}_link" in fields || "in_${rejected}_link" in fields)
-                assertFalse(fields.any { it.endsWith("_targetEntityId") })
                 if (edge != null) provider.withSession { session ->
                     val (identity, originalStock) = edge
                     val (source, target, rid) = identity

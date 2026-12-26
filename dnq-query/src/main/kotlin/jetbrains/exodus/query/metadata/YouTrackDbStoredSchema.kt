@@ -76,11 +76,6 @@ internal fun readYouTrackDbStoredSchema(snapshot: () -> Schema): YouTrackDbStore
     }
     fun YouTrackDbStoredClass.isEdge() = name == "E" || "E" in ancestors
     fun YouTrackDbStoredClass.isVertex() = name == "V" || "V" in ancestors
-    val suffix = "_targetEntityId"
-    fun edgeName(rawLink: String) = rawLink.replace('/', '_') + "_link"
-    val rawLinks = raw.values.flatMap { it.declaredProperties.values }
-        .filter { it.type == EngineType.LINKBAG && it.name.endsWith(suffix) }
-        .map { it.name.removeSuffix(suffix) }.distinct().groupBy { edgeName(it) }
 
     fun classify(c: YouTrackDbStoredClass, p: YouTrackDbStoredProperty): StoredSchemaClassification {
         if (c.name in youTrackDbEngineSchemaClasses) {
@@ -89,37 +84,19 @@ internal fun readYouTrackDbStoredSchema(snapshot: () -> Schema): YouTrackDbStore
         if (c.isEdge() && p.name in setOf("in", "out") && p.type == EngineType.LINK) {
             return classification(StoredSchemaKind.INFRASTRUCTURE, "Stored edge endpoint LINK")
         }
-        val adjacency = p.name.startsWith("out_") || p.name.startsWith("in_")
-        val indexed = p.name.endsWith(suffix)
-        if (!adjacency && !indexed) return p.classification
-        if (p.type != EngineType.LINKBAG) {
-            return classification(StoredSchemaKind.APPLICATION, "Helper-like name with non-LINKBAG storage")
+        if (p.type != EngineType.LINKBAG || !(p.name.startsWith("out_") || p.name.startsWith("in_"))) {
+            return p.classification
         }
-        // Raw link names may themselves begin with in_ or out_. Do not choose by prefix alone.
-        val candidates = buildList {
-            if (adjacency) {
-                val edge = p.name.substringAfter('_')
-                // The engine uses bare out_/in_ for E, not out_E/in_E.
-                if (edge != "E") add(edge.ifEmpty { "E" } to false)
-            }
-            if (indexed) add(edgeName(p.name.removeSuffix(suffix)) to true)
-        }.filter { (edge, _) -> raw[edge]?.isEdge() == true }
-        if (!c.isVertex() || candidates.isEmpty()) {
-            return classification(StoredSchemaKind.UNRESOLVED, "LINKBAG candidate lacks vertex owner or stored edge")
+        val label = p.name.substringAfter('_')
+        // The engine uses bare out_/in_ for E, not out_E/in_E.
+        val edge = label.ifEmpty { "E" }
+        if (!c.isVertex() || label == "E" || raw[edge]?.isEdge() != true) {
+            return classification(StoredSchemaKind.UNRESOLVED, "Adjacency LINKBAG lacks vertex owner or stored edge")
         }
-        if (candidates.size != 1) {
-            return classification(StoredSchemaKind.UNRESOLVED, "Ambiguous adjacency and indexed-link structures")
+        if (p.linkedType != null || p.linkedClass != null && p.linkedClass != edge) {
+            return classification(StoredSchemaKind.UNRESOLVED, "Conflicting linked metadata for adjacency [$edge]")
         }
-        val (edge, isIndexed) = candidates.single()
-        if (p.linkedType != null || p.linkedClass != null && (isIndexed || p.linkedClass != edge)) {
-            return classification(StoredSchemaKind.UNRESOLVED, "Conflicting linked metadata for helper [$edge]")
-        }
-        if (isIndexed && rawLinks.getValue(edge).size > 1) {
-            return classification(StoredSchemaKind.UNRESOLVED, "Ambiguous raw link names normalize to [$edge]")
-        }
-        return classification(StoredSchemaKind.INFRASTRUCTURE,
-            if (isIndexed) "Indexed-link LINKBAG for stored edge [$edge]"
-            else "Vertex adjacency LINKBAG for stored edge [$edge]")
+        return classification(StoredSchemaKind.INFRASTRUCTURE, "Vertex adjacency LINKBAG for stored edge [$edge]")
     }
     val declared = raw.mapValues { (_, c) ->
         c.declaredProperties.mapValues { (_, p) -> p.copy(classification = classify(c, p)) }.frozen()

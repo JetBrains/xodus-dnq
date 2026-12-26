@@ -19,7 +19,7 @@ import java.util.IdentityHashMap
 
 /**
  * One surviving modeled backing with its requests and ordered physical key names.
- * A null key marks an unresolved helper name and leaves [name] unresolved.
+ * A null key marks an unresolved outgoing bag and leaves [name] unresolved.
  * [coverage] keeps each request's declared position and original field order.
  * [backing] retains the desired field evidence, not an installed binding.
  */
@@ -31,7 +31,7 @@ internal data class PhysicalIndexDefinition(
 )
 
 /**
- * Lower names without touching the database. For each addressed request, [linkHelperKeys]
+ * Lower names without touching the database. For each addressed request, [outgoingBagNames]
  * supplies one entry per link at its zero-based position in the full declared field list.
  * A null map or value leaves the corresponding names unresolved. Every request on a backing
  * must agree on each name. These candidates do not verify installed bindings.
@@ -39,9 +39,9 @@ internal data class PhysicalIndexDefinition(
 internal fun lowerPhysicalIndexPlan(
     plan: ModelIndexPlan,
     separatelyManagedNames: Collection<String> = emptyList(),
-    linkHelperKeys: (ModelIndexCoverage) -> Map<Int, String?>? = { null }
+    outgoingBagNames: (ModelIndexCoverage) -> Map<Int, String?>? = { null }
 ): List<PhysicalIndexDefinition> =
-    lowerPhysicalIndexDefinitions(plan, linkHelperKeys).also { requireDistinctPhysicalIndexNames(it, separatelyManagedNames) }
+    lowerPhysicalIndexDefinitions(plan, outgoingBagNames).also { requireDistinctPhysicalIndexNames(it, separatelyManagedNames) }
 
 /** Keep colliding names for read-only diagnostics and leave every link field unresolved. */
 internal fun lowerIndexDefinitionsForComparison(plan: ModelIndexPlan): List<PhysicalIndexDefinition> =
@@ -49,7 +49,7 @@ internal fun lowerIndexDefinitionsForComparison(plan: ModelIndexPlan): List<Phys
 
 private fun lowerPhysicalIndexDefinitions(
     plan: ModelIndexPlan,
-    linkHelperKeys: (ModelIndexCoverage) -> Map<Int, String?>?
+    outgoingBagNames: (ModelIndexCoverage) -> Map<Int, String?>?
 ): List<PhysicalIndexDefinition> {
     // The planner shares by backing identity. Equal unresolved definitions can still be distinct.
     val coverageByBacking = IdentityHashMap<ModelIndexDefinition, MutableList<ModelIndexCoverage>>()
@@ -65,7 +65,7 @@ private fun lowerPhysicalIndexDefinitions(
 
     return plan.required.map { backing ->
         val coverage = coverageByBacking.getValue(backing)
-        val keys = lowerIndexKeys(backing, coverage, linkHelperKeys)
+        val keys = lowerIndexKeys(backing, coverage, outgoingBagNames)
         val knownKeys = keys.filterNotNull()
         val name = if (knownKeys.size == keys.size) legacyIndexName(backing.owner, knownKeys, backing.unique) else null
         PhysicalIndexDefinition(backing, keys, name, coverage)
@@ -97,7 +97,7 @@ internal fun requireDistinctPhysicalIndexNames(
 private fun lowerIndexKeys(
     backing: ModelIndexDefinition,
     coverage: List<ModelIndexCoverage>,
-    linkHelperKeys: (ModelIndexCoverage) -> Map<Int, String?>?
+    outgoingBagNames: (ModelIndexCoverage) -> Map<Int, String?>?
 ): List<String?> {
     val fields = backing.fields
     require(fields.isNotEmpty()) { "Empty index key list on ${backing.owner}" }
@@ -118,23 +118,23 @@ private fun lowerIndexKeys(
     if (scalarKeys.size != fields.size) {
         val positions = keys.indices.filter { keys[it] == null }
         for ((requestIndex, entry) in coverage.withIndex()) {
-            val helpers = if ((entry.declaredIndexPosition ?: -1) >= 0 && entry.request.fields == fields) {
-                linkHelperKeys(entry)
+            val bags = if ((entry.declaredIndexPosition ?: -1) >= 0 && entry.request.fields == fields) {
+                outgoingBagNames(entry)
             } else null
-            if (helpers == null) {
+            if (bags == null) {
                 for (position in positions) keys[position] = null
                 continue
             }
-            require(helpers.size == positions.size) {
-                "Expected ${positions.size} ordered link helper keys on ${entry.request.owner}"
+            require(bags.size == positions.size) {
+                "Expected ${positions.size} ordered outgoing bags on ${entry.request.owner}"
             }
-            val seenHelpers = HashSet<String>()
+            val seenBags = HashSet<String>()
             for (position in positions) {
-                require(position in helpers) {
-                    "Expected link helper key at field position $position on ${entry.request.owner}"
+                require(position in bags) {
+                    "Expected outgoing bag at field position $position on ${entry.request.owner}"
                 }
-                val key = helpers[position]
-                require(key == null || (key.isNotEmpty() && key !in scalarKeys && seenHelpers.add(key))) {
+                val key = bags[position]
+                require(key == null || (key.isNotEmpty() && key !in scalarKeys && seenBags.add(key))) {
                     "Empty or repeated physical index key '$key' on ${entry.request.owner}"
                 }
                 if (requestIndex == 0) keys[position] = key else if (keys[position] != key) keys[position] = null

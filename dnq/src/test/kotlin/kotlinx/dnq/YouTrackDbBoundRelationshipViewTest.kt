@@ -190,20 +190,6 @@ class YouTrackDbBoundRelationshipViewTest {
         }
     }
 
-    @Test fun nativeScopeRejectsAnOccupiedUndeclaredLegacyField() = fixture {
-        candidateWrite(false) {
-            val source = candidateRow("Child", "empty")
-            val target = candidateRow("Target", "target")
-            val view = view()
-            assertEquals(EDGE, YouTrackDbRelationshipEditPlan.add(view, source, slot, target)
-                .additions.single().binding.expected.label)
-            source.setProperty(HELPER, LinkBag(this).apply { add(target.identity) })
-            assertContains(assertFailsWith<IllegalStateException> {
-                YouTrackDbRelationshipEditPlan.add(view, source, slot, target)
-            }.message.orEmpty(), "Occupied helper")
-        }
-    }
-
     @Test fun preparedReadsStayLocalAcrossMutationsAtFixedDegree() = fixture {
         for (amount in listOf(8, 120)) {
             candidateWrite {
@@ -236,6 +222,5 @@ class YouTrackDbBoundRelationshipViewTest {
         const val EDGE = "Base__peer_link"
         const val OUT = "out_Base__peer_link"
         const val IN = "in_Base__peer_link"
-        const val HELPER = "peer_targetEntityId"
     }
 }

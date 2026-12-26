@@ -23,7 +23,6 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.Schema
 import jetbrains.exodus.entitystore.youtrackdb.NativeIndexKey
 import jetbrains.exodus.entitystore.youtrackdb.NativeLinkIndexLookup
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.linkTargetEntityIdPropertyName
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._1
@@ -35,7 +34,6 @@ import jetbrains.exodus.query.metadata.PhysicalIndexStatus.COMPATIBLE
 import jetbrains.exodus.query.metadata.PhysicalIndexStatus.CONFIRMED_MISSING
 import jetbrains.exodus.query.metadata.PhysicalIndexView
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
-import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.VertexFact
 import jetbrains.exodus.query.metadata.inPhysicalIndexView
 import jetbrains.exodus.query.metadata.isBareIndexKey
 import jetbrains.exodus.query.metadata.isPlainScalar
@@ -50,7 +48,7 @@ internal class NativeLinkIndexes private constructor(
     val linkAddresses: Set<IndexFieldAddress>,
     private val phases: DeclarationIndexPhases,
     private val evidence: YouTrackDbIndexEvidence,
-    private val stock: StockNativeIndexScope,
+    private val verifyCatalog: (PhysicalIndexView) -> Unit,
 ) {
     val lookups: List<NativeLinkIndexLookup> = entries.mapNotNull(Entry::lookup)
     private val names = entries.mapTo(linkedSetOf(), Entry::name)
@@ -69,7 +67,7 @@ internal class NativeLinkIndexes private constructor(
     ): Set<String> {
         val origin = CommittedIndexView(session)
         val installed = session.inPhysicalIndexView<Set<String>>({ throw it.rejection("native application indexes") }) { view ->
-            stock.verifyMetadata(session, view)
+            verifyCatalog(view)
             val predecessors = mutableMapOf<String, AssociationEndCardinality>()
             val installedLinkOnly = mutableMapOf<IndexFieldAddress, NativeLinkBindingRequest>()
             val linkPresence = mutableMapOf<LinkInput, Boolean>()
@@ -274,43 +272,11 @@ internal class NativeLinkIndexes private constructor(
                 require(names.none { it.equals(entry.name, ignoreCase = true) }) { "Conflicting planned index name '${entry.name}'" }
                 names.add(entry.name)
             }
-            val helpers = mutableMapOf<String, MutableSet<String>>()
-            val descendants = mutableMapOf<String, MutableSet<String>>()
-            for (type in types.values) if (type.registrationCategory == NATURAL) {
-                for (base in type.ancestors) descendants.getOrPut(base) { hashSetOf() }.add(type.name)
-            }
-            for ((label, edge) in projection.edges) for (use in edge.uses) {
-                val logical = linkTargetEntityIdPropertyName(use.end.declaration.databaseName)
-                val normalized = linkTargetEntityIdPropertyName(label)
-                for (endpoint in use.effectiveSources + use.target + descendants[use.target].orEmpty()) {
-                    helpers.getOrPut(endpoint) { hashSetOf() }.addAll(listOf(logical, normalized))
-                }
-            }
-            val stock = StockNativeIndexScope(types.keys + projection.edges.keys, names, helpers)
-            val evidence = YouTrackDbIndexEvidence(capture, mapping, stock)
-            val phases = DeclarationIndexPhases(plan, adapter, evidence, reserved, stock::verifyMetadata)
-            return NativeLinkIndexes(entries, addresses, phases, evidence, stock)
+            val owners = types.keys + projection.edges.keys
+            val verifyCatalog: (PhysicalIndexView) -> Unit = { it.requireOnlyOwnedIndexes(owners, names) }
+            val evidence = YouTrackDbIndexEvidence(capture, mapping)
+            val phases = DeclarationIndexPhases(plan, adapter, evidence, reserved) { _, view -> verifyCatalog(view) }
+            return NativeLinkIndexes(entries, addresses, phases, evidence, verifyCatalog)
         }
-    }
-}
-
-/** Stock runtime permits only the modeled native applications and separately managed identity/edge backings. */
-internal class StockNativeIndexScope(
-    private val owners: Set<String>,
-    private val allowedNames: Set<String>,
-    private val helpers: Map<String, Set<String>>,
-) {
-    fun verifyMetadata(session: DatabaseSessionEmbedded, view: PhysicalIndexView) {
-        view.requireOnlyOwnedIndexes(owners, allowedNames)
-        for ((owner, names) in helpers) {
-            val cls = session.schema.getClass(owner) ?: continue
-            val helper = names.firstOrNull(cls::existsProperty)
-            check(helper == null) { "Cannot exclude existing helper [$owner.$helper]" }
-        }
-    }
-
-    fun requireNoOccupiedHelper(row: VertexFact) {
-        val helper = helpers[row.concrete]?.firstOrNull { it in row.fields }
-        check(helper == null) { "Occupied helper [${row.concrete}.$helper] on ${row.id}" }
     }
 }

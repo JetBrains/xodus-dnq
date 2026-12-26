@@ -212,12 +212,12 @@ class PhysicalIndexBuildTest {
             assertEquals(before, snapshot())
             assertEquals(retainedId, assertNotNull(manager.getIndex(s, "retained")).indexId)
             assertNull(manager.getIndex(s, "Item_key"))
-            assertNull(manager.getIndex(s, "Item_helper_key"))
+            assertNull(manager.getIndex(s, "Item_key_out_owner_link"))
         }
 
-        for (names in listOf(null, mapOf(1 to "helper"))) {
+        for (names in listOf(null, mapOf(1 to "out_owner_link"))) {
             val plan = lowerPhysicalIndexPlan(modeled) { names }
-            assertEquals(listOf("Item_key", names?.let { "Item_helper_key" }), plan.map { it.name })
+            assertEquals(listOf("Item_key", names?.let { "Item_key_out_owner_link" }), plan.map { it.name })
             s.withTx {
                 assertEquals(listOf(CONFIRMED_MISSING, UNVERIFIABLE), s.comparePhysicalIndexes(plan).map { it.status })
             }

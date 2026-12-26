@@ -43,22 +43,21 @@ class YouTrackDbRelationshipWriterGuardTest {
     ), mapOf(address to slot))
     private val relationships = listOf(RelationshipSchemaSelection(property, slot))
 
-    @Test fun installedLegacyFieldRejectsNativeOnlyPreparationWithoutDiscardingTheOldEdge() {
+    @Test fun inheritedOrLocalScalarDoesNotCompeteWithTheIndexedEdge() {
         for (owner in listOf("Base", "Derived")) RelationshipCandidateStore(folder.newFolder(), DISK).open {
             candidateWrite {
                 candidateSetup(capture, relationships)
-                schema.getClass(owner).createProperty(HELPER, STRING)
+                schema.getClass(owner).createProperty(SCALAR, STRING)
                 val source = candidateVertex("Derived", 1, "source")
+                source.setProperty(SCALAR, "independent")
                 val target = candidateVertex("Target", 2, "target")
                 source.addEdge(target, EDGE).setProperty("marker", "original")
             }
             val original = candidateWrite {
                 val id = candidateRecord(EDGE, "original").identity
                 val before = activeTransaction.mutationVersion
-                val rejection = assertFailsWith<IllegalStateException> {
-                    YouTrackDbBoundRelationshipView.prepare(this, capture, relationships, setOf(address))
-                }
-                assertContains(rejection.message.orEmpty(), HELPER)
+                val view = YouTrackDbBoundRelationshipView.prepare(this, capture, relationships, setOf(address))
+                assertEquals(listOf(2L), view.targets(candidateRow("Derived", "source"), slot).map { it.localId })
                 assertEquals(before, activeTransaction.mutationVersion)
                 id
             }
@@ -66,6 +65,7 @@ class YouTrackDbRelationshipWriterGuardTest {
                 val source = candidateRow("Derived", "source")
                 val target = candidateRow("Target", "target")
                 assertEquals(original, candidateRecord(EDGE, "original").identity)
+                assertEquals("independent", source.getProperty<String>(SCALAR))
                 val adjacency = assertNotNull(schema.getClass("Derived").getProperty("out_$EDGE"))
                 assertEquals("Base", adjacency.ownerClass.name)
                 assertEquals(EDGE, adjacency.linkedClass.name)
@@ -115,6 +115,6 @@ class YouTrackDbRelationshipWriterGuardTest {
 
     private companion object {
         const val EDGE = "Base__peer_link"
-        const val HELPER = "peer_targetEntityId"
+        const val SCALAR = "peer_targetEntityId"
     }
 }

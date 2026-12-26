@@ -18,7 +18,6 @@ package kotlinx.dnq.util
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.id.RecordId
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.linkTargetEntityIdPropertyName
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
 import jetbrains.exodus.query.metadata.CommittedIndexView
 import jetbrains.exodus.query.metadata.IndexBagField
@@ -47,10 +46,8 @@ internal fun CompleteDeclarationCapture.nativeIndexPhases(
 internal class YouTrackDbIndexEvidence(
     private val capture: CompleteDeclarationCapture,
     private val mapping: ExpectedRelationshipMapping,
-    private val stock: StockNativeIndexScope? = null,
 ) : NativeIndexPhaseEvidence {
     private val binder = YouTrackDbRelationshipOperationBinding(capture, mapping)
-    // Every native occurrence excludes the reserved former helper name on its owner and descendants.
     private val claims = mapping.indexFields.filterValues { !it.field.isProperty }
     private val sourcesByOwner = buildMap<String, MutableList<String>> {
         for (address in claims.keys) getOrPut(address.owner) { arrayListOf(address.owner) }
@@ -131,16 +128,6 @@ internal class YouTrackDbIndexEvidence(
                     return Rejected(address, null, UNVERIFIABLE, "Missing native-only source [$source] for $slot")
                 }
             }
-            if (stock == null) {
-                val helper = linkTargetEntityIdPropertyName(claim.field.databaseName)
-                for (source in sourcesByOwner.getValue(address.owner)) {
-                    val installed = session.schema.getClass(source)
-                        ?: return Rejected(address, source, UNVERIFIABLE, "Missing helper exclusion class [$source]")
-                    if (installed.existsProperty(helper)) {
-                        return Rejected(address, source, CONFLICT, "Cannot exclude existing helper [$source.$helper]")
-                    }
-                }
-            }
             verified[address] = VerifiedNativeLinkBinding(slot, request.sourceClasses, binding.outgoing.owner,
                 binding.outgoing.name, binding.expected.label, binding.targetVertexClass)
         }
@@ -161,16 +148,6 @@ internal class YouTrackDbIndexEvidence(
         if (requireEmpty) {
             check(inventory.vertices.isEmpty() && inventory.edges.isEmpty()) {
                 "Fresh native application index build requires empty relationship extents"
-            }
-        }
-        // Include all occurrences of each selected writer slot, even indexes due later.
-        val excluded = mutableMapOf<String, MutableMap<String, IndexFieldAddress>>()
-        if (stock == null) for ((address, claim) in claims) {
-            if (claim.link !in slots) continue
-            val helper = linkTargetEntityIdPropertyName(claim.field.databaseName)
-            for (source in sourcesByOwner.getValue(address.owner)) {
-                check(source in inventory.completedVertexExtents) { "Missing helper exclusion extent for $source at $address" }
-                excluded.getOrPut(source) { mutableMapOf() }[helper] = address
             }
         }
         val bags = mutableMapOf<IndexBagField, MutableMap<RID, VerifiedIndexBag>>()
@@ -195,10 +172,6 @@ internal class YouTrackDbIndexEvidence(
         }
         val byClass = bags.entries.groupBy { it.key.sourceClass }
         for (row in inventory.vertices) {
-            stock?.requireNoOccupiedHelper(row)
-            excluded[row.concrete]?.forEach { (name, address) ->
-                check(name !in row.fields) { "Occupied helper [${row.concrete}.$name] on ${row.id} at $address" }
-            }
             val fields = byClass[row.concrete] ?: continue
             val id = row.id.rid()
             val targets = edges[row.id]

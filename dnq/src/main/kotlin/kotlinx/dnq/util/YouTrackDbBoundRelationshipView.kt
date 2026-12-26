@@ -59,7 +59,6 @@ internal class YouTrackDbBoundRelationshipView private constructor(
     private data class Context(val slot: LinkSlotId, val source: String, val target: String?)
     private val bindings = mutableMapOf<Context, Prepared>()
     private val names = mutableMapOf<Pair<String, String>, LinkSlotId>()
-    private val excludedHelpers = mutableMapOf<Pair<LinkSlotId, String>, MutableSet<String>>()
     private val endpoints: YouTrackDbRelationshipEndpoints
 
     init {
@@ -74,16 +73,6 @@ internal class YouTrackDbBoundRelationshipView private constructor(
                 it.owner in expected.use.effectiveSources && it in nativeIndexes
             }) { "Incomplete native index scope for $slot" }
             require(unresolvedOwners.none { it in expected.use.effectiveSources }) { "Unresolved index scope for $slot" }
-            for ((address, field) in expected.indexFields) {
-                val name = "${field.field.databaseName}_targetEntityId"
-                for (context in expected.use.effectiveSources) {
-                    if (context != address.owner && address.owner !in contexts.classes.getValue(context).type.ancestors) continue
-                    check(session.schema.getClass(context)?.existsProperty(name) == false) {
-                        "Cannot exclude existing helper [$context.$name] at $address"
-                    }
-                    excludedHelpers.getOrPut(slot to context) { hashSetOf() }.add(name)
-                }
-            }
             labels.add(expected.label)
         }
         require(nativeIndexes.all { mapping.indexFields[it]?.link in selected }) { "Unknown native relationship index scope" }
@@ -118,15 +107,8 @@ internal class YouTrackDbBoundRelationshipView private constructor(
         }
     }
 
-    fun binding(source: VertexEntityImpl, slot: LinkSlotId, target: VertexEntityImpl? = null): Prepared {
-        val context = type(source)
-        if (excludedHelpers.isNotEmpty()) excludedHelpers[slot to context]?.let { names ->
-            check(source.rawEntries.none { it.key in names && it.value.exists() }) {
-                "Occupied helper in native-only scope for $slot on ${source.identity}"
-            }
-        }
-        return bind(slot, context, target?.let(::type))
-    }
+    fun binding(source: VertexEntityImpl, slot: LinkSlotId, target: VertexEntityImpl? = null): Prepared =
+        bind(slot, type(source), target?.let(::type))
 
     /** Selection alone grants no permission to read. Rebind the selected scope. */
     fun namedSlot(source: String, name: String): LinkSlotId {

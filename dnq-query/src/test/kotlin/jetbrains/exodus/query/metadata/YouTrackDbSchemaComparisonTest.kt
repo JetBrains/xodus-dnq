@@ -185,7 +185,7 @@ class YouTrackDbSchemaComparisonTest {
         assertEquals(4, result.differences.size)
     }
 
-    private fun helperFixture() {
+    private fun adjacencyFixture() {
         db.withSession { s ->
             val a = s.createVertexClass("A")
             val b = s.createVertexClass("B")
@@ -194,20 +194,18 @@ class YouTrackDbSchemaComparisonTest {
             s.createEdgeClass("owner_link").createProperty("payload", EngineType.STRING)
             a.createProperty("out_owner_link", EngineType.LINKBAG)
             b.createProperty("in_owner_link", EngineType.LINKBAG)
-            a.createProperty("owner_targetEntityId", EngineType.LINKBAG)
-            s.createEdgeClass("indexOnly_link")
-            a.createProperty("indexOnly_targetEntityId", EngineType.LINKBAG)
+            a.createProperty("owner_targetEntityId", EngineType.LINKBAG, b)
             a.createProperty("out_missing_link", EngineType.LINKBAG)
             b.createProperty("out_owner_link", EngineType.LINKBAG, s.schema.getClass("V"))
         }
     }
 
     @Test
-    fun `complete helpers disappear only from differences while uncertain and edge payload remain`() {
-        helperFixture()
+    fun `resolved adjacency is excluded while uncertain adjacency and application data remain`() {
+        adjacencyFixture()
         val result = compare(model { entity("A"); entity("B") })
-        assertEquals(setOf("owner_link" to "payload"), result.extras())
-        assertEquals(1, result.differences.size)
+        assertEquals(setOf("owner_link" to "payload", "A" to "owner_targetEntityId"), result.extras())
+        assertEquals(2, result.differences.size)
         assertEquals(setOf("A" to "out_missing_link", "B" to "out_owner_link"),
             result.unresolved.map { it.className to it.actual.name }.toSet())
         for (u in result.unresolved) {
@@ -217,8 +215,7 @@ class YouTrackDbSchemaComparisonTest {
         }
         assertEquals(EngineType.STRING,
             result.actual.classes.getValue("owner_link").declaredProperties.getValue("payload").type)
-        for ((owner, name) in listOf("A" to "out_owner_link", "A" to "owner_targetEntityId",
-            "A" to "indexOnly_targetEntityId", "B" to "in_owner_link")) {
+        for ((owner, name) in listOf("A" to "out_owner_link", "B" to "in_owner_link")) {
             assertEquals(StoredSchemaKind.INFRASTRUCTURE,
                 result.actual.classes.getValue(owner).effectiveProperties.getValue(name).classification.kind)
         }
@@ -227,7 +224,7 @@ class YouTrackDbSchemaComparisonTest {
 
     @Test
     fun `desired class and property names precede infrastructure and uncertainty exclusion`() {
-        helperFixture()
+        adjacencyFixture()
         val result = compare(model {
             entity("A") {
                 property("out_owner_link", "string")

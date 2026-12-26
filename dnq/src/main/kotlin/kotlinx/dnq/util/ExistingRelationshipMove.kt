@@ -27,7 +27,6 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeIntern
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import com.jetbrains.youtrackdb.internal.core.storage.Storage
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.linkTargetEntityIdPropertyName
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_n
@@ -104,11 +103,6 @@ internal class ExistingRelationshipMove private constructor(
     private val fields = buildMap<String, MutableSet<String>> {
         for (field in storage) for (context in vertexContexts[field.owner] ?: setOf(field.owner)) {
             getOrPut(context) { linkedSetOf() }.add(field.name)
-        }
-    }
-    private val helpers = edgeLabels.mapTo(hashSetOf(), ::linkTargetEntityIdPropertyName).also {
-        if (layout == RelationshipLabelLayout.DNQ_RUNTIME) {
-            for (binding in directions) it.add(linkTargetEntityIdPropertyName(binding.use.end.declaration.databaseName))
         }
     }
     private val classes = fields.keys
@@ -707,27 +701,18 @@ internal class ExistingRelationshipMove private constructor(
         private val expected = mutableMapOf<Adjacency, Map<Physical, Physical>>()
         private val expectedParents = mutableMapOf<VertexEntityImpl, ParentLinks?>()
 
-        private fun checkHelpers(row: VertexEntityImpl) {
-            check(row.rawEntries.none { entry -> entry.value.exists() &&
-                plan.helpers.any { it.equals(entry.key, ignoreCase = true) } }) {
-                "Unexpected stored relationship index helper on ${row.identity}"
-            }
-        }
-
         private fun opposite(end: ExpectedRelationshipBinding) = if (end === plan.primary) plan.reciprocal else plan.primary
 
         private fun outgoing(
             row: VertexEntityImpl, end: ExpectedRelationshipBinding, allowUnassigned: Boolean = false,
         ): List<BoundRelationshipEdge> {
-            checkHelpers(row)
             val slot = end.use.end.slot
             val edges = if (allowUnassigned) view.outgoing(row, slot) else view.readOutgoing(row, slot)
             opposite(end)?.let { view.checkReciprocal(row, it.use.end.slot, edges) }
             val roles = plan.ownership
-            if (roles != null) verifyParent(row, roles.takeIf { end === plan.primary })
-            for (edge in edges) {
-                checkHelpers(edge.target)
-                if (roles != null) verifyParent(edge.target, roles.takeIf { end !== plan.primary })
+            if (roles != null) {
+                verifyParent(row, roles.takeIf { end === plan.primary })
+                for (edge in edges) verifyParent(edge.target, roles.takeIf { end !== plan.primary })
             }
             return edges
         }
@@ -757,7 +742,6 @@ internal class ExistingRelationshipMove private constructor(
             if (outgoing) {
                 for (edge in outgoing(row, end, allowUnassigned)) record(edge.target.identity.key(), edge.rid.key())
             } else {
-                checkHelpers(row)
                 for (edge in view.readIncoming(row, end.use.end.slot)) {
                     record(edge.source.key(), edge.rid.key())
                 }
@@ -781,7 +765,6 @@ internal class ExistingRelationshipMove private constructor(
 
         fun edit(source: VertexEntityImpl, target: VertexEntityImpl?, end: ExpectedRelationshipBinding, operation: LocalEdit) {
             val current = read(source, end, allowUnassigned = layout != null)
-            if (target != null) checkHelpers(target)
             val alreadyLinked = current.any { it.target === target }
             if (operation == LocalEdit.ADD && alreadyLinked || operation == LocalEdit.REMOVE && !alreadyLinked) return
 
@@ -972,7 +955,7 @@ internal class ExistingRelationshipMove private constructor(
         kind == receiptKind || collectionOnly && kind == additionReceiptKind
 
     private fun stockField(name: String): Boolean =
-        bags.any { name.equals(it.name, ignoreCase = true) } || helpers.any { name.equals(it, ignoreCase = true) }
+        bags.any { name.equals(it.name, ignoreCase = true) }
 
     private fun requireUncontestedStockDeclarations() {
         require(capture.declarations.types.values.none { type ->
@@ -1022,7 +1005,7 @@ internal class ExistingRelationshipMove private constructor(
             if (stockName == null && !edgeOwner && keys.none(::stockField)) continue
 
             // The caller has independently verified the whole definition; a name never admits an incoming
-            // bag, helper, wrong source class, or the backing of an absent relationship.
+            // bag, wrong source class, or the backing of an absent relationship.
             if (present && stockName == null && !edgeOwner && index.name in nativeGroupIndexes.orEmpty() &&
                 definition != null && admittedOutgoing(keys, definition.className,
                     (definition as? CompositeIndexDefinition)?.indexDefinitions ?: listOf(definition), outgoing)) continue
@@ -1077,9 +1060,6 @@ internal class ExistingRelationshipMove private constructor(
                     check(cls.name == bag.owner || !cls.existsProperty(bag.name)) {
                         "Competing relationship field [${cls.name}.${bag.name}]"
                     }
-                }
-                check(cls.name !in vertexFields || helpers.none(cls::existsProperty)) {
-                    "Unexpected relationship index helper on [${cls.name}]"
                 }
             }
             if (ownership != null && cls.name in fields && cls.name !in edgeLabels) {
@@ -1304,12 +1284,6 @@ internal class ExistingRelationshipMove private constructor(
             }) { "No declared $cardinality end [$name] on ${source.identity}" }
         }
 
-        private fun checkHelpers(vertex: VertexEntityImpl) {
-            check(vertex.rawEntries.none { it.key in helpers && it.value.exists() }) {
-                "Unexpected stored relationship index helper on ${vertex.identity}"
-            }
-        }
-
         private fun checkOwnership(vertex: VertexEntityImpl, child: Boolean) {
             val roles = ownership ?: return
             var parentRole = false
@@ -1330,7 +1304,6 @@ internal class ExistingRelationshipMove private constructor(
 
         private fun checked(source: VertexEntityImpl, binding: ExpectedRelationshipBinding): List<BoundRelationshipEdge> {
             check(view.type(source) == binding.use.source)
-            checkHelpers(source)
             checkOwnership(source, child = binding === primary)
             val outgoing = view.readOutgoing(source, binding.use.end.slot)
             val reciprocal = opposite(binding)
@@ -1342,7 +1315,6 @@ internal class ExistingRelationshipMove private constructor(
                     outgoing.mapTo(hashSetOf()) { it.target.identity }.size == outgoing.size) {
                     "Duplicate relationship member on ${source.identity}"
                 }
-                outgoing.forEach { checkHelpers(it.target) }
             }
             return outgoing
         }
@@ -1382,7 +1354,6 @@ internal class ExistingRelationshipMove private constructor(
         private fun targetMembers(target: VertexEntityImpl): Members {
             if (reciprocal != null) return members(target, reciprocal)
             check(view.type(target) == primary.use.target)
-            checkHelpers(target)
             val incoming = view.readIncoming(target, primary.use.end.slot, exactSource = primary.use.source)
             return Members(emptyMap(), incoming.associate { it.source.key() to it.rid.key() })
         }

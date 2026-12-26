@@ -382,6 +382,7 @@ class HistoricalScriptEngineTest {
         val expected = baseline.edit(2L) {
             putAll(scalarEnd)
             putAll(mapOf("numbers" to setOf(8, 9), "freeSet" to setOf(7.toShort()), "freeText" to "Stored 😀"))
+            put("link_targetEntityId", "application value")
             remove(NOTE)
         }
         val fields = scalarTypes.keys + setOf(
@@ -461,6 +462,7 @@ class HistoricalScriptEngineTest {
             row.writeText("freeText", null)
             assertFalse(row.has("freeText"))
             row.writeText("freeText", "Stored 😀")
+            row.writeText("link_targetEntityId", "application value")
             row.writeText(NOTE, null)
             assertExact(expected, session.snapshot())
         }, {
@@ -474,6 +476,7 @@ class HistoricalScriptEngineTest {
             assertEquals(setOf(8, 9), row.values("numbers", Int::class))
             assertEquals(setOf(7.toShort()), row.values("freeSet", Short::class))
             assertEquals("Stored 😀", row.text("freeText"))
+            assertEquals("application value", row.text("link_targetEntityId"))
             assertFalse(row.has(NOTE))
             assertFalse(row.has("absentSet"))
             assertTrue(row.has("nullSet"))
@@ -1575,7 +1578,9 @@ class HistoricalScriptEngineTest {
             "flag" to false, "word" to "End 😀", "small" to 9.toByte(), "shortValue" to 9.toShort(),
             "number" to 9, "longValue" to 9L, "fraction" to -9.5f, "ratio" to -9.5,
         )
-        private val ordinaryEditNames = setOf(NOTE, "numbers", "absentSet", "nullSet", "freeSet", "freeText", "newText")
+        private val ordinaryEditNames = setOf(
+            NOTE, "numbers", "absentSet", "nullSet", "freeSet", "freeText", "newText", "link_targetEntityId"
+        )
         private val ordinaryUndeclared = mapOf(CHILD to mapOf(
             "freeText" to ValueType(String::class), "freeSet" to ValueType(Short::class, set = true),
             "newText" to ValueType(Int::class), "largeText" to ValueType(String::class),

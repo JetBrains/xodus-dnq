@@ -181,7 +181,7 @@ private fun declarationIndexType(
                 if (slot.linkName == component.databaseName) {
                     acceptLink(IndexFieldAddress(name, position, fieldPosition), slot.host, key)
                 }
-                // Keep the link name symbolic until relationship preparation proves its helper binding.
+                // The native projection resolves the outgoing bag for this exact slot.
                 ModelIndexField(component, null, EngineType.LINK, comparison = null, optional = null, options = null)
             } else {
                 val property = requireNotNull(slot?.scalar?.takeIf { it.declaration.databaseName == component.databaseName }) {

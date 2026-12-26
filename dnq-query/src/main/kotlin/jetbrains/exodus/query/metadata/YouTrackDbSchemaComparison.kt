@@ -81,7 +81,7 @@ internal fun compareYouTrackDbSchema(
             continue
         }
         for ((propertyName, property) in target.properties) {
-            // Desired names take precedence even for classified infrastructure or uncertain helpers.
+            // Compare desired names even when stored evidence classifies them as infrastructure or unresolved adjacency.
             val found = stored.effectiveProperties[propertyName]
             if (found == null) {
                 differences.add(YouTrackDbSchemaDifference.MissingProperty(name, property))

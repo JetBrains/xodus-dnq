@@ -1634,7 +1634,6 @@ class ScalarMigrationStartupTest {
         assertTrue(nativeName in refusal.message.orEmpty(), "$refusal")
         readDisk { session ->
             assertNull(session.sharedContext.indexManager.getIndex(session, nativeName))
-            assertNull(session.schema.getClass("Issue").getProperty("reviewer_targetEntityId"))
             assertEquals(listOf("must-not-run-with-missing-backing"), ScalarMigrationScripts(listOf(pending)).readState(session).pendingIds)
         }
 
@@ -1670,7 +1669,6 @@ class ScalarMigrationStartupTest {
             assertEquals("UNIQUE", index.type)
             assertEquals(listOf("out_reviewer_link by value", "scope"), index.definition.fieldsToIndex)
             assertFalse(index.definition.isNullValuesIgnored)
-            assertNull(session.schema.getClass("Issue").getProperty("reviewer_targetEntityId"))
         }
         assertUnpublished()
     }
@@ -1789,9 +1787,11 @@ class ScalarMigrationStartupTest {
                 assertEquals(listOf(issues.getValue("alpha")), it.toList())
             }
             tag.getRids(session, people.getValue("second-tag")).use { assertEquals(listOf(issues.getValue("beta")), it.toList()) }
+            val declared = session.schema.getClass("Issue").declaredProperties.map { it.name }.toSet()
+            assertEquals(setOf("localEntityId", "name", "out_person_link", "out_skill_link", "out_tag_link"), declared)
             tx.query("select from Issue").use { rows ->
                 rows.entityStream().iterator().asSequence().forEach { row ->
-                    assertTrue((row as EntityImpl).rawEntries.none { it.value.exists() && it.key.endsWith("_targetEntityId") })
+                    assertTrue((row as EntityImpl).rawEntries.all { !it.value.exists() || it.key in declared })
                 }
             }
         }
@@ -1876,9 +1876,6 @@ class ScalarMigrationStartupTest {
             many.getRids(session, watchers.getValue("sam")).use {
                 assertEquals(listOf(issues.getValue("beta")), it.toList())
             }
-            val source = session.schema.getClass("Issue")
-            assertNull(source.getProperty("watchers_targetEntityId"))
-            assertNull(source.getProperty("audience_targetEntityId"))
         }
     }
 
@@ -1928,7 +1925,6 @@ class ScalarMigrationStartupTest {
         readDisk { session ->
             val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, indexName))
             index.getRids(session, namedNativeRids(session, "Group").getValue("group")).use { assertFalse(it.iterator().hasNext()) }
-            assertNull(session.schema.getClass("MemberBase").getProperty("owner_db_targetEntityId"))
         }
     }
 
@@ -1969,7 +1965,8 @@ class ScalarMigrationStartupTest {
                     assertEquals(listOf("out_reviewer_link by value", "scope"), index.definition.fieldsToIndex)
                     assertEquals("UNIQUE", index.type)
                     assertFalse(index.definition.isNullValuesIgnored)
-                    assertNull(session.schema.getClass("Issue").getProperty("reviewer_targetEntityId"))
+                    assertEquals(setOf("localEntityId", "scope", "out_reviewer_link"),
+                        session.schema.getClass("Issue").declaredProperties.map { it.name }.toSet())
                 }
             }
             val identities = store.transactional {

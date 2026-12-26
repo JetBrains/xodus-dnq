@@ -36,7 +36,6 @@ import com.jetbrains.youtrackdb.internal.core.collate.CaseInsensitiveCollate
 import com.jetbrains.youtrackdb.internal.core.collate.DefaultCollate
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.linkTargetEntityIdPropertyName
 import jetbrains.exodus.entitystore.youtrackdb.ClassIdReservation
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_CUSTOM_PROPERTY_NAME
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_SEQUENCE_NAME
@@ -49,7 +48,6 @@ import mu.KotlinLogging
 import java.util.Locale
 
 private val log = KotlinLogging.logger {}
-private val legacyLinkIndexHelperSuffix = linkTargetEntityIdPropertyName("")
 
 internal data class SchemaApplicationResult(
     val indices: Map<String, Set<DeferredIndex>>,
@@ -719,19 +717,9 @@ internal class YouTrackDbSchemaInitializer(
             createdClasses.add(name)
             append(", created")
         } else {
-            rejectLegacyLinkIndexHelpers(oClass)
             append(", already created")
         }
         return oClass
-    }
-
-    private fun rejectLegacyLinkIndexHelpers(owner: SchemaClass) {
-        val helper = owner.declaredProperties.firstOrNull {
-            it.type == PropertyType.LINKBAG && it.name.endsWith(legacyLinkIndexHelperSuffix)
-        }
-        check(helper == null) {
-            "Legacy link-index helper ${owner.name}.${helper?.name} is not supported by native link indexes"
-        }
     }
 
     private fun DatabaseSessionEmbedded.createEdgeClassIfAbsent(name: String): SchemaClass {
@@ -793,10 +781,6 @@ internal class YouTrackDbSchemaInitializer(
 
         withPadding {
             if (applyLinkCardinality) {
-                val helper = linkTargetEntityIdPropertyName(link.name)
-                check(outClass.getProperty(helper)?.type != PropertyType.LINKBAG) {
-                    "Legacy link-index helper ${outClass.name}.$helper is not supported by native link indexes"
-                }
                 applyLinkCardinality(edgeClass, outClass, link.cardinality, inClass)
             }
             addIndex(linkUniqueIndex(edgeClass.name))

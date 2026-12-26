@@ -21,7 +21,6 @@ import com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex
 import com.jetbrains.youtrackdb.internal.core.index.CompositeKey
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.edgeClassName
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.linkTargetEntityIdPropertyName
 import jetbrains.exodus.entitystore.youtrackdb.testutil.InMemoryYouTrackDB
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -74,26 +73,36 @@ class YouTrackDbSchemaInitializerLinkIndicesTest {
             assertEquals(listOf(sourceId), index.getRids(session, CompositeKey(7, rightId, leftId)).use { it.toList() })
             assertTrue(index.getRids(session, CompositeKey(7, leftId, rightId)).use { it.toList().isEmpty() })
             assertFalse(session.schema.indexExists("Leaf_code_${left}_${right}_unique"))
-            for (link in listOf("left", "right")) {
-                assertFalse(session.schema.getClass("Base").existsProperty(linkTargetEntityIdPropertyName(link)))
-            }
         }
     }
 
     @Test
-    fun `startup rejects legacy helper-backed schema`() {
+    fun `startup leaves a user link bag alone when creating a native association index`() {
+        val userField = "owner_targetEntityId"
         youTrackDb.withTxSession { session ->
-            session.schema.createVertexClass("Source")
-                .createProperty(linkTargetEntityIdPropertyName("owner"), PropertyType.LINKBAG)
+            val target = session.schema.createVertexClass("Target")
+            session.schema.createVertexClass("Source").createProperty(userField, PropertyType.LINKBAG, target)
         }
-        val error = assertFailsWith<IllegalStateException> {
-            preparedYTDBModel(youTrackDb.provider) {
-                entity("Target")
-                entity("Source") { index(IndexedField("owner", false)) }
-                association("Source", "owner", "Target", AssociationEndCardinality._0_n)
-            }
+        preparedYTDBModel(youTrackDb.provider) {
+            entity("Target")
+            entity("Source") { index(IndexedField("owner", false)) }
+            association("Source", "owner", "Target", AssociationEndCardinality._0_n)
         }
-        assertTrue(error.message.orEmpty().contains("Legacy link-index helper"))
+        val (sourceId, targetId) = youTrackDb.withStoreTx { tx ->
+            val source = createVertexAndSetLocalEntityId(tx, "Source")
+            val target = createVertexAndSetLocalEntityId(tx, "Target")
+            source.addSimpleEdge("owner", target)
+            source.id() to target.id()
+        }
+        val bag = Vertex.getEdgeLinkFieldName(Direction.OUT, edgeClassName("owner"))
+        youTrackDb.withTxSession { session ->
+            val property = session.schema.getClass("Source").getProperty(userField)
+            assertEquals(PropertyType.LINKBAG, property.type)
+            assertEquals("Target", property.linkedClass?.name)
+            val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, "Source_${bag}_unique"))
+            assertEquals(listOf("$bag by value"), index.definition.fieldsToIndex)
+            assertEquals(listOf(sourceId), index.getRids(session, targetId).use { it.toList() })
+        }
     }
 
     @Test

@@ -57,7 +57,6 @@ open class YTDBVertexEntity(
 
     companion object : KLogging() {
         const val EDGE_CLASS_SUFFIX = "_link"
-        private const val LINK_TARGET_ENTITY_ID_PROPERTY_NAME_SUFFIX = "_targetEntityId"
         private const val BLOB_SIZE_PROPERTY_NAME_SUFFIX = "_blob_size"
         private const val STRING_BLOB_HASH_PROPERTY_NAME_SUFFIX = "_string_blob_hash"
         fun blobSizeProperty(propertyName: String) =
@@ -74,7 +73,6 @@ open class YTDBVertexEntity(
         const val LOCAL_ENTITY_ID_PROPERTY_NAME = "localEntityId"
         val IGNORED_PROPERTY_NAMES = setOf(LOCAL_ENTITY_ID_PROPERTY_NAME)
         val IGNORED_SUFFIXES = setOf(
-            LINK_TARGET_ENTITY_ID_PROPERTY_NAME_SUFFIX,
             BLOB_SIZE_PROPERTY_NAME_SUFFIX,
             STRING_BLOB_HASH_PROPERTY_NAME_SUFFIX
         )
@@ -103,11 +101,6 @@ open class YTDBVertexEntity(
             // like '/' in class names. So we have to get rid of them.
             val sanitizedClassName = className.replace('/', '_')
             return "$sanitizedClassName$EDGE_CLASS_SUFFIX"
-        }
-
-        /** Name of the legacy helper, retained for schema detection only. */
-        fun linkTargetEntityIdPropertyName(linkName: String): String {
-            return "$linkName$LINK_TARGET_ENTITY_ID_PROPERTY_NAME_SUFFIX"
         }
     }
 

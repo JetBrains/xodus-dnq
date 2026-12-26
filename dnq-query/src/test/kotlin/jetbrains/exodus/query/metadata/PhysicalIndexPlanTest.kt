@@ -46,7 +46,7 @@ class PhysicalIndexPlanTest {
         planModelIndexes(listOf(ModelIndexType(owner, explicit = indexes.toList())), autoIndex = false)
 
     @Test
-    fun `helper names replace links in place while only the name uses sorted keys`() {
+    fun `outgoing bags replace links in place while only the name uses sorted keys`() {
         val linkFirst = plan(explicit(author, title, editor, position = 0))
         val scalarFirst = plan(explicit(title, author, editor, position = 0))
         fun lower(plan: ModelIndexPlan, positions: Map<Int, String>) = lowerPhysicalIndexPlan(plan) { entry ->
@@ -72,7 +72,7 @@ class PhysicalIndexPlanTest {
     fun `legacy deferred names and key iteration stay unchanged`() {
         val legacy = DeferredIndex("Blog Post", linkedSetOf("z", "a b"), unique = true)
         val planned = lowerPhysicalIndexPlan(plan(explicit(scalar("z"), scalar("a b")), owner = "Blog Post")) {
-            error("Scalar-only lowering must not ask for helper names")
+            error("Scalar-only lowering must not ask for outgoing bags")
         }.single()
         assertEquals("Blog_Post_a_b_z_unique", legacy.indexName)
         assertEquals("Blog_Post_a_b_z_unique", planned.name)
@@ -113,13 +113,13 @@ class PhysicalIndexPlanTest {
     }
 
     @Test
-    fun `missing helper names keep unresolved positions and distinct surviving requests`() {
+    fun `missing bag names keep unresolved positions and distinct surviving requests`() {
         val mixed = explicit(author, title, editor, position = 0)
         val modeled = plan(mixed, mixed.copy(declaredIndexPosition = 1))
         val (first, second) = lowerPhysicalIndexPlan(modeled) { mapOf(0 to null, 2 to "editor_key") }
-        val withoutHelpers = lowerPhysicalIndexPlan(modeled)
-        assertEquals(listOf(null, "db title", null), withoutHelpers.first().keys)
-        assertEquals(listOf(0, 1), withoutHelpers.map { it.coverage.single().declaredIndexPosition })
+        val unbound = lowerPhysicalIndexPlan(modeled)
+        assertEquals(listOf(null, "db title", null), unbound.first().keys)
+        assertEquals(listOf(0, 1), unbound.map { it.coverage.single().declaredIndexPosition })
         assertEquals(first.backing, second.backing)
         assertNotSame(first.backing, second.backing)
         for ((i, definition) in listOf(first, second).withIndex()) {
@@ -199,7 +199,7 @@ class PhysicalIndexPlanTest {
     }
 
     @Test
-    fun `reject empty and repeated fields and invalid ordered helper input`() {
+    fun `reject empty and repeated fields and invalid ordered bag input`() {
         assertRejected("Empty index key list") { lowerPhysicalIndexPlan(plan(explicit())) }
         assertRejected("index field ''") { lowerPhysicalIndexPlan(plan(explicit(scalar("")))) }
         assertRejected("index field 'db title'") { lowerPhysicalIndexPlan(plan(explicit(title, title))) }
@@ -210,18 +210,18 @@ class PhysicalIndexPlanTest {
         assertRejected("physical index key 'db title'") {
             lowerPhysicalIndexPlan(plan(explicit(author, title, position = 0))) { mapOf(0 to "db title") }
         }
-        assertRejected("physical index key 'helper'") {
-            lowerPhysicalIndexPlan(plan(explicit(author, editor, position = 0))) { mapOf(0 to "helper", 1 to "helper") }
+        assertRejected("physical index key 'out_author_link'") {
+            lowerPhysicalIndexPlan(plan(explicit(author, editor, position = 0))) { mapOf(0 to "out_author_link", 1 to "out_author_link") }
         }
         val mixed = plan(explicit(author, title, editor, position = 0))
-        assertRejected("Expected 2 ordered link helper keys") {
+        assertRejected("Expected 2 ordered outgoing bags") {
             lowerPhysicalIndexPlan(mixed) { mapOf(0 to "author_key") }
         }
-        assertRejected("Expected 2 ordered link helper keys") {
+        assertRejected("Expected 2 ordered outgoing bags") {
             lowerPhysicalIndexPlan(mixed) { mapOf(0 to "author_key", 1 to null, 2 to "editor_key") }
         }
         for (misplaced in listOf(1, -1, 3)) {
-            assertRejected("Expected link helper key at field position 2") {
+            assertRejected("Expected outgoing bag at field position 2") {
                 lowerPhysicalIndexPlan(mixed) { mapOf(0 to "author_key", misplaced to null) }
             }
         }

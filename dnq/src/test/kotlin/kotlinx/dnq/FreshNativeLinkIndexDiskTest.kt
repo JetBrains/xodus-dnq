@@ -24,7 +24,6 @@ import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.index.CompositeKey
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.INTEGER
-import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINK
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.STRING
 import jetbrains.exodus.database.exceptions.UniqueIndexViolationException
 import jetbrains.exodus.entitystore.youtrackdb.NativeIndexKey
@@ -276,23 +275,9 @@ class FreshNativeLinkIndexDiskTest {
         }
     }
 
-    @Test fun populatedBuildRefusesOccupiedHelpersAndCompetingIndex() {
+    @Test fun populatedBuildRefusesCompetingIndex() {
         val model = capture()
         val plan = assertNotNull(NativeLinkIndexes.select(model))
-        for ((owner, helper) in listOf(source to "reviewer_targetEntityId", target to "reviewer_link_targetEntityId")) {
-            RelationshipCandidateStore(folder.newFolder(), DISK).open {
-                setup(model)
-                candidateWrite {
-                    candidateVertex(owner, 1).apply {
-                        if (owner == source) setProperty("scope", 7)
-                        setPropertyInternal(helper, null)
-                    }
-                }
-                val failure = assertFailsWith<IllegalStateException> { session { plan.buildPopulated(this) } }
-                assertContains(failure.message.orEmpty(), "Occupied helper [$owner.$helper]")
-                candidateRead { assertFalse(schema.indexExists(appIndex)) }
-            }
-        }
         RelationshipCandidateStore(folder.newFolder(), DISK).open {
             setup(model)
             session {
@@ -389,9 +374,6 @@ class FreshNativeLinkIndexDiskTest {
             setup(first, links = setOf("reviewer", "observer"))
             session { assertNotNull(NativeLinkIndexes.select(first)).buildNew(this) }
             candidateRead { assertEquals(setOf(appIndex), plan.inspect(this, allowMissing = true)) }
-            candidateWrite { schema.getClass(source).createProperty("observer_targetEntityId", LINK) }
-            val helper = assertFailsWith<IllegalStateException> { candidateRead { plan.inspect(this, allowMissing = true) } }
-            assertContains(helper.message.orEmpty(), "Cannot exclude existing helper [Issue.observer_targetEntityId]")
         }
     }
 
@@ -485,14 +467,33 @@ class FreshNativeLinkIndexDiskTest {
         }
     }
 
-    @Test fun rejectsDeclaredLegacyHelper() {
+    @Test fun populatedBuildKeepsOrdinaryScalarWithFormerlyReservedSuffix() {
         val model = capture()
         val plan = assertNotNull(NativeLinkIndexes.select(model))
-        RelationshipCandidateStore(folder.newFolder(), DISK).open {
+        val property = "reviewer_targetEntityId"
+        val store = RelationshipCandidateStore(folder.newFolder(), DISK)
+        store.open {
             setup(model)
-            candidateWrite { schema.getClass(source).createProperty("reviewer_targetEntityId", LINK) }
-            val helper = assertFailsWith<IllegalStateException> { candidateRead { plan.inspect(this, allowMissing = false) } }
-            assertContains(helper.message.orEmpty(), "Cannot exclude existing helper [Issue.reviewer_targetEntityId]")
+            candidateWrite { schema.getClass(source).createProperty(property, INTEGER) }
+            candidateWrite {
+                val reviewer = candidateVertex(target, 1, "reviewer")
+                candidateVertex(source, 1, "issue").apply {
+                    setProperty("scope", 7)
+                    setProperty(property, 42)
+                    addEdge(reviewer, label)
+                }
+            }
+            session { plan.buildPopulated(this) }
+        }
+        store.open(create = false) {
+            candidateRead {
+                assertEquals(setOf(appIndex), plan.inspect(this, allowMissing = false))
+                val issue = candidateRow(source, "issue")
+                val reviewer = candidateRow(target, "reviewer")
+                assertEquals(42, issue.getProperty<Int>(property))
+                assertEquals(listOf(issue.identity),
+                    index(appIndex).getRids(this, CompositeKey(reviewer.identity, 7)).use { it.toList() })
+            }
         }
     }
 }
