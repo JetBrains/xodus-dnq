@@ -24,8 +24,7 @@ import kotlinx.dnq.util.LinkStorageRole.*
 
 internal data class RelationshipSchemaSelection(
     val declaration: DeclarationPropertyId,
-    val slot: LinkSlotId,
-    val requiredHelpers: Set<IndexFieldAddress> = emptySet()
+    val slot: LinkSlotId
 )
 
 /** An inactive setup and readback boundary. Neither method certifies writer selection or stored members. */
@@ -44,7 +43,7 @@ internal class YouTrackDbRelationshipSchemaPreparation(
             val previous = putIfAbsent(context to field.name, field)
             require(previous == null || previous == field) { "Conflicting field [$context.${field.name}]" }
         }
-        for ((declaration, slot, helpers) in selections) {
+        for ((declaration, slot) in selections) {
             val binding = mapping.select(declaration, slot)
             edges[binding.label] = binding.edge.base
             for (field in binding.edge.storage) {
@@ -54,14 +53,6 @@ internal class YouTrackDbRelationshipSchemaPreparation(
                     INCOMING -> for (context in descendants[field.owner].orEmpty()) include(context, field)
                     else -> Unit
                 }
-            }
-            for (address in helpers) {
-                val helper = requireNotNull(binding.indexFields[address]?.helper) { "No helper for $address at $slot" }
-                require(helper.owner in binding.use.effectiveSources && mapping.indexFields.values.none {
-                    it.helper?.owner == helper.owner && it.helper.name == helper.name && it.link != slot
-                }) { "Ambiguous helper [${helper.owner}.${helper.name}] for $address at $slot" }
-                include(helper.owner, helper)
-                for (context in descendants[helper.owner].orEmpty()) include(context, helper)
             }
         }
     }
@@ -164,7 +155,7 @@ internal class YouTrackDbRelationshipSchemaPreparation(
                 }) { "Shadowed field [$context.$name]: expected sole owner [$owner]" }
                 val declared = stored[owner]?.declared?.get(name)
                 if (declared == null) {
-                    check(allowCreate && field.role != INDEX_HELPER && stored[context]?.effective?.get(name) == null) {
+                    check(allowCreate && stored[context]?.effective?.get(name) == null) {
                         "Missing ${field.role} declaration [$owner.$name] for [$context]"
                     }
                     if (context == owner) add(field)

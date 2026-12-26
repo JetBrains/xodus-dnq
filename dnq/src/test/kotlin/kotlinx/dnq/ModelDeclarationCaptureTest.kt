@@ -74,11 +74,9 @@ import kotlinx.dnq.util.DeclarationFactKind.Companion.TYPE_NAME
 import kotlinx.dnq.util.DirectBindingFact
 import kotlinx.dnq.util.ExplicitIndexFacts
 import kotlinx.dnq.util.ExpectedLinkIndexField
-import kotlinx.dnq.util.ExpectedLinkStorage
 import kotlinx.dnq.util.IndexFieldAddress
 import kotlinx.dnq.util.LinkProjectionStatus.*
 import kotlinx.dnq.util.LinkSlotId
-import kotlinx.dnq.util.LinkStorageRole.INDEX_HELPER
 import kotlinx.dnq.util.LogicalScalarType
 import kotlinx.dnq.util.MissingDeclarationFact
 import kotlinx.dnq.util.XdHierarchyNode
@@ -209,7 +207,7 @@ class ModelDeclarationCaptureTest {
     }
 
     @Test
-    fun `whole capture keeps every ordered field when indexes share helpers`() = withPreparationHierarchy {
+    fun `whole capture keeps ordered slots when distinct edges share a logical name`() = withPreparationHierarchy {
         XdModel.registerNode(Plain)
         val node = XdModel.registerNode(SharedLinkIndexChild)
         val facts = INDEXES.at(node, ExplicitIndexFacts(arrayOf("code", "target"), arrayOf("second", "target"),
@@ -238,13 +236,12 @@ class ModelDeclarationCaptureTest {
             val fields = target.indexFields
             assertEquals(listOf(scalar, first, second, firstRepeat, secondRepeat, other, otherRepeat), fields.keys.toList())
             assertEquals(ExpectedLinkIndexField(IndexFieldDeclaration("code", true), null), fields.getValue(scalar))
-            val shared = ExpectedLinkStorage("Index_Shared", "db_link_targetEntityId", INDEX_HELPER, null)
             for (address in listOf(first, second, firstRepeat, secondRepeat)) {
-                assertEquals(ExpectedLinkIndexField(IndexFieldDeclaration("db_link", false), bindings.getValue(address),
-                    shared, if (complete) CONFLICT else UNRESOLVED), fields.getValue(address))
+                val slot = bindings.getValue(address)
+                assertEquals(ExpectedLinkIndexField(IndexFieldDeclaration("db_link", false), slot,
+                    if (complete || slot == inheritedSlot) RESOLVED else UNRESOLVED), fields.getValue(address))
             }
-            val compatible = ExpectedLinkIndexField(IndexFieldDeclaration("other", false), otherSlot,
-                ExpectedLinkStorage("Index_Shared", "other_targetEntityId", INDEX_HELPER, "DeclarationCapturePlain"), RESOLVED)
+            val compatible = ExpectedLinkIndexField(IndexFieldDeclaration("other", false), otherSlot, RESOLVED)
             assertEquals(compatible, fields.getValue(other))
             assertEquals(compatible, fields.getValue(otherRepeat))
         }

@@ -17,8 +17,6 @@ package kotlinx.dnq
 
 import com.jetbrains.youtrackdb.api.DatabaseType.DISK
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
-import com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag
-import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINKBAG
 import jetbrains.exodus.query.metadata.*
 import jetbrains.exodus.query.metadata.AssociationEndCardinality.*
 import jetbrains.exodus.query.metadata.AssociationEndType.*
@@ -34,7 +32,7 @@ class YouTrackDbRelationshipPairWriterTest {
     @Rule @JvmField val folder = TemporaryFolder()
 
     @Test
-    fun singletonPairDisplacesBothPartnersButRejectsMissingReciprocalBindingWithoutChangingHelpers() {
+    fun singletonPairDisplacesBothPartnersButRejectsMissingReciprocalBindingWithoutChangingEdges() {
         val ownerSlot = LinkSlotId("Owner", "link")
         val backSlot = LinkSlotId("Target", "back")
         val address = IndexFieldAddress("Owner", 0, 0)
@@ -47,14 +45,13 @@ class YouTrackDbRelationshipPairWriterTest {
                 EndpointDeclaration(DeclarationPropertyId("Target", "back"), "back", null, "Owner",
                     DeclarationPropertyId("Owner", "link"), null, _0_1, UndirectedAssociationEnd, CLEAR, FAIL, NATURAL)))
         ), mapOf(address to ownerSlot))
-        val ownerSelection = RelationshipSchemaSelection(DeclarationPropertyId("Owner", "link"), ownerSlot, setOf(address))
+        val ownerSelection = RelationshipSchemaSelection(DeclarationPropertyId("Owner", "link"), ownerSlot)
         val selections = listOf(ownerSelection, RelationshipSchemaSelection(DeclarationPropertyId("Target", "back"), backSlot))
         val store = RelationshipCandidateStore(folder.newFolder(), DISK)
         store.open {
             candidateWrite {
                 candidateClass("Owner", 1)
                 candidateClass("Target", 2)
-                schema.getClass("Owner").createProperty("link_targetEntityId", LINKBAG, schema.getClass("Target"))
                 YouTrackDbRelationshipSchemaPreparation(capture, selections).prepareNewStore(this)
                 val first = candidateVertex("Owner", 1, "first")
                 val other = candidateVertex("Owner", 2, "other")
@@ -64,8 +61,6 @@ class YouTrackDbRelationshipPairWriterTest {
                 old.addEdge(first, "Target__back_link")
                 other.addEdge(replacement, "Owner__link_link")
                 replacement.addEdge(other, "Target__back_link")
-                first.setProperty("link_targetEntityId", LinkBag(this).apply { add(old.identity) })
-                other.setProperty("link_targetEntityId", LinkBag(this).apply { add(replacement.identity) })
             }
         }
         fun DatabaseSessionEmbedded.expectedOld() {
@@ -74,9 +69,9 @@ class YouTrackDbRelationshipPairWriterTest {
             val old = candidateRow("Target", "old").identity
             val replacement = candidateRow("Target", "replacement").identity
             assertCandidateGraph(capture, selections,
-                CandidateEdge("Owner__link_link", first, old, "link_targetEntityId"),
+                CandidateEdge("Owner__link_link", first, old),
                 CandidateEdge("Target__back_link", old, first),
-                CandidateEdge("Owner__link_link", other, replacement, "link_targetEntityId"),
+                CandidateEdge("Owner__link_link", other, replacement),
                 CandidateEdge("Target__back_link", replacement, other))
         }
         store.open(create = false) {
@@ -84,7 +79,7 @@ class YouTrackDbRelationshipPairWriterTest {
             candidateWrite {
                 val first = candidateRow("Owner", "first")
                 val replacement = candidateRow("Target", "replacement")
-                val limited = YouTrackDbBoundRelationshipView.prepare(this, capture, listOf(ownerSelection))
+                val limited = YouTrackDbBoundRelationshipView.prepare(this, capture, listOf(ownerSelection), setOf(address))
                 val before = activeTransaction.mutationVersion
                 assertContains(assertFailsWith<IllegalStateException> {
                     YouTrackDbRelationshipWriter(this).apply(
@@ -98,7 +93,7 @@ class YouTrackDbRelationshipPairWriterTest {
                 val other = candidateRow("Owner", "other")
                 val old = candidateRow("Target", "old")
                 val replacement = candidateRow("Target", "replacement")
-                val view = YouTrackDbBoundRelationshipView.prepare(this, capture, selections)
+                val view = YouTrackDbBoundRelationshipView.prepare(this, capture, selections, setOf(address))
                 val receipt = YouTrackDbRelationshipWriter(this).apply(
                     YouTrackDbRelationshipEditPlan.set(view, first, ownerSlot, replacement))
                 assertEquals(setOf(
@@ -121,7 +116,7 @@ class YouTrackDbRelationshipPairWriterTest {
                 val first = candidateRow("Owner", "first").identity
                 val replacement = candidateRow("Target", "replacement").identity
                 assertCandidateGraph(capture, selections,
-                    CandidateEdge("Owner__link_link", first, replacement, "link_targetEntityId"),
+                    CandidateEdge("Owner__link_link", first, replacement),
                     CandidateEdge("Target__back_link", replacement, first))
             }
         }

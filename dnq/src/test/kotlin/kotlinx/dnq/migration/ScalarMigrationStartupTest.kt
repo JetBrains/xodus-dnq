@@ -44,12 +44,14 @@ import kotlinx.dnq.util.ExistingRelationshipMove
 import kotlinx.dnq.util.PARENT_TO_CHILD_FIELD
 import kotlinx.dnq.util.RelationshipLabelLayout.DNQ_RUNTIME
 import kotlinx.dnq.util.captureMigrationDeclarations
+import kotlinx.dnq.xdBooleanProp
 import kotlinx.dnq.xdChildren0_N
 import kotlinx.dnq.xdLink0_1
 import kotlinx.dnq.xdLink0_N
 import kotlinx.dnq.xdLink1
 import kotlinx.dnq.xdParent
 import kotlinx.dnq.xdRequiredIntProp
+import kotlinx.dnq.xdRequiredLongProp
 import kotlinx.dnq.xdRequiredStringProp
 import kotlinx.dnq.xdStringProp
 import org.junit.Rule
@@ -936,6 +938,80 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun bindsOverriddenLinkToItsOwnBagWithInheritedAndBooleanScalars() = isolated {
+        install(BaseTask, SpecialTask, Reviewer)
+        val indexName = "SpecialTask_active_counter_out_approver_link"
+        val id = start(CREATE_ONLY) { store ->
+            store.transactional {
+                val person = Reviewer.new { name = "Sam" }
+                BaseTask.new { counter = 9; owner = person }
+                SpecialTask.new { counter = 9; active = true; owner = person }.xdId
+            }
+        }
+        start(OPEN_EXISTING) { store ->
+            store.transactional(readonly = true) {
+                val person = Reviewer.all().toList().single()
+                GremlinQueryCollector.withCollection {
+                    val before = GremlinQueryCollector.snapshot()
+                    val matches = SpecialTask.filter {
+                        (it.owner eq person) and (it.counter eq 9L) and (it.active eq true)
+                    }.toList()
+                    assertEquals(listOf(id), matches.map { it.xdId })
+                    assertEquals(1, GremlinQueryCollector.countSince(before) { it == "NativeLinkIndex($indexName)" })
+                }
+            }
+        }
+        readDisk { session ->
+            val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, indexName))
+            assertEquals(listOf("counter", "out_approver_link by value", "active"), index.definition.fieldsToIndex)
+        }
+    }
+
+    @Test
+    fun buildsBothAggregationIndexesOnPopulatedDataThenMovesAChildWithoutRebuilding() = isolated {
+        install(Folder, Document)
+        val id = start(CREATE_ONLY) { store ->
+            store.transactional {
+                val source = Folder.new { name = "left" }
+                Folder.new { name = "right" }
+                Document.new { name = "plan"; folder = source }.xdId
+            }
+        }
+        install(IndexedFolder, IndexedDocument)
+        val childIndex = "Document_name_out_folder_link_unique"
+        val parentIndex = "Folder_out_documents_link"
+        fun assertOwnership(store: TransientEntityStoreImpl, expected: String) = store.transactional(readonly = true) {
+            val folders = IndexedFolder.all().toList()
+            val document = IndexedDocument.all().toList().single()
+            assertEquals(id, document.xdId)
+            assertEquals(expected, document.folder.name)
+            GremlinQueryCollector.withCollection {
+                val before = GremlinQueryCollector.snapshot()
+                for (owner in folders) {
+                    val matching = IndexedDocument.filter { (it.folder eq owner) and (it.name eq "plan") }.toList()
+                    assertEquals(if (owner.name == expected) listOf(document) else emptyList(), matching)
+                    assertEquals(matching, owner.documents.toList())
+                }
+                assertEquals(2, GremlinQueryCollector.countSince(before) { it == "NativeLinkIndex($childIndex)" })
+            }
+        }
+        fun backingIds() = readDisk { session ->
+            listOf(childIndex, parentIndex).map {
+                assertNotNull(session.sharedContext.indexManager.getIndex(session, it)).indexId
+            }
+        }
+        start(MIGRATE_EXISTING) { assertOwnership(it, "left") }
+        val installed = backingIds()
+        val move = MigrationScript("move-indexed-child") {
+            val destination = rows("Folder").single { it.requireText("name") == "right" }
+            rows("Document").single().moveExistingLink("folder", destination)
+        }
+        start(OPEN_EXISTING, listOf(move)) { assertOwnership(it, "right") }
+        start(OPEN_EXISTING, listOf(move)) { assertOwnership(it, "right") }
+        assertEquals(installed, backingIds())
+    }
+
+    @Test
     fun buildsNativeIndexAfterOperationLocalLinksAndRecoversWithoutReplay() = isolated {
         val link = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
         val nativeName = "Issue_out_reviewer_link_scope_unique"
@@ -1598,6 +1674,278 @@ class ScalarMigrationStartupTest {
         }
         assertUnpublished()
     }
+
+    @Test
+    fun usesNativeSingleAndTwoLinkKeysAcrossWritesRollbackAndReopen() = isolated {
+        install(NativePeopleSkillIssue, Reviewer, IssueProject)
+        val pairIndex = "Issue_out_person_link_out_skill_link_unique"
+        val tagIndex = "Issue_out_tag_link_unique"
+        val (alpha, beta) = start(CREATE_ONLY) { store ->
+            store.transactional {
+                val person = Reviewer.new { name = "person" }
+                Reviewer.new { name = "alternate" }
+                val red = IssueProject.new { name = "red" }
+                val blue = IssueProject.new { name = "blue" }
+                IssueProject.new { name = "green" }
+                val firstTag = Reviewer.new { name = "first-tag" }
+                val secondTag = Reviewer.new { name = "second-tag" }
+                Reviewer.new { name = "spare-tag" }
+                NativePeopleSkillIssue.new { name = "alpha"; this.person = person; skill = red; tag = firstTag }.xdId to
+                    NativePeopleSkillIssue.new { name = "beta"; this.person = person; skill = blue; tag = secondTag }.xdId
+            }
+        }
+        fun assertDuplicate(index: String, edit: () -> Unit) {
+            val failure = assertFailsWith<ConstraintsValidationException>(block = edit)
+            val duplicate = assertIs<UniqueIndexViolationException>(failure.causes.single())
+            assertTrue(index in duplicate.displayMessage, "$duplicate")
+        }
+        start(OPEN_EXISTING) { store ->
+            fun findPerson(name: String) = Reviewer.all().toList().single { it.name == name }
+            fun findSkill(name: String) = IssueProject.all().toList().single { it.name == name }
+            fun findIssue(name: String) = NativePeopleSkillIssue.all().toList().single { it.name == name }
+            store.transactional {
+                val person = findPerson("person")
+                val red = findSkill("red")
+                val tag = findPerson("first-tag")
+                assertExactNativeRoute(pairIndex, setOf(alpha)) {
+                    NativePeopleSkillIssue.filter { (it.skill eq red) and (it.person eq person) }.toList().map { it.xdId }
+                }
+                assertExactNativeRoute(tagIndex, setOf(alpha)) {
+                    NativePeopleSkillIssue.filter { it.tag eq tag }.toList().map { it.xdId }
+                }
+            }
+            assertDuplicate(pairIndex) {
+                store.transactional {
+                    val person = findPerson("person")
+                    val red = findSkill("red")
+                    val spare = findPerson("spare-tag")
+                    NativePeopleSkillIssue.new { name = "duplicate"; this.person = person; skill = red; tag = spare }
+                }
+            }
+            assertDuplicate(tagIndex) {
+                store.transactional { findIssue("beta").tag = findPerson("first-tag") }
+            }
+            val rollback = IllegalStateException("rollback two-link key and cleared singleton")
+            assertSame(rollback, assertFailsWith<IllegalStateException> {
+                store.transactional {
+                    findIssue("alpha").apply {
+                        person = findPerson("alternate")
+                        skill = findSkill("green")
+                        tag = null
+                    }
+                    throw rollback
+                }
+            })
+            store.transactional {
+                val person = findPerson("person")
+                val red = findSkill("red")
+                val tag = findPerson("first-tag")
+                assertExactNativeRoute(pairIndex, setOf(alpha)) {
+                    NativePeopleSkillIssue.filter { (it.person eq person) and (it.skill eq red) }.toList().map { it.xdId }
+                }
+                assertExactNativeRoute(tagIndex, setOf(alpha)) {
+                    NativePeopleSkillIssue.filter { it.tag eq tag }.toList().map { it.xdId }
+                }
+                findIssue("alpha").apply {
+                    this.person = findPerson("alternate")
+                    this.person = person
+                    this.person = findPerson("alternate")
+                    skill = findSkill("blue")
+                    skill = findSkill("green")
+                    this.tag = null
+                }
+            }
+        }
+        start(OPEN_EXISTING) { store ->
+            store.transactional {
+                val people = Reviewer.all().toList().associateBy { it.name }
+                val skills = IssueProject.all().toList().associateBy { it.name }
+                val alternate = people.getValue("alternate")
+                val green = skills.getValue("green")
+                val formerTag = people.getValue("first-tag")
+                assertExactNativeRoute(pairIndex, setOf(alpha)) {
+                    NativePeopleSkillIssue.filter { (it.skill eq green) and (it.person eq alternate) }.toList().map { it.xdId }
+                }
+                assertExactNativeRoute(tagIndex, emptySet()) {
+                    NativePeopleSkillIssue.filter { it.tag eq formerTag }.toList().map { it.xdId }
+                }
+                val issues = NativePeopleSkillIssue.all().toList().associateBy { it.xdId }
+                assertEquals(setOf(alpha, beta), issues.keys)
+                assertNull(issues.getValue(alpha).tag)
+                assertEquals("second-tag", issues.getValue(beta).tag?.name)
+            }
+        }
+        readDisk { session ->
+            val tx = session.activeTransaction
+            val issues = namedNativeRids(session, "Issue")
+            val people = namedNativeRids(session, "Reviewer")
+            val skills = namedNativeRids(session, "Project")
+            val manager = session.sharedContext.indexManager
+            val pair = assertNotNull(manager.getIndex(session, pairIndex))
+            val tag = assertNotNull(manager.getIndex(session, tagIndex))
+            assertEquals(listOf("out_person_link by value", "out_skill_link by value"), pair.definition.fieldsToIndex)
+            assertEquals(listOf("out_tag_link by value"), tag.definition.fieldsToIndex)
+            pair.getRids(session, CompositeKey(people.getValue("alternate"), skills.getValue("green"))).use {
+                assertEquals(listOf(issues.getValue("alpha")), it.toList())
+            }
+            tag.getRids(session, people.getValue("second-tag")).use { assertEquals(listOf(issues.getValue("beta")), it.toList()) }
+            tx.query("select from Issue").use { rows ->
+                rows.entityStream().iterator().asSequence().forEach { row ->
+                    assertTrue((row as EntityImpl).rawEntries.none { it.value.exists() && it.key.endsWith("_targetEntityId") })
+                }
+            }
+        }
+    }
+
+    @Test
+    fun usesScalarFirstCaseInsensitiveAndNonuniqueManyLinkNativeKeys() = isolated {
+        install(NativeWatchedIssue, DirectedWatcher)
+        val unique = "Issue_channel_out_audience_link_unique"
+        val shared = "Issue_out_audience_link"
+        val (alpha, beta) = start(CREATE_ONLY) { store ->
+            store.transactional {
+                val sam = DirectedWatcher.new { name = "sam" }
+                val pat = DirectedWatcher.new { name = "pat" }
+                NativeWatchedIssue.new { name = "alpha"; channel = "Ops"; watchers.add(sam); watchers.add(pat) }.xdId to
+                    NativeWatchedIssue.new { name = "beta"; channel = "Dev"; watchers.add(sam) }.xdId
+            }
+        }
+        start(OPEN_EXISTING) { store ->
+            store.transactional {
+                val sam = DirectedWatcher.all().toList().single { it.name == "sam" }
+                assertExactNativeRoute(shared, setOf(alpha, beta)) {
+                    NativeWatchedIssue.filter { it.watchers contains sam }.toList().map { it.xdId }
+                }
+                assertExactNativeRoute(unique, setOf(alpha)) {
+                    NativeWatchedIssue.filter { (it.watchers contains sam) and (it.channel eq "Ops") }.toList().map { it.xdId }
+                }
+                val unindexedPredicate = NativeWatchedIssue.filter {
+                    ((it.watchers contains sam) and (it.channel eq "oPS")) and (it.name eq "alpha")
+                }.toList().map { it.xdId }
+                assertEquals(unindexedPredicate, NativeWatchedIssue.filter {
+                    (it.watchers contains sam) and (it.channel eq "oPS")
+                }.toList().map { it.xdId })
+            }
+            val failure = assertFailsWith<ConstraintsValidationException> {
+                store.transactional {
+                    val sam = DirectedWatcher.all().toList().single { it.name == "sam" }
+                    NativeWatchedIssue.new { name = "duplicate"; channel = "oPS"; watchers.add(sam) }
+                }
+            }
+            assertTrue(unique in assertIs<UniqueIndexViolationException>(failure.causes.single()).displayMessage)
+            store.transactional {
+                val sam = DirectedWatcher.all().toList().single { it.name == "sam" }
+                val issue = NativeWatchedIssue.all().toList().single { it.name == "alpha" }
+                issue.watchers.remove(sam)
+                issue.watchers.add(sam)
+                issue.watchers.remove(sam)
+                issue.channel = "OPS"
+            }
+        }
+        start(OPEN_EXISTING) { store ->
+            store.transactional {
+                val watchers = DirectedWatcher.all().toList().associateBy { it.name }
+                val sam = watchers.getValue("sam")
+                val pat = watchers.getValue("pat")
+                assertExactNativeRoute(shared, setOf(beta)) {
+                    NativeWatchedIssue.filter { it.watchers contains sam }.toList().map { it.xdId }
+                }
+                assertExactNativeRoute(unique, emptySet()) {
+                    NativeWatchedIssue.filter { (it.channel eq "OPS") and (it.watchers contains sam) }.toList().map { it.xdId }
+                }
+                assertExactNativeRoute(unique, setOf(alpha)) {
+                    NativeWatchedIssue.filter { (it.watchers contains pat) and (it.channel eq "OPS") }.toList().map { it.xdId }
+                }
+                assertEquals(setOf(alpha, beta), NativeWatchedIssue.all().toList().map { it.xdId }.toSet())
+            }
+        }
+        readDisk { session ->
+            val issues = namedNativeRids(session, "Issue")
+            val watchers = namedNativeRids(session, "Watcher")
+            val manager = session.sharedContext.indexManager
+            val ci = assertNotNull(manager.getIndex(session, unique))
+            val many = assertNotNull(manager.getIndex(session, shared))
+            assertEquals("UNIQUE", ci.type)
+            assertEquals("NOTUNIQUE", many.type)
+            assertEquals(listOf("channel", "out_audience_link"), ci.definition.properties)
+            assertEquals("out_audience_link by value", ci.definition.fieldsToIndex.last())
+            assertEquals(listOf("out_audience_link by value"), many.definition.fieldsToIndex)
+            ci.getRids(session, CompositeKey("ops", watchers.getValue("pat"))).use {
+                assertEquals(listOf(issues.getValue("alpha")), it.toList())
+            }
+            many.getRids(session, watchers.getValue("sam")).use {
+                assertEquals(listOf(issues.getValue("beta")), it.toList())
+            }
+            val source = session.schema.getClass("Issue")
+            assertNull(source.getProperty("watchers_targetEntityId"))
+            assertNull(source.getProperty("audience_targetEntityId"))
+        }
+    }
+
+    @Test
+    fun clearsAnInheritedRenamedReciprocalLinkThroughItsNativeIndex() = isolated {
+        install(NativeMemberBase, NativeMember, NativeGroup)
+        val id = start(CREATE_ONLY) { store ->
+            store.transactional {
+                val group = NativeGroup.new { name = "group" }
+                NativeMember.new { name = "member"; owner = group }.xdId
+            }
+        }
+        val indexName = readDisk { session ->
+            val index = session.sharedContext.indexManager.getIndexes(session).single {
+                it.definition?.className == "Member" && it.definition.fieldsToIndex.singleOrNull()?.endsWith(" by value") == true
+            }
+            val field = index.definition.properties.single()
+            assertTrue(field.contains("owner_db"), "Expected the renamed stored link, got $field")
+            assertEquals("MemberBase", session.schema.getClass("Member").getProperty(field).ownerClass.name)
+            index.getRids(session, namedNativeRids(session, "Group").getValue("group")).use {
+                assertEquals(listOf(namedNativeRids(session, "Member").getValue("member")), it.toList())
+            }
+            index.name
+        }
+        start(OPEN_EXISTING) { store ->
+            store.transactional {
+                val group = NativeGroup.all().toList().single()
+                assertEquals(listOf(id), group.members.toList().map { it.xdId })
+                assertExactNativeRoute(indexName, setOf(id)) {
+                    NativeMember.filter { it.owner eq group }.toList().map { it.xdId }
+                }
+                NativeMember.all().toList().single().owner = null
+            }
+        }
+        start(OPEN_EXISTING) { store ->
+            store.transactional {
+                val group = NativeGroup.all().toList().single()
+                assertTrue(group.members.toList().isEmpty())
+                assertExactNativeRoute(indexName, emptySet()) {
+                    NativeMember.filter { it.owner eq group }.toList().map { it.xdId }
+                }
+                val member = NativeMember.all().toList().single()
+                assertEquals(id, member.xdId)
+                assertNull(member.owner)
+            }
+        }
+        readDisk { session ->
+            val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, indexName))
+            index.getRids(session, namedNativeRids(session, "Group").getValue("group")).use { assertFalse(it.iterator().hasNext()) }
+            assertNull(session.schema.getClass("MemberBase").getProperty("owner_db_targetEntityId"))
+        }
+    }
+
+    private fun assertExactNativeRoute(index: String, expected: Set<String>, query: () -> List<String>) =
+        GremlinQueryCollector.withCollection {
+            val before = GremlinQueryCollector.snapshot()
+            assertEquals(expected.sorted(), query().sorted())
+            assertEquals(1, GremlinQueryCollector.countSince(before) { it == "NativeLinkIndex($index)" },
+                "Expected exact BY VALUE lookup on $index")
+        }
+
+    private fun namedNativeRids(session: DatabaseSessionEmbedded, type: String): Map<String, RID> =
+        session.activeTransaction.query("select from $type").use { rows ->
+            rows.entityStream().iterator().asSequence().map { it as EntityImpl }.associate {
+                assertNotNull(it.getProperty<String>("name")) to it.identity
+            }
+        }
 
     @Test
     fun freshNativeCompositeUsesByValueAndDoesNotRebuildOnReopen() = isolated {
@@ -3498,6 +3846,37 @@ class ScalarMigrationStartupTest {
         var folder: Folder by xdParent(Folder::documents)
     }
 
+    open class BaseTask(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<BaseTask>()
+        open var owner: Reviewer? by xdLink0_1(Reviewer)
+        var counter by xdRequiredLongProp()
+    }
+
+    class SpecialTask(entity: Entity) : BaseTask(entity) {
+        companion object : XdNaturalEntityType<SpecialTask>() {
+            override val nonUniqueCompositeIndices =
+                listOf(listOf(SpecialTask::counter, SpecialTask::owner, SpecialTask::active))
+        }
+        override var owner: Reviewer? by xdLink0_1(Reviewer, dbPropertyName = "approver")
+        var active by xdBooleanProp()
+    }
+
+    class IndexedFolder(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<IndexedFolder>("Folder") {
+            override val nonUniqueCompositeIndices = listOf(listOf(IndexedFolder::documents))
+        }
+        var name by xdRequiredStringProp()
+        val documents: XdMutableQuery<IndexedDocument> by xdChildren0_N(IndexedDocument::folder)
+    }
+
+    class IndexedDocument(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<IndexedDocument>("Document") {
+            override val compositeIndices = listOf(listOf(IndexedDocument::name, IndexedDocument::folder))
+        }
+        var name by xdRequiredStringProp()
+        var folder: IndexedFolder by xdParent(IndexedFolder::documents)
+    }
+
     class ScopeOnlyIssue(entity: Entity) : XdEntity(entity) {
         companion object : XdNaturalEntityType<ScopeOnlyIssue>("Issue")
         var scope by xdRequiredIntProp()
@@ -3534,6 +3913,53 @@ class ScalarMigrationStartupTest {
         }
         var reviewer: Reviewer by xdLink1(Reviewer)
         var scope by xdRequiredIntProp()
+    }
+
+    abstract class NativeMemberBase(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<NativeMemberBase>("MemberBase")
+        var name by xdRequiredStringProp()
+        var owner: NativeGroup? by xdLink0_1(
+            NativeGroup::members, dbPropertyName = "owner_db", dbOppositePropertyName = "members_db",
+        )
+    }
+
+    class NativeMember(entity: Entity) : NativeMemberBase(entity) {
+        companion object : XdNaturalEntityType<NativeMember>("Member") {
+            override val compositeIndices: List<List<KProperty1<NativeMember, *>>> = listOf(listOf(NativeMember::owner))
+        }
+    }
+
+    class NativeGroup(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<NativeGroup>("Group")
+        var name by xdRequiredStringProp()
+        val members: XdMutableQuery<NativeMemberBase> by xdLink0_N(
+            NativeMemberBase::owner, dbPropertyName = "members_db", dbOppositePropertyName = "owner_db",
+        )
+    }
+
+    class NativePeopleSkillIssue(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<NativePeopleSkillIssue>("Issue") {
+            override val compositeIndices: List<List<KProperty1<NativePeopleSkillIssue, *>>> = listOf(
+                listOf(NativePeopleSkillIssue::person, NativePeopleSkillIssue::skill),
+                listOf(NativePeopleSkillIssue::tag),
+            )
+        }
+        var name by xdRequiredStringProp()
+        var person: Reviewer? by xdLink0_1(Reviewer)
+        var skill: IssueProject? by xdLink0_1(IssueProject)
+        var tag: Reviewer? by xdLink0_1(Reviewer)
+    }
+
+    class NativeWatchedIssue(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<NativeWatchedIssue>("Issue") {
+            override val compositeIndices: List<List<KProperty1<NativeWatchedIssue, *>>> =
+                listOf(listOf(NativeWatchedIssue::channel, NativeWatchedIssue::watchers))
+            override val nonUniqueCompositeIndices: List<List<KProperty1<NativeWatchedIssue, *>>> =
+                listOf(listOf(NativeWatchedIssue::watchers))
+        }
+        var name by xdRequiredStringProp()
+        var channel by xdRequiredStringProp()
+        val watchers by xdLink0_N(DirectedWatcher, dbPropertyName = "audience")
     }
 
     class NativeIndexedIssue(entity: Entity) : XdEntity(entity) {

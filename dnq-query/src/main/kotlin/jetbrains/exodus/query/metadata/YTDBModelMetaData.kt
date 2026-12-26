@@ -51,12 +51,14 @@ class YTDBModelMetaData(
         fun originalIndexPlan(plan: IndexCreationPlan) {}
         fun desiredIndexes(indices: Map<String, Set<DeferredIndex>>) {}
         fun build(indices: Map<String, Set<DeferredIndex>>, transactional: Boolean) {}
-        fun backfill(links: Map<String, Set<String>>) {}
         fun activeName(name: String) {}
         fun associationLookup(name: String, hit: Boolean) {}
     }
 
     internal var schemaWorkObserver: SchemaWorkObserver? = null
+
+    /** Receives the complete current model after committed normal schema/index changes. */
+    var nativeIndexesChanged: ((Collection<EntityMetaData>) -> Unit)? = null
 
     override fun reset() {
         activeExplicitIndexes = emptySet()
@@ -110,8 +112,7 @@ class YTDBModelMetaData(
              *    independent session in a short, immediately-committed transaction, because
              *    sequence.next() self-hoists to a pooled session that can only see committed
              *    records;
-             * 2. the complementary-property backfill keeps its own batched data transactions;
-             * 3. index creation uses an index-mode preflight: empty owners stay in one explicit
+             * 2. index creation uses an index-mode preflight: empty owners stay in one explicit
              *    transaction and populated owners use YTDB's legacy non-transactional path
              *    (createIndex + fillIndex). The legacy tail remains until YTDB-1064 is lifted.
              */
@@ -153,7 +154,6 @@ class YTDBModelMetaData(
                     inheritedUniquePairRequests = pairRequests
                 )
             }
-            session.backfillIndexedLinks(result.newIndexedLinks)
             beforeStartupIndices?.invoke()
             declarations?.firstUseBeforeIndices?.invoke()
             val modelPairs = inheritedRequests?.let { pairRequests?.candidates(it) }.orEmpty()
@@ -204,6 +204,7 @@ class YTDBModelMetaData(
                 schemaWorkObserver?.let { observer -> names.forEach(observer::activeName) }
             }
         }
+        if (!dbProvider.skipSchemaApplication) nativeIndexesChanged?.invoke(entitiesMetaData)
     }
 
     private fun DatabaseSessionEmbedded.buildIndexes(
@@ -213,18 +214,13 @@ class YTDBModelMetaData(
         if (transactional) applyIndices(indices) else applyIndicesNonTx(indices)
     }
 
-    private fun DatabaseSessionEmbedded.backfillIndexedLinks(links: Map<String, Set<String>>) {
-        if (links.isNotEmpty()) schemaWorkObserver?.backfill(links)
-        initializeComplementaryPropertiesForNewIndexedLinks(links)
-    }
-
     internal fun checkAssociationIndexes(result: SchemaApplicationResult, active: Set<String>) {
         if (active.isEmpty()) return
         for (indices in result.indices.values) for (request in indices) {
             val name = request.indexName
             val hit = name in active
             schemaWorkObserver?.associationLookup(name, hit)
-            // Modeled associations emit UNIQUE requests. Active explicit backing is NOTUNIQUE.
+            // Active explicit scalar backing is NOTUNIQUE.
             check(!hit || !request.unique) {
                 "Association index '$name' requests UNIQUE but active explicit backing is NOTUNIQUE"
             }
@@ -292,7 +288,7 @@ class YTDBModelMetaData(
          *
          * Index creation uses the same preflight as startup: empty owners remain transactional,
          * while populated owners are applied by the legacy non-transactional tail after the
-         * transactional DDL/index transaction (or after backfill). The legacy tail remains until
+         * transactional DDL/index transaction. The legacy tail remains until
          * YTDB-1064 is lifted.
          */
         /*
@@ -304,7 +300,7 @@ class YTDBModelMetaData(
         if (dbProvider.skipSchemaApplication) return
         val active = activeExplicitIndexes
         dbProvider.withSession { session ->
-            val (result, nonTransactionalAfterDdl) = session.withTx { sessionToWork ->
+            val nonTransactionalAfterDdl = session.withTx { sessionToWork ->
                 /*
                  * The whole delta's DDL goes into this one transaction; the deferred indices of all
                  * of it are merged and created once, after the last link exists, so an index over a
@@ -314,44 +310,25 @@ class YTDBModelMetaData(
                     sessionToWork.addAssociation(added.entityMetaData, added.association)
                 }.merged()
                 checkAssociationIndexes(schemaApplicationResult, active)
-                if (schemaApplicationResult.newIndexedLinks.isEmpty()) {
-                    // Plan after the indexExists checks. Empty owners remain atomic with the DDL;
-                    // populated owners are deferred until after this transaction commits.
-                    val indexPlan = sessionToWork.planIndexCreation(
-                        schemaApplicationResult,
-                        dbProvider.allowNonTransactionalIndexFallback
-                    )
-                    sessionToWork.buildIndexes(indexPlan.transactional, transactional = true)
-                    schemaApplicationResult to indexPlan.nonTransactional
-                } else {
-                    schemaApplicationResult to emptyMap()
-                }
+                sessionToWork.validateNativeIndexRequests(schemaApplicationResult.indices)
+                val indexPlan = sessionToWork.planIndexCreation(
+                    schemaApplicationResult,
+                    dbProvider.allowNonTransactionalIndexFallback
+                )
+                sessionToWork.buildIndexes(indexPlan.transactional, transactional = true)
+                indexPlan.nonTransactional
             }
-            if (result.newIndexedLinks.isNotEmpty()) {
-                // backfill keeps its own batched transactions between the DDL and index phases
-                session.backfillIndexedLinks(result.newIndexedLinks)
-            }
-            when {
-                result.newIndexedLinks.isNotEmpty() -> {
-                    // The backfill may have populated an owner, so plan against its current
-                    // committed state in the final transaction before applying the safe subset.
-                    val indexPlan = session.withTx {
-                        val plan = it.planIndexCreation(
-                            result,
-                            dbProvider.allowNonTransactionalIndexFallback
-                        )
-                        it.buildIndexes(plan.transactional, transactional = true)
-                        plan
-                    }
-                    if (indexPlan.nonTransactional.isNotEmpty()) {
-                        session.buildIndexes(indexPlan.nonTransactional, transactional = false)
-                    }
-                }
-                nonTransactionalAfterDdl.isNotEmpty() ->
-                    session.buildIndexes(nonTransactionalAfterDdl, transactional = false)
-                // else: every index was created inside the DDL transaction above
+            if (nonTransactionalAfterDdl.isNotEmpty()) {
+                session.buildIndexes(nonTransactionalAfterDdl, transactional = false)
             }
         }
+        nativeIndexesChanged?.invoke(entitiesMetaData.toList())
+    }
+
+    override fun removeAssociation(entityName: String, associationName: String): AssociationMetaData {
+        val removed = super.removeAssociation(entityName, associationName)
+        if (!dbProvider.skipSchemaApplication) nativeIndexesChanged?.invoke(entitiesMetaData.toList())
+        return removed
     }
 
     override fun onRemoveAssociation(sourceTypeName: String, targetTypeName: String, associationName: String) {

@@ -103,7 +103,7 @@ private fun PhysicalIndexComparison.failure() = IllegalStateException(
 /** Preserve logical requests alongside the result of the declaration consumer's binding checks. */
 internal class BoundPhaseIndex(val modeled: PhysicalIndexDefinition, val native: NativeIndexDefinition?) {
     val name = checkNotNull(native?.name ?: modeled.name)
-    fun compare(view: PhysicalIndexView) = if (native == null) view.compareScalar(modeled) else view.compareNative(native)
+    fun compare(view: PhysicalIndexView) = if (native == null) view.compareScalarOnVertexScope(modeled) else view.compareNative(native)
 }
 
 internal class BoundIndexPhase(

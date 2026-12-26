@@ -67,7 +67,9 @@ internal fun planDeclarationIndexes(
     originalInheritedGetters: Map<String, Set<ScalarSlotId>>,
     autoIndex: Boolean
 ): DeclarationIndexPlan {
-    val requiredKeysByOwner = types.mapValues { (owner, type) -> type.requiredScalarKeys(owner) }
+    val requiredKeysByOwner = types.mapValues { (owner, type) ->
+        requiredScalarKeys(owner, type.scalars, type.indexes, type.indexKeys)
+    }
     val slots = LinkedHashMap<IndexFieldAddress, LinkSlotId>()
     val modelTypes = types.map { (name, type) ->
         declarationIndexType(name, type, types, requiredKeysByOwner, pins.getValue(name),
@@ -79,8 +81,13 @@ internal fun planDeclarationIndexes(
     return DeclarationIndexPlan(planModelIndexes(modelTypes, autoIndex), Collections.unmodifiableMap(slots))
 }
 
+internal fun TypeDeclaration.requiredScalarKeys(indexKeys: List<List<String>>): Set<String> =
+    requiredScalarKeys(name, scalars, indexes, indexKeys)
+
 // Only the declaring class contributes requiredness for its stored scalar.
-private fun DeclarationIndexType.requiredScalarKeys(owner: String): Set<String> = buildSet {
+private fun requiredScalarKeys(
+    owner: String, scalars: List<ScalarDeclaration>, indexes: List<IndexDeclaration>, indexKeys: List<List<String>>,
+): Set<String> = buildSet {
     val localScalars = scalars.associateBy { it.property.kotlinName }
     for ((key, scalar) in localScalars) {
         if (scalar.property.owner == owner &&
@@ -91,6 +98,7 @@ private fun DeclarationIndexType.requiredScalarKeys(owner: String): Set<String> 
     for ((position, index) in indexes.withIndex()) {
         val keys = indexKeys[position]
         require(index.owner == owner && index.fields.size == keys.size) { "Invalid explicit index on $owner" }
+        if (!index.unique) continue
         for ((fieldPosition, component) in index.fields.withIndex()) {
             if (!component.isProperty) continue
             val key = keys[fieldPosition]
@@ -181,7 +189,7 @@ private fun declarationIndexType(
                 }
                 field(property)
             }
-        }, unique = true, declaredIndexPosition = position)
+        }, unique = index.unique, declaredIndexPosition = position)
     }
     if (inheritedPins.isNotEmpty()) {
         val bySlot = visible.associateBy { it.slot }

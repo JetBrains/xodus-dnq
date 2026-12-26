@@ -18,7 +18,6 @@ package kotlinx.dnq
 import com.jetbrains.youtrackdb.api.DatabaseType.DISK
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
-import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINKBAG
 import jetbrains.exodus.query.metadata.*
 import jetbrains.exodus.query.metadata.AssociationEndCardinality.*
 import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
@@ -53,7 +52,7 @@ class YouTrackDbRelationshipWriterTest {
         val addresses = if (required) mapOf(firstIndex to inherited, secondIndex to inherited) else emptyMap()
         val capture = candidateCapture(types, addresses)
         val selections = if (required) listOf(RelationshipSchemaSelection(
-            DeclarationPropertyId("Base", "link"), inherited, setOf(firstIndex, secondIndex))) else listOf(
+            DeclarationPropertyId("Base", "link"), inherited)) else listOf(
             RelationshipSchemaSelection(DeclarationPropertyId("Base", "link"), inherited),
             RelationshipSchemaSelection(DeclarationPropertyId("Child", "link"), overridden))
         return capture to selections
@@ -65,12 +64,12 @@ class YouTrackDbRelationshipWriterTest {
 
     private fun DatabaseSessionEmbedded.view(capture: CompleteDeclarationCapture,
                                              selections: List<RelationshipSchemaSelection>) =
-        YouTrackDbBoundRelationshipView.prepare(this, capture, selections)
+        YouTrackDbBoundRelationshipView.prepare(this, capture, selections, capture.indexLinkSlots.keys)
 
     private fun store(block: YouTrackDBImpl.() -> Unit) =
         RelationshipCandidateStore(folder.newFolder(), DISK).open { block() }
 
-    @Test fun requiredInheritedSingletonReplacesWithOnePhysicalHelperAndSurvivesReopen() {
+    @Test fun requiredInheritedSingletonReplacesItsEdgeAndSurvivesReopen() {
         val store = RelationshipCandidateStore(folder.newFolder(), DISK)
         val (capture, selections) = model(required = true)
         val (sourceId, oldId, newId) = store.open {
@@ -78,7 +77,6 @@ class YouTrackDbRelationshipWriterTest {
                 candidateClass("Base", 1)
                 candidateClass("Child", 2, "Base")
                 candidateClass("Target", 3)
-                schema.getClass("Child").createProperty("db_link_targetEntityId", LINKBAG, schema.getClass("Target"))
                 YouTrackDbRelationshipSchemaPreparation(capture, selections).prepareNewStore(this)
             }
             candidateWrite {
@@ -99,7 +97,7 @@ class YouTrackDbRelationshipWriterTest {
                     candidateRow("Target", "new")).map { it.identity }
             }
         }
-        val original = CandidateEdge("Base__db_link_link", sourceId, oldId, "db_link_targetEntityId")
+        val original = CandidateEdge("Base__db_link_link", sourceId, oldId)
         val replaced = original.copy(target = newId)
         store.open(create = false) {
             candidateRead { assertCandidateGraph(capture, selections, original) }

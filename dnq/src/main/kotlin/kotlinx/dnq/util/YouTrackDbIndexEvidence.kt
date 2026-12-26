@@ -18,6 +18,7 @@ package kotlinx.dnq.util
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.id.RecordId
+import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.linkTargetEntityIdPropertyName
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
 import jetbrains.exodus.query.metadata.CommittedIndexView
 import jetbrains.exodus.query.metadata.IndexBagField
@@ -49,8 +50,7 @@ internal class YouTrackDbIndexEvidence(
     private val stock: StockNativeIndexScope? = null,
 ) : NativeIndexPhaseEvidence {
     private val binder = YouTrackDbRelationshipOperationBinding(capture, mapping)
-    // An empty requiredHelpers set isn't proof of B's native-only writer scope. Every occurrence
-    // excludes its own helper on its owner and descendants, not on unrelated siblings.
+    // Every native occurrence excludes the reserved former helper name on its owner and descendants.
     private val claims = mapping.indexFields.filterValues { !it.field.isProperty }
     private val sourcesByOwner = buildMap<String, MutableList<String>> {
         for (address in claims.keys) getOrPut(address.owner) { arrayListOf(address.owner) }
@@ -97,8 +97,8 @@ internal class YouTrackDbIndexEvidence(
             if (capture.indexLinkSlots[address] != slot) return Rejected(address, null, UNVERIFIABLE, "Missing exact slot $slot")
             val selection = selections[slot] ?: return Rejected(address, null, UNVERIFIABLE, "No unique endpoint at $slot")
             val claim = claims.getValue(address)
-            if (claim.link != slot || claim.helper == null) {
-                return Rejected(address, null, UNVERIFIABLE, "Missing native-only helper exclusion for $slot")
+            if (claim.link != slot) {
+                return Rejected(address, null, UNVERIFIABLE, "Missing native-only index claim for $slot")
             }
             val bySource = contexts.getOrPut(slot) { mutableMapOf() }
             var first: Prepared? = null
@@ -131,11 +131,14 @@ internal class YouTrackDbIndexEvidence(
                     return Rejected(address, null, UNVERIFIABLE, "Missing native-only source [$source] for $slot")
                 }
             }
-            if (stock == null) for (source in sourcesByOwner.getValue(address.owner)) {
-                val installed = session.schema.getClass(source)
-                    ?: return Rejected(address, source, UNVERIFIABLE, "Missing helper exclusion class [$source]")
-                if (installed.existsProperty(claim.helper.name)) {
-                    return Rejected(address, source, CONFLICT, "Cannot exclude existing helper [$source.${claim.helper.name}]")
+            if (stock == null) {
+                val helper = linkTargetEntityIdPropertyName(claim.field.databaseName)
+                for (source in sourcesByOwner.getValue(address.owner)) {
+                    val installed = session.schema.getClass(source)
+                        ?: return Rejected(address, source, UNVERIFIABLE, "Missing helper exclusion class [$source]")
+                    if (installed.existsProperty(helper)) {
+                        return Rejected(address, source, CONFLICT, "Cannot exclude existing helper [$source.$helper]")
+                    }
                 }
             }
             verified[address] = VerifiedNativeLinkBinding(slot, request.sourceClasses, binding.outgoing.owner,
@@ -164,7 +167,7 @@ internal class YouTrackDbIndexEvidence(
         val excluded = mutableMapOf<String, MutableMap<String, IndexFieldAddress>>()
         if (stock == null) for ((address, claim) in claims) {
             if (claim.link !in slots) continue
-            val helper = checkNotNull(claim.helper).name
+            val helper = linkTargetEntityIdPropertyName(claim.field.databaseName)
             for (source in sourcesByOwner.getValue(address.owner)) {
                 check(source in inventory.completedVertexExtents) { "Missing helper exclusion extent for $source at $address" }
                 excluded.getOrPut(source) { mutableMapOf() }[helper] = address

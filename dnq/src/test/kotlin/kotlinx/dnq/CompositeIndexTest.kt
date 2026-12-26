@@ -19,6 +19,11 @@ import com.google.common.truth.Truth.assertThat
 import jetbrains.exodus.database.exceptions.ConstraintsValidationException
 import jetbrains.exodus.database.exceptions.UniqueIndexViolationException
 import jetbrains.exodus.entitystore.Entity
+import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinQueryCollector
+import kotlinx.dnq.query.and
+import kotlinx.dnq.query.eq
+import kotlinx.dnq.query.filter
+import kotlinx.dnq.query.toList
 import org.junit.Test
 import kotlin.test.assertFailsWith
 
@@ -114,6 +119,33 @@ class CompositeIndexTest : DBTest() {
                 .isEqualTo(1)
         assertThat(e.causes.single())
                 .isInstanceOf(UniqueIndexViolationException::class.java)
+    }
+
+    @Test
+    fun `ordinary startup publishes a reciprocal index with an inherited scalar`() {
+        val (left, right) = transactional { Service.new() to Service.new() }
+        val role = transactional { DefaultRole.new { key = "read"; name = "reader"; service = left } }
+
+        fun checkOwners(expected: Service) = store.transactional(readonly = true) {
+            GremlinQueryCollector.withCollection {
+                val before = GremlinQueryCollector.snapshot()
+                for (owner in listOf(left, right)) {
+                    val results = DefaultRole.filter { (it.key eq "read") and (it.service eq owner) }.toList()
+                    assertThat(results).containsExactlyElementsIn(if (owner == expected) listOf(role) else emptyList())
+                }
+                assertThat(GremlinQueryCollector.countSince(before) {
+                    it == "NativeLinkIndex(DefaultRole_key_out_service_link_unique)"
+                }).isEqualTo(2)
+            }
+        }
+        checkOwners(left)
+        transactional { role.service = right }
+        checkOwners(right)
+        val duplicate = assertFailsWith<ConstraintsValidationException> {
+            transactional { DefaultRole.new { key = "READ"; name = "another"; service = right } }
+        }
+        assertThat((duplicate.causes.single() as UniqueIndexViolationException).propertyName).isEqualTo("service")
+        checkOwners(right)
     }
 
     @Test

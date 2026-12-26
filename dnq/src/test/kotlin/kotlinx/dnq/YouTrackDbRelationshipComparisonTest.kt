@@ -389,11 +389,11 @@ class YouTrackDbRelationshipComparisonTest {
     }
 
     open class Base(entity: Entity) : XdEntity(entity) {
-        companion object : XdNaturalEntityType<Base>("HelperBase", storeContainer = PreparationNoStore)
+        companion object : XdNaturalEntityType<Base>("IndexedBase", storeContainer = PreparationNoStore)
         val inherited by xdLink0_1(Destination, dbPropertyName = "same")
     }
     class Local(entity: Entity) : Base(entity) {
-        companion object : XdNaturalEntityType<Local>("HelperLocal", storeContainer = PreparationNoStore) {
+        companion object : XdNaturalEntityType<Local>("IndexedLocal", storeContainer = PreparationNoStore) {
             override val compositeIndices: List<List<KProperty1<Local, *>>> get() = error("Use captured facts")
         }
         val local by xdLink0_1(Destination, dbPropertyName = "same")
@@ -410,46 +410,62 @@ class YouTrackDbRelationshipComparisonTest {
     }
 
     @Test
-    fun projectedInheritedAndLocalSameTargetConflictButCompatibleIndexRepeatsDoNot() = withPreparationHierarchy {
+    fun indexedInheritedAndLocalSlotsKeepSeparateNativeOutgoingEvidence() = withPreparationHierarchy {
         XdModel.registerNode(Destination)
         val local = XdModel.registerNode(Local)
-        val helper = "same_targetEntityId"
-        val declared: Property = property("HelperLocal", StoredType.LINKBAG, "Destination")
-        val addresses = listOf(IndexFieldAddress("HelperLocal", 0, 0), IndexFieldAddress("HelperLocal", 0, 1),
-            IndexFieldAddress("HelperLocal", 1, 0), IndexFieldAddress("HelperLocal", 1, 1))
-        val base = LinkSlotId("HelperBase", "inherited")
-        val second = LinkSlotId("HelperLocal", "local")
-        val witnesses: Evidence = Evidence(mapOf(fact("V", cls()), fact("HelperBase", cls("V")),
-            fact("HelperLocal", cls("HelperBase", prop(helper, declared))), fact("Destination", cls("V"))),
-            emptyMap(), emptyList(), mapOf("V" to emptySet(), "HelperBase" to setOf(2),
-                "HelperLocal" to setOf(3), "Destination" to setOf(4)), emptyList())
-        for ((key, slots) in listOf("local" to listOf(base, second, base, second),
-                "inherited" to List(4) { base })) {
-            val capture = XdModel.captureModelDeclarations(null, INDEXES.at(local,
-                ExplicitIndexFacts(arrayOf("inherited", key), arrayOf("inherited", key))))
-            val classes = setOf("HelperBase", "HelperLocal", "Destination")
-            val result = compareYouTrackDbRelationships(scalar, capture.expectedRelationshipTarget(), classes, classes,
-                RelationshipView(witnesses, installedIndexes = mapOf(addresses[0] to "installed")))
-            assertEquals(addresses, result.dependencies.keys.toList())
-            assertEquals(slots, result.dependencies.values.map { it.claims.single().use.end.slot })
-            assertEquals(listOf("installed", null, null, null), result.dependencies.values.map { it.installedIndex })
-            assertEquals(listOf(LinkFieldCheck(ExpectedLinkStorage("HelperLocal", helper, INDEX_HELPER, "Destination"),
-                "HelperLocal", declared, FieldOwnership.DECLARED)), result.fields.filter { it.requirement.role == INDEX_HELPER })
-            assertEquals(emptyList(), result.diagnostics.filter { it.role == INDEX_HELPER })
-            if (key == "local") {
-                val conflict = result.conflicts.single()
-                assertEquals("HelperLocal" to helper, conflict.owner to conflict.field)
-                assertEquals(listOf(base, second), conflict.claims.map { it.use.end.slot })
-                assertEquals(listOf("Destination", "Destination"), conflict.claims.map { it.use.target })
-            } else assertEquals(emptyList(), result.conflicts)
+        val base = LinkSlotId("IndexedBase", "inherited")
+        val second = LinkSlotId("IndexedLocal", "local")
+        val addresses = listOf(IndexFieldAddress(second.host, 0, 0), IndexFieldAddress(second.host, 0, 1),
+            IndexFieldAddress(second.host, 1, 0), IndexFieldAddress(second.host, 1, 1))
+        val baseLabel = "IndexedBase__same_link"
+        val localLabel = "IndexedLocal__same_link"
+        val baseOutgoing = "out_$baseLabel"
+        val localOutgoing = "out_$localLabel"
+        val baseBag: Property = property(base.host, StoredType.LINKBAG, baseLabel)
+        val localBag: Property = property(second.host, StoredType.LINKBAG, localLabel)
+        val witnesses: Evidence = Evidence(linkedMapOf(
+            fact("E", cls()), fact("V", cls()), fact(base.host, cls("V", prop(baseOutgoing, baseBag))),
+            fact(second.host, ClassFact(listOf(base.host), mapOf(prop(localOutgoing, localBag)),
+                mapOf(prop(baseOutgoing, baseBag), prop(localOutgoing, localBag)))),
+            fact("Destination", cls("V", prop("in_$baseLabel", property("Destination", StoredType.LINKBAG, baseLabel)),
+                prop("in_$localLabel", property("Destination", StoredType.LINKBAG, localLabel)))),
+            fact(baseLabel, cls("E", prop("out", property(baseLabel, StoredType.LINK, base.host)),
+                prop("in", property(baseLabel, StoredType.LINK, "Destination")))),
+            fact(localLabel, cls("E", prop("out", property(localLabel, StoredType.LINK, second.host)),
+                prop("in", property(localLabel, StoredType.LINK, "Destination")))),
+        ), mapOf("E" to emptySet(), baseLabel to setOf(6), localLabel to setOf(7)), emptyList(),
+            mapOf("V" to emptySet(), base.host to setOf(2), second.host to setOf(3), "Destination" to setOf(4)), emptyList())
+        val verified = mapOf(
+            RelationshipIdentity(RelationshipOrigin(base.host, DeclarationPropertyId(base.host, base.key)), baseLabel) to baseLabel,
+            RelationshipIdentity(RelationshipOrigin(second.host, DeclarationPropertyId(second.host, second.key)), localLabel) to localLabel,
+        )
+        val classes = setOf(base.host, second.host, "Destination")
+        val capture = XdModel.captureModelDeclarations(null, INDEXES.at(local,
+            ExplicitIndexFacts(arrayOf("inherited", "local"), arrayOf("inherited", "local"))))
+        val target = capture.expectedRelationshipTarget()
+        val view = RelationshipView(witnesses, verified, installedIndexes = mapOf(addresses[0] to "installed"))
+        val result = compareYouTrackDbRelationships(scalar, target, classes, classes, view)
+        assertEquals(addresses, result.dependencies.keys.toList())
+        assertEquals(listOf(base, second, base, second), result.dependencies.values.map { it.claims.single().use.end.slot })
+        assertEquals(listOf("installed", null, null, null), result.dependencies.values.map { it.installedIndex })
+        assertEquals(emptyList(), result.conflicts)
+        val ownerFields = result.fields.filter { it.context == second.host && it.requirement.role == OUTGOING }
+        assertEquals(LinkFieldCheck(ExpectedLinkStorage(base.host, baseOutgoing, OUTGOING, baseLabel, _0_1),
+            second.host, baseBag, FieldOwnership.INHERITED), ownerFields.single { it.requirement.name == baseOutgoing })
+        assertEquals(LinkFieldCheck(ExpectedLinkStorage(second.host, localOutgoing, OUTGOING, localLabel, _0_1),
+            second.host, localBag, FieldOwnership.DECLARED), ownerFields.single { it.requirement.name == localOutgoing })
 
-            val inherited: Property = property("HelperBase", StoredType.LINKBAG, "Destination")
-            val wrong: Evidence = witnesses.replace("HelperBase", cls("V", prop(helper, inherited)))
-                .replace("HelperLocal", ClassFact(listOf("HelperBase"), emptyMap(), mapOf(prop(helper, inherited))))
-            assertEquals(listOf(LinkDiagnostic(OWNER, "HelperLocal", helper, INDEX_HELPER, "HelperLocal", "HelperBase")),
-                compareYouTrackDbRelationships(scalar, capture.expectedRelationshipTarget(), classes, classes,
-                    RelationshipView(wrong)).diagnostics.filter { it.role == INDEX_HELPER })
-        }
+        val shadow: Property = property(second.host, StoredType.LINKLIST, localLabel)
+        val readback: ClassFact = witnesses.classes.getValue(second.host)
+        val wrong: Evidence = witnesses.replace(second.host, readback.copy(
+            declared = readback.declared + (baseOutgoing to shadow), effective = readback.effective + (baseOutgoing to shadow)))
+        val malformed = compareYouTrackDbRelationships(scalar, target, classes, classes, view.copy(stored = wrong))
+        assertEquals(result.dependencies, malformed.dependencies)
+        assertEquals(listOf(
+            LinkDiagnostic(OWNER, second.host, baseOutgoing, OUTGOING, base.host, second.host),
+            LinkDiagnostic(TYPE, second.host, baseOutgoing, OUTGOING, "LINKBAG", "LINKLIST"),
+            LinkDiagnostic(REFERENT, second.host, baseOutgoing, OUTGOING, baseLabel, localLabel),
+        ), malformed.diagnostics.filter { it.context == second.host && it.field == baseOutgoing && it.role == OUTGOING })
     }
 
     @Test
@@ -470,55 +486,6 @@ class YouTrackDbRelationshipComparisonTest {
             result.dependencies.values.map { it.declaration.link })
         assertEquals(listOf("installed", null), result.dependencies.values.map { it.installedIndex })
     }
-
-    private val helper = "same_targetEntityId"
-
-    private fun withIndexedHelper(ownerProperty: Property, check: (ExpectedRelationshipTarget, Evidence, Set<String>) -> Unit) =
-        withPreparationHierarchy {
-            XdModel.registerNode(Destination)
-            val local = XdModel.registerNode(Local)
-            val capture = XdModel.captureModelDeclarations(null, INDEXES.at(local, ExplicitIndexFacts(arrayOf("inherited"))))
-            val classes = setOf("HelperBase", "HelperLocal", "HelperChild", "Destination")
-            val view: Evidence = Evidence(mapOf(fact("V", cls()), fact("HelperBase", cls("V")),
-                fact("HelperLocal", cls("HelperBase", prop(helper, ownerProperty))),
-                fact("HelperChild", ClassFact(listOf("HelperLocal"), emptyMap(), mapOf(prop(helper, ownerProperty)))),
-                fact("Destination", cls("V"))), emptyMap(), emptyList(),
-                mapOf("V" to emptySet(), "HelperBase" to setOf(2), "HelperLocal" to setOf(3),
-                    "Destination" to setOf(4), "HelperChild" to setOf(5)), emptyList())
-            check(capture.expectedRelationshipTarget(), view, classes)
-        }
-
-    @Test
-    fun coveredSubtypeInheritsOrShadowsTheIndexHelperWithoutItsOwnIndex() =
-        withIndexedHelper(property("HelperLocal", StoredType.LINKBAG, "Destination")) { target, view, classes ->
-            val shadow: Property = property("HelperChild", StoredType.LINKBAG, "HelperBase")
-            val wrong: Evidence = view.replace("HelperChild", cls("HelperLocal", prop(helper, shadow)))
-            val shadowed = compareYouTrackDbRelationships(scalar, target, classes, classes, RelationshipView(wrong))
-            assertEquals(listOf(LinkDiagnostic(OWNER, "HelperChild", helper, INDEX_HELPER, "HelperLocal", "HelperChild"),
-                LinkDiagnostic(REFERENT, "HelperChild", helper, INDEX_HELPER, "Destination", "HelperBase")),
-                shadowed.diagnostics.filter { it.role == INDEX_HELPER })
-            val inherited = compareYouTrackDbRelationships(scalar, target, classes, classes, RelationshipView(view))
-            assertEquals(emptyList(), inherited.diagnostics.filter { it.role == INDEX_HELPER })
-            assertEquals(LinkFieldCheck(ExpectedLinkStorage("HelperLocal", helper, INDEX_HELPER, "Destination"),
-                "HelperChild", property("HelperLocal", StoredType.LINKBAG, "Destination"), FieldOwnership.INHERITED),
-                inherited.fields.single { it.context == "HelperChild" && it.requirement.role == INDEX_HELPER })
-            assertEquals(emptyList(), inherited.raw.filter { it.requirement.role == INDEX_HELPER })
-        }
-
-    @Test
-    fun helperRejectsLinkListEvenWithTheRightOwnerAndTarget() =
-        checkHelperShape(StoredType.LINKLIST, "Destination", TYPE, "LINKBAG", "LINKLIST")
-
-    @Test
-    fun helperRejectsTheWrongTargetEvenWithTheRightOwnerAndBagType() =
-        checkHelperShape(StoredType.LINKBAG, "HelperBase", REFERENT, "Destination", "HelperBase")
-
-    private fun checkHelperShape(type: StoredType, referent: String, finding: LinkFinding, expected: String, actual: String) =
-        withIndexedHelper(property("HelperLocal", type, referent)) { target, view, classes ->
-            val result = compareYouTrackDbRelationships(scalar, target, classes, classes, RelationshipView(view))
-            assertEquals(listOf(LinkDiagnostic(finding, "HelperLocal", helper, INDEX_HELPER, expected, actual)),
-                result.diagnostics.filter { it.role == INDEX_HELPER && it.context == "HelperLocal" })
-        }
 
     @Test
     fun outgoingLimitsUseIndependentLiteralsForEveryRange() {

@@ -535,26 +535,64 @@ internal class InheritedScalarBindings(
 }
 
 private fun XdHierarchyNode.getCompositeIndices(): Sequence<IndexImpl> {
-    val entityType = this.entityType
-    return when (entityType) {
-        is XdNaturalEntityType<*> -> entityType.compositeIndices
-            .asSequence()
-            .map { index ->
-                IndexImpl().also {
-                    it.ownerEntityType = entityType.entityType
-                    it.fields = index.map {
-                        val metaProperty = resolveMetaProperty(it)
-                            ?: throw IllegalArgumentException("Cannot build composite index by property ${entityType.entityType}::${it.name}")
-
-                        IndexFieldImpl().also {
-                            it.name = metaProperty.dbPropertyName
-                            it.isProperty = metaProperty is XdHierarchyNode.SimpleProperty
-                        }
-                    }
+    val type = entityType as? XdNaturalEntityType<*> ?: return emptySequence()
+    return sequenceOf(true to type.compositeIndices, false to type.nonUniqueCompositeIndices)
+        .flatMap { (unique, indexes) -> indexes.asSequence().map { index ->
+            // Preserve the legacy scalar-only path. Link-bearing declarations require exact members.
+            val legacy = if (unique) index.map { reference ->
+                requireNotNull(resolveMetaProperty(reference)) {
+                    "Cannot build composite index by property ${type.entityType}::${reference.name}"
                 }
-            }
+            } else emptyList()
+            val members = if (unique && legacy.none { it is XdHierarchyNode.LinkProperty }) legacy
+                else exactCompositeMembers(index, unique, localScalarOnly = false)
+            val fields = members.map { IndexFieldDeclaration(it.dbPropertyName, it is XdHierarchyNode.SimpleProperty) }
+            validateLinkComposite(type.entityType, fields, unique)
+            IndexDeclaration(type.entityType, fields, unique).toRuntimeIndex()
+        } }
+}
 
-        else -> emptySequence()
+/** Resolve references without invoking entity getters or interpreting a bare name as an origin. */
+internal fun XdHierarchyNode.exactCompositeMembers(
+    references: List<KProperty1<*, *>>, unique: Boolean, localScalarOnly: Boolean,
+): List<XdHierarchyNode.MetaProperty> {
+    val source: Class<*> = entityType.enclosingEntityClass
+    val members = references.map { reference ->
+        val getter = RelationshipMemberSelection.memberGetter(reference, source)
+        val key = reference.name
+        val host = requireNotNull(generateSequence(this) { it.parentNode }
+            .firstOrNull { key in it.simpleProperties || key in it.linkProperties }) {
+            "No registered composite index member ${source.name}::$key"
+        }
+        val scalar = host.simpleProperties[key]
+        val link = host.linkProperties[key]
+        require(scalar == null || link == null) { "Ambiguous composite index member ${source.name}::$key" }
+        val member = checkNotNull(scalar ?: link)
+        require(host.hasRegisteredPropertyOrigin(key, member) && member.property.javaGetter == getter &&
+            getter.declaringClass === host.entityType.enclosingEntityClass
+        ) { "Composite index member is not the effective registered declaration: $getter on ${source.name}" }
+        for (cls in generateSequence(source) { it.superclass }.takeWhile { it !== getter.declaringClass }) {
+            require(!Modifier.isPrivate(getter.modifiers) && cls.declaredMethods.none {
+                it.name == getter.name && it.parameterCount == 0 && !Modifier.isStatic(it.modifiers) &&
+                    !Modifier.isPrivate(it.modifiers) && getter.returnType.isAssignableFrom(it.returnType)
+            }) { "Composite index member is shadowed on ${source.name}: $getter" }
+        }
+        member
+    }
+    if (members.none { it is XdHierarchyNode.LinkProperty }) {
+        require(unique) { "Non-unique composite index on ${source.name} must contain a relationship" }
+        require(!localScalarOnly || members.all { simpleProperties[it.property.name] === it }) {
+            "Scalar-only composite index on ${source.name} requires local declarations"
+        }
+    }
+    return members
+}
+
+internal fun validateLinkComposite(owner: String, fields: List<IndexFieldDeclaration>, unique: Boolean) {
+    val linked = fields.any { !it.isProperty }
+    require(unique || linked) { "Non-unique composite index on $owner must contain a relationship" }
+    require(!linked || fields.mapTo(hashSetOf()) { it.databaseName.lowercase() }.size == fields.size) {
+        "Conflicting stored fields in composite index on $owner"
     }
 }
 

@@ -26,6 +26,9 @@ abstract class XdNaturalEntityType<T : XdEntity>(
 
     open val compositeIndices = emptyList<List<KProperty1<T, *>>>()
 
+    /** Ordered non-unique composite indexes. Each index must contain a relationship property. */
+    open val nonUniqueCompositeIndices = emptyList<List<KProperty1<T, *>>>()
+
     override val entityType = entityType ?:
             javaClass.enclosingClass?.simpleName ?:
             throw IllegalArgumentException("Cannot infer entity type for ${javaClass.canonicalName}")

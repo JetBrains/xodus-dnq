@@ -15,29 +15,34 @@
  */
 package kotlinx.dnq.util
 
+import com.jetbrains.youtrackdb.internal.core.collate.CaseInsensitiveCollate
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Edge
-import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.INTEGER
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINKBAG
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.Schema
+import jetbrains.exodus.entitystore.youtrackdb.NativeIndexKey
 import jetbrains.exodus.entitystore.youtrackdb.NativeLinkIndexLookup
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.linkTargetEntityIdPropertyName
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._1
-import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
 import jetbrains.exodus.query.metadata.CommittedIndexView
-import jetbrains.exodus.query.metadata.DeclarationRequirement.REQUIRED
+import jetbrains.exodus.query.metadata.ModelIndexCoverage
 import jetbrains.exodus.query.metadata.ModelIndexDefinition
+import jetbrains.exodus.query.metadata.NativeIndexScopeCheck
 import jetbrains.exodus.query.metadata.PhysicalIndexStatus.COMPATIBLE
 import jetbrains.exodus.query.metadata.PhysicalIndexStatus.CONFIRMED_MISSING
 import jetbrains.exodus.query.metadata.PhysicalIndexView
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.VertexFact
 import jetbrains.exodus.query.metadata.inPhysicalIndexView
+import jetbrains.exodus.query.metadata.isBareIndexKey
+import jetbrains.exodus.query.metadata.isPlainScalar
 import jetbrains.exodus.query.metadata.legacyIndexName
 import jetbrains.exodus.query.metadata.matchesScalar
 import jetbrains.exodus.query.metadata.rejection
+import java.util.IdentityHashMap
 
 /** Opt-in intent. Only the identities proved during readiness may be admitted to the runtime. */
 internal class NativeLinkIndexes private constructor(
@@ -47,8 +52,8 @@ internal class NativeLinkIndexes private constructor(
     private val evidence: YouTrackDbIndexEvidence,
     private val stock: StockNativeIndexScope,
 ) {
-    val lookups: List<NativeLinkIndexLookup> = entries.map(Entry::lookup)
-    private val names = lookups.mapTo(linkedSetOf(), NativeLinkIndexLookup::indexName)
+    val lookups: List<NativeLinkIndexLookup> = entries.mapNotNull(Entry::lookup)
+    private val names = entries.mapTo(linkedSetOf(), Entry::name)
 
     /** The runner owns exclusive custody of a newly created store and has committed its typed schema. */
     fun buildNew(session: DatabaseSessionEmbedded) = phases.build(session, names, emptySet(), requireEmpty = true)
@@ -56,7 +61,7 @@ internal class NativeLinkIndexes private constructor(
     /** Outside a transaction; verify surviving indexes and build only missing ones in declaration order. */
     fun buildPopulated(session: DatabaseSessionEmbedded) = phases.build(session, names, emptySet())
 
-    /** Metadata only. Independent schema preflight must authorize any preparation of an absent or weaker input. */
+    /** Metadata only. Independent schema preflight must authorize preparation of any absent or weaker input. */
     fun inspect(
         session: DatabaseSessionEmbedded,
         allowMissing: Boolean,
@@ -67,25 +72,33 @@ internal class NativeLinkIndexes private constructor(
             stock.verifyMetadata(session, view)
             val predecessors = mutableMapOf<String, AssociationEndCardinality>()
             val installedLinkOnly = mutableMapOf<IndexFieldAddress, NativeLinkBindingRequest>()
+            val linkPresence = mutableMapOf<LinkInput, Boolean>()
+            val schema = session.schema
             val notReady = buildSet<ModelIndexDefinition> {
                 if (allowMissing || allowPredecessor) for (entry in entries) {
-                    val (scopeReady, installedBounds) = entry.keyInputs(session)
-                    if (allowPredecessor && installedBounds != null && installedBounds != entry.bounds) {
-                        predecessors[entry.lookup.edgeClass] = installedBounds
-                    }
-                    if (scopeReady && installedBounds != null) continue
-                    check(allowMissing) { "Unprepared index key fields for [${entry.lookup.indexName}]" }
+                    var present = 0
+                    for (input in entry.links.values) if (linkPresence.getOrPut(input) {
+                        input.checkInstalled(schema, entry.name, allowPredecessor, predecessors)
+                    }) present++
+                    if (entry.scalarsReady(schema) && present == entry.links.size) continue
+                    check(allowMissing) { "Unprepared index key fields for [${entry.name}]" }
                     // This is just an unused catalog name, not missing native definition evidence.
-                    view.requireAbsentCatalogName(entry.lookup.indexName)
+                    view.requireAbsentCatalogName(entry.name)
                     add(entry.backing)
-                    if (installedBounds != null) {
-                        installedLinkOnly[entry.address] = NativeLinkBindingRequest(entry.slot, setOf(entry.lookup.sourceClass))
+                    if (present != 0) {
+                        val classes = when (val scope = view.nativeSourceScope(entry.backing.owner, entry.requestOwners)) {
+                            is NativeIndexScopeCheck.Resolved -> scope.sourceClasses
+                            is NativeIndexScopeCheck.Rejected -> throw scope.check.rejection(entry.name)
+                        }
+                        for ((address, input) in entry.links) if (linkPresence.getValue(input)) {
+                            installedLinkOnly[address] = NativeLinkBindingRequest(input.slot, classes)
+                        }
                     }
                 }
             }
             val binder = evidence.inspectingBindings(predecessors)
             if (installedLinkOnly.isNotEmpty()) {
-                // A missing or still-optional scalar does not excuse a malformed installed link.
+                // An unavailable key never excuses a malformed or shadowed installed key BAG.
                 val links = binder.readVerified(session, installedLinkOnly)
                 if (links is NativeLinkBindingEvidence.Rejected) error("${links.kind}: ${links.reason}")
             }
@@ -94,13 +107,14 @@ internal class NativeLinkIndexes private constructor(
                 for (entry in entries) {
                     if (entry.backing in notReady) continue
                     val result = checks.next()
-                    val name = entry.lookup.indexName
                     val status = result.check.status
                     if (status != COMPATIBLE && !(allowMissing && status == CONFIRMED_MISSING)) {
-                        throw result.check.rejection(name)
+                        throw result.check.rejection(entry.name)
                     }
-                    check(result.name == name) { "Unexpected native index identity ${result.name}; expected $name" }
-                    if (status == COMPATIBLE) add(name)
+                    check(result.backing === entry.backing && result.name == entry.name) {
+                        "Unexpected native index identity ${result.name}; expected ${entry.name}"
+                    }
+                    if (status == COMPATIBLE) add(entry.name)
                 }
             }
         }
@@ -110,105 +124,145 @@ internal class NativeLinkIndexes private constructor(
 
     private class Entry(
         val backing: ModelIndexDefinition,
-        val lookup: NativeLinkIndexLookup,
-        val address: IndexFieldAddress,
-        val slot: LinkSlotId,
-        val bounds: AssociationEndCardinality,
-        private val incomingBag: String,
+        val name: String,
+        val lookup: NativeLinkIndexLookup?,
+        val links: Map<IndexFieldAddress, LinkInput>,
+        val requestOwners: Set<String>,
     ) {
-        fun keyInputs(session: DatabaseSessionEmbedded): KeyInputs {
-            val schema = session.schema
-            val owner = checkNotNull(schema.getClass(lookup.sourceClass)?.takeIf { it.name == lookup.sourceClass }) {
-                "Missing native index owner [${lookup.sourceClass}]"
+        fun scalarsReady(schema: Schema): Boolean {
+            val owner = checkNotNull(schema.getClass(backing.owner)?.takeIf { it.name == backing.owner }) {
+                "Missing native index owner [${backing.owner}]"
             }
-            val target = checkNotNull(schema.getClass(lookup.targetClass)?.takeIf { it.name == lookup.targetClass }) {
-                "Missing native index target [${lookup.targetClass}]"
+            var ready = true
+            for (scalar in backing.fields) {
+                if (!scalar.field.isProperty) continue
+                val name = scalar.field.databaseName
+                val installed = owner.getProperty(name)
+                if (installed?.matchesScalar(name, scalar) == true) continue
+                check(installed == null || scalar.optional == false && installed.matchesScalar(name, scalar.copy(optional = true))) {
+                    "Incompatible native index scalar [${backing.owner}.$name]"
+                }
+                ready = false
             }
-            val edge = schema.getClass(lookup.edgeClass)
-            val outgoing = owner.getProperty(lookup.outgoingBag)
-            val incoming = target.getProperty(incomingBag)
-            val missingLink = edge == null && outgoing == null && incoming == null
-            check(missingLink || edge != null && outgoing != null && incoming != null) {
-                "Incomplete native index link storage for [${lookup.indexName}]"
-            }
-            val scalar = backing.fields[1]
-            val scope = owner.getProperty(lookup.scopeProperty)
-            val scopeReady = scope?.matchesScalar(lookup.scopeProperty, scalar) == true
-            check(scopeReady || scope == null || scope.matchesScalar(lookup.scopeProperty, scalar.copy(optional = true))) {
-                "Incompatible native index scope [${lookup.sourceClass}.${lookup.scopeProperty}]"
-            }
-            if (missingLink) return KeyInputs(scopeReady, null)
-            check(outgoing != null && outgoing.type == LINKBAG && outgoing.ownerClass.name == lookup.sourceClass &&
-                outgoing.linkedClass?.name == lookup.edgeClass) { "Incompatible native BAG for [${lookup.indexName}]" }
-            val observed = if (outgoing.isMandatory) _1 else _0_1
-            check(outgoing.min == observed.minimumLinks && outgoing.max == observed.maximumLinks &&
-                outgoing.isNotNull == observed.requiresLink) { "Unsupported native BAG bounds for [${lookup.indexName}]" }
-            return KeyInputs(scopeReady, observed)
+            return ready
         }
     }
 
-    private data class KeyInputs(val scopeReady: Boolean, val installedBounds: AssociationEndCardinality?)
+    private class LinkInput(
+        val slot: LinkSlotId,
+        val field: ExpectedNativeLinkField,
+        private val incoming: String,
+        private val bounds: AssociationEndCardinality,
+    ) {
+        fun checkInstalled(
+            schema: Schema,
+            indexName: String,
+            allowPredecessor: Boolean,
+            predecessors: MutableMap<String, AssociationEndCardinality>,
+        ): Boolean {
+            val owner = checkNotNull(schema.getClass(field.declaringClass)?.takeIf { it.name == field.declaringClass }) {
+                "Missing native BAG owner [${field.declaringClass}]"
+            }
+            val target = checkNotNull(schema.getClass(field.targetVertexClass)?.takeIf { it.name == field.targetVertexClass }) {
+                "Missing native index target [${field.targetVertexClass}]"
+            }
+            val edge = schema.getClass(field.edgeClass)
+            val out = owner.getProperty(field.propertyName)
+            val back = target.getProperty(incoming)
+            if (edge == null && out == null && back == null) return false
+            check(edge?.name == field.edgeClass && out != null && back != null) {
+                "Incomplete native index link storage for [$indexName] at $slot"
+            }
+            check(out.type == LINKBAG && out.ownerClass.name == field.declaringClass && out.linkedClass?.name == field.edgeClass) {
+                "Incompatible native BAG for [$indexName] at $slot"
+            }
+            fun matches(candidate: AssociationEndCardinality) = out.min == candidate.minimumLinks &&
+                out.max == candidate.maximumLinks && out.isMandatory == candidate.requiresLink && out.isNotNull == candidate.requiresLink
+            if (matches(bounds)) return true
+            val predecessor = when (bounds) {
+                _0_1 -> _1
+                _1 -> _0_1
+                else -> null
+            }
+            check(allowPredecessor && predecessor != null && matches(predecessor)) {
+                "Unsupported native BAG bounds for [$indexName] at $slot"
+            }
+            val old = predecessors.put(field.edgeClass, predecessor)
+            check(old == null || old == predecessor) { "Inconsistent native BAG bounds at $slot" }
+            return true
+        }
+    }
 
     companion object {
         fun select(capture: CompleteDeclarationCapture): NativeLinkIndexes? {
             val types = capture.declarations.types
-            val count = types.values.sumOf { it.indexes.size }
-            if (count == 0 && capture.indexLinkSlots.isEmpty()) return null
+            if (capture.indexLinkSlots.isEmpty() && types.values.none { type ->
+                    type.indexes.any { index -> index.fields.any { !it.isProperty } }
+                }) return null
             val plan = capture.planIndexes(autoIndex = false)
-            require(plan.model.required.size == count && plan.model.coverage.size == count) {
-                "Expected exactly one native backing per application index declaration"
+            require(plan.indexLinkSlots == capture.indexLinkSlots) { "Missing or ambiguous ordered native index links" }
+            require(plan.model.coverage.count { it.declaredIndexPosition != null } == types.values.sumOf { it.indexes.size }) {
+                "Incomplete application index declaration plan"
             }
-            val coverage = plan.model.coverage.associateBy { it.backing }
-            require(coverage.size == count) { "Ambiguous application index declarations" }
             val projection = capture.expectedRelationshipTarget(RelationshipLabelLayout.DNQ_RUNTIME)
             val mapping = ExpectedRelationshipMapping(projection)
             val adapter = ExpectedNativeLinkIndexAdapter(projection)
-            val slots = linkedMapOf<IndexFieldAddress, LinkSlotId>()
+            val coverage = IdentityHashMap<ModelIndexDefinition, MutableList<ModelIndexCoverage>>()
+            for (request in plan.model.coverage) coverage.getOrPut(request.backing) { arrayListOf() }.add(request)
+            val addresses = linkedSetOf<IndexFieldAddress>()
+            val inputs = HashMap<LinkSlotId, LinkInput>()
             val entries = plan.planExpectedNativeIndexes(adapter).map { (backing, expected) ->
-                val owner = types.getValue(backing.owner)
-                val ordinal = requireNotNull(coverage.getValue(backing).declaredIndexPosition) { "Expected a declared application index" }
-                val declaration = owner.indexes[ordinal]
-                require(declaration.owner == owner.name && backing.unique && expected.size == 2 &&
-                    expected[0] is ExpectedNativeIndexField.Link && expected[1] is ExpectedNativeIndexField.Scalar) {
-                    "Expected an ordered native application index [link, scope] on ${owner.name}"
+                val requests = coverage.getValue(backing)
+                val links = linkedMapOf<IndexFieldAddress, LinkInput>()
+                val keys = ArrayList<String>(expected.size)
+                val logical = if (expected.any { it is ExpectedNativeIndexField.Link }) ArrayList<NativeIndexKey>(expected.size) else null
+                for ((position, field) in expected.withIndex()) {
+                    when (field) {
+                        is ExpectedNativeIndexField.Scalar -> with(field.field) {
+                            val key = this.field.databaseName
+                            require(isPlainScalar(key)) { "Unresolved native index scalar ${backing.owner}.$key" }
+                            keys.add(key)
+                            logical?.add(NativeIndexKey.Scalar(key, keyType, comparison == CaseInsensitiveCollate::class.java.name))
+                        }
+                        is ExpectedNativeIndexField.Link -> with(field.binding) {
+                            for (request in requests) {
+                                val address = request.linkAddress(position)
+                                val slot = plan.indexLinkSlots.getValue(address)
+                                val input = inputs.getOrPut(slot) {
+                                    val type = types.getValue(slot.host)
+                                    val end = requireNotNull(type.endpoints.singleOrNull { it.property.kotlinName == slot.key }) {
+                                        "Missing or ambiguous native index link $slot"
+                                    }
+                                    val origin = capture.links[slot]
+                                    require(type.registrationCategory == NATURAL && end.property.owner == slot.host &&
+                                        end.registrationCategory == NATURAL && end.installedExtension == null &&
+                                        origin != null && origin.declaringType?.let(types::containsKey) == true &&
+                                        origin.delegateTargetCategory == NATURAL &&
+                                        origin.installedPluginOrdinals.isEmpty()) { "Unsupported native index link $slot" }
+                                    val binding = mapping.select(end.property, slot)
+                                    val incoming = binding.edge.storage.single { it.role == LinkStorageRole.INCOMING }
+                                    require(binding.use.target == targetVertexClass && incoming.owner == targetVertexClass &&
+                                        types.keys.none { it.equals(edgeClass, ignoreCase = true) }) { "Ambiguous native index storage at $slot" }
+                                    LinkInput(slot, field.binding, incoming.name, end.cardinality)
+                                }
+                                require(input.field == field.binding && addresses.add(address)) { "Ambiguous native index field at $address" }
+                                links[address] = input
+                            }
+                            keys.add(propertyName)
+                            checkNotNull(logical).add(NativeIndexKey.Link(backing.fields[position].field.databaseName,
+                                propertyName, edgeClass, targetVertexClass))
+                        }
+                    }
                 }
-                val keys = capture.indexKeys.getValue(owner.name)[ordinal]
-                val address = IndexFieldAddress(owner.name, ordinal, 0)
-                val slot = LinkSlotId(owner.name, keys[0])
-                slots[address] = slot
-                val end = requireNotNull(owner.endpoints.singleOrNull { it.property.kotlinName == slot.key }) {
-                    "Missing or ambiguous native index link $slot"
+                require(keys.isNotEmpty() && keys.all(String::isBareIndexKey) && keys.toSet().size == keys.size) {
+                    "Invalid or repeated physical index fields on ${backing.owner}: $keys"
                 }
-                val origin = capture.links[slot]
-                require(end.property.owner == owner.name && end.databaseName == declaration.fields[0].databaseName &&
-                    (end.cardinality == _0_1 || end.cardinality == _1) && end.endType == DirectedAssociationEnd &&
-                    end.registrationCategory == NATURAL && end.installedExtension == null &&
-                    origin?.declaringType == owner.name && origin.delegateTargetCategory == NATURAL &&
-                    origin.installedPluginOrdinals.isEmpty()) { "Expected a directed singleton declared at $slot" }
-                for (name in setOf(owner.name, end.oppositeType)) {
-                    val type = requireNotNull(types[name]) { "Missing native index endpoint $name" }
-                    require(type.registrationCategory == NATURAL && !type.isAbstract && type.ancestors.isEmpty() &&
-                        types.values.none { name in it.ancestors }) { "Unsupported native index endpoint $name" }
-                }
-                val scope = owner.scalars.singleOrNull { it.property.kotlinName == keys[1] }
-                val scalar = backing.fields[1]
-                require(scope != null && scope.property.owner == owner.name && scope.requirement == REQUIRED &&
-                    scope.databaseName == declaration.fields[1].databaseName && scalar.resolved && scalar.keyType == INTEGER &&
-                    scalar.optional == false && scalar.declaration == scope.property) {
-                    "Native index scope must resolve to one required local integer on ${owner.name}"
-                }
-                val link = (expected[0] as ExpectedNativeIndexField.Link).binding
-                val binding = mapping.select(end.property, slot)
-                require(binding.edge.uses.size == 1 && link.declaringClass == owner.name && link.targetVertexClass == end.oppositeType &&
-                    !link.propertyName.equals(scope.databaseName, ignoreCase = true) &&
-                    types.keys.none { it.equals(link.edgeClass, ignoreCase = true) }) { "Ambiguous native index storage at $slot" }
-                val name = legacyIndexName(owner.name, listOf(link.propertyName, scope.databaseName), unique = true)
-                val lookup = NativeLinkIndexLookup(name, owner.name, end.databaseName, link.propertyName, link.edgeClass,
-                    link.targetVertexClass, scope.databaseName)
-                Entry(backing, lookup, address, slot, end.cardinality,
-                    binding.edge.storage.single { it.role == LinkStorageRole.INCOMING }.name)
+                val name = legacyIndexName(backing.owner, keys, backing.unique)
+                val lookup = logical?.let { NativeLinkIndexLookup(name, backing.owner, it, backing.unique) }
+                val requestOwners = if (links.isEmpty()) emptySet() else requests.mapTo(linkedSetOf()) { it.request.owner }
+                Entry(backing, name, lookup, links, requestOwners)
             }
-            require(slots == capture.indexLinkSlots) { "Missing or ambiguous ordered native index links" }
+            require(addresses == capture.indexLinkSlots.keys) { "Incomplete native index link selection" }
             val reserved = types.keys.mapTo(hashSetOf()) {
                 legacyIndexName(it, listOf(LOCAL_ENTITY_ID_PROPERTY_NAME), unique = false)
             }
@@ -217,22 +271,25 @@ internal class NativeLinkIndexes private constructor(
             }
             val names = reserved.toMutableSet()
             for (entry in entries) {
-                val name = entry.lookup.indexName
-                require(names.none { it.equals(name, ignoreCase = true) }) { "Conflicting planned index name '$name'" }
-                names.add(name)
+                require(names.none { it.equals(entry.name, ignoreCase = true) }) { "Conflicting planned index name '${entry.name}'" }
+                names.add(entry.name)
             }
             val helpers = mutableMapOf<String, MutableSet<String>>()
+            val descendants = mutableMapOf<String, MutableSet<String>>()
+            for (type in types.values) if (type.registrationCategory == NATURAL) {
+                for (base in type.ancestors) descendants.getOrPut(base) { hashSetOf() }.add(type.name)
+            }
             for ((label, edge) in projection.edges) for (use in edge.uses) {
                 val logical = linkTargetEntityIdPropertyName(use.end.declaration.databaseName)
                 val normalized = linkTargetEntityIdPropertyName(label)
-                for (endpoint in use.effectiveSources + use.target) {
+                for (endpoint in use.effectiveSources + use.target + descendants[use.target].orEmpty()) {
                     helpers.getOrPut(endpoint) { hashSetOf() }.addAll(listOf(logical, normalized))
                 }
             }
             val stock = StockNativeIndexScope(types.keys + projection.edges.keys, names, helpers)
             val evidence = YouTrackDbIndexEvidence(capture, mapping, stock)
             val phases = DeclarationIndexPhases(plan, adapter, evidence, reserved, stock::verifyMetadata)
-            return NativeLinkIndexes(entries, slots.keys.toSet(), phases, evidence, stock)
+            return NativeLinkIndexes(entries, addresses, phases, evidence, stock)
         }
     }
 }

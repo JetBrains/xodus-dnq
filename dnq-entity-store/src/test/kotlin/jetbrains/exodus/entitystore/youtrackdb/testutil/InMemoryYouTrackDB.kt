@@ -26,12 +26,14 @@ import jetbrains.exodus.entitystore.youtrackdb.testutil.Issues.Links.IN_PROJECT
 import jetbrains.exodus.entitystore.youtrackdb.testutil.Issues.Links.ON_BOARD
 import jetbrains.exodus.entitystore.youtrackdb.testutil.Projects.Links.HAS_ISSUE
 import org.junit.rules.ExternalResource
+import java.io.File
 import java.nio.file.Files
 import kotlin.io.path.absolutePathString
 
 class InMemoryYouTrackDB(
     private val initializeIssueSchema: Boolean = true,
-    private val autoInitializeSchemaBuddy: Boolean = true
+    private val autoInitializeSchemaBuddy: Boolean = true,
+    private val databaseType: DatabaseType = DatabaseType.MEMORY,
 ) : ExternalResource() {
 
     private lateinit var db: YouTrackDBImpl
@@ -49,7 +51,7 @@ class InMemoryYouTrackDB(
 
     override fun before() {
         params = YTDBDatabaseParams.builder()
-            .withDatabaseType(DatabaseType.MEMORY)
+            .withDatabaseType(databaseType)
             .withDatabasePath(Files.createTempDirectory("youTrackDB_test").absolutePathString())
             .withAppUser(username, password)
             .withDatabaseName(dbName)
@@ -77,7 +79,11 @@ class InMemoryYouTrackDB(
     }
 
     override fun after() {
-        db.close()
+        try {
+            db.close()
+        } finally {
+            if (databaseType == DatabaseType.DISK) File(params.databasePath).deleteRecursively()
+        }
     }
 
     val database get() = db

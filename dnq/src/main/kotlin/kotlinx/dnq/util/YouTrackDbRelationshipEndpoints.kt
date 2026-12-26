@@ -42,20 +42,20 @@ internal class OwnedRelationshipSchema(private val session: DatabaseSessionEmbed
         schemaState = session.txSchemaState
     }
 
-    fun claimNewLayout(label: String): OwnedNewRelationshipLayout {
+    fun claimNewLayout(labels: Set<String>): OwnedNewRelationshipLayout {
         check(ownsTransaction(session)) { "New relationship schema lost the owned writer" }
         schemaState = checkNotNull(session.txSchemaState) { "Expected transaction-local relationship schema" }
-        return OwnedNewRelationshipLayout(this, label)
+        return OwnedNewRelationshipLayout(this, labels)
     }
 }
 
-/** Capability for a previously absent stock extent created by the current writer. */
-internal class OwnedNewRelationshipLayout(private val owner: OwnedRelationshipSchema, val label: String) {
+/** Capability for previously absent exact relationship extents created by the current writer. */
+internal class OwnedNewRelationshipLayout(private val owner: OwnedRelationshipSchema, val labels: Set<String>) {
     fun isCurrent(candidate: DatabaseSessionEmbedded): Boolean = owner.isCurrent(candidate)
 
     /** A provisional coordinate is valid only when both actual local ownership views identify the new edge. */
-    fun ownsCollection(candidate: DatabaseSessionEmbedded, id: Int): Boolean {
-        if (!isCurrent(candidate)) return false
+    fun ownsCollection(candidate: DatabaseSessionEmbedded, label: String, id: Int): Boolean {
+        if (label !in labels || !isCurrent(candidate)) return false
         val schema = candidate.schema
         return schema.getClassByCollectionId(id)?.name == label &&
             schema.classes.singleOrNull { id in it.collectionIds }?.name == label
@@ -94,7 +94,7 @@ internal class YouTrackDbRelationshipEndpoints(
     private var generation = 0L
 
     init {
-        check(newLayout == null || labels.singleOrNull() == newLayout.label) { "Invalid new relationship extent scope" }
+        check(newLayout == null || labels == newLayout.labels) { "Invalid new relationship extent scope" }
         guard()
         val before = tx.mutationVersion
         val schema = session.schema
@@ -107,7 +107,7 @@ internal class YouTrackDbRelationshipEndpoints(
             val seen = hashSetOf<RID>()
             for (id in cls.collectionIds) {
                 val owned = if (newLayout == null) id >= 0 && schema.getClassByCollectionId(id)?.name == label
-                    else newLayout.ownsCollection(session, id)
+                    else newLayout.ownsCollection(session, label, id)
                 check(owned && owners.put(id, label) == null) {
                     "Uncertain extent owner: $id for [$label]"
                 }

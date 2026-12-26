@@ -25,7 +25,6 @@ import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag
 import com.jetbrains.youtrackdb.internal.core.id.RecordId
-import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINKBAG
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
@@ -53,8 +52,8 @@ class YouTrackDbRelationshipMembershipTest {
     }
 
     @Test
-    fun verifiesBothDirectionsAndHelperAfterCommitAndReopenWithoutRepairingAnIncompleteHelper() {
-        val fixture = fixture(helper = true)
+    fun verifiesBothDirectionsAfterCommitAndReopenWithoutRepairingAnIncompleteBag() {
+        val fixture = fixture()
         val params = parameters(DISK)
         withStore(params, create = true) { write { fixture.seed(this) } }
         withStore(params, create = false) {
@@ -65,19 +64,19 @@ class YouTrackDbRelationshipMembershipTest {
                 val edge = row(EDGE, "edge").identity.physical()
                 val verified = fixture.check.verify(this, setOf(KnownEmptyRelationship(idle, slot)))
                 assertEquals(mapOf(
-                    source to mapOf(OUT to listOf(BagMember(edge, target)), HELPER to listOf(BagMember(target, target))),
+                    source to mapOf(OUT to listOf(BagMember(edge, target))),
                     target to mapOf(IN to listOf(BagMember(edge, source)))
                 ), verified.members)
             }
-            write { row("Child", "source").setPropertyInternal(HELPER, LinkBag(this)) }
-            observe { assertFailure(fixture, "Missing stored members", HELPER) }
+            write { replace(row("Child", "source"), OUT) }
+            observe { assertFailure(fixture, "Missing stored members", OUT) }
         }
         withStore(params, create = false) {
             observe {
-                assertFailure(fixture, "Missing stored members", HELPER)
+                assertFailure(fixture, "Missing stored members", OUT)
                 val source = row("Child", "source")
-                val helper = source.rawEntries.single { it.key == HELPER }.value.value
-                assertFalse(assertIs<LinkBag>(helper).iterator().hasNext())
+                val adjacency = source.rawEntries.single { it.key == OUT }.value.value
+                assertFalse(assertIs<LinkBag>(adjacency).iterator().hasNext())
             }
         }
     }
@@ -142,30 +141,11 @@ class YouTrackDbRelationshipMembershipTest {
     }
 
     @Test
-    fun verifiesHelperTargetsRatherThanPopulationOrMatchingCounts() {
-        for (extra in listOf(false, true)) withStore(parameters(MEMORY), create = true) {
-            val fixture = fixture(helper = true)
-            write { fixture.seed(this) }
-            write {
-                val other = row("Target", "other").identity
-                val target = row("Target", "target").identity
-                val source = row("Child", "source")
-                if (extra) replace(source, HELPER, target to target, other to other)
-                else replace(source, HELPER, other to other)
-            }
-            observe { assertFailure(fixture, "Unexpected stored ID", HELPER) }
-        }
-    }
-
-    @Test
-    fun helperCountsRepeatedTargetsForDistinctEdges() = withStore(parameters(MEMORY), create = true) {
-        val fixture = fixture(helper = true)
+    fun verifiesEachDistinctEdgeWhenTargetsRepeat() = withStore(parameters(MEMORY), create = true) {
+        val fixture = fixture()
         write { fixture.seed(this) }
         write {
-            val source = vertex("Child", "source")
-            val target = vertex("Target", "target")
-            source.addEdge(target, EDGE).setProperty("marker", "second")
-            source.setProperty(HELPER, LinkBag(this).apply { repeat(2) { add(target.identity) } })
+            vertex("Child", "source").addEdge(vertex("Target", "target"), EDGE).setProperty("marker", "second")
         }
         observe {
             val source = row("Child", "source").identity.physical()
@@ -173,15 +153,16 @@ class YouTrackDbRelationshipMembershipTest {
             val first = row(EDGE, "edge").identity.physical()
             val second = row(EDGE, "second").identity.physical()
             assertNotEquals(first, second)
-            val actual = fixture.check.verify(this).members.getValue(source)
-            assertEquals(setOf(BagMember(first, target), BagMember(second, target)), actual.getValue(OUT).toSet())
-            assertEquals(listOf(BagMember(target, target), BagMember(target, target)), actual.getValue(HELPER))
+            val actual = fixture.check.verify(this).members
+            assertEquals(setOf(BagMember(first, target), BagMember(second, target)), actual.getValue(source).getValue(OUT).toSet())
+            assertEquals(setOf(BagMember(first, source), BagMember(second, source)), actual.getValue(target).getValue(IN).toSet())
         }
         write {
+            val first = row(EDGE, "edge").identity
             val target = row("Target", "target").identity
-            replace(row("Child", "source"), HELPER, target to target)
+            replace(row("Child", "source"), OUT, first to target)
         }
-        observe { assertFailure(fixture, "Missing stored members", HELPER) }
+        observe { assertFailure(fixture, "Missing stored members", OUT) }
     }
 
     private fun DatabaseSessionEmbedded.assertFailure(fixture: Fixture, reason: String, field: String) {
@@ -204,7 +185,7 @@ class YouTrackDbRelationshipMembershipTest {
         row.setPropertyInternal(field, LinkBag(this).apply { for ((primary, secondary) in pairs) add(primary, secondary) })
     }
 
-    private fun fixture(helper: Boolean = false): Fixture {
+    private fun fixture(): Fixture {
         val types = listOf(
             TypeDeclaration("Source", false, emptyList(), NATURAL, endpoints = listOf(
                 EndpointDeclaration(property, "db_link", null, "Target", null, null, _0_n,
@@ -215,22 +196,20 @@ class YouTrackDbRelationshipMembershipTest {
         )
         val capture = CompleteDeclarationCapture(ModelDeclarations(types.associateBy { it.name }),
             mapOf(slot to LinkProvenance(NATURAL, emptyList(), "Source")), emptyList(), emptyList(), emptyMap(),
-            inheritedScalarIndexes = emptyMap(), indexKeys = emptyMap(), indexLinkSlots = mapOf(helperAddress to slot))
-        val selections = listOf(RelationshipSchemaSelection(property, slot, if (helper) setOf(helperAddress) else emptySet()))
+            inheritedScalarIndexes = emptyMap(), indexKeys = emptyMap(), indexLinkSlots = mapOf(indexAddress to slot))
+        val selections = listOf(RelationshipSchemaSelection(property, slot))
         val setup = YouTrackDbRelationshipSchemaPreparation(capture, selections)
         return Fixture(YouTrackDbRelationshipMembership(capture, selections)) { session ->
             with(session) {
                 schema.createVertexClass("Source")
                 schema.createVertexClass("Child").addSuperClass(schema.getClass("Source"))
                 schema.createVertexClass("Target")
-                if (helper) schema.getClass("Child").createProperty(HELPER, LINKBAG, schema.getClass("Target"))
                 setup.prepareNewStore(this)
                 val source = seedVertex("Child", "source")
                 seedVertex("Child", "idle")
                 val target = seedVertex("Target", "target")
                 seedVertex("Target", "other")
                 source.addEdge(target, EDGE).setProperty("marker", "edge")
-                if (helper) source.setProperty(HELPER, LinkBag(this).apply { add(target.identity) })
             }
         }
     }
@@ -266,12 +245,11 @@ class YouTrackDbRelationshipMembershipTest {
 
     private val property = DeclarationPropertyId("Source", "link")
     private val slot = LinkSlotId("Source", "link")
-    private val helperAddress = IndexFieldAddress("Child", 0, 1)
+    private val indexAddress = IndexFieldAddress("Child", 0, 1)
 
     private companion object {
         const val EDGE = "Source__db_link_link"
         const val OUT = "out_Source__db_link_link"
         const val IN = "in_Source__db_link_link"
-        const val HELPER = "db_link_targetEntityId"
     }
 }

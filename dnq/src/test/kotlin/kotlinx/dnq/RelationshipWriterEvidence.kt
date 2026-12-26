@@ -27,7 +27,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
-internal data class CandidateEdge(val label: String, val source: RID, val target: RID, val helper: String? = null)
+internal data class CandidateEdge(val label: String, val source: RID, val target: RID)
 
 /** Each expectation comes from a fixture, not from an edit receipt or the mapped lookup. */
 internal fun DatabaseSessionEmbedded.assertCandidateGraph(
@@ -49,7 +49,6 @@ internal fun DatabaseSessionEmbedded.assertCandidateGraph(
         remaining.remove(raw)
         record(source, "out_${edge.label}", raw.id, target)
         record(target, "in_${edge.label}", raw.id, source)
-        if (edge.helper != null) record(source, edge.helper, target, target)
     }
     assertTrue(remaining.isEmpty(), "Unexpected edges: $remaining")
     fun Map<Physical, Map<String, List<BagMember>>>.counts() = mapValues { (_, fields) ->

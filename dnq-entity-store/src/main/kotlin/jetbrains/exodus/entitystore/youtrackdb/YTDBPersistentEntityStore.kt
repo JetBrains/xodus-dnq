@@ -39,6 +39,12 @@ class YTDBPersistentEntityStore(
         nativeLinkIndexLookups = NativeLinkIndexLookups(lookups)
     }
 
+    /** Publish the latest verified bindings after normal schema preparation or registration. */
+    @Synchronized
+    fun replaceNativeLinkIndexLookups(lookups: List<NativeLinkIndexLookup>) {
+        nativeLinkIndexLookups = NativeLinkIndexLookups(lookups)
+    }
+
     fun admittedNativeLinkIndex(indexName: String): NativeLinkIndexLookup? =
         nativeLinkIndexLookups?.byName(indexName)
 

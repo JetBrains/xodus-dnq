@@ -989,6 +989,18 @@ class XdAPI(entity: Entity) : XdEntity(entity) {
 }
 ```
 
+For a non-unique index that includes at least one link, use `nonUniqueCompositeIndices`.
+For example, the following declaration allows many API keys for one service without
+requiring every lookup to specify the key:
+
+```kotlin
+override val nonUniqueCompositeIndices = listOf(listOf(XdAPI::service))
+```
+
+Keep the fields in the desired index order. A collection contributes one key per
+distinct target. Two collections in one index contribute each combination of targets.
+A non-unique index does not make an optional property required.
+
 It is also possible to define an index with a single property to make it unique. Technically two following code blocks
 do the same thing.
 

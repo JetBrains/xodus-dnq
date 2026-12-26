@@ -131,7 +131,7 @@ internal class DeclarationIndexPhases(
         )
         val indexes = if (notReady.isEmpty()) modeled else modeled.filterNot { it.backing in notReady }
         return DeclarationIndexComparison(session, view, indexes)
-            .compare(ready, expected, bindingReader, separatelyManagedNames)
+            .compare(ready, expected, bindingReader, separatelyManagedNames, exactScalarScope = true)
     }
 
     fun build(
@@ -249,12 +249,16 @@ private class DeclarationIndexComparison(
         plan: DeclarationIndexPlan,
         expectedLinks: NativeLinkIndexAdapter,
         bindingReader: NativeLinkBindingReader,
-        reserved: Set<String>
+        reserved: Set<String>,
+        exactScalarScope: Boolean = false,
     ): List<DeclarationIndexCheck> {
         resolve(plan, expectedLinks, bindingReader, reserved)
         return candidates.map { index ->
-            val check = index.failure ?: if (index.hasLinks) view.compareNative(checkNotNull(index.native))
-                else view.compareScalar(index.modeled)
+            val check = index.failure ?: when {
+                index.hasLinks -> view.compareNative(checkNotNull(index.native))
+                exactScalarScope -> view.compareScalarOnVertexScope(index.modeled)
+                else -> view.compareScalar(index.modeled)
+            }
             DeclarationIndexCheck(index.modeled.backing, index.name, check)
         }
     }

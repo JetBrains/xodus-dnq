@@ -24,7 +24,6 @@ import com.jetbrains.youtrackdb.internal.core.db.record.record.Edge
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Identifiable
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex
-import com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBEdgeInternal
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBVertexInternal
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaClassInternal
@@ -38,7 +37,6 @@ import jetbrains.exodus.entitystore.EntityIterable
 import jetbrains.exodus.entitystore.EntityRemovedInDatabaseException
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_CUSTOM_PROPERTY_NAME
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.linkTargetEntityIdPropertyName
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinBlock
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinQuery
 import jetbrains.exodus.entitystore.youtrackdb.iterate.YTDBEntityIterable
@@ -107,6 +105,7 @@ open class YTDBVertexEntity(
             return "$sanitizedClassName$EDGE_CLASS_SUFFIX"
         }
 
+        /** Name of the legacy helper, retained for schema detection only. */
         fun linkTargetEntityIdPropertyName(linkName: String): String {
             return "$linkName$LINK_TARGET_ENTITY_ID_PROPERTY_NAME_SUFFIX"
         }
@@ -351,24 +350,11 @@ open class YTDBVertexEntity(
 
         if (currentEdge == null) {
             safeVertex { addEdge(edgeClassName, target) }
-            // If the link is indexed, we have to update the complementary internal property.
-            safeVertex { addTargetEntityIdIfLinkIndexed(linkName, target.id()) }
             return true
         } else {
             return false
         }
     }
-
-    private fun YTDBVertex.addTargetEntityIdIfLinkIndexed(linkName: String, targetId: RID) {
-        val linkTargetEntityIdPropertyName = linkTargetEntityIdPropertyName(linkName)
-        if (requireSchemaClass().existsProperty(linkTargetEntityIdPropertyName)) {
-            val bag = property<LinkBag>(linkTargetEntityIdPropertyName).orElse(null)
-                ?: LinkBag(raw().boundedToSession as DatabaseSessionEmbedded)
-            bag.add(targetId)
-            property(linkTargetEntityIdPropertyName, bag)
-        }
-    }
-
 
     // Delete links
 
@@ -389,7 +375,6 @@ open class YTDBVertexEntity(
         requireActiveWritableTransaction()
         val edgeClassName = edgeClassName(linkName)
         safeVertex { edges(Direction.OUT, edgeClassName) }.forEach { it.remove() }
-        safeVertex { deleteAllTargetEntityIdsIfLinkIndexed(linkName) }
     }
 
     /**
@@ -404,9 +389,7 @@ open class YTDBVertexEntity(
      *
      * Otherwise the edges are removed in the order of [targets] and [onRemoved] is called with the
      * index of each target right after its edge is gone, so that the caller's bookkeeping is
-     * exactly the pairwise loop's if a removal fails partway. The complementary bag is emptied once
-     * at the end; if a removal fails, it is instead reduced by the targets already removed, and
-     * the failure is rethrown.
+     * exactly the pairwise loop's if a removal fails partway.
      *
      * Every element of [targets] must be a plain [YTDBVertexEntity].
      */
@@ -424,22 +407,10 @@ open class YTDBVertexEntity(
         // A duplicate target finds its edge already taken.
         val selectedEdges = targetIds.map { edgeByTarget.remove(it) ?: return false }
 
-        var removed = 0
-        try {
-            for (i in selectedEdges.indices) {
-                selectedEdges[i].remove()
-                removed++
-                onRemoved(i)
-            }
-        } catch (failure: Throwable) {
-            try {
-                safeVertex { deleteTargetEntityIdsIfLinkIndexed(linkName, targetIds.subList(0, removed)) }
-            } catch (secondary: Throwable) {
-                failure.addSuppressed(secondary)
-            }
-            throw failure
+        for (i in selectedEdges.indices) {
+            selectedEdges[i].remove()
+            onRemoved(i)
         }
-        safeVertex { deleteAllTargetEntityIdsIfLinkIndexed(linkName) }
         return true
     }
 
@@ -449,42 +420,11 @@ open class YTDBVertexEntity(
         val edge = findEdge(edgeClassName, ytdbVertex.id(), targetId)
         if (edge != null) {
             edge.remove()
-            // if the link in a composite index, we have to update the complementary internal property.
-            safeVertex { deleteTargetEntityIdIfLinkIndexed(linkName, targetId) }
             return true
         }
 
         return false
     }
-
-    private fun YTDBVertex.deleteTargetEntityIdIfLinkIndexed(linkName: String, targetId: RID) {
-        val linkTargetEntityIdPropertyName = linkTargetEntityIdPropertyName(linkName)
-        if (requireSchemaClass().existsProperty(linkTargetEntityIdPropertyName)) {
-            val bag = property<LinkBag>(linkTargetEntityIdPropertyName).orElse(null)
-                ?: LinkBag(raw().boundedToSession as DatabaseSessionEmbedded)
-            bag.remove(targetId)
-            property(linkTargetEntityIdPropertyName, bag)
-        }
-    }
-
-    private fun YTDBVertex.deleteTargetEntityIdsIfLinkIndexed(linkName: String, targetIds: List<RID>) {
-        if (targetIds.isEmpty()) return
-        val linkTargetEntityIdPropertyName = linkTargetEntityIdPropertyName(linkName)
-        if (requireSchemaClass().existsProperty(linkTargetEntityIdPropertyName)) {
-            val bag = property<LinkBag>(linkTargetEntityIdPropertyName).orElse(null)
-                ?: LinkBag(raw().boundedToSession as DatabaseSessionEmbedded)
-            targetIds.forEach { bag.remove(it) }
-            property(linkTargetEntityIdPropertyName, bag)
-        }
-    }
-
-    private fun YTDBVertex.deleteAllTargetEntityIdsIfLinkIndexed(linkName: String) {
-        val propName = linkTargetEntityIdPropertyName(linkName)
-        if (requireSchemaClass().existsProperty(propName)) {
-            property(propName, LinkBag(raw().boundedToSession as DatabaseSessionEmbedded))
-        }
-    }
-
 
     // Set links
 
@@ -642,18 +582,10 @@ fun SchemaClass.requireClassId(): Int {
         ?: throw IllegalStateException("classId not found for ${this.name}")
 }
 
-fun Vertex.getTargetLocalEntityIds(linkName: String): LinkBag =
-    getProperty<LinkBag>(linkTargetEntityIdPropertyName(linkName))
-        ?: LinkBag(boundedToSession as DatabaseSessionEmbedded)
-
-fun Vertex.setTargetLocalEntityIds(linkName: String, ids: LinkBag) {
-    setProperty(linkTargetEntityIdPropertyName(linkName), ids)
-}
-
 fun Vertex.requireSchemaClass(): SchemaClass =
     // Prefer the immutable, record-cached schema snapshot over getSchemaClass(), which resolves the
     // class against the live mutable schema (a metadata lookup) on every call. All callers here are
-    // read-only (existsProperty / getCustom / name), and DNQ defines its schema up front, so the
+    // read-only, and DNQ defines its schema up front, so the
     // snapshot is always current by the time entities are read.
     (this as EntityImpl).getImmutableSchemaClass(boundedToSession as DatabaseSessionEmbedded)
         ?: throw IllegalStateException("schemaClass not found for $this")

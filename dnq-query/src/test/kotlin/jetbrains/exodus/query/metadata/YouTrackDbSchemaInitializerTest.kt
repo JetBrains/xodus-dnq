@@ -159,7 +159,7 @@ class YouTrackDbSchemaInitializerTest {
                 }
             }
 
-            val (indices, _) = oSession.applySchemaInTx(model)
+            val (indices) = oSession.applySchemaInTx(model)
 
             val oClass = oSession.schema.getClass("type1")!!
             for (type in supportedSimplePropertyTypes) {
@@ -350,7 +350,7 @@ class YouTrackDbSchemaInitializerTest {
                 }
             }
 
-            val (indices, _) = oSession.applySchemaInTx(model)
+            val (indices) = oSession.applySchemaInTx(model)
 
             indices.checkIndex("type1", unique = true, "prop1", "prop2")
             indices.checkIndex("type1", unique = true, "prop3")
@@ -452,7 +452,7 @@ class YouTrackDbSchemaInitializerTest {
         }
 
         orientDb.withSession { oSession ->
-            val (indices, _) = oSession.applySchemaInTx(model, indexForEverySimpleProperty = false)
+            val (indices) = oSession.applySchemaInTx(model, indexForEverySimpleProperty = false)
             oSession.applyIndicesInTx(indices)
         }
 
@@ -696,7 +696,7 @@ class YouTrackDbSchemaInitializerTest {
                 }
             }
 
-            val (indices, _) = oSession.applySchemaInTx(model, indexForEverySimpleProperty = true)
+            val (indices) = oSession.applySchemaInTx(model, indexForEverySimpleProperty = true)
 
             indices.checkIndex("type1", unique = false, "prop1")
             indices.checkIndex("type1", unique = false, "prop2")
@@ -720,7 +720,7 @@ class YouTrackDbSchemaInitializerTest {
                 }
             }
 
-            val (indices, _) = oSession.applySchemaInTx(model)
+            val (indices) = oSession.applySchemaInTx(model)
             assertTrue(indices.none { (indexName, _) -> indexName.contains("prop") })
         }
 
@@ -877,7 +877,7 @@ class YouTrackDbSchemaInitializerTest {
                 }
             }
 
-            val (indices, _) = oSession.applySchemaInTx(model)
+            val (indices) = oSession.applySchemaInTx(model)
 
             val sequences = oSession.metadata.sequenceLibrary
             for (type in types) {

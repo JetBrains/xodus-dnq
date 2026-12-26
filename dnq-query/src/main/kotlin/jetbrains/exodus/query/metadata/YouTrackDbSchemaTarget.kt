@@ -60,6 +60,7 @@ internal fun ModelMetaDataImpl.youTrackDbSchemaTarget(): Map<String, YouTrackDbC
         val required = entity.requiredProperties.toMutableSet()
         for (context in ancestry(entity)) {
             for (index in context.ownIndexes) {
+                if (!index.isUnique) continue
                 required.addAll(index.fields.filter { it.isProperty }.map { it.name })
             }
         }

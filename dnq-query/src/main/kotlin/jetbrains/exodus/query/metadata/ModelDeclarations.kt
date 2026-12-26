@@ -155,14 +155,18 @@ class ScalarDeclaration(
 /**
  * Describes an index on [owner], the owning entity type name. It creates no index.
  * [fields] retains composite index field order. Construction and [copy] defensively copy the list.
- * The exposed list blocks mutation. Equality and hashing include the owner and ordered fields.
+ * The exposed list blocks mutation. Equality and hashing include uniqueness.
  */
-class IndexDeclaration(val owner: String, fields: List<IndexFieldDeclaration>) {
+class IndexDeclaration @JvmOverloads constructor(
+    val owner: String, fields: List<IndexFieldDeclaration>, val unique: Boolean = true
+) {
     val fields: List<IndexFieldDeclaration> = fields.detachedList()
-    fun copy(owner: String = this.owner, fields: List<IndexFieldDeclaration> = this.fields) =
-        IndexDeclaration(owner, fields)
-    override fun equals(other: Any?): Boolean = other is IndexDeclaration && owner == other.owner && fields == other.fields
-    override fun hashCode(): Int = listOf(owner, fields).hashCode()
+    @JvmOverloads
+    fun copy(owner: String = this.owner, fields: List<IndexFieldDeclaration> = this.fields, unique: Boolean = this.unique) =
+        IndexDeclaration(owner, fields, unique)
+    override fun equals(other: Any?): Boolean =
+        other is IndexDeclaration && owner == other.owner && fields == other.fields && unique == other.unique
+    override fun hashCode(): Int = listOf(owner, fields, unique).hashCode()
 }
 
 /**

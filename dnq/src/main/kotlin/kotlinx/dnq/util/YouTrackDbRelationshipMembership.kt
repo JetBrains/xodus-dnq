@@ -49,7 +49,7 @@ internal class YouTrackDbRelationshipMembership(
             val check = FieldCheck(scope, storage)
             for (context in contexts) getOrPut(context) { mutableMapOf() }.putIfAbsent(storage.name, check)
         }
-        for ((declaration, slot, helpers) in selections) {
+        for ((declaration, slot) in selections) {
             val binding = mapping.select(declaration, slot)
             val scope = byLabel.getOrPut(binding.label) {
                 val out = binding.edge.storage.single { it.role == OUTGOING }
@@ -61,10 +61,6 @@ internal class YouTrackDbRelationshipMembership(
                 }
             }
             bySlot[slot] = scope
-            for (address in helpers) {
-                val helper = requireNotNull(binding.indexFields.getValue(address).helper)
-                include(scope, helper, descendants[helper.owner] ?: setOf(helper.owner))
-            }
         }
     }
     private val watched = fields.mapValues { (_, checks) -> checks.keys }
@@ -123,14 +119,13 @@ internal class YouTrackDbRelationshipMembership(
         vertices: Map<Physical, VertexFact>, edges: List<EdgeFact>
     ) {
         val field = fieldCheck.storage
-        val helper = field.role == INDEX_HELPER
         fun where() = "[${fieldCheck.scope.label}] field [${row.concrete}.${field.name}] on ${row.id}"
         val actual = when (row.fields[field.name]?.state) {
             null, ValueState.NULL, ValueState.EMPTY -> emptyList()
             ValueState.POPULATED -> checkNotNull(observed) { "Missing raw members for ${where()}" }
             else -> error("Unreadable ${where()}")
         }
-        val wanted = graph[if (helper) fieldCheck.scope.outgoing.name else field.name].orEmpty()
+        val wanted = graph[field.name].orEmpty()
         field.bounds?.let { bounds ->
             check((!bounds.requiresLink || wanted.isNotEmpty()) && (bounds.isMultiple || wanted.size <= 1)) {
                 "Outgoing cardinality $bounds violated by ${wanted.size} edges for ${where()}"
@@ -139,7 +134,7 @@ internal class YouTrackDbRelationshipMembership(
         if (actual.isNotEmpty()) {
             fun verifyPair(primary: Physical, secondary: Physical, opposite: Physical?) {
                 check(opposite != null) {
-                    val dangling = if (helper) primary !in vertices else edges.none { it.id == primary }
+                    val dangling = edges.none { it.id == primary }
                     "${if (dangling) "Dangling" else "Unexpected"} stored ID $primary for ${where()}"
                 }
                 check(secondary == opposite) {
@@ -153,21 +148,10 @@ internal class YouTrackDbRelationshipMembership(
                     "Wrong stored opposite ID $secondary ($reason) for $primary in ${where()}; expected $opposite"
                 }
             }
-            if (helper) {
-                // A helper carries one target occurrence per edge, even when targets repeat.
-                val remaining = hashMapOf<Physical, Int>()
-                for (target in wanted.values) remaining[target] = remaining.getOrDefault(target, 0) + 1
-                for ((primary, secondary) in actual) {
-                    val count = remaining.getOrDefault(primary, 0)
-                    verifyPair(primary, secondary, primary.takeIf { count != 0 })
-                    if (count == 1) remaining.remove(primary) else remaining[primary] = count - 1
-                }
-            } else {
-                val seen = hashSetOf<Physical>()
-                for ((primary, secondary) in actual) {
-                    check(seen.add(primary)) { "Duplicate stored ID $primary for ${where()}" }
-                    verifyPair(primary, secondary, wanted[primary])
-                }
+            val seen = hashSetOf<Physical>()
+            for ((primary, secondary) in actual) {
+                check(seen.add(primary)) { "Duplicate stored ID $primary for ${where()}" }
+                verifyPair(primary, secondary, wanted[primary])
             }
         }
         check(actual.size == wanted.size) { "Missing stored members for ${where()}: ${actual.size} of ${wanted.size}" }

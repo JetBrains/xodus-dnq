@@ -334,6 +334,20 @@ class PhysicalIndexComparisonTest {
     }
 
     @Test
+    fun verifiedVertexScopeRejectsAScalarShadowEvenWithoutAnExplicitSubclassRequest() {
+        db.withSession { it.seed(ignoreNulls = false) }
+        db.withTxSession { s ->
+            val declared = plan("Parent", seq)
+            s.inPhysicalIndexView({ error(it.detail.orEmpty()) }) { catalog ->
+                assertEquals(COMPATIBLE, catalog.compareScalar(declared).status)
+                val result = catalog.compareScalarOnVertexScope(declared)
+                assertEquals(INCOMPATIBLE, result.status)
+                assertContains(result.detail.orEmpty(), "Shadow.seq")
+            }
+        }
+    }
+
+    @Test
     fun catalogAbsenceWithoutBagRejectsOccupiedAliasAndUncertainName() {
         db.withSession { it.seed(ignoreNulls = false) }
         db.withSession { s ->

@@ -236,12 +236,17 @@ internal class PhysicalIndexView(
             session.compareEntries(checkNotNull(index), remaining)
         }
 
-    fun compareScalar(planned: PhysicalIndexDefinition): IndexDefinitionCheck = readEvidence({ it }) {
+    fun compareScalar(planned: PhysicalIndexDefinition): IndexDefinitionCheck = compareScalar(planned, exactVertexScope = false)
+
+    fun compareScalarOnVertexScope(planned: PhysicalIndexDefinition): IndexDefinitionCheck =
+        compareScalar(planned, exactVertexScope = true)
+
+    private fun compareScalar(planned: PhysicalIndexDefinition, exactVertexScope: Boolean): IndexDefinitionCheck = readEvidence({ it }) {
         val name = planned.name ?: return@readEvidence unknown("Unresolved index name")
-        compareCatalog(name, { it }) { actual -> compareScalar(planned, actual) }
+        compareCatalog(name, { it }) { actual -> compareScalar(planned, actual, exactVertexScope) }
     }
 
-    private fun compareScalar(planned: PhysicalIndexDefinition, actual: Index?): IndexDefinitionCheck {
+    private fun compareScalar(planned: PhysicalIndexDefinition, actual: Index?, exactVertexScope: Boolean): IndexDefinitionCheck {
         val target = planned.backing
         val keys = planned.keys.filterNotNull()
         if (keys.size != planned.keys.size || keys.isEmpty() || keys.size != target.fields.size ||
@@ -259,7 +264,15 @@ internal class PhysicalIndexView(
             }
             return null
         }
-        verifyFields(owner)?.let { return it }
+        if (exactVertexScope) {
+            if (!owner.isVertexType) return conflict("Index owner ${owner.name} is not a vertex class")
+            val scope = scopeFor(owner)
+            if (scope.sourceClasses == null) return unknown("Unresolved index source scope for ${owner.name}")
+            for (field in target.fields) {
+                val check = scope.checkBinding(NativeIndexComponent.Scalar(field))
+                if (check.status != PhysicalIndexStatus.COMPATIBLE) return check
+            }
+        } else verifyFields(owner)?.let { return it }
 
         val checkedScopes = hashSetOf(owner.name)
         for ((_, request, backing) in planned.coverage) {
@@ -275,7 +288,7 @@ internal class PhysicalIndexView(
                         lookups.scope(owner).containsAll(lookups.scope(requester))
                 }
             ) return conflict("Index owner ${owner.name} does not cover ${request.owner}")
-            verifyFields(requester)?.let { return it }
+            if (!exactVertexScope) verifyFields(requester)?.let { return it }
         }
 
         val kind = if (target.unique) "UNIQUE" else "NOTUNIQUE"
@@ -475,11 +488,11 @@ internal fun SchemaProperty.matchesScalar(key: String, desired: ModelIndexField)
         isMandatory == required && isNotNull == required && collate?.javaClass?.name == desired.comparison
 }
 
-private fun ModelIndexField.isPlainScalar(key: String): Boolean =
+internal fun ModelIndexField.isPlainScalar(key: String): Boolean =
     resolved && field.isProperty && field.databaseName == key && options?.isEmpty() == true &&
         (comparison == DefaultCollate::class.java.name || comparison == CaseInsensitiveCollate::class.java.name) &&
         key.isBareIndexKey()
 
-private fun String.isBareIndexKey(): Boolean =
+internal fun String.isBareIndexKey(): Boolean =
     isNotEmpty() && this != "@rid" && IndexDefinitionFactory.extractFieldName(this) == this &&
         SchemaClassImpl.decodeClassName(this) == this

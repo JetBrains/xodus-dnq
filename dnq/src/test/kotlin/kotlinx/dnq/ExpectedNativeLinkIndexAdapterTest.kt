@@ -20,7 +20,6 @@ import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.FAIL
 import jetbrains.exodus.query.metadata.DeclarationPropertyId
 import jetbrains.exodus.query.metadata.EndpointDeclaration
-import jetbrains.exodus.query.metadata.IndexFieldDeclaration
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
 import kotlinx.dnq.util.*
 import kotlinx.dnq.util.LinkProjectionStatus.*
@@ -130,22 +129,11 @@ class ExpectedNativeLinkIndexAdapterTest {
         }
     }
 
-    @Test
-    fun helperNameCollisionDoesNotHideDistinctNativeFields() {
-        val helper = ExpectedLinkStorage("Sub", "local_targetEntityId", INDEX_HELPER, null)
-        val fields = batch.mapValues { (_, slot) ->
-            ExpectedLinkIndexField(IndexFieldDeclaration("local", false), slot, helper, CONFLICT)
-        }
-        assertEquals(Complete(mapOf(peerAddress to peerBinding, localAddress to localBinding)),
-            resolve(batch, indexFields = fields))
-    }
-
     private fun resolve(
         links: Map<IndexFieldAddress, LinkSlotId>,
         edge: ExpectedLinkEdge = localEdge,
-        indexFields: Map<IndexFieldAddress, ExpectedLinkIndexField> = emptyMap()
     ): NativeLinkIndexResult = ExpectedNativeLinkIndexAdapter(ExpectedRelationshipTarget(
-        mapOf("S__local_link" to edge, "Base__local_link" to peerEdge), emptyList(), emptyList(), indexFields
+        mapOf("S__local_link" to edge, "Base__local_link" to peerEdge), emptyList(), emptyList(), emptyMap()
     )).resolveExpected(links)
 
     private fun use(slot: LinkSlotId, target: String, sources: Set<String>, label: String, visit: LinkSlotId = slot) =

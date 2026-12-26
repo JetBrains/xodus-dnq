@@ -74,6 +74,7 @@ internal fun CompleteDeclarationCapture.prepareRuntimeModel(includeAssociations:
 
 internal fun IndexDeclaration.toRuntimeIndex(): IndexImpl = IndexImpl().also { index ->
     index.ownerEntityType = owner
+    index.isUnique = unique
     index.fields = fields.map { field ->
         IndexFieldImpl().apply {
             name = field.databaseName

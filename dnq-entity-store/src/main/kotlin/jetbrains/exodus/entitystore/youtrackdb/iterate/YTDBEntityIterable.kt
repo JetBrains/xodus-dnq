@@ -244,12 +244,19 @@ class YTDBEntityIterableImpl private constructor(
                 } ?: iterator(traversal(false, transaction))
             }.asEntityIterator()
         }
-        val nativeLookup = (oStore as? YTDBPersistentEntityStore)?.nativeLinkIndexLookups
-            ?.match(query, linkTargets)
+        val persistentStore = oStore as? YTDBPersistentEntityStore
+        val lookups = persistentStore?.nativeLinkIndexLookups
+        val nativeLookup = lookups?.match(query, linkTargets, polymorphic)
         if (nativeLookup != null) {
             return FirstPullVertices(oStore) { transaction ->
-                (transaction as? YTDBStoreTransactionImpl)?.let { nativeLookup.read(it) }
-                    ?: iterator(traversal(false, transaction))
+                if (transaction is YTDBStoreTransactionImpl && persistentStore.nativeLinkIndexLookups === lookups) {
+                    val results = nativeLookup.read(transaction)
+                    if (results != null) {
+                        if (persistentStore.nativeLinkIndexLookups === lookups) return@FirstPullVertices results
+                        results.dispose()
+                    }
+                }
+                iterator(traversal(false, transaction))
             }.asEntityIterator()
         }
         // Match the whole query before consulting the transaction or diagnostics.

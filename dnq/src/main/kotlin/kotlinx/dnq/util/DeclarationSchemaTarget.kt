@@ -125,14 +125,14 @@ internal fun XdModel.declarationSchemaTarget(
     DeclarationSchemaContexts(captureModelDeclarations(traversal, *facts)).also { it.requireClosedClasses() }
         .classes.mapValues { (name, context) ->
             YouTrackDbDeclarationTarget(name, context.effectiveScalars.values.map { it.declaration },
-                context.required + context.indexedScalars)
+                context.required + context.indexesByScalar.filterValues { indexes -> indexes.any { it.unique } }.keys)
         }
 
 internal enum class LinkStorageKind { LINK, LINKBAG }
 
 internal enum class LinkStorageRole(val kind: LinkStorageKind) {
     EDGE_OUT(LinkStorageKind.LINK), EDGE_IN(LinkStorageKind.LINK),
-    OUTGOING(LinkStorageKind.LINKBAG), INCOMING(LinkStorageKind.LINKBAG), INDEX_HELPER(LinkStorageKind.LINKBAG)
+    OUTGOING(LinkStorageKind.LINKBAG), INCOMING(LinkStorageKind.LINKBAG)
 }
 
 internal enum class LinkProjectionStatus { RESOLVED, UNRESOLVED, CONFLICT }
@@ -162,7 +162,7 @@ internal data class ExpectedLinkEdge(
 )
 
 internal data class ExpectedLinkIndexField(
-    val field: IndexFieldDeclaration, val link: LinkSlotId?, val helper: ExpectedLinkStorage? = null,
+    val field: IndexFieldDeclaration, val link: LinkSlotId?,
     val status: LinkProjectionStatus? = null
 )
 
@@ -237,34 +237,12 @@ internal fun CompleteDeclarationCapture.expectedRelationshipTarget(
                             LinkProjectionStatus.RESOLVED
                         else -> LinkProjectionStatus.UNRESOLVED
                     }
-                    val referent = if (status == LinkProjectionStatus.RESOLVED) selected.map { it.target }.distinct().single()
-                        else null
-                    put(address, ExpectedLinkIndexField(field, slot,
-                        ExpectedLinkStorage(owner, "${field.databaseName}_targetEntityId", LinkStorageRole.INDEX_HELPER, referent),
-                        status))
+                    put(address, ExpectedLinkIndexField(field, slot, status))
                 }
             }
         }
     }
-    // Each field keeps its slot binding, but all claims on one physical helper must agree.
-    val helperStatuses = fields.values.mapNotNull { field ->
-        field.helper?.let { (it.owner to it.name) to field }
-    }.groupBy({ it.first }, { it.second }).mapValues { (_, claims) ->
-        val referents = claims.mapNotNull { it.helper?.referent }.toSet()
-        when {
-            referents.size > 1 || claims.any { it.status == LinkProjectionStatus.CONFLICT } ->
-                LinkProjectionStatus.CONFLICT
-            claims.any { it.status != LinkProjectionStatus.RESOLVED } -> LinkProjectionStatus.UNRESOLVED
-            else -> LinkProjectionStatus.RESOLVED
-        }
-    }
-    val checkedFields = fields.mapValues { (_, field) ->
-        val helper = field.helper ?: return@mapValues field
-        val status = helperStatuses.getValue(helper.owner to helper.name)
-        if (status == LinkProjectionStatus.RESOLVED) field
-        else field.copy(helper = helper.copy(referent = null), status = status)
-    }
-    return ExpectedRelationshipTarget(edges, uses.filter { it.label == null }, missingOpposites, checkedFields)
+    return ExpectedRelationshipTarget(edges, uses.filter { it.label == null }, missingOpposites, fields)
 }
 
 private fun edgeLabel(declaringType: String, raw: String): String? {

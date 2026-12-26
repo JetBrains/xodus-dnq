@@ -31,13 +31,11 @@ internal sealed interface RelationshipOperationCheck {
     /** A prepared operand in the caller's current schema view, not a result of a store write. */
     data class Prepared(
         val expected: ExpectedRelationshipBinding, val sourceContext: String, val targetContext: String,
-        val outgoing: ExpectedLinkStorage, val incoming: ExpectedLinkStorage, val targetVertexClass: String,
-        val requiredHelpers: Map<IndexFieldAddress, ExpectedLinkStorage>
+        val outgoing: ExpectedLinkStorage, val incoming: ExpectedLinkStorage, val targetVertexClass: String
     ) : RelationshipOperationCheck
 
     data class Rejected(
-        val failure: RelationshipBindingFailure, val slot: LinkSlotId?, val context: String, val reason: String,
-        val helperAddress: IndexFieldAddress? = null
+        val failure: RelationshipBindingFailure, val slot: LinkSlotId?, val context: String, val reason: String
     ) : RelationshipOperationCheck
 }
 
@@ -46,14 +44,13 @@ internal class YouTrackDbRelationshipOperationBinding(
     capture: CompleteDeclarationCapture,
     private val mapping: ExpectedRelationshipMapping = ExpectedRelationshipMapping(capture),
 ) {
-    private data class FieldCheck(val context: String, val field: ExpectedLinkStorage, val address: IndexFieldAddress?)
+    private data class FieldCheck(val context: String, val field: ExpectedLinkStorage)
 
     private val types = capture.declarations.types
     private val reader = YouTrackDbRelationshipEvidenceReader()
 
     fun bindByName(
-        session: DatabaseSessionEmbedded, name: String, source: String, target: String? = null,
-        requiredHelpers: Set<IndexFieldAddress> = emptySet()
+        session: DatabaseSessionEmbedded, name: String, source: String, target: String? = null
     ): RelationshipOperationCheck {
         val type = types[source]?.takeIf { it.registrationCategory == NATURAL }
             ?: return Rejected(UNVERIFIABLE, null, source, "No captured source class [$source]")
@@ -66,7 +63,7 @@ internal class YouTrackDbRelationshipOperationBinding(
                 if (selected != null) {
                     return Rejected(CONFLICT, slot, source, "Ambiguous name [$source.$name]: ${selected.slot} and $slot")
                 }
-                selected = RelationshipSchemaSelection(end.property, slot, requiredHelpers)
+                selected = RelationshipSchemaSelection(end.property, slot)
             }
         }
         return bind(session, selected ?: return Rejected(UNVERIFIABLE, null, source, "No captured link [$source.$name]"),
@@ -76,9 +73,9 @@ internal class YouTrackDbRelationshipOperationBinding(
     fun bind(
         session: DatabaseSessionEmbedded, selection: RelationshipSchemaSelection, source: String, target: String? = null
     ): RelationshipOperationCheck {
-        val (declaration, slot, requiredHelpers) = selection
-        fun reject(failure: RelationshipBindingFailure, reason: String, context: String = source,
-                   address: IndexFieldAddress? = null) = Rejected(failure, slot, context, reason, address)
+        val (declaration, slot) = selection
+        fun reject(failure: RelationshipBindingFailure, reason: String, context: String = source) =
+            Rejected(failure, slot, context, reason)
         val canonical = types[slot.host]?.endpoints?.singleOrNull { it.property.kotlinName == slot.key }?.property
             ?: mapping.historicalIntent?.takeIf { it == selection }?.declaration
             ?: return reject(UNVERIFIABLE, "No current declaration or selected historical intent at $slot")
@@ -88,14 +85,9 @@ internal class YouTrackDbRelationshipOperationBinding(
         } catch (rejection: IllegalArgumentException) {
             val conflict = mapping.indexFields.values.any { it.link == slot && it.status == LinkProjectionStatus.CONFLICT } ||
                 slot in mapping.conflictedSlots
-            val failedHelper = requiredHelpers.firstOrNull { address ->
-                val field = mapping.indexFields[address]
-                field?.link == slot && field.status != LinkProjectionStatus.RESOLVED
-            }
-            return reject(if (conflict) CONFLICT else UNVERIFIABLE, rejection.message.orEmpty(), address = failedHelper)
+            return reject(if (conflict) CONFLICT else UNVERIFIABLE, rejection.message.orEmpty())
         }
-        val sourceType = types[source]?.takeIf { it.registrationCategory == NATURAL }
-            ?: return reject(UNVERIFIABLE, "No captured source class [$source]")
+        if (types[source]?.registrationCategory != NATURAL) return reject(UNVERIFIABLE, "No captured source class [$source]")
         if (source !in binding.use.effectiveSources) return reject(CONFLICT, "Source [$source] is outside $slot")
         val targetContext = target ?: binding.use.target
         val targetType = types[targetContext]?.takeIf { it.registrationCategory == NATURAL }
@@ -109,38 +101,24 @@ internal class YouTrackDbRelationshipOperationBinding(
             incoming.name != Vertex.getEdgeLinkFieldName(Direction.IN, binding.label)) {
             return reject(CONFLICT, "Native field names disagree with the projection for [${binding.label}]")
         }
-        val helpers = if (requiredHelpers.isEmpty()) emptyMap() else buildMap {
-            for (address in requiredHelpers) {
-                val claim = mapping.indexFields[address]
-                    ?: return reject(UNVERIFIABLE, "No captured helper claim at $address", address = address)
-                if (claim.link != slot) return reject(CONFLICT, "Helper claim at $address selects ${claim.link}", address = address)
-                val helper = claim.helper
-                    ?: return reject(UNVERIFIABLE, "Missing helper at $address", address = address)
-                if ((helper.owner != source && helper.owner !in sourceType.ancestors) || mapping.indexFields.values.any {
-                    it.helper?.owner == helper.owner && it.helper.name == helper.name && it.link != slot
-                }) return reject(CONFLICT, "Unusable helper [${helper.owner}.${helper.name}] at $address", address = address)
-                put(address, helper)
-            }
-        }
         if (session.activeTransactionOrNull?.isActive != true) return reject(UNVERIFIABLE, "No active caller transaction")
         val checks = buildList {
-            fun include(field: ExpectedLinkStorage, context: String, address: IndexFieldAddress? = null) {
-                add(FieldCheck(context, field, address))
-                if (context != field.owner) add(FieldCheck(field.owner, field, address))
+            fun include(field: ExpectedLinkStorage, context: String) {
+                add(FieldCheck(context, field))
+                if (context != field.owner) add(FieldCheck(field.owner, field))
             }
             for (field in binding.edge.storage) include(field, when (field.role) {
                 OUTGOING -> source
                 INCOMING -> targetContext
                 else -> binding.label
             })
-            for ((address, helper) in helpers) include(helper, source, address)
         }
         val fields = mutableMapOf<String, MutableSet<String>>()
         for ((context, field) in checks) fields.getOrPut(context) { hashSetOf() }.add(field.name)
         val facts = reader.readSchemaFields(session, fields, binding.label)
         checkInstalled(facts, binding, source, targetContext, checks)?.let { return it }
         val installedTarget = checkNotNull(facts.classes.getValue(binding.label).declared.getValue("in").linkedClass)
-        return Prepared(binding, source, targetContext, outgoing, incoming, installedTarget, helpers)
+        return Prepared(binding, source, targetContext, outgoing, incoming, installedTarget)
     }
 
     private fun checkInstalled(
@@ -174,7 +152,7 @@ internal class YouTrackDbRelationshipOperationBinding(
             }
         }
         val lineages = mutableMapOf<String, Set<String>>()
-        for ((context, field, address) in checks) {
+        for ((context, field) in checks) {
             val lineage = lineages.getOrPut(context) {
                 buildSet {
                     val pending = ArrayDeque(listOf(context))
@@ -185,7 +163,7 @@ internal class YouTrackDbRelationshipOperationBinding(
                 }
             }
             fun reject(failure: RelationshipBindingFailure, reason: String) =
-                Rejected(failure, slot, context, "$reason [${context}.${field.name}]", address)
+                Rejected(failure, slot, context, "$reason [${context}.${field.name}]")
             if (lineage.any { it != field.owner && classes[it]?.declared?.containsKey(field.name) == true }) {
                 return reject(CONFLICT, "Expected sole declaring owner [${field.owner}] for")
             }

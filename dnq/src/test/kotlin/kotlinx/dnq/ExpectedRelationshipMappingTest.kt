@@ -216,23 +216,23 @@ class ExpectedRelationshipMappingTest {
         val overridden = mapping.select(DeclarationPropertyId("Child", "local"), childSlot)
         assertEquals(listOf(IndexFieldAddress("Child", 0, 0), first, local, IndexFieldAddress("Child", 1, 1), repeat),
             mapping.indexFields.keys.toList())
-        assertEquals(ExpectedLinkIndexField(IndexFieldDeclaration("code", true), null),
+        assertEquals(ExpectedLinkIndexField(IndexFieldDeclaration("code", true), null, null),
             mapping.indexFields.getValue(IndexFieldAddress("Child", 0, 0)))
         assertEquals(listOf(first, repeat), inherited.indexFields.keys.toList())
         assertEquals(listOf(local), overridden.indexFields.keys.toList())
-        assertEquals(listOf(baseSlot, baseSlot), inherited.indexFields.values.map { it.link })
-        assertEquals(childSlot, overridden.indexFields.getValue(local).link)
-        val helper = ExpectedLinkStorage("Child", "db_link_targetEntityId", INDEX_HELPER, "Target")
-        assertEquals(listOf(helper, helper), inherited.indexFields.values.map { it.helper })
-        assertEquals(helper, overridden.indexFields.getValue(local).helper)
+        val baseField = ExpectedLinkIndexField(IndexFieldDeclaration("db_link", false), baseSlot, LinkProjectionStatus.RESOLVED)
+        assertEquals(listOf(baseField, baseField), inherited.indexFields.values.toList())
+        assertEquals(baseField.copy(link = childSlot), overridden.indexFields.getValue(local))
         assertEquals(ExpectedLinkStorage("Base", "out_Base__db_link_link", OUTGOING,
             "Base__db_link_link", _0_1), inherited.edge.storage[2])
+        assertEquals(ExpectedLinkStorage("Child", "out_Child__db_link_link", OUTGOING,
+            "Child__db_link_link", _0_1), overridden.edge.storage[2])
         assertEquals(listOf(DeclarationPropertyId("Base", "link"), DeclarationPropertyId("Child", "local")),
             listOf(inherited.use.end.declaration.property, overridden.use.end.declaration.property))
     }
 
     @Test
-    fun invalidHelperClaimsRejectOnlyTheAffectedBindingsAndRemainVisible() {
+    fun unresolvedEdgeDoesNotContaminateOtherIndexedSlots() {
         val first = IndexFieldAddress("Child", 0, 1)
         val local = IndexFieldAddress("Child", 1, 0)
         val safe = IndexFieldAddress("Child", 1, 1)
@@ -249,21 +249,27 @@ class ExpectedRelationshipMappingTest {
             val capture = if (complete) input.copy(declarations = input.declarations.copy(
                 types = input.declarations.types + ("B" to vertex("B")))) else input
             val mapping = ExpectedRelationshipMapping(capture)
-            val status = if (complete) LinkProjectionStatus.CONFLICT else LinkProjectionStatus.UNRESOLVED
+            val localStatus = if (complete) LinkProjectionStatus.RESOLVED else LinkProjectionStatus.UNRESOLVED
             assertEquals(listOf(IndexFieldAddress("Child", 0, 0), first, local, safe), mapping.indexFields.keys.toList())
-            assertEquals(status, mapping.indexFields.getValue(first).status)
-            assertEquals(status, mapping.indexFields.getValue(local).status)
-            assertEquals(ExpectedLinkStorage("Child", "shared_targetEntityId", INDEX_HELPER, null),
-                mapping.indexFields.getValue(first).helper)
-            for ((property, slot) in listOf(DeclarationPropertyId("Base", "baseLink") to baseSlot,
-                DeclarationPropertyId("Child", "localLink") to childSlot)) {
-                val failure = assertFailsWith<IllegalArgumentException> { mapping.select(property, slot) }
-                assertTrue(failure.message.orEmpty().startsWith("$status "))
+            val base = mapping.select(DeclarationPropertyId("Base", "baseLink"), baseSlot)
+            assertEquals(LinkProjectionStatus.RESOLVED, base.indexFields.getValue(first).status)
+            assertEquals(ExpectedLinkStorage("Base", "out_Base__shared_link", OUTGOING,
+                "Base__shared_link", _0_1), base.edge.storage[2])
+            assertEquals(localStatus, mapping.indexFields.getValue(local).status)
+            val declaration = DeclarationPropertyId("Child", "localLink")
+            if (complete) {
+                val child = mapping.select(declaration, childSlot)
+                assertEquals(ExpectedLinkStorage("Child", "out_Child__shared_link", OUTGOING,
+                    "Child__shared_link", _0_1), child.edge.storage[2])
+                assertEquals("B", child.use.target)
+            } else {
+                val failure = assertFailsWith<IllegalArgumentException> { mapping.select(declaration, childSlot) }
+                assertTrue(failure.message.orEmpty().startsWith("$localStatus "))
             }
             val independent = mapping.select(DeclarationPropertyId("Child", "safe"), LinkSlotId("Child", "safe"))
-            assertEquals("Child__safe_link", independent.label)
-            assertEquals(ExpectedLinkStorage("Child", "safe_targetEntityId", INDEX_HELPER, "A"),
-                independent.indexFields.getValue(safe).helper)
+            assertEquals(LinkProjectionStatus.RESOLVED, independent.indexFields.getValue(safe).status)
+            assertEquals(ExpectedLinkStorage("Child", "out_Child__safe_link", OUTGOING,
+                "Child__safe_link", _0_1), independent.edge.storage[2])
         }
     }
 

@@ -524,7 +524,6 @@ class SchemaInitBatchingTest {
     fun `merging schema application results unions the per-class entries`() {
         val first = SchemaApplicationResult(
             indices = mapOf("type1" to setOf(DeferredIndex("type1", setOf("prop1"), unique = false))),
-            newIndexedLinks = mapOf("type1" to setOf("ass1")),
             createdClasses = setOf("type1")
         )
         val second = SchemaApplicationResult(
@@ -532,22 +531,19 @@ class SchemaInitBatchingTest {
                 "type1" to setOf(DeferredIndex("type1", setOf("prop2"), unique = true)),
                 "type2" to setOf(DeferredIndex("type2", setOf("prop3"), unique = false))
             ),
-            newIndexedLinks = mapOf("type1" to setOf("ass2"), "type2" to setOf("ass3")),
             createdClasses = setOf("type2")
         )
 
         val merged = listOf(first, second).merged()
 
         // the shared key must union, not overwrite - otherwise a batch would silently drop the
-        // indices and the backfill of every association but the last one touching a class
+        // indices of every association but the last one touching a class
         assertEquals(setOf("type1", "type2"), merged.indices.keys)
         assertEquals(
             setOf("type1_prop1", "type1_prop2_unique"),
             merged.indices.getValue("type1").map { it.indexName }.toSet()
         )
         assertEquals(setOf("type2_prop3"), merged.indices.getValue("type2").map { it.indexName }.toSet())
-        assertEquals(setOf("ass1", "ass2"), merged.newIndexedLinks.getValue("type1"))
-        assertEquals(setOf("ass3"), merged.newIndexedLinks.getValue("type2"))
         assertEquals(setOf("type1", "type2"), merged.createdClasses)
     }
 
@@ -556,7 +552,6 @@ class SchemaInitBatchingTest {
         val merged = emptyList<SchemaApplicationResult>().merged()
 
         assertTrue(merged.indices.isEmpty())
-        assertTrue(merged.newIndexedLinks.isEmpty())
         assertTrue(merged.createdClasses.isEmpty())
     }
 

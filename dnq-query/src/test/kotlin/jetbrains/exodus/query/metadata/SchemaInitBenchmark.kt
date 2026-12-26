@@ -72,8 +72,7 @@ import kotlin.io.path.absolutePathString
  *   for classes + properties + links + indexes. On the pre-F1 engine this loses (the class-creating
  *   commit rebuilds the immutable schema twice, and both rebuilds then resolve every class against
  *   the transaction's ~3900-entry index overlay); the point of the knob is to re-ask the question on
- *   an engine where that scan is O(1) per class. The complementary-property backfill stays after the
- *   merged commit, as it needs committed schema. Requires `TX_INDICES=true` to take effect; when
+ *   an engine where that scan is O(1) per class. Requires `TX_INDICES=true` to take effect; when
  *   transactional index creation is disabled, this and the other shaping knobs are ignored. It
  *   cannot be combined with `INDEX_BATCH` or `INDEX_TAIL_TXS` when transactional mode is enabled,
  *   because those probes require separate transactions.
@@ -304,7 +303,6 @@ class SchemaInitBenchmark {
                 }
 
                 // ---- phase 2: indices ------------------------------------------------------
-                session.initializeComplementaryPropertiesForNewIndexedLinks(result.newIndexedLinks)
                 if (!mergedIndices) {
                     if (measureHeap) {
                         heapBeforeIndices = usedHeapAfterGc()
@@ -382,7 +380,6 @@ class SchemaInitBenchmark {
                 val result = session.withTx {
                     it.applySchema(entities, indexForEverySimpleProperty = true, applyLinkCardinality = true)
                 }
-                session.initializeComplementaryPropertiesForNewIndexedLinks(result.newIndexedLinks)
                 if (txIndices) session.withTx { it.applyIndices(result.indices) }
                 else session.applyIndicesNonTx(result.indices)
             }

@@ -16,9 +16,7 @@
 package kotlinx.dnq
 
 import com.jetbrains.youtrackdb.api.DatabaseType.DISK
-import com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag
 import com.jetbrains.youtrackdb.internal.core.exception.DatabaseException
-import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINKBAG
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.STRING
 import jetbrains.exodus.query.metadata.*
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_n
@@ -44,30 +42,22 @@ class YouTrackDbRelationshipWriterGuardTest {
         TypeDeclaration("Target", false, emptyList(), NATURAL)
     ), mapOf(address to slot))
     private val relationships = listOf(RelationshipSchemaSelection(property, slot))
-    private val indexed = listOf(RelationshipSchemaSelection(property, slot, setOf(address)))
 
-    @Test fun incompatibleInstalledHelperCannotDiscardTheOldEdgeOrRewriteItsHelper() {
-        for (fault in listOf("owner", "TYPE", "REFERENT")) RelationshipCandidateStore(folder.newFolder(), DISK).open {
+    @Test fun installedLegacyFieldRejectsNativeOnlyPreparationWithoutDiscardingTheOldEdge() {
+        for (owner in listOf("Base", "Derived")) RelationshipCandidateStore(folder.newFolder(), DISK).open {
             candidateWrite {
                 candidateSetup(capture, relationships)
-                val owner = schema.getClass(if (fault == "owner") "Base" else "Derived")
-                if (fault == "TYPE") owner.createProperty(HELPER, STRING)
-                else owner.createProperty(HELPER, LINKBAG, schema.getClass(if (fault == "REFERENT") "V" else "Target"))
+                schema.getClass(owner).createProperty(HELPER, STRING)
                 val source = candidateVertex("Derived", 1, "source")
                 val target = candidateVertex("Target", 2, "target")
                 source.addEdge(target, EDGE).setProperty("marker", "original")
-                if (fault == "TYPE") source.setProperty(HELPER, "existing")
-                else source.setProperty(HELPER, LinkBag(this).apply { add(target.identity) })
             }
             val original = candidateWrite {
-                val source = candidateRow("Derived", "source")
                 val id = candidateRecord(EDGE, "original").identity
-                val view = YouTrackDbBoundRelationshipView.prepare(this, capture, indexed)
                 val before = activeTransaction.mutationVersion
                 val rejection = assertFailsWith<IllegalStateException> {
-                    YouTrackDbRelationshipWriter(this).apply(YouTrackDbRelationshipEditPlan.clear(view, source, slot))
+                    YouTrackDbBoundRelationshipView.prepare(this, capture, relationships, setOf(address))
                 }
-                assertContains(rejection.message.orEmpty(), fault)
                 assertContains(rejection.message.orEmpty(), HELPER)
                 assertEquals(before, activeTransaction.mutationVersion)
                 id
@@ -76,13 +66,10 @@ class YouTrackDbRelationshipWriterGuardTest {
                 val source = candidateRow("Derived", "source")
                 val target = candidateRow("Target", "target")
                 assertEquals(original, candidateRecord(EDGE, "original").identity)
+                val adjacency = assertNotNull(schema.getClass("Derived").getProperty("out_$EDGE"))
+                assertEquals("Base", adjacency.ownerClass.name)
+                assertEquals(EDGE, adjacency.linkedClass.name)
                 assertCandidateGraph(capture, relationships, CandidateEdge(EDGE, source.identity, target.identity))
-                val value = source.rawEntries.single { it.key == HELPER }.value.value
-                if (fault == "TYPE") assertEquals("existing", value)
-                else {
-                    val pair = assertIs<LinkBag>(value).iterator().asSequence().single()
-                    assertEquals(target.identity to target.identity, pair.primaryRid() to pair.secondaryRid())
-                }
             }
         }
     }
@@ -92,22 +79,18 @@ class YouTrackDbRelationshipWriterGuardTest {
         store.open {
             candidateWrite {
                 candidateSetup(capture, relationships)
-                schema.getClass("Derived").createProperty(HELPER, LINKBAG, schema.getClass("Target"))
                 val source = candidateVertex("Derived", 1, "source")
                 val first = candidateVertex("Target", 1, "first")
                 val keep = candidateVertex("Target", 2, "keep")
-                val bag = LinkBag(this)
                 for ((i, target) in listOf(first, keep, first).withIndex()) {
                     source.addEdge(target, EDGE).setProperty("marker", "e$i")
-                    bag.add(target.identity)
                 }
-                source.setProperty(HELPER, bag)
             }
             candidateWrite {
                 val source = candidateRow("Derived", "source")
                 val first = candidateRow("Target", "first")
                 val removed = setOf(candidateRecord(EDGE, "e0").identity, candidateRecord(EDGE, "e2").identity)
-                val view = YouTrackDbBoundRelationshipView.prepare(this, capture, indexed)
+                val view = YouTrackDbBoundRelationshipView.prepare(this, capture, relationships, setOf(address))
                 val changes = YouTrackDbRelationshipWriter(this).apply(YouTrackDbRelationshipEditPlan.remove(view, source, slot, first))
                 assertEquals(removed, changes.removals.map { it.rid }.toSet())
                 assertEquals(listOf(2L), view.targets(source, slot).map { it.localId })
@@ -115,7 +98,7 @@ class YouTrackDbRelationshipWriterGuardTest {
             candidateRead {
                 val source = candidateRow("Derived", "source")
                 val first = candidateRow("Target", "first")
-                val view = YouTrackDbBoundRelationshipView.prepare(this, capture, indexed)
+                val view = YouTrackDbBoundRelationshipView.prepare(this, capture, relationships, setOf(address))
                 val plan = YouTrackDbRelationshipEditPlan.add(view, source, slot, first)
                 val failure = assertFailsWith<DatabaseException> { YouTrackDbRelationshipWriter(this).apply(plan) }
                 assertContains(failure.message.orEmpty(), "read-only")
@@ -125,7 +108,7 @@ class YouTrackDbRelationshipWriterGuardTest {
             candidateRead {
                 val source = candidateRow("Derived", "source")
                 val keep = candidateRow("Target", "keep")
-                assertCandidateGraph(capture, indexed, CandidateEdge(EDGE, source.identity, keep.identity, HELPER))
+                assertCandidateGraph(capture, relationships, CandidateEdge(EDGE, source.identity, keep.identity))
             }
         }
     }

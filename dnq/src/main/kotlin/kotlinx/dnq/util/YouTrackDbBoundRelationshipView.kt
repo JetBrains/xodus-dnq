@@ -55,7 +55,7 @@ internal class YouTrackDbBoundRelationshipView private constructor(
     val contexts = DeclarationSchemaContexts(capture)
     val capturedTypes = capture.declarations.types.keys
     private val binder = YouTrackDbRelationshipOperationBinding(capture, mapping)
-    private val selected = selections.associateBy({ it.slot }, { it.copy(requiredHelpers = it.requiredHelpers.toSet()) })
+    private val selected = selections.associateBy { it.slot }
     private data class Context(val slot: LinkSlotId, val source: String, val target: String?)
     private val bindings = mutableMapOf<Context, Prepared>()
     private val names = mutableMapOf<Pair<String, String>, LinkSlotId>()
@@ -68,17 +68,14 @@ internal class YouTrackDbBoundRelationshipView private constructor(
         val unresolvedOwners = mapping.indexFields.entries.mapNotNullTo(hashSetOf()) { (position, field) ->
             position.owner.takeIf { !field.field.isProperty && field.link == null }
         }
-        for ((declaration, slot, helpers) in selections) {
+        for ((declaration, slot) in selections) {
             val expected = mapping.select(declaration, slot)
-            require(expected.indexFields.keys.containsAll(helpers) && expected.indexFields.keys.all {
-                it.owner in expected.use.effectiveSources && ((it in helpers) xor (it in nativeIndexes))
-            }) { "Incomplete or conflicting helper scope for $slot" }
+            require(expected.indexFields.keys.all {
+                it.owner in expected.use.effectiveSources && it in nativeIndexes
+            }) { "Incomplete native index scope for $slot" }
             require(unresolvedOwners.none { it in expected.use.effectiveSources }) { "Unresolved index scope for $slot" }
             for ((address, field) in expected.indexFields) {
-                if (address !in nativeIndexes) continue
-                // An explicit native-only scope does not prove any index. Never let it mask an
-                // installed or occupied helper and leave the latter stale after a write.
-                val name = requireNotNull(field.helper).name
+                val name = "${field.field.databaseName}_targetEntityId"
                 for (context in expected.use.effectiveSources) {
                     if (context != address.owner && address.owner !in contexts.classes.getValue(context).type.ancestors) continue
                     check(session.schema.getClass(context)?.existsProperty(name) == false) {
@@ -115,12 +112,7 @@ internal class YouTrackDbBoundRelationshipView private constructor(
         val key = Context(slot, source, target)
         bindings[key]?.let { return it }
         val selection = checkNotNull(selected[slot]) { "No prepared selection for $slot" }
-        val helpers = selection.requiredHelpers
-        val applicable = if (helpers.isEmpty()) selection else {
-            val lineage = checkNotNull(contexts.classes[source]) { "Unknown source [$source]" }.type.ancestors
-            selection.copy(requiredHelpers = helpers.filterTo(linkedSetOf()) { it.owner == source || it.owner in lineage })
-        }
-        return when (val result = binder.bind(session, applicable, source, target)) {
+        return when (val result = binder.bind(session, selection, source, target)) {
             is Prepared -> result.also { bindings[key] = it }
             is Rejected -> error("${result.failure} $slot [${result.context}]: ${result.reason}")
         }
@@ -136,7 +128,7 @@ internal class YouTrackDbBoundRelationshipView private constructor(
         return bind(slot, context, target?.let(::type))
     }
 
-    /** Selection alone grants no permission to read. Rebind the selected scope, including helpers. */
+    /** Selection alone grants no permission to read. Rebind the selected scope. */
     fun namedSlot(source: String, name: String): LinkSlotId {
         endpoints.guard()
         return names.getOrPut(source to name) {
@@ -228,15 +220,15 @@ internal class YouTrackDbBoundRelationshipView private constructor(
         requireCurrent(session, version)
     }
 
-    /** Physical incoming edges from one concrete source class, including each member's outgoing bag. */
-    fun readIncomingFromExactSource(target: VertexEntityImpl, slot: LinkSlotId, sourceClass: String): List<Edge> {
+    /** Physical incoming edges, including each member's actual typed outgoing bag. */
+    fun readIncoming(target: VertexEntityImpl, slot: LinkSlotId, exactSource: String? = null): List<Edge> {
         val version = stamp()
-        val binding = bind(slot, sourceClass, type(target))
-        val rows = incoming(target, binding)
+        val rows = incoming(target, bind(slot, exactSource ?: slot.host, type(target)))
         for (edge in rows) {
             val source = vertex(edge.source)
-            check(type(source) == sourceClass &&
-                checkedOutgoing(source, binding).singleOrNull { it.target == target.identity } == edge) {
+            val concrete = binding(source, slot, target)
+            check((exactSource == null || concrete.sourceContext == exactSource) &&
+                checkedOutgoing(source, concrete).singleOrNull { it.target == target.identity } == edge) {
                 "Unproved incoming member at $slot for ${target.identity}: ${edge.rid}"
             }
         }
@@ -264,16 +256,6 @@ internal class YouTrackDbBoundRelationshipView private constructor(
         val rows = endpoints.edges(binding.expected.label, source.identity, true)
         check(rows.size <= 1 || binding.outgoing.bounds!!.isMultiple) { "Too many edges for ${binding.expected.label}" }
         verifyBag(source, binding.outgoing, rows)
-        for (field in binding.requiredHelpers.values.distinct()) {
-            val counts = rows.groupingBy { it.target }.eachCount().toMutableMap()
-            source.bag(field.name)?.iterator()?.forEach { pair ->
-                val id = pair.primaryRid()
-                val count = counts[id]
-                check(count != null && id == pair.secondaryRid()) { "Wrong helper pair [$id] for ${field.name}" }
-                if (count == 1) counts.remove(id) else counts[id] = count - 1
-            }
-            check(counts.isEmpty()) { "Missing helper members for ${field.name}" }
-        }
         return rows
     }
 

@@ -25,13 +25,17 @@ import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.index.CompositeKey
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.INTEGER
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINK
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.STRING
 import jetbrains.exodus.database.exceptions.UniqueIndexViolationException
+import jetbrains.exodus.entitystore.youtrackdb.NativeIndexKey
 import jetbrains.exodus.query.metadata.*
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
+import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_n
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._1
 import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.CLEAR
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.FAIL
+import jetbrains.exodus.query.metadata.DeclarationRequirement.OPTIONAL
 import jetbrains.exodus.query.metadata.DeclarationRequirement.REQUIRED
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
 import kotlinx.dnq.util.*
@@ -391,8 +395,97 @@ class FreshNativeLinkIndexDiskTest {
         }
     }
 
-    @Test fun rejectsLegacyHelperAndReversedDeclaration() {
-        assertFailsWith<IllegalArgumentException> { NativeLinkIndexes.select(capture(listOf(scope, link))) }
+    @Test fun inheritedToManyAndScalarFirstTupleBuildWithLinkOnlyAndPlainScalarBackings() {
+        val task = "Task"
+        val project = "Project"
+        val watchers = LinkSlotId(source, "watchers")
+        val projects = LinkSlotId(task, "projects")
+        fun end(slot: LinkSlotId, destination: String) = EndpointDeclaration(
+            DeclarationPropertyId(slot.host, slot.key), slot.key, slot.key, destination, null, null, _0_n,
+            DirectedAssociationEnd, CLEAR, FAIL, NATURAL,
+        )
+        val caption = IndexFieldDeclaration("caption", true)
+        val watcherKey = IndexFieldDeclaration(watchers.key, false)
+        val projectKey = IndexFieldDeclaration(projects.key, false)
+        val types = listOf(
+            TypeDeclaration(source, false, emptyList(), NATURAL, endpoints = listOf(end(watchers, target))),
+            TypeDeclaration(task, false, listOf(source), NATURAL,
+                scalars = listOf(ScalarDeclaration(DeclarationPropertyId(task, caption.databaseName), caption.databaseName,
+                    PropertyType.PRIMITIVE, "String", null, IndexingIntent.DEFAULT, OPTIONAL)),
+                indexes = listOf(IndexDeclaration(task, listOf(caption, watcherKey, projectKey)),
+                    IndexDeclaration(task, listOf(watcherKey), unique = false),
+                    IndexDeclaration(task, listOf(caption), unique = false)),
+                endpoints = listOf(end(projects, project))),
+            TypeDeclaration(target, false, emptyList(), NATURAL),
+            TypeDeclaration(project, false, emptyList(), NATURAL),
+        ).associateBy { it.name }
+        val linkSlots = linkedMapOf(IndexFieldAddress(task, 0, 1) to watchers, IndexFieldAddress(task, 0, 2) to projects,
+            IndexFieldAddress(task, 1, 0) to watchers)
+        val capture = CompleteDeclarationCapture(ModelDeclarations(types),
+            listOf(watchers, projects).associateWith { LinkProvenance(NATURAL, emptyList(), it.host) },
+            emptyList(), emptyList(), mapOf(ScalarSlotId(task, caption.databaseName) to null), types.mapValues { emptyList() },
+            types.mapValues { (_, type) -> type.indexes.map { it.fields.map(IndexFieldDeclaration::databaseName) } }, linkSlots)
+        val tuple = "Task_caption_out_projects_link_out_watchers_link_unique"
+        val byWatcher = "Task_out_watchers_link"
+        val byCaption = "Task_caption"
+        val plan = assertNotNull(NativeLinkIndexes.select(capture))
+        assertEquals(linkSlots.keys, plan.linkAddresses)
+        assertEquals(listOf(tuple, byWatcher), plan.lookups.map { it.indexName })
+        assertEquals(listOf(NativeIndexKey.Scalar("caption", STRING, caseInsensitive = true),
+            NativeIndexKey.Link("watchers", "out_watchers_link", "watchers_link", target),
+            NativeIndexKey.Link("projects", "out_projects_link", "projects_link", project)), plan.lookups.first().fields)
+        val store = RelationshipCandidateStore(folder.newFolder(), DISK)
+        store.open {
+            candidateWrite {
+                types.values.forEachIndexed { index, type -> candidateClass(type.name, index + 1, type.ancestors.lastOrNull() ?: "V") }
+                schema.getClass(task).createProperty("caption", STRING).setMandatory(true).setNotNull(true).setCollate("ci")
+                val mapping = ExpectedRelationshipMapping(capture, RelationshipLabelLayout.DNQ_RUNTIME)
+                val selected = listOf(watchers, projects).map { RelationshipSchemaSelection(DeclarationPropertyId(it.host, it.key), it) }
+                YouTrackDbRelationshipSchemaPreparation(capture, selected, mapping).prepareNewStore(this)
+                applyIndices(listOf("watchers_link", "projects_link").associateWith {
+                    setOf(DeferredIndex(it, setOf("in", "out"), unique = true))
+                })
+            }
+            candidateWrite {
+                val one = candidateVertex(target, 1, "one")
+                val two = candidateVertex(target, 2, "two")
+                val a = candidateVertex(project, 1, "a")
+                val b = candidateVertex(project, 2, "b")
+                candidateVertex(source, 1, "base").addEdge(one, "watchers_link")
+                candidateVertex(task, 10, "first").apply {
+                    setProperty("caption", "MaIN")
+                    for (reviewer in listOf(one, two)) addEdge(reviewer, "watchers_link")
+                    for (destination in listOf(a, b)) addEdge(destination, "projects_link")
+                }
+                candidateVertex(task, 11, "second").apply {
+                    setProperty("caption", "Alternate")
+                    addEdge(one, "watchers_link")
+                    addEdge(b, "projects_link")
+                }
+            }
+        }
+        store.open(create = false) {
+            session { plan.buildPopulated(this) }
+            candidateRead {
+                assertEquals(listOf(tuple, byWatcher, byCaption), plan.inspect(this, allowMissing = false).toList())
+                val first = candidateRow(task, "first").identity
+                val second = candidateRow(task, "second").identity
+                val reviewers = listOf("one", "two").map { candidateRow(target, it).identity }
+                val destinations = listOf("a", "b").map { candidateRow(project, it).identity }
+                val backing = index(tuple)
+                assertEquals(task, backing.definition.className)
+                assertEquals(listOf("caption collate ci", "out_watchers_link by value", "out_projects_link by value"),
+                    backing.definition.fieldsToIndex)
+                for (reviewer in reviewers) for (destination in destinations) {
+                    assertEquals(listOf(first), backing.getRids(this, CompositeKey("main", reviewer, destination)).use { it.toList() })
+                }
+                assertEquals(setOf(first, second), index(byWatcher).getRids(this, reviewers.first()).use { it.toList().toSet() })
+                assertEquals(listOf(first), index(byCaption).getRids(this, "main").use { it.toList() })
+            }
+        }
+    }
+
+    @Test fun rejectsDeclaredLegacyHelper() {
         val model = capture()
         val plan = assertNotNull(NativeLinkIndexes.select(model))
         RelationshipCandidateStore(folder.newFolder(), DISK).open {

@@ -18,6 +18,8 @@ package jetbrains.exodus.query.metadata
 import YTDBDatabaseProviderFactory
 import com.jetbrains.youtrackdb.api.DatabaseType
 import com.jetbrains.youtrackdb.api.exception.RecordDuplicatedException
+import com.jetbrains.youtrackdb.internal.core.db.record.record.Direction
+import com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import jetbrains.exodus.entitystore.PersistentEntityId
@@ -251,102 +253,93 @@ class OModelMetaDataTest : OTestMixin {
     }
 
     @Test
-    fun `addAssociation() initializes complementary properties for indexed links`() {
-        // This test's subject is incremental association-add over populated classes. The
-        // index-mode preflight routes the populated owners through the supported fill path.
-        oModel(youTrackDb.provider, YTDBSchemaBuddyImpl(youTrackDb.provider, autoInitialize = false)) {
-            entity("type2")
-            entity("type1")
-            association("type1", "ass1", "type2", AssociationEndCardinality._0_n)
-            association("type2", "ass2", "type1", AssociationEndCardinality._0_n)
+    fun `startup builds native link index over previously committed edges`() {
+        preparedYTDBModel(youTrackDb.provider) {
+            entity("Source")
+            entity("Target")
+            association("Source", "owner", "Target", AssociationEndCardinality._0_n)
+        }
+        val (sourceId, targetId) = youTrackDb.withStoreTx { tx ->
+            val source = createVertexAndSetLocalEntityId(tx, "Source")
+            val target = createVertexAndSetLocalEntityId(tx, "Target")
+            source.addSimpleEdge("owner", target)
+            source.id() to target.id()
         }
 
-        // the schema is already initialized because addAssociation implicitly calls prepare()
-
-        val (id11, id12, id21) = youTrackDb.withStoreTx { tx ->
-            val v11 = createVertexAndSetLocalEntityId(tx, "type1")
-            val v12 = createVertexAndSetLocalEntityId(tx, "type1")
-            val v21 = createVertexAndSetLocalEntityId(tx, "type2")
-
-            v11.addSimpleEdge("ass1", v21)
-            v21.addSimpleEdge("ass2", v11)
-            v21.addSimpleEdge("ass2", v12)
-
-            Triple(v11.id(), v12.id(), v21.id())
+        preparedYTDBModel(youTrackDb.provider) {
+            entity("Source") { index(IndexedField("owner", false)) }
+            entity("Target")
+            association("Source", "owner", "Target", AssociationEndCardinality._0_n)
         }
 
-        // links are not indexes, so there are no complementary properties
+        val bag = Vertex.getEdgeLinkFieldName(Direction.OUT, YTDBVertexEntity.edgeClassName("owner"))
         youTrackDb.withTxSession { session ->
-            val type1 = session.schema.getClass("type1")
-            val type2 = session.schema.getClass("type2")
-            assertFalse(type1.existsProperty(linkTargetEntityIdPropertyName("ass1")))
-            assertFalse(type2.existsProperty(linkTargetEntityIdPropertyName("ass2")))
-        }
-
-        /*
-         * XD-1283 index-mode preflight: a runtime association-add requiring backfill is DDL
-         * tx -> batched backfill txs -> legacy non-tx index creation, which supports populated
-         * classes, so the whole flow succeeds.
-         */
-        oModel(youTrackDb.provider, YTDBSchemaBuddyImpl(youTrackDb.provider, autoInitialize = false)) {
-            entity("type2") {
-                index(IndexedField("ass2", isProperty = false))
-            }
-            entity("type1") {
-                index(IndexedField("ass1", isProperty = false))
-            }
-            association("type1", "ass1", "type2", AssociationEndCardinality._0_n)
-            association("type2", "ass2", "type1", AssociationEndCardinality._0_n)
-        }
-
-        // addAssociation() must have run the complementary-property backfill AND created
-        // the indices over the populated classes
-        youTrackDb.withTxSession { session ->
-            val tx = session.activeTransaction
-            val v11 = tx.loadVertex(id11)
-            val v12 = tx.loadVertex(id12)
-            val v21 = tx.loadVertex(id21)
-
-            val bag11 = v11.getTargetLocalEntityIds("ass1")
-            val bag21 = v21.getTargetLocalEntityIds("ass2")
-
-            assertTrue(bag11.size() == 1)
-            assertTrue(bag11.contains(v21.identity))
-            assertTrue(bag21.size() == 2)
-            assertTrue(bag21.contains(v11.identity))
-            assertTrue(bag21.contains(v12.identity))
-
-            session.checkIndex("type1", true, linkTargetEntityIdPropertyName("ass1"))
-            session.checkIndex("type2", true, linkTargetEntityIdPropertyName("ass2"))
+            val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, "Source_${bag}_unique"))
+            assertEquals(listOf("$bag by value"), index.definition.fieldsToIndex)
+            assertEquals(listOf(sourceId), index.getRids(session, targetId).use { it.toList() })
+            assertFalse(session.schema.getClass("Source").existsProperty(linkTargetEntityIdPropertyName("owner")))
         }
     }
 
     @Test
-    fun `addAssociation over populated classes succeeds with the index-mode preflight`() {
-        // The preflight keeps empty owners transactional and routes populated owners through the
-        // legacy non-transactional tail, avoiding YTDB-1064.
-        oModel(youTrackDb.provider, YTDBSchemaBuddyImpl(youTrackDb.provider, autoInitialize = false)) {
-            entity("type2")
-            entity("type1")
-            association("type1", "ass1", "type2", AssociationEndCardinality._0_n)
-        }
+    fun `late association publishes the full model after native index build on a populated owner`() {
+        val link = "owner"
+        val bag = Vertex.getEdgeLinkFieldName(Direction.OUT, YTDBVertexEntity.edgeClassName(link))
+        val name = "Source_${bag}_unique"
+        val model = YTDBModelMetaData(youTrackDb.provider)
 
-        youTrackDb.withStoreTx { tx ->
-            val v1 = createVertexAndSetLocalEntityId(tx, "type1")
-            val v2 = createVertexAndSetLocalEntityId(tx, "type2")
-            v1.addSimpleEdge("ass1", v2)
-        }
-
-        oModel(youTrackDb.provider, YTDBSchemaBuddyImpl(youTrackDb.provider, autoInitialize = false)) {
-            entity("type2")
-            entity("type1") {
-                index(IndexedField("ass1", isProperty = false))
+        val published = mutableListOf<Pair<Set<String>, Boolean>>()
+        model.nativeIndexesChanged = { entities ->
+            youTrackDb.withSession { session ->
+                published.add(entities.map { it.type }.toSet() to session.schema.indexExists(name))
             }
-            association("type1", "ass1", "type2", AssociationEndCardinality._0_n)
+        }
+        model.buildModel {
+            model.entity("Source") { index(IndexedField(link, false)) }
+            model.entity("Target")
+        }
+        assertEquals(listOf(setOf("Source", "Target") to false), published)
+
+        youTrackDb.withTxSession { session -> session.schema.createEdgeClass(YTDBVertexEntity.edgeClassName(link)) }
+        val (sourceId, targetId) = youTrackDb.withStoreTx { tx ->
+            val source = createVertexAndSetLocalEntityId(tx, "Source")
+            val target = createVertexAndSetLocalEntityId(tx, "Target")
+            source.addSimpleEdge(link, target)
+            source.id() to target.id()
         }
 
-        youTrackDb.provider.withSession { session ->
-            session.checkIndex("type1", true, linkTargetEntityIdPropertyName("ass1"))
+        model.association("Source", link, "Target", AssociationEndCardinality._0_n)
+
+        assertEquals(listOf(setOf("Source", "Target") to false, setOf("Source", "Target") to true), published)
+        youTrackDb.withTxSession { session ->
+            val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, name))
+            assertEquals(listOf(sourceId), index.getRids(session, targetId).use { it.toList() })
+            assertFalse(session.schema.getClass("Source").existsProperty(linkTargetEntityIdPropertyName(link)))
+        }
+
+        model.removeAssociation("Source", link)
+        assertEquals(listOf(false, true, false), published.map { it.second })
+    }
+
+    @Test
+    fun `skip schema application does not publish native indexes`() {
+        preparedYTDBModel(youTrackDb.provider) {
+            entity("Source")
+            entity("Target")
+        }
+        val model = YTDBModelMetaData(object : YTDBDatabaseProvider by youTrackDb.provider {
+            override val skipSchemaApplication: Boolean get() = true
+        })
+        model.nativeIndexesChanged = { error("Skipped schema application published native indexes") }
+
+        model.buildModel {
+            model.entity("Source") { index(IndexedField("owner", false)) }
+            model.entity("Target")
+        }
+        model.association("Source", "owner", "Target", AssociationEndCardinality._0_n)
+        assertNotNull(model.getEntityMetaData("Source")?.getAssociationEndMetaData("owner"))
+        youTrackDb.withSession { session ->
+            session.assertAssociationNotExist("Source", "Target", "owner")
         }
     }
 

@@ -638,7 +638,7 @@ object ConstraintsUtil: KLogging() {
     }
 
     /**
-     * Properties and associations, that are part of indexes, can't be empty
+     * Properties and associations that are part of unique indexes can't be empty.
      *
      * @param tracker changes tracker
      * @param modelMetaData      model metadata
@@ -662,6 +662,7 @@ object ConstraintsUtil: KLogging() {
 
                     entityMetaData.indexes
                             .asSequence()
+                            .filter { it.isUnique }
                             .flatMap { index -> index.fields.asSequence() }
                             .mapNotNull { indexField ->
                                 if (indexField.isProperty) {

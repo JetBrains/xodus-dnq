@@ -360,7 +360,7 @@ class TransientSessionImpl(
                 }
                 if (exception is RecordDuplicatedException) {
                     val native = (persistentStore as? YTDBPersistentEntityStore)?.admittedNativeLinkIndex(exception.indexName)
-                    val fieldName = native?.linkName ?: exception.indexName.substringAfter("_")
+                    val fieldName = native?.fields?.first()?.name ?: exception.indexName.substringAfter("_")
                         .substringBefore("_targetEntityId_unique").split("_").first()
                     val typeName = native?.sourceClass ?: exception.indexName.substringBefore("_")
                     val detailMessage = exception.message

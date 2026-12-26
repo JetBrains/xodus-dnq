@@ -15,7 +15,6 @@
  */
 package jetbrains.exodus.query.metadata
 
-import com.jetbrains.youtrackdb.api.gremlin.embedded.YTDBEdge
 import com.jetbrains.youtrackdb.api.gremlin.embedded.YTDBVertex
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Direction
@@ -41,9 +40,6 @@ internal fun DatabaseSessionEmbedded.applyIndicesInTx(indices: Map<String, Set<D
 }
 
 internal fun DatabaseSessionEmbedded.initializeIndicesInTx(schemaApplicationResult: SchemaApplicationResult) {
-    // mirrors the startup contract: the complementary-property backfill keeps its own batched
-    // transactions, index creation gets one explicit transaction
-    initializeComplementaryPropertiesForNewIndexedLinks(schemaApplicationResult.newIndexedLinks)
     withTx { it.applyIndices(schemaApplicationResult.indices) }
 }
 
@@ -206,6 +202,11 @@ internal fun oModel(
     return model
 }
 
+internal fun preparedYTDBModel(
+    databaseProvider: YTDBDatabaseProvider,
+    assemble: ModelMetaDataImpl.() -> Unit
+): YTDBModelMetaData = YTDBModelMetaData(databaseProvider).apply { buildModel { assemble() } }
+
 fun ModelMetaDataImpl.entity(
     type: String,
     superType: String? = null,
@@ -224,8 +225,11 @@ fun EntityMetaDataImpl.index(vararg fieldNames: String) {
 
 data class IndexedField(val name: String, val isProperty: Boolean)
 
-fun EntityMetaDataImpl.index(vararg fields: IndexedField) {
+fun EntityMetaDataImpl.index(vararg fields: IndexedField) = index(true, *fields)
+
+fun EntityMetaDataImpl.index(unique: Boolean, vararg fields: IndexedField) {
     val index = IndexImpl()
+    index.setUnique(unique)
     index.fields = fields.map { (fieldName, isProperty) ->
         val field = IndexFieldImpl()
         field.isProperty = isProperty
@@ -305,25 +309,5 @@ internal fun createVertexAndSetLocalEntityId(tx: YTDBStoreTransaction, className
 
 internal fun YTDBVertex.addSimpleEdge(linkName: String, target: YTDBVertex) {
     val edgeClassName = YTDBVertexEntity.edgeClassName(linkName)
-    addEdge( edgeClassName, target)
-}
-
-internal fun YTDBVertex.addIndexedEdge(linkName: String, target: YTDBVertex) {
-    val bag = raw().getTargetLocalEntityIds(linkName)
-    addEdge(YTDBVertexEntity.edgeClassName(linkName), target)
-    bag.add(target.id())
-    raw().setTargetLocalEntityIds(linkName, bag)
-}
-
-internal fun YTDBVertex.deleteIndexedEdge(linkName: String, target: YTDBVertex) {
-    val bag = raw().getTargetLocalEntityIds(linkName)
-
-    for (e in edges(org.apache.tinkerpop.gremlin.structure.Direction.OUT, YTDBVertexEntity.edgeClassName(linkName))) {
-        val edge = e as YTDBEdge
-        if (e.outVertex().id() == target.id()) {
-            e.remove()
-        }
-    }
-    bag.remove(target.id())
-    raw().setTargetLocalEntityIds(linkName, bag)
+    addEdge(edgeClassName, target)
 }

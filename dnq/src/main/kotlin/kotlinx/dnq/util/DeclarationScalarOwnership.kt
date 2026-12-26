@@ -110,7 +110,7 @@ internal fun CompleteDeclarationCapture.expectedScalarOwnership(): Map<String, E
             // Reuse the parent's effective facts for generated indexes owned by ancestors.
             val indexes = (context.indexesByScalar[databaseName].orEmpty() +
                 inherited?.requirements?.indexInputs.orEmpty()).distinct()
-            val required = databaseName in context.required || indexes.isNotEmpty()
+            val required = databaseName in context.required || indexes.any { it.unique }
             val requirements = ScalarLookupRequirements(mandatory = required, nonNull = required,
                 conditionalRequiredCandidate = databaseName in context.conditionalRequiredCandidates, indexInputs = indexes)
             val owner = if (gaps.isEmpty()) inheritedOwner ?: localOwner else null

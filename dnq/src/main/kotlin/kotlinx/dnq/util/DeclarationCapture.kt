@@ -79,6 +79,7 @@ internal class DeclarationFactKind<T : Any> private constructor(val label: Strin
     companion object {
         val TYPE_NAME = DeclarationFactKind<String>("type name")
         val INDEXES = DeclarationFactKind<ExplicitIndexFacts>("explicit indexes")
+        val NON_UNIQUE_INDEXES = DeclarationFactKind<ExplicitIndexFacts>("non-unique composite indexes")
         val INHERITED_SCALAR_INDEXES = DeclarationFactKind<InheritedScalarIndexFacts>("inherited non-unique indexes")
         val KOTLIN_NAME = DeclarationFactKind<String>("Kotlin name")
         val LOGICAL_TYPE = DeclarationFactKind<LogicalScalarType>("logical scalar type")
@@ -243,26 +244,31 @@ internal fun XdModel.captureModelDeclarations(
 
 /** Migration startup reads ordinary composite declarations once, before obtaining any storage. */
 internal fun XdModel.captureMigrationDeclarations(): CompleteDeclarationCapture =
-    TypeCapture(migrationCompositeFacts()).captureModel(this, traversal = null, bindRegisteredOpposites = true)
+    TypeCapture(migrationCompositeFacts()).captureModel(this, traversal = null, bindRegisteredOpposites = true).also { capture ->
+        for (type in capture.declarations.types.values) for (index in type.indexes) {
+            if (index.unique) validateLinkComposite(type.name, index.fields, unique = true)
+        }
+    }
 
-private fun XdModel.migrationCompositeFacts(): Array<DeclarationFact<*>> = hierarchy.values.mapNotNull { node ->
-    val type = node.entityType as? XdNaturalEntityType<*> ?: return@mapNotNull null
-    if (type.usesGetter("getCompositeIndices", List::class.java, XdNaturalEntityType::class.java)) return@mapNotNull null
-    val owner = type.enclosingEntityClass
-    val fields = type.compositeIndices.map { index ->
-        index.map { reference ->
-            val getter = RelationshipMemberSelection.memberGetter(reference, owner)
-            val slots = node.simpleProperties.entries.asSequence() + node.linkProperties.entries.asSequence()
-            val declared = requireNotNull(slots.singleOrNull { (key, slot) ->
-                getter.declaringClass === owner && node.hasRegisteredPropertyOrigin(key, slot) && slot.property.javaGetter == getter
-            }) { "Composite index member is not a unique local declaration: $getter" }
-            require((declared.key in node.simpleProperties) != (declared.key in node.linkProperties)) {
-                "Ambiguous composite index member ${owner.name}::${declared.key}"
-            }
-            declared.key
-        }.toTypedArray()
-    }.toTypedArray()
-    DeclarationFactKind.INDEXES.at(node, ExplicitIndexFacts(*fields))
+private fun XdModel.migrationCompositeFacts(): Array<DeclarationFact<*>> = buildList {
+    for (node in hierarchy.values) {
+        val type = node.entityType as? XdNaturalEntityType<*> ?: continue
+        fun capture(
+            getter: String, kind: DeclarationFactKind<ExplicitIndexFacts>, unique: Boolean,
+            read: () -> List<List<KProperty1<*, *>>>,
+        ) {
+            if (type.usesGetter(getter, List::class.java, XdNaturalEntityType::class.java)) return
+            val fields = read().map { index ->
+                node.exactCompositeMembers(index, unique, localScalarOnly = true)
+                    .map { it.property.name }.toTypedArray()
+            }.toTypedArray()
+            add(kind.at(node, ExplicitIndexFacts(*fields)))
+        }
+        capture("getCompositeIndices", DeclarationFactKind.INDEXES, true) { type.compositeIndices }
+        capture("getNonUniqueCompositeIndices", DeclarationFactKind.NON_UNIQUE_INDEXES, false) {
+            type.nonUniqueCompositeIndices
+        }
+    }
 }.toTypedArray()
 
 internal fun projectLiveIndexDeclarations(
@@ -370,12 +376,13 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
                 val owner = fact(DeclarationFactKind.SCALAR_OWNER, node, slot, key, if (member != null) name else null)
                 captureScalar(node, owner, key, slot, member, conditionalCandidates = null, wholeModel = true)
             }
-            val keys = indexKeys(node)
-            val indexes = indexes(node, name, scalars, keys) { index, position, host, key ->
+            val indexMembers = indexMembers(node)
+            val indexes = indexes(node, name, scalars, indexMembers) { index, position, host, key ->
                 indexLinkSlots[IndexFieldAddress(name, index, position)] = LinkSlotId(names.getValue(host), key)
             }
             DeclarationIndexType(ancestors.asReversed(), scalars.values.toList(),
-                node.linkProperties.mapValues { (key, slot) -> slot.delegate.dbPropertyName ?: key }, indexes, keys)
+                node.linkProperties.mapValues { (key, slot) -> slot.delegate.dbPropertyName ?: key },
+                indexes, indexMembers.map { it.keys })
         }
         val pins = types.mapValues { (name, type) ->
             captureInheritedScalarIndexes(natural, name, type.ancestors) { types.getValue(it).scalars }
@@ -675,9 +682,9 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
             captureScalar(node, declaringOwner, key, scalar, property, conditionalCandidates,
                 wholeModel = scalarOwner != null)
         }
-        val keys = indexKeys(node)
-        val indexes = indexes(node, owner, scalars, keys, indexLink)
-        recordIndexKeys?.invoke(keys)
+        val indexMembers = indexMembers(node)
+        val indexes = indexes(node, owner, scalars, indexMembers, indexLink)
+        recordIndexKeys?.invoke(indexMembers.map { it.keys })
         return TypeDeclaration(
             name = owner,
             isAbstract = Modifier.isAbstract(node.entityType.javaClass.enclosingClass.modifiers),
@@ -690,24 +697,33 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
         )
     }
 
-    private fun indexKeys(node: XdHierarchyNode): List<List<String>> {
+    private data class IndexMembers(val keys: List<String>, val unique: Boolean)
+
+    private fun indexMembers(node: XdHierarchyNode): List<IndexMembers> {
         val natural = node.entityType as? XdNaturalEntityType<*>
-        val known = if (natural == null ||
-            natural.usesGetter("getCompositeIndices", List::class.java, XdNaturalEntityType::class.java)
-        ) ExplicitIndexFacts() else null
-        // The audited base accessor always supplies an empty list. Never read or copy an override.
-        return fact(DeclarationFactKind.INDEXES, node, known = known).indexes
+        fun read(getter: String, kind: DeclarationFactKind<ExplicitIndexFacts>, unique: Boolean): List<IndexMembers> {
+            // The base accessors supply empty lists. Never evaluate an override in plain-data capture.
+            val known = if (natural == null ||
+                natural.usesGetter(getter, List::class.java, XdNaturalEntityType::class.java)
+            ) ExplicitIndexFacts() else null
+            return fact(kind, node, known = known).indexes.map { IndexMembers(it, unique) }
+        }
+        return read("getCompositeIndices", DeclarationFactKind.INDEXES, true) +
+            read("getNonUniqueCompositeIndices", DeclarationFactKind.NON_UNIQUE_INDEXES, false)
     }
 
     private fun indexes(
-        node: XdHierarchyNode, owner: String, scalars: Map<String, ScalarDeclaration>, keys: List<List<String>>,
+        node: XdHierarchyNode, owner: String, scalars: Map<String, ScalarDeclaration>, members: List<IndexMembers>,
         indexLink: ((Int, Int, XdHierarchyNode, String) -> Unit)? = null
-    ): List<IndexDeclaration> = keys.mapIndexed { index, fields ->
-        IndexDeclaration(owner, fields.mapIndexed { position, key ->
+    ): List<IndexDeclaration> = members.mapIndexed { index, (keys, unique) ->
+        val fields = keys.mapIndexed { position, key ->
             scalars[key]?.let { IndexFieldDeclaration(it.databaseName, true) }
                 ?: resolveIndexField(node, key) { host -> indexLink?.invoke(index, position, host, key) }
                 ?: throw IllegalArgumentException("Cannot build composite index by property $owner::$key")
-        })
+        }
+        // Plain unique facts may describe conflicting physical aliases for comparison diagnostics.
+        if (!unique) validateLinkComposite(owner, fields, unique = false)
+        IndexDeclaration(owner, fields, unique)
     }
 
     private fun typeName(node: XdHierarchyNode): String =

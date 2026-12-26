@@ -25,7 +25,9 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME as LOCAL_ID
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.localEntityIdSequenceName
 import jetbrains.exodus.entitystore.youtrackdb.requireClassId
+import jetbrains.exodus.query.metadata.DeclarationRequirement
 import jetbrains.exodus.query.metadata.DeferredIndex
+import jetbrains.exodus.query.metadata.IndexingIntent
 import jetbrains.exodus.query.metadata.applyIndices
 import jetbrains.exodus.query.metadata.applySchema
 import jetbrains.exodus.query.metadata.legacyIndexName
@@ -35,6 +37,7 @@ import kotlinx.dnq.util.IndexFieldAddress
 import kotlinx.dnq.util.NativeLinkIndexes
 import kotlinx.dnq.util.RelationshipFootprint
 import kotlinx.dnq.util.prepareRuntimeModel
+import kotlinx.dnq.util.requiredScalarKeys
 
 /** Owns all migration transactions. The target and launcher custody outlive this runner. */
 internal class ScalarMigrationRunner(
@@ -43,18 +46,19 @@ internal class ScalarMigrationRunner(
     mode: DiskStartupMode,
 ) {
     private val indexes = NativeLinkIndexes.select(capture)
-    val runtimeDeclarations = indexes?.let { capture.withoutNativeIndexes(it.linkAddresses) } ?: capture
-    private val entityNames = runtimeDeclarations.declarations.types.keys
+    val runtimeDeclarations = capture
+    private val storage = indexes?.let { capture.withoutNativeIndexes(it.linkAddresses) } ?: capture
+    private val entityNames = storage.declarations.types.keys
     private val mayBuild = mode == DiskStartupMode.MIGRATE_EXISTING
-    private val groups = ExistingRelationshipMove.selectOperationLocalGroups(runtimeDeclarations)
+    private val groups = ExistingRelationshipMove.selectOperationLocalGroups(storage)
     private val retainedIntermediates = scripts.retainedIntermediates()
 
     init {
-        ScalarSchemaMigration.validateTarget(runtimeDeclarations, groups.footprint, retainedIntermediates)
+        ScalarSchemaMigration.validateTarget(storage, groups.footprint, retainedIntermediates)
     }
 
     private val bootstrap = if (mode == DiskStartupMode.CREATE_ONLY) {
-        runtimeDeclarations.prepareRuntimeModel(includeAssociations = false)
+        storage.prepareRuntimeModel(includeAssociations = false)
     } else null
 
     private data class Preflight(
@@ -116,7 +120,7 @@ internal class ScalarMigrationRunner(
         }
         verifyRuntimeBackings(session, links.installedFootprint)
         val scalars = ScalarSchemaMigration.preflight(
-            runtimeDeclarations, session, current.footprint, state.intermediates,
+            storage, session, current.footprint, state.intermediates,
             storedRelationship = links.installedFootprint,
         )
         if (receipt != null) {
@@ -154,7 +158,7 @@ internal class ScalarMigrationRunner(
         session: DatabaseSessionEmbedded, allowMissing: Boolean, allowPredecessor: Boolean = false,
     ): ExistingRelationshipMove.OperationLocalGroups {
         val installed = indexes?.inspect(session, allowMissing, allowPredecessor).orEmpty()
-        return if (installed.isEmpty()) groups else ExistingRelationshipMove.selectOperationLocalGroups(runtimeDeclarations, installed)
+        return if (installed.isEmpty()) groups else ExistingRelationshipMove.selectOperationLocalGroups(storage, installed)
     }
 
     private fun verifyFinalRelationships(
@@ -222,7 +226,7 @@ internal class ScalarMigrationRunner(
         target.inTransaction(writable = false) { session ->
             verifyFinalRelationships(session, inspectIndexes(session, allowMissing = false))
             ScalarSchemaMigration.preflight(
-                runtimeDeclarations, session, groups.footprint, retainedIntermediates, requireUnchanged = true,
+                storage, session, groups.footprint, retainedIntermediates, requireUnchanged = true,
             )
         }
         // Do not mark origin until committed schema and runtime backings are verified.
@@ -273,20 +277,22 @@ internal class ScalarMigrationRunner(
     }
 }
 
-/** Native declarations have a separate lifecycle; never lower them again as helper-backed indexes. */
+/** The physical plan owns all application indexes. Bootstrap only their fields, with the same nullability. */
 private fun CompleteDeclarationCapture.withoutNativeIndexes(addresses: Set<IndexFieldAddress>): CompleteDeclarationCapture {
     require(indexLinkSlots.keys == addresses) { "Incomplete native index selection" }
     val types = declarations.types.mapValues { (name, type) ->
-        if (type.indexes.isEmpty()) type else {
-            require(type.indexes.indices.all { IndexFieldAddress(name, it, 0) in addresses }) {
-                "Unsupported application index on $name"
-            }
-            type.copy(indexes = emptyList())
+        val required = type.requiredScalarKeys(indexKeys.getValue(name))
+        val scalars = type.scalars.map { scalar ->
+            val requirement = if (scalar.property.kotlinName in required) DeclarationRequirement.REQUIRED else scalar.requirement
+            if (requirement == scalar.requirement && scalar.indexingIntent != IndexingIntent.FORCE_ON) scalar
+            else scalar.copy(requirement = requirement, autoIndexed = false)
         }
+        type.copy(indexes = emptyList(), scalars = scalars)
     }
     return copy(
         declarations = declarations.copy(types = types),
         indexKeys = indexKeys.mapValues { emptyList() },
+        inheritedScalarIndexes = inheritedScalarIndexes.mapValues { emptyList() },
         indexLinkSlots = emptyMap(),
     )
 }

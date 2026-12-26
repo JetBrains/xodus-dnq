@@ -145,7 +145,6 @@ internal fun compareYouTrackDbRelationships(
         .mapValues { (address, field) ->
             LinkDependency(field, bySlot[field.link].orEmpty(), view.installedIndexes[address])
         }
-    comparison.helpers(dependencies, modelClasses)
     return YouTrackDbRelationshipComparison(scalar, claims, target.missingOpposites, comparison.conflicts,
         comparison.diagnostics, comparison.fields, comparison.raw, dependencies, view.stored,
         comparison.outgoingLimits(claims, unverified, openUnverifiedSource))
@@ -245,7 +244,6 @@ private class RelationshipChecks(private val stored: Evidence, private val close
                     val contexts = if (req.role == INCOMING) below + req.owner else listOf(req.owner) + sources
                     for (context in contexts.distinct()) field(req, context, covered && claim.resolved, true)
                 }
-                INDEX_HELPER -> error("Edge requirements cannot contain helpers")
             }
         }
         extraAdjacency(label, bound, complete && knownClaims && !uncertain)
@@ -594,30 +592,6 @@ private class RelationshipChecks(private val stored: Evidence, private val close
             if (kind != null && kind != "LINKBAG" || found.state == ValueState.VALUE) {
                 val form = kind?.takeUnless { it == "LINKBAG" } ?: "VALUE"
                 note(LinkFinding.TYPE, context, req.name, req.role, "LINKBAG", form, vertex.id)
-            }
-        }
-    }
-
-    fun helpers(dependencies: Map<IndexFieldAddress, LinkDependency>, modelClasses: Set<String>) {
-        val groups = dependencies.values.groupBy { dep -> dep.declaration.helper?.let { it.owner to it.name } }
-        for ((key, entries) in groups) {
-            if (key == null) continue
-            val helper = checkNotNull(entries.first().declaration.helper)
-            val claims = entries.flatMap { it.claims }.distinct()
-            val active = claims.filter { helper.owner in it.use.effectiveSources }
-            if (active.map { it.signature() }.distinct().size > 1) {
-                conflicts += LinkConflict(helper.owner, helper.name, claims)
-            }
-            val covered = complete(helper.owner, stored.completedVertexExtents)
-            if (!covered || entries.any { it.claims.isEmpty() } ||
-                claims.any { !it.resolved || helper.owner !in it.use.effectiveSources }) {
-                note(LinkFinding.UNRESOLVED, helper.owner, helper.name, INDEX_HELPER)
-            }
-            val referents = active.map { it.use.target }.filter { it in modelClasses }.distinct()
-            val contexts = descendants[helper.owner] ?: listOf(helper.owner)
-            for (referent in referents.takeIf { it.isNotEmpty() } ?: listOf(null)) {
-                for (context in contexts) field(helper.copy(referent = referent), context,
-                    covered && active.isNotEmpty(), false)
             }
         }
     }

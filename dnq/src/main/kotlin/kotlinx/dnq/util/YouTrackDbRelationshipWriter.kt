@@ -16,7 +16,6 @@
 package kotlinx.dnq.util
 
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
-import com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag
 
 /** Transaction-local changes only. Added RIDs can still be temporary. */
 internal class RelationshipEditReceipt(
@@ -25,7 +24,7 @@ internal class RelationshipEditReceipt(
 )
 
 /**
- * Inactive writer. The caller owns the writable transaction, bookkeeping and commit. If native
+ * The caller owns the writable transaction, bookkeeping and commit. If native
  * application fails the caller must abort the transaction; no partial receipt or retry is valid.
  */
 internal class YouTrackDbRelationshipWriter(private val session: DatabaseSessionEmbedded) {
@@ -34,22 +33,10 @@ internal class YouTrackDbRelationshipWriter(private val session: DatabaseSession
         val tx = session.activeTransaction
         // Vacate both ends of a singleton before installing either replacement. The final bounds
         // have already been checked on the complete plan, including any displaced partners.
-        for (edge in plan.removals) {
-            tx.loadEdge(edge.rid).delete()
-            for (field in edge.binding.requiredHelpers.values.distinct()) {
-                check(edge.source.bag(field.name)?.remove(edge.target.identity) == true) {
-                    "Missing helper [${field.name}] occurrence for ${edge.rid}"
-                }
-            }
-        }
+        for (edge in plan.removals) tx.loadEdge(edge.rid).delete()
         val added = buildList(plan.additions.size) {
             for ((source, target, binding) in plan.additions) {
                 val edge = source.addEdge(target, binding.expected.label)
-                for (field in binding.requiredHelpers.values.distinct()) {
-                    val bag = source.bag(field.name)
-                    if (bag != null) bag.add(target.identity)
-                    else source.setProperty(field.name, LinkBag(session).apply { add(target.identity) })
-                }
                 add(BoundRelationshipEdge(source, target, binding, edge.identity))
             }
         }

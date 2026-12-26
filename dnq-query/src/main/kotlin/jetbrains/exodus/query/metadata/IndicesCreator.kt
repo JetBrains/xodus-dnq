@@ -16,13 +16,8 @@
 package jetbrains.exodus.query.metadata
 
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
-import com.jetbrains.youtrackdb.internal.core.db.record.record.Direction
 import com.jetbrains.youtrackdb.internal.core.index.IndexException
-import com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.edgeClassName
-import jetbrains.exodus.entitystore.youtrackdb.getTargetLocalEntityIds
-import jetbrains.exodus.entitystore.youtrackdb.setTargetLocalEntityIds
 import mu.KotlinLogging
 
 private val log = KotlinLogging.logger {}
@@ -76,17 +71,19 @@ internal class IndicesCreator(
                             ?: throw IllegalStateException("$ownerVertexName not found")
                     appendLine("${dbClass.name}:")
                     withPadding {
-                        for ((_, indexName, properties, unique) in indices) {
+                        for (request in indices) {
+                            val indexName = request.indexName
                             append(indexName)
                             if (!dbSession.schema.indexExists(indexName)) {
                                 val indexType =
-                                    if (unique) SchemaClass.INDEX_TYPE.UNIQUE else SchemaClass.INDEX_TYPE.NOTUNIQUE
+                                    if (request.unique) SchemaClass.INDEX_TYPE.UNIQUE else SchemaClass.INDEX_TYPE.NOTUNIQUE
+                                val fields = (request.nativeFields ?: request.properties).toTypedArray()
                                 if (transactional) {
                                     // createIndex runs in the caller-provided transaction (XD-1283).
                                     // In-tx index creation over classes with pre-existing committed
                                     // rows fails at commit until YTDB-1064 is lifted - accepted.
                                     try {
-                                        dbClass.createIndex(indexName, indexType, *properties.toTypedArray())
+                                        dbClass.createIndex(indexName, indexType, *fields)
                                         appendLine(", created")
                                     } catch (e: IndexException) {
                                         /*
@@ -97,6 +94,7 @@ internal class IndicesCreator(
                                          * sees the winner's index).
                                          */
                                         if (dbSession.schema.indexExists(indexName)) {
+                                            if (request.nativeFields != null) dbSession.validateInstalledNativeIndex(request)
                                             appendLine(", already created (concurrently)")
                                         } else {
                                             throw e
@@ -108,7 +106,7 @@ internal class IndicesCreator(
                                     // branch is removed once YTDB-1064 is lifted and in-tx index
                                     // builds over populated classes are supported upstream.
                                     try {
-                                        dbClass.createIndex(indexName, indexType, *properties.toTypedArray())
+                                        dbClass.createIndex(indexName, indexType, *fields)
                                         appendLine(", created")
                                     } catch (e: Throwable) {
                                         /*
@@ -136,6 +134,7 @@ internal class IndicesCreator(
                                     }
                                 }
                             } else {
+                                if (request.nativeFields != null) dbSession.validateInstalledNativeIndex(request)
                                 appendLine(", already created")
                             }
                         }
@@ -151,51 +150,6 @@ internal class IndicesCreator(
     }
 }
 
-internal fun DatabaseSessionEmbedded.initializeComplementaryPropertiesForNewIndexedLinks(
-    newIndexedLinks: Map<String, Set<String>>, // ClassName -> set of link names
-    commitEvery: Int = 50
-) {
-    if (newIndexedLinks.isEmpty()) return
-
-    var counter = 0
-    withTx {
-        for ((className, indexedLinks) in newIndexedLinks) {
-            /*
-             * Materialize the RIDs first (XD-1283): the batching below commits and re-begins
-             * the transaction mid-loop, which invalidates a lazy vertex stream (and the
-             * vertex handles it yields) bound to the already-committed transaction - writes
-             * on such stale handles are lost. RIDs are plain values that survive transaction
-             * boundaries; every vertex is loaded afresh in the transaction that is current
-             * at its turn.
-             */
-            val rids = activeTransaction.query("select from $className").use { rs ->
-                rs.vertexStream()
-                    .map { (it as Vertex).identity }
-                    .toList()
-            }
-            for (rid in rids) {
-                val vertex = activeTransaction.loadVertex(rid)
-                for (indexedLink in indexedLinks) {
-                    val edgeClassName = edgeClassName(indexedLink)
-                    val targetLocalEntityIds = vertex.getTargetLocalEntityIds(indexedLink)
-                    for (target in vertex.getVertices(Direction.OUT, edgeClassName)) {
-                        targetLocalEntityIds.add(target.identity)
-                    }
-                    vertex.setTargetLocalEntityIds(indexedLink, targetLocalEntityIds)
-                    counter++
-                }
-                // commit at vertex boundaries only: a mid-vertex commit would leave the
-                // freshly loaded handle stale for the vertex's remaining links
-                if (counter >= commitEvery) {
-                    counter = 0
-                    activeTransaction.commit()
-                    begin()
-                }
-            }
-        }
-    }
-}
-
 internal fun legacyIndexName(owner: String, keys: Collection<String>, unique: Boolean): String =
     "${owner}_${keys.sorted().joinToString("_")}${if (unique) "_unique" else ""}".replace(' ', '_')
 
@@ -203,7 +157,9 @@ internal data class DeferredIndex(
     val ownerVertexName: String,
     val indexName: String,
     val properties: Set<String>,
-    val unique: Boolean
+    val unique: Boolean,
+    /** Native DDL field specifications, in declaration order. The physical name uses [properties]. */
+    val nativeFields: List<String>? = null
 ) {
     constructor(ownerVertexName: String, properties: Set<String>, unique: Boolean) : this(
         ownerVertexName,

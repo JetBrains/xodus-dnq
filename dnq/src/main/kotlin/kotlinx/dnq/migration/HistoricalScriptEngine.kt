@@ -408,26 +408,14 @@ internal class HistoricalScriptEngine(
             }
 
             override fun linkedRow(link: MigrationHistoricalDirectedLink): Row? = withRelationship {
-                val source = operationLocalSource(link.owner, link.name)
+                val source = vertex()
                 operationLocalOperations().linkedRow(link.owner, link.name, link.target, source)?.let(::NativeRow)
             }
 
             override fun setLink(link: MigrationHistoricalDirectedLink, target: MigrationRow?) = withRelationship {
-                val source = operationLocalSource(link.owner, link.name)
-                val destination = target?.let { operationLocalTarget(link.owner, link.name, link.target, it) }
-                operationLocalOperations().setLink(link.owner, link.name, link.target, source, destination)
-            }
-
-            private fun operationLocalSource(owner: String, name: String): VertexEntityImpl {
                 val source = vertex()
-                require(source.schemaClassName == owner) { "Wrong source type for $owner.$name" }
-                return source
-            }
-
-            private fun operationLocalTarget(owner: String, name: String, targetType: String, target: MigrationRow): VertexEntityImpl {
-                val destination = relationshipVertex(target)
-                require(destination.schemaClassName == targetType) { "Wrong target type for $owner.$name" }
-                return destination
+                val destination = target?.let { relationshipVertex(it) }
+                operationLocalOperations().setLink(link.owner, link.name, link.target, source, destination)
             }
 
             override fun linkedRows(name: String): List<Row> = related {
@@ -435,19 +423,19 @@ internal class HistoricalScriptEngine(
             }
 
             override fun linkedRows(link: MigrationLinkCollection): List<Row> = withRelationship {
-                val source = operationLocalSource(link.owner, link.name)
+                val source = vertex()
                 operationLocalOperations().linkedRows(link.owner, link.name, link.target, source).map(::NativeRow)
             }
 
             override fun addLink(link: MigrationLinkCollection, target: MigrationRow) = withRelationship {
-                val source = operationLocalSource(link.owner, link.name)
-                val destination = operationLocalTarget(link.owner, link.name, link.target, target)
+                val source = vertex()
+                val destination = relationshipVertex(target)
                 operationLocalOperations().addLink(link.owner, link.name, link.target, source, destination)
             }
 
             override fun removeLink(link: MigrationLinkCollection, target: MigrationRow) = withRelationship {
-                val source = operationLocalSource(link.owner, link.name)
-                val destination = operationLocalTarget(link.owner, link.name, link.target, target)
+                val source = vertex()
+                val destination = relationshipVertex(target)
                 operationLocalOperations().removeLink(link.owner, link.name, link.target, source, destination)
             }
 

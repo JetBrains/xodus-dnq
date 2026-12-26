@@ -91,7 +91,9 @@ internal class ScalarSchemaMigration private constructor(
             // Preflight proved this field physically absent in the whole extent. There is nothing
             // for the engine's create-property type check or data-rewrite pass to examine.
             val linkedType: PropertyTypeInternal? = null
-            owner.createProperty(slot.name, PropertyTypeInternal.convertFromPublicType(change.type), linkedType, true)
+            val property = owner.createProperty(slot.name, PropertyTypeInternal.convertFromPublicType(change.type), linkedType, true)
+            if (change.type == PropertyType.STRING) property.setCollate(CaseInsensitiveCollate.NAME)
+            if (change.type == PropertyType.BOOLEAN) property.setDefaultValue("false")
         }
     }
 
@@ -224,14 +226,14 @@ internal class ScalarSchemaMigration private constructor(
         private val limitFacets = setOf(ScalarFacet.LOWER, ScalarFacet.UPPER)
         private data class ScalarType(val logicalNames: Set<String>, val javaClass: Class<*>)
 
-        // The script engine can write these exact ordinary values. Boolean's DNQ-native default
-        // and payload/custom/collection layouts are not handled by this additive phase.
+        // The script engine writes the native scalar domain, not payload/custom/collection layouts.
         private val scalarTypes = mapOf(
+            PropertyType.BOOLEAN to ScalarType(setOf("boolean"), Boolean::class.javaObjectType),
             PropertyType.STRING to ScalarType(setOf("string"), String::class.java),
             PropertyType.BYTE to ScalarType(setOf("byte"), Byte::class.javaObjectType),
             PropertyType.SHORT to ScalarType(setOf("short"), Short::class.javaObjectType),
             PropertyType.INTEGER to ScalarType(setOf("int", "integer"), Int::class.javaObjectType),
-            PropertyType.LONG to ScalarType(setOf("long"), Long::class.javaObjectType),
+            PropertyType.LONG to ScalarType(setOf("long", "datetime"), Long::class.javaObjectType),
             PropertyType.FLOAT to ScalarType(setOf("float"), Float::class.javaObjectType),
             PropertyType.DOUBLE to ScalarType(setOf("double"), Double::class.javaObjectType),
         )
@@ -391,8 +393,9 @@ internal class ScalarSchemaMigration private constructor(
                     } else {
                         check(verifyAbsent == null || slot !in verifyAbsent) { "Unexpected historical scalar: $path" }
                         val property = checkNotNull(schema.getClass(actual.owner)?.getProperty(actual.name))
+                        val defaultValue = if (type == PropertyType.BOOLEAN) "false" else null
                         check(actual.min == null && actual.max == null && !property.isReadonly &&
-                            property.regexp == null && property.defaultValue == null && property.linkedType == null &&
+                            property.regexp == null && property.defaultValue == defaultValue && property.linkedType == null &&
                             property.linkedClass == null) { "Unsupported stored scalar layout: $path" }
                         if (historical != null) {
                             val collate = property.collate.javaClass

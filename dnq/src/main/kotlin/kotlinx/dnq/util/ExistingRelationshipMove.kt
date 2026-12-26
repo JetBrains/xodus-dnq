@@ -20,6 +20,7 @@ import com.jetbrains.youtrackdb.internal.core.db.record.record.Edge
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.id.RecordId
 import com.jetbrains.youtrackdb.internal.core.index.CompositeIndexDefinition
+import com.jetbrains.youtrackdb.internal.core.index.IndexDefinition
 import com.jetbrains.youtrackdb.internal.core.index.IndexDefinitionFactory
 import com.jetbrains.youtrackdb.internal.core.index.PropertyLinkBagSecondaryIndexDefinition
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
@@ -62,7 +63,7 @@ internal class ExistingRelationshipMove private constructor(
     private val mapping: ExpectedRelationshipMapping,
     private val layout: RelationshipLabelLayout,
     private val exactStockDirected: Boolean = false,
-    private val admittedIndexes: Set<String> = emptySet(),
+    private val nativeGroupIndexes: Set<String>? = null,
 ) {
     val historicalOnly: Boolean get() = mapping.historicalIntent != null
     private val directions = listOfNotNull(primary, reciprocal)
@@ -94,7 +95,17 @@ internal class ExistingRelationshipMove private constructor(
     private val storage = directions.flatMap { it.edge.storage }
     private val bags = storage.filter { it.role == OUTGOING || it.role == INCOMING }
     val vertexFields: Map<String, Set<String>> = bags.groupBy({ it.owner }, { it.name }).mapValues { it.value.toSet() }
-    private val fields = storage.groupBy({ it.owner }, { it.name }).mapValues { it.value.toSet() }
+    private val nativeGroup get() = nativeGroupIndexes != null
+    private val vertexContexts = vertexFields.keys.associateWith { context ->
+        if (nativeGroup) capture.declarations.types.values.filter {
+            it.registrationCategory == NATURAL && (it.name == context || context in it.ancestors)
+        }.mapTo(linkedSetOf()) { it.name } else setOf(context)
+    }
+    private val fields = buildMap<String, MutableSet<String>> {
+        for (field in storage) for (context in vertexContexts[field.owner] ?: setOf(field.owner)) {
+            getOrPut(context) { linkedSetOf() }.add(field.name)
+        }
+    }
     private val helpers = edgeLabels.mapTo(hashSetOf(), ::linkTargetEntityIdPropertyName).also {
         if (layout == RelationshipLabelLayout.DNQ_RUNTIME) {
             for (binding in directions) it.add(linkTargetEntityIdPropertyName(binding.use.end.declaration.databaseName))
@@ -102,9 +113,13 @@ internal class ExistingRelationshipMove private constructor(
     }
     private val classes = fields.keys
 
-    private fun directedContents() = PreparedDirectedLinkContents(
-        primary.label, bags.single { it.role == OUTGOING }, bags.single { it.role == INCOMING }, ::stockField,
-    )
+    private fun directedContents(binding: ExpectedRelationshipBinding = primary): PreparedDirectedLinkContents {
+        val storage = binding.edge.storage
+        return PreparedDirectedLinkContents(binding.label, storage.single { it.role == OUTGOING },
+            storage.single { it.role == INCOMING }, ::stockField, vertexContexts) { owner, name ->
+            bags.any { it.name == name && owner in vertexContexts.getValue(it.owner) }
+        }
+    }
 
     private fun stockVariant(cardinality: AssociationEndCardinality): ExistingRelationshipMove {
         val use = primary.use
@@ -116,14 +131,17 @@ internal class ExistingRelationshipMove private constructor(
             ExpectedRelationshipTarget(mapOf(label to edge), emptyList(), emptyList(), emptyMap()),
         )
         return ExistingRelationshipMove(capture, projected.select(end.property, use.end.slot),
-            null, projected, layout, exactStockDirected = true, admittedIndexes = admittedIndexes)
+            null, projected, layout, exactStockDirected = exactStockDirected, nativeGroupIndexes = nativeGroupIndexes)
     }
 
     /** Metadata-only: a stored predecessor never serves as evidence of actual required coverage. */
     private fun localLayout(session: DatabaseSessionEmbedded): LocalLayout {
-        if (!exactStockDirected) return LocalLayout(this, acquireOriginal(session))
-        val absent = session.schema.getClass(primary.label) == null
-        if (absent) verifyStockDirectedFootprint(session, present = false)
+        if (!exactStockDirected && !nativeGroup) return LocalLayout(this, acquireOriginal(session))
+        val absent = edgeLabels.none { session.schema.getClass(it) != null }
+        if (absent) verifyGroupFootprint(session, present = false)
+        if (reciprocal != null || primary.use.end.declaration.cardinality.isMultiple) {
+            return LocalLayout(this, if (absent) null else acquireOriginal(session))
+        }
         val outgoing = bags.single { it.role == OUTGOING }
         val field = session.schema.getClass(outgoing.owner)?.getProperty(outgoing.name)
         if (requiredSingleton && (absent ||
@@ -171,7 +189,7 @@ internal class ExistingRelationshipMove private constructor(
 
         private fun stockDirected(
             capture: CompleteDeclarationCapture, mapping: ExpectedRelationshipMapping, binding: ExpectedRelationshipBinding,
-            owner: String, target: String, admittedIndexes: Set<String> = emptySet(),
+            owner: String, target: String,
         ): ExistingRelationshipMove {
             require(!owner.equals(target, ignoreCase = true)) { "Stock directed endpoints must be distinct" }
             for (endpoint in listOf(owner, target)) {
@@ -181,7 +199,7 @@ internal class ExistingRelationshipMove private constructor(
                 }
             }
             return ExistingRelationshipMove(capture, binding, null, mapping, RelationshipLabelLayout.DNQ_RUNTIME,
-                exactStockDirected = true, admittedIndexes = admittedIndexes).also { it.requireUncontestedStockDeclarations() }
+                exactStockDirected = true).also { it.requireUncontestedStockDeclarations() }
         }
 
         private fun requireCommitted(session: DatabaseSessionEmbedded) {
@@ -218,7 +236,7 @@ internal class ExistingRelationshipMove private constructor(
             val names = admittedIndexes.toSet()
             val layout = RelationshipLabelLayout.DNQ_RUNTIME
             val mapping = ExpectedRelationshipMapping(capture, layout)
-            val bindings = selectBindings(capture, mapping, layout)
+            val bindings = selectBindings(capture, mapping, layout, nativeGroup = true)
             val byProperty = bindings.associateBy { it.use.end.declaration.property }
             val remaining = bindings.toMutableSet()
             val plans = buildList {
@@ -230,14 +248,8 @@ internal class ExistingRelationshipMove private constructor(
                     require(opposite == null || remaining.remove(opposite)) {
                         "Competing reciprocal relationship at ${binding.use.end.slot}"
                     }
-                    val group = selectGroup(capture, mapping, layout, listOfNotNull(binding, opposite))
-                    val end = group.primary.use.end.declaration
-                    add(if ((end.cardinality == _0_1 || end.cardinality == _1) &&
-                        group.matchesDirectedSingleton(end.property.owner, end.databaseName, end.oppositeType, end.cardinality) &&
-                        !end.oppositeType.equals(end.property.owner, ignoreCase = true) &&
-                        end.databaseNameOverride == null && end.property.kotlinName == end.databaseName) {
-                        stockDirected(capture, mapping, group.primary, end.property.owner, end.oppositeType, names)
-                    } else group)
+                    add(selectGroup(capture, mapping, layout, listOfNotNull(binding, opposite), names)
+                        .also { it.requireUncontestedStockDeclarations() })
                 }
             }
             require(plans.flatMap { it.edgeLabels }.let { labels ->
@@ -248,15 +260,16 @@ internal class ExistingRelationshipMove private constructor(
 
         private fun selectBindings(
             capture: CompleteDeclarationCapture, mapping: ExpectedRelationshipMapping, layout: RelationshipLabelLayout,
+            nativeGroup: Boolean = false,
         ): List<ExpectedRelationshipBinding> {
             val ends = capture.declarations.types.values.flatMap { type -> type.endpoints.map { type to it } }
             val bindings = ends.map { (type, end) ->
                 val slot = LinkSlotId(type.name, end.property.kotlinName)
-                requireConcreteStandalone(capture, type.name)
+                if (!nativeGroup) requireConcreteStandalone(capture, type.name)
                 require(end.registrationCategory == NATURAL && end.installedExtension == null &&
                     end.property.owner == type.name) { "Unsupported existing relationship end $slot" }
                 mapping.select(end.property, slot).also {
-                    require(it.edge.uses.size == 1 && it.use.effectiveSources == setOf(type.name) &&
+                    require(it.edge.uses.size == 1 && (nativeGroup || it.use.effectiveSources == setOf(type.name)) &&
                         it.indexFields.isEmpty()) { "Ambiguous or indexed relationship end $slot" }
                     if (layout == RelationshipLabelLayout.DNQ_RUNTIME || end.endType == DirectedAssociationEnd) {
                         val origin = requireNotNull(it.use.provenance) { "Missing relationship origin for $slot" }
@@ -273,7 +286,7 @@ internal class ExistingRelationshipMove private constructor(
 
         private fun selectGroup(
             capture: CompleteDeclarationCapture, mapping: ExpectedRelationshipMapping, layout: RelationshipLabelLayout,
-            bindings: List<ExpectedRelationshipBinding>,
+            bindings: List<ExpectedRelationshipBinding>, nativeGroupIndexes: Set<String>? = null,
         ): ExistingRelationshipMove {
             val types = capture.declarations.types
             val child = bindings.singleOrNull {
@@ -286,12 +299,16 @@ internal class ExistingRelationshipMove private constructor(
                             ends.all { it.use.end.declaration.cardinality == _0_1 }
                     }?.minBy { it.use.source }
                     ?: bindings.singleOrNull()?.takeIf { it.use.end.declaration.cardinality == _1 }
+                    ?: bindings.takeIf { nativeGroupIndexes != null }?.minBy { it.use.end.slot.host }
             ) { "Expected a supported singleton or optional-many relationship" }
             val forward = primary.use.end.declaration
             val reciprocal = bindings.singleOrNull { it !== primary }
             require(!primary.use.source.equals(primary.use.target, ignoreCase = true)) { "Unsupported existing relationship binding" }
             if (reciprocal == null) {
-                requireConcreteStandalone(capture, primary.use.target)
+                if (nativeGroupIndexes == null) requireConcreteStandalone(capture, primary.use.target)
+                else require(types[primary.use.target]?.registrationCategory == NATURAL) {
+                    "Missing modeled relationship endpoint [${primary.use.target}]"
+                }
                 require(forward.endType == DirectedAssociationEnd && forward.oppositeProperty == null &&
                     forward.oppositeDatabaseNameOverride == null) {
                     "Expected a directed link without a declared inverse"
@@ -300,7 +317,7 @@ internal class ExistingRelationshipMove private constructor(
                 val reverse = reciprocal.use.end.declaration
                 val aggregation = primary === child && reverse.endType == ParentEnd && reverse.cardinality == _0_n
                 val ordinary = forward.endType == UndirectedAssociationEnd && reverse.endType == UndirectedAssociationEnd &&
-                    (reverse.cardinality == _0_n || reverse.cardinality == _0_1)
+                    (nativeGroupIndexes != null || reverse.cardinality == _0_n || reverse.cardinality == _0_1)
                 require((aggregation || ordinary) && primary.use.target == reciprocal.use.source &&
                     reciprocal.use.target == primary.use.source && forward.oppositeProperty == reverse.property &&
                     reverse.oppositeProperty == forward.property) { "Unsupported reciprocal relationship binding" }
@@ -320,19 +337,33 @@ internal class ExistingRelationshipMove private constructor(
             require((reciprocal == null || !primary.label.equals(reciprocal.label, ignoreCase = true)) && types.keys.none {
                 it.equals(primary.label, ignoreCase = true) || reciprocal != null && it.equals(reciprocal.label, ignoreCase = true)
             }) { "Competing declared relationship label" }
-            return ExistingRelationshipMove(capture, primary, reciprocal, mapping, layout)
+            val legacyStock = nativeGroupIndexes != null && reciprocal == null && !forward.cardinality.isMultiple &&
+                forward.databaseNameOverride == null && forward.property.kotlinName == forward.databaseName &&
+                listOf(primary.use.source, primary.use.target).all { isConcreteStandalone(capture, it) }
+            return ExistingRelationshipMove(capture, primary, reciprocal, mapping, layout,
+                exactStockDirected = legacyStock, nativeGroupIndexes = nativeGroupIndexes)
         }
 
         private fun relationshipFootprint(plans: Iterable<ExistingRelationshipMove>) = RelationshipFootprint(
             plans.flatMapTo(linkedSetOf()) { it.edgeLabels },
-            plans.flatMap { it.bags }.groupBy({ it.owner }, { it.name }).mapValues { it.value.toSet() },
+            // Scalar comparison sees effective properties, including every inherited adjacency.
+            buildMap<String, MutableSet<String>> {
+                for (plan in plans) for ((context, fields) in plan.fields) {
+                    if (context !in plan.edgeLabels) getOrPut(context) { linkedSetOf() }.addAll(fields)
+                }
+            },
         )
 
-        private fun requireConcreteStandalone(capture: CompleteDeclarationCapture, name: String) {
+        private fun isConcreteStandalone(capture: CompleteDeclarationCapture, name: String): Boolean {
             val types = capture.declarations.types
-            val type = requireNotNull(types[name]) { "Missing modeled relationship endpoint [$name]" }
-            require(type.registrationCategory == NATURAL && !type.isAbstract && type.ancestors.isEmpty() &&
-                types.values.none { name in it.ancestors }) { "Unsupported existing relationship endpoint [$name]" }
+            val type = types[name] ?: return false
+            return type.registrationCategory == NATURAL && !type.isAbstract && type.ancestors.isEmpty() &&
+                types.values.none { name in it.ancestors }
+        }
+
+        private fun requireConcreteStandalone(capture: CompleteDeclarationCapture, name: String) {
+            require(name in capture.declarations.types) { "Missing modeled relationship endpoint [$name]" }
+            require(isConcreteStandalone(capture, name)) { "Unsupported existing relationship endpoint [$name]" }
         }
     }
 
@@ -476,7 +507,10 @@ internal class ExistingRelationshipMove private constructor(
     ) {
         val needsFinalization = bindings.any { it.tightenTo != null }
         val needsRelaxation = bindings.any { it.relaxFrom != null }
-        val legacyInstalled = bindings.singleOrNull()?.takeUnless { needsFinalization || needsRelaxation }?.installed
+        val legacyInstalled = bindings.singleOrNull()?.takeUnless { needsFinalization || needsRelaxation ||
+            it.plan.vertexContexts.values.any { contexts -> contexts.size != 1 } ||
+            it.plan.vertexFields.keys.any { vertex -> !isConcreteStandalone(capture, vertex) }
+        }?.installed
         private var preparedSchema: OwnedRelationshipSchema? = null
         val hasAbsent = bindings.any { it.installed == null }
         val installedFootprint = if (!hasAbsent) footprint else
@@ -531,8 +565,9 @@ internal class ExistingRelationshipMove private constructor(
         private val current = buildMap {
             for ((plan) in layouts) for (binding in plan.directions) {
                 val end = binding.use.end.declaration
-                if (end.databaseName == end.property.kotlinName && end.databaseNameOverride == null) {
-                    put(LocalLink(binding.use.source, end.databaseName, binding.use.target), LocalEnd(plan, binding))
+                for (owner in binding.use.effectiveSources) {
+                    val key = LocalLink(owner, end.databaseName, binding.use.target)
+                    check(put(key, LocalEnd(plan, binding)) == null) { "Ambiguous current relationship [$owner.${end.databaseName}]" }
                 }
             }
         }
@@ -551,9 +586,12 @@ internal class ExistingRelationshipMove private constructor(
             guard()
             val resolved = current[link] ?: historical.getOrPut(link) {
                 val (owner, name, target) = link
-                val ends = capture.declarations.types[owner]?.endpoints.orEmpty()
-                require(!multiple && name.isNotBlank() && ends.none {
-                    it.databaseName.equals(name, ignoreCase = true) || it.property.kotlinName.equals(name, ignoreCase = true)
+                val ownerType = capture.declarations.types[owner]
+                val visible = ownerType?.let { it.ancestors + owner }.orEmpty()
+                require(!multiple && name.isNotBlank() && visible.none { type ->
+                    capture.declarations.types.getValue(type).endpoints.any {
+                        it.databaseName.equals(name, ignoreCase = true) || it.property.kotlinName.equals(name, ignoreCase = true)
+                    }
                 }) { "No exact declared relationship [$owner.$name]" }
                 val retained = ExpectedRelationshipMapping.historicalDirected(owner, name, target)
                 val intent = checkNotNull(retained.historicalIntent)
@@ -569,9 +607,13 @@ internal class ExistingRelationshipMove private constructor(
         }
 
         private fun operand(row: VertexEntityImpl, type: String) {
-            require(row.boundedToSession === session && row.identity.isPersistent &&
-                tx.loadRecord(row.identity) === row && row.getImmutableSchemaClass(session)?.name == type) {
-                "Foreign, stale or wrong-type operation-local operand at ${row.identity}; expected [$type]"
+            require(row.boundedToSession === session && row.identity.isPersistent && tx.loadRecord(row.identity) === row) {
+                "Foreign or stale operation-local operand at ${row.identity}"
+            }
+            val actual = capture.declarations.types[row.getImmutableSchemaClass(session)?.name]
+            require(actual?.registrationCategory == NATURAL && !actual.isAbstract &&
+                (type == actual.name || type in actual.ancestors)) {
+                "Wrong-type operation-local operand at ${row.identity}; expected [$type]"
             }
         }
 
@@ -581,15 +623,16 @@ internal class ExistingRelationshipMove private constructor(
             val installed = declared?.installed
             val absent = declared != null && installed == null
             val layout = if (absent) {
-                plan.verifyStockDirectedFootprint(session, present = false)
-                plan.directedContents().requireAbsent(session, requireEmptySources = onlyIfEmpty)
+                plan.verifyGroupFootprint(session, present = false)
+                for (direction in plan.directions) plan.directedContents(direction).requireAbsent(session, requireEmptySources = onlyIfEmpty)
                 if (!write) return null
-                val label = plan.primary.label
                 plan.prepareNewStore(session)
-                check(schema.ownsTransaction(session)) { "Relationship layout lost the owned writer" }
-                session.schema.getClass(label).createIndex(legacyIndexName(label, edgeKeys, unique = true),
-                    SchemaClass.INDEX_TYPE.UNIQUE, Edge.DIRECTION_IN, Edge.DIRECTION_OUT)
-                schema.claimNewLayout(label).also { guard() }
+                for (label in plan.edgeLabels) {
+                    check(schema.ownsTransaction(session)) { "Relationship layout lost the owned writer" }
+                    session.schema.getClass(label).createIndex(legacyIndexName(label, edgeKeys, unique = true),
+                        SchemaClass.INDEX_TYPE.UNIQUE, Edge.DIRECTION_IN, Edge.DIRECTION_OUT)
+                }
+                schema.claimNewLayout(plan.edgeLabels).also { guard() }
             } else null
             val facts = plan.observeBound(session, layout)
             declared?.verifyWriterBinding(facts)
@@ -665,16 +708,20 @@ internal class ExistingRelationshipMove private constructor(
         private val expectedParents = mutableMapOf<VertexEntityImpl, ParentLinks?>()
 
         private fun checkHelpers(row: VertexEntityImpl) {
-            check(row.rawEntries.none { it.key in plan.helpers && it.value.exists() }) {
+            check(row.rawEntries.none { entry -> entry.value.exists() &&
+                plan.helpers.any { it.equals(entry.key, ignoreCase = true) } }) {
                 "Unexpected stored relationship index helper on ${row.identity}"
             }
         }
 
         private fun opposite(end: ExpectedRelationshipBinding) = if (end === plan.primary) plan.reciprocal else plan.primary
 
-        private fun outgoing(row: VertexEntityImpl, end: ExpectedRelationshipBinding): List<BoundRelationshipEdge> {
+        private fun outgoing(
+            row: VertexEntityImpl, end: ExpectedRelationshipBinding, allowUnassigned: Boolean = false,
+        ): List<BoundRelationshipEdge> {
             checkHelpers(row)
-            val edges = view.readOutgoing(row, end.use.end.slot)
+            val slot = end.use.end.slot
+            val edges = if (allowUnassigned) view.outgoing(row, slot) else view.readOutgoing(row, slot)
             opposite(end)?.let { view.checkReciprocal(row, it.use.end.slot, edges) }
             val roles = plan.ownership
             if (roles != null) verifyParent(row, roles.takeIf { end === plan.primary })
@@ -685,8 +732,10 @@ internal class ExistingRelationshipMove private constructor(
             return edges
         }
 
-        fun read(row: VertexEntityImpl, end: ExpectedRelationshipBinding): List<BoundRelationshipEdge> {
-            val edges = outgoing(row, end)
+        fun read(
+            row: VertexEntityImpl, end: ExpectedRelationshipBinding, allowUnassigned: Boolean = false,
+        ): List<BoundRelationshipEdge> {
+            val edges = outgoing(row, end, allowUnassigned)
             opposite(end)?.let { inverse ->
                 for (edge in edges) check(outgoing(edge.target, inverse).any { it.target === row }) {
                     "Missing reciprocal bag member for ${edge.rid}"
@@ -700,16 +749,16 @@ internal class ExistingRelationshipMove private constructor(
             return edges
         }
 
-        private fun membership(key: Adjacency): MutableMap<Physical, Physical> = with(key) {
+        private fun membership(key: Adjacency, allowUnassigned: Boolean = false): MutableMap<Physical, Physical> = with(key) {
             val peers = mutableMapOf<Physical, Physical>()
             fun record(peer: Physical, edge: Physical) {
                 check(peers.put(peer, edge) == null) { "Duplicate physical relationship member" }
             }
             if (outgoing) {
-                for (edge in outgoing(row, end)) record(edge.target.identity.key(), edge.rid.key())
+                for (edge in outgoing(row, end, allowUnassigned)) record(edge.target.identity.key(), edge.rid.key())
             } else {
                 checkHelpers(row)
-                for (edge in view.readIncomingFromExactSource(row, end.use.end.slot, end.use.source)) {
+                for (edge in view.readIncoming(row, end.use.end.slot)) {
                     record(edge.source.key(), edge.rid.key())
                 }
             }
@@ -731,7 +780,7 @@ internal class ExistingRelationshipMove private constructor(
         }
 
         fun edit(source: VertexEntityImpl, target: VertexEntityImpl?, end: ExpectedRelationshipBinding, operation: LocalEdit) {
-            val current = read(source, end)
+            val current = read(source, end, allowUnassigned = layout != null)
             if (target != null) checkHelpers(target)
             val alreadyLinked = current.any { it.target === target }
             if (operation == LocalEdit.ADD && alreadyLinked || operation == LocalEdit.REMOVE && !alreadyLinked) return
@@ -744,7 +793,7 @@ internal class ExistingRelationshipMove private constructor(
             }
             val changed = mutableMapOf<Adjacency, MutableMap<Physical, Physical>>()
             fun inspect(key: Adjacency): MutableMap<Physical, Physical> = changed.getOrPut(key) {
-                membership(key).also { current ->
+                membership(key, allowUnassigned = layout != null).also { current ->
                     expected[key]?.let { check(it == current) { "Pending physical membership changed" } }
                 }
             }
@@ -783,7 +832,21 @@ internal class ExistingRelationshipMove private constructor(
             check(plan.observeBound(session, layout) == facts) { "Relationship layout changed within the owned writer" }
             for ((key, peers) in expected) check(membership(key) == peers) { "Pending physical membership changed" }
             for ((child, roles) in expectedParents) verifyParent(child, roles)
-            if (layout != null) return firstUseAssignments(required)
+            if (layout != null) {
+                if (plan.exactStockDirected) return firstUseAssignments(required)
+                for (direction in plan.directions) {
+                    view.visitScopeEdges(direction.label) { edge ->
+                        val source = session.activeTransaction.loadVertex(edge.source) as VertexEntityImpl
+                        val installed = expected[Adjacency(source, direction, outgoing = true)]
+                        check(installed?.get(edge.target.key()) == edge.rid.key()) {
+                            "Untracked relationship membership in new extent [${direction.label}]"
+                        }
+                    }
+                    if (direction.use.end.declaration.cardinality.requiresLink) {
+                        plan.directedContents(direction).requireRequiredRows(view, direction.use.end.slot)
+                    }
+                }
+            }
             if (required) plan.directedContents().requireCoverage(view)
             return null
         }
@@ -913,62 +976,76 @@ internal class ExistingRelationshipMove private constructor(
 
     private fun requireUncontestedStockDeclarations() {
         require(capture.declarations.types.values.none { type ->
-            type.name.equals(primary.label, ignoreCase = true) ||
+            edgeLabels.any { type.name.equals(it, ignoreCase = true) } ||
                 type.scalars.any { scalar -> stockField(scalar.databaseName) } ||
                 type.indexes.any { index -> index.fields.any { !it.isProperty || stockField(it.databaseName) } }
         }) { "Competing stock directed relationship declaration" }
     }
 
     /** Catalog proof only: no endpoint rows or index entries are opened for absent or unchanged startup. */
-    private fun verifyStockDirectedFootprint(session: DatabaseSessionEmbedded, present: Boolean) {
+    private fun verifyGroupFootprint(session: DatabaseSessionEmbedded, present: Boolean) {
         val schema = session.schema
-        val label = primary.label
         val scope = if (historicalOnly) "historical" else "directed"
-        for (name in vertexFields.keys) {
+        for ((_, contexts) in vertexContexts) for (name in contexts) {
+            val type = capture.declarations.types.getValue(name)
             val cls = schema.getClass(name)
-            check(cls != null && cls.name == name && !cls.isAbstract && cls.isVertexType &&
-                cls.superClassesNames.singleOrNull() == "V" && cls.collectionIds.isNotEmpty()) {
+            val parent = type.ancestors.lastOrNull() ?: "V"
+            val bases = cls?.superClassesNames
+            // DNQ can use concrete storage for a Kotlin-abstract base, but not the reverse.
+            check(cls != null && cls.name == name && cls.isVertexType && (!cls.isAbstract || type.isAbstract) &&
+                (cls.isAbstract || cls.collectionIds.isNotEmpty()) &&
+                (bases?.singleOrNull() == parent || parent != "V" && bases?.size == 2 && "V" in bases && parent in bases)) {
                 "Invalid $scope endpoint class [$name]"
             }
         }
         for (cls in schema.classes) {
-            check(!cls.name.equals(label, ignoreCase = true) || present && cls.name == label) {
-                "Competing $scope edge class [${cls.name}]"
-            }
-            check(cls.superClassesNames.none { it in classes }) { "Competing $scope subclass [${cls.name}]" }
+            val label = edgeLabels.firstOrNull { it.equals(cls.name, ignoreCase = true) }
+            check(label == null || present && cls.name == label) { "Competing $scope edge class [${cls.name}]" }
+            check(cls.name in fields && cls.name !in edgeLabels ||
+                cls.superClassesNames.none { it in fields }) { "Competing $scope subclass [${cls.name}]" }
             for (property in cls.declaredProperties) {
-                if (!stockField(property.name) && !property.linkedClass?.name.equals(label, ignoreCase = true)) continue
+                if (!stockField(property.name) && edgeLabels.none { it.equals(property.linkedClass?.name, ignoreCase = true) }) continue
                 check(present && bags.any { it.owner == cls.name && it.name == property.name }) {
                     "Unexpected $scope field [${cls.name}.${property.name}]"
                 }
             }
         }
 
-        val expectedIndex = legacyIndexName(label, edgeKeys, unique = true)
-        val outgoing = bags.single { it.role == OUTGOING }
-        var found = false
+        val stock = edgeLabels.associateBy { legacyIndexName(it, edgeKeys, unique = true) }
+        val outgoing = bags.filter { it.role == OUTGOING }.associateBy { it.name }
+        val found = hashSetOf<String>()
         for (index in session.sharedContext.indexManager.getIndexes(session)) {
             val definition = index.definition
-            val fields = definition?.properties.orEmpty()
-            val competingField = fields.any { stockField(IndexDefinitionFactory.extractFieldName(it)) }
-            if (!index.name.equals(expectedIndex, ignoreCase = true) &&
-                !definition?.className.equals(label, ignoreCase = true) && !competingField) continue
-            // The caller independently verifies the full native definition. Admission is limited to this exact bag.
-            if (present && index.name in admittedIndexes && !index.name.equals(expectedIndex, ignoreCase = true) &&
-                index.type == SchemaClass.INDEX_TYPE.UNIQUE.name && definition is CompositeIndexDefinition &&
-                definition.className == outgoing.owner && fields.size == 2 &&
-                IndexDefinitionFactory.extractFieldName(fields[0]) == outgoing.name &&
-                !stockField(IndexDefinitionFactory.extractFieldName(fields[1])) &&
-                definition.indexDefinitions.let { components ->
-                    components.size == 2 && components[0] is PropertyLinkBagSecondaryIndexDefinition &&
-                        components[1] !is PropertyLinkBagSecondaryIndexDefinition
-                }) continue
-            check(present && !found && index.name == expectedIndex && index.type == SchemaClass.INDEX_TYPE.UNIQUE.name &&
-                definition?.className == label && definition.properties == edgeKeys && definition.types.size == edgeKeys.size &&
+            val stockName = stock.keys.firstOrNull { it.equals(index.name, ignoreCase = true) }
+            val edgeOwner = edgeLabels.any { it.equals(definition?.className, ignoreCase = true) }
+            val keys = definition?.properties.orEmpty().map(IndexDefinitionFactory::extractFieldName)
+            if (stockName == null && !edgeOwner && keys.none(::stockField)) continue
+
+            // The caller has independently verified the whole definition; a name never admits an incoming
+            // bag, helper, wrong source class, or the backing of an absent relationship.
+            if (present && stockName == null && !edgeOwner && index.name in nativeGroupIndexes.orEmpty() &&
+                definition != null && admittedOutgoing(keys, definition.className,
+                    (definition as? CompositeIndexDefinition)?.indexDefinitions ?: listOf(definition), outgoing)) continue
+
+            check(present && stockName != null && stockName == index.name && found.add(index.name) &&
+                index.type == SchemaClass.INDEX_TYPE.UNIQUE.name && definition != null && definition.className == stock[stockName] &&
+                definition.properties == edgeKeys && definition.types.size == edgeKeys.size &&
                 definition.types.all { it == PropertyTypeInternal.LINK }) { "Unexpected $scope relationship index [${index.name}]" }
-            found = true
         }
-        check(found == present) { "Missing stock $scope relationship index [$expectedIndex]" }
+        if (exactStockDirected) {
+            val expected = stock.keys.single()
+            check((expected in found) == present) { "Missing stock $scope relationship index [$expected]" }
+        }
+    }
+
+    private fun admittedOutgoing(
+        fields: List<String>, context: String?, components: List<IndexDefinition>,
+        outgoing: Map<String, ExpectedLinkStorage>,
+    ): Boolean = fields.size == components.size && fields.indices.all { position ->
+        val field = fields[position]
+        !stockField(field) || outgoing[field]?.let { bag ->
+            context != null && context in vertexContexts.getValue(bag.owner) && components[position] is PropertyLinkBagSecondaryIndexDefinition
+        } == true
     }
 
     private fun observe(session: DatabaseSessionEmbedded): BindingFacts {
@@ -979,25 +1056,33 @@ internal class ExistingRelationshipMove private constructor(
     /** Caller supplies the normal committed-schema guard or the private newly owned layout guard. */
     private fun observeBound(session: DatabaseSessionEmbedded, owned: OwnedNewRelationshipLayout? = null): BindingFacts {
         val binder = YouTrackDbRelationshipOperationBinding(capture, mapping)
-        for (selection in selections) {
-            when (val bound = binder.bind(session, selection, selection.slot.host)) {
-                is RelationshipOperationCheck.Prepared -> Unit
-                is RelationshipOperationCheck.Rejected -> error("${bound.failure} ${bound.context}: ${bound.reason}")
+        for ((selection, direction) in selections.zip(directions)) {
+            fun bind(source: String, target: String? = null) {
+                when (val bound = binder.bind(session, selection, source, target)) {
+                    is RelationshipOperationCheck.Prepared -> Unit
+                    is RelationshipOperationCheck.Rejected -> error("${bound.failure} ${bound.context}: ${bound.reason}")
+                }
+            }
+            for (source in vertexContexts.getValue(direction.use.source)) bind(source)
+            for (target in vertexContexts.getValue(direction.use.target)) {
+                if (target != direction.use.target) bind(direction.use.source, target)
             }
         }
         val schema = session.schema
-        if (exactStockDirected) verifyStockDirectedFootprint(session, present = true)
+        if (nativeGroup || exactStockDirected) verifyGroupFootprint(session, present = true)
         for (cls in schema.classes) {
-            check(cls.superClassesNames.none { it in classes }) { "Competing relationship subclass [${cls.name}]" }
-            for (bag in bags) {
-                check(cls.name == bag.owner || !cls.existsProperty(bag.name)) {
-                    "Competing relationship field [${cls.name}.${bag.name}]"
+            if (!nativeGroup) {
+                check(cls.superClassesNames.none { it in classes }) { "Competing relationship subclass [${cls.name}]" }
+                for (bag in bags) {
+                    check(cls.name == bag.owner || !cls.existsProperty(bag.name)) {
+                        "Competing relationship field [${cls.name}.${bag.name}]"
+                    }
+                }
+                check(cls.name !in vertexFields || helpers.none(cls::existsProperty)) {
+                    "Unexpected relationship index helper on [${cls.name}]"
                 }
             }
-            check(cls.name !in vertexFields || helpers.none(cls::existsProperty)) {
-                "Unexpected relationship index helper on [${cls.name}]"
-            }
-            if (ownership != null && cls.name in vertexFields) {
+            if (ownership != null && cls.name in fields && cls.name !in edgeLabels) {
                 check(!cls.existsProperty(PARENT_TO_CHILD_FIELD) && !cls.existsProperty(CHILD_TO_PARENT_FIELD)) {
                     "Unexpected declared aggregation roles on [${cls.name}]"
                 }
@@ -1005,7 +1090,7 @@ internal class ExistingRelationshipMove private constructor(
         }
         val reader = YouTrackDbRelationshipEvidenceReader()
         val facts = reader.readSchemaFields(session, fields, primary.label)
-        if (reciprocal == null || collectionOnly || replacementOnly || ownership != null) for (field in storage) {
+        if (nativeGroup || reciprocal == null || collectionOnly || replacementOnly || ownership != null) for (field in storage) {
             val installed = schema.getClass(field.owner).getProperty(field.name)
             check(!installed.isReadonly && installed.regexp == null && installed.defaultValue == null &&
                 (field.bounds != null || installed.min == null && installed.max == null &&
@@ -1021,12 +1106,14 @@ internal class ExistingRelationshipMove private constructor(
         }
         val collections = classes.associateWith { name ->
             val cls = checkNotNull(schema.getClass(name))
-            check((if (name in edgeLabels) cls.isEdgeType else cls.isVertexType) && cls.collectionIds.isNotEmpty()) {
+            check(if (name in edgeLabels) cls.isEdgeType && cls.collectionIds.isNotEmpty()
+                else cls.isVertexType && (cls.isAbstract || cls.collectionIds.isNotEmpty())) {
                 "Missing concrete relationship extent for [$name]"
             }
-            cls.collectionIds.toSet().also { ids ->
+            val ids = if (cls.isAbstract) emptySet() else cls.collectionIds.toSet()
+            ids.also {
                 check(ids.all {
-                    if (owned?.label == name) owned.ownsCollection(session, it)
+                    if (owned != null && name in owned.labels) owned.ownsCollection(session, name, it)
                     else it >= 0 && schema.getClassByCollectionId(it)?.name == name
                 }) {
                     "Unknown relationship extent owner for [$name]: collections=$ids, reverse=" +
@@ -1053,7 +1140,7 @@ internal class ExistingRelationshipMove private constructor(
         requireCommitted(session)
         requireCallerView(session)
         if (session.schema.getClass(primary.label) != null) return acquireOriginal(session)
-        verifyStockDirectedFootprint(session, present = false)
+        verifyGroupFootprint(session, present = false)
         return null
     }
 
@@ -1296,7 +1383,7 @@ internal class ExistingRelationshipMove private constructor(
             if (reciprocal != null) return members(target, reciprocal)
             check(view.type(target) == primary.use.target)
             checkHelpers(target)
-            val incoming = view.readIncomingFromExactSource(target, primary.use.end.slot, primary.use.source)
+            val incoming = view.readIncoming(target, primary.use.end.slot, exactSource = primary.use.source)
             return Members(emptyMap(), incoming.associate { it.source.key() to it.rid.key() })
         }
 

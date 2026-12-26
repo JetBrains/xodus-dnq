@@ -16,12 +16,13 @@
 package kotlinx.dnq.linkConstraints
 
 import com.google.common.truth.Truth.assertThat
+import com.jetbrains.youtrackdb.internal.core.index.CompositeKey
 import jetbrains.exodus.database.LinkChange
 import jetbrains.exodus.database.TransientEntity
 import jetbrains.exodus.entitystore.Entity
+import jetbrains.exodus.entitystore.youtrackdb.RIDEntityId
+import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransactionImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity
-import jetbrains.exodus.entitystore.youtrackdb.getTargetLocalEntityIds
-import jetbrains.exodus.entitystore.youtrackdb.raw
 import kotlinx.dnq.*
 import kotlinx.dnq.link.OnDeletePolicy
 import kotlinx.dnq.query.toList
@@ -56,7 +57,7 @@ class BulkOutgoingClearTest : DBTest() {
         companion object : XdNaturalEntityType<ItemB>()
     }
 
-    /** The link takes part in a unique composite index, so it has a complementary bag. */
+    /** Each item contributes one (target RID, key) entry. */
     class KeyedRoot(entity: Entity) : XdEntity(entity) {
         companion object : XdNaturalEntityType<KeyedRoot>() {
             override val compositeIndices = listOf(listOf(KeyedRoot::items, KeyedRoot::key))
@@ -92,8 +93,15 @@ class BulkOutgoingClearTest : DBTest() {
     private fun rawEdges(entity: XdEntity, linkName: String = "items") =
         persistent(entity).countLinksUpTo(linkName, Int.MAX_VALUE)
 
-    private fun rawBagSize(entity: XdEntity, linkName: String = "items") =
-        persistent(entity).vertex.raw().getTargetLocalEntityIds(linkName).size()
+    private fun assertKeyOwners(root: KeyedRoot, items: List<Item>) {
+        val session = (store.persistentStore.currentTransaction as YTDBStoreTransactionImpl).activeYtdbSession()
+        val index = checkNotNull(session.sharedContext.indexManager.getIndex(session, "KeyedRoot_key_out_items_link_unique"))
+        val source = (root.entityId as RIDEntityId).asOId()
+        for (item in items) {
+            val key = CompositeKey((item.entityId as RIDEntityId).asOId(), root.key)
+            index.getRids(session, key).use { assertThat(it.toList()).containsExactly(source) }
+        }
+    }
 
     private fun linkChange(entity: XdEntity, linkName: String = "items"): LinkChange? =
         store.threadSession!!.transientChangesTracker
@@ -314,16 +322,15 @@ class BulkOutgoingClearTest : DBTest() {
     }
 
     @Test
-    fun `companion bag of an indexed link is emptied and its unique index is free in the same transaction`() {
+    fun `clearing an indexed link releases its unique keys in the same transaction`() {
         val (root, items) = transactional {
             val items = mixedItems()
             KeyedRoot.new { key = "k"; items.forEach { this.items.add(it) } } to items
         }
         transactional {
-            assertThat(rawBagSize(root)).isEqualTo(items.size)
+            assertKeyOwners(root, items)
             root.delete()
             assertThat(rawEdges(root)).isEqualTo(0)
-            assertThat(rawBagSize(root)).isEqualTo(0)
             // the same (target, key) pairs are unique again
             KeyedRoot.new { key = "k"; items.forEach { this.items.add(it) } }
         }
@@ -331,12 +338,12 @@ class BulkOutgoingClearTest : DBTest() {
             val current = KeyedRoot.all().toList().single()
             assertThat(current).isNotEqualTo(root)
             assertThat(current.items.toList()).containsExactlyElementsIn(items)
-            assertThat(rawBagSize(current)).isEqualTo(items.size)
+            assertKeyOwners(current, items)
         }
     }
 
     @Test
-    fun `a rolled back deletion restores the companion bag`() {
+    fun `a rolled back deletion restores native index ownership`() {
         val (root, items) = transactional {
             val items = mixedItems()
             KeyedRoot.new { key = "k"; items.forEach { this.items.add(it) } } to items
@@ -348,7 +355,7 @@ class BulkOutgoingClearTest : DBTest() {
             }
         }
         transactional {
-            assertThat(rawBagSize(root)).isEqualTo(items.size)
+            assertKeyOwners(root, items)
             assertThat(rawEdges(root)).isEqualTo(items.size)
             assertThat(root.items.toList()).containsExactlyElementsIn(items)
         }

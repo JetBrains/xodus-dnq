@@ -15,13 +15,16 @@
  */
 package jetbrains.exodus.entitystore.youtrackdb
 
+import com.jetbrains.youtrackdb.api.DatabaseType
+import com.jetbrains.youtrackdb.api.gremlin.embedded.YTDBVertex
+import com.jetbrains.youtrackdb.internal.core.db.record.record.Direction
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
+import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import io.mockk.every
 import io.mockk.mockk
 import jetbrains.exodus.entitystore.Entity
 import jetbrains.exodus.entitystore.EntityRemovedInDatabaseException
 import jetbrains.exodus.entitystore.PersistentEntityId
-import com.jetbrains.youtrackdb.api.gremlin.embedded.YTDBVertex
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.linkTargetEntityIdPropertyName
 import jetbrains.exodus.entitystore.youtrackdb.iterate.YTDBVertexEntityIterable
 import jetbrains.exodus.entitystore.youtrackdb.testutil.*
@@ -37,7 +40,7 @@ import kotlin.test.*
 class YTDBEntityTest : OTestMixin {
     @Rule
     @JvmField
-    val youTrackDbRule = InMemoryYouTrackDB()
+    val youTrackDbRule = InMemoryYouTrackDB(databaseType = DatabaseType.DISK)
 
     override val youTrackDb = youTrackDbRule
 
@@ -575,15 +578,7 @@ class YTDBEntityTest : OTestMixin {
     @Test
     fun `delete links`() {
         val linkName = "link"
-        youTrackDb.withSession { session ->
-            session.schema.createEdgeClass(YTDBVertexEntity.edgeClassName(linkName))
-            val oClass = session.schema.getClass(Issues.CLASS)!!
-            // pretend that the link is indexed
-            oClass.createProperty(
-                linkTargetEntityIdPropertyName(linkName),
-                PropertyType.LINKBAG
-            )
-        }
+        createLinkClass(linkName, indexed = true)
 
         val issueA = youTrackDb.createIssue("A")
         val issueB = youTrackDb.createIssue("B")
@@ -595,6 +590,7 @@ class YTDBEntityTest : OTestMixin {
             issueA.addLink(linkName, issueC)
             issueA.addLink(linkName, issueD)
         }
+        prepareLinkIndex(linkName)
 
         youTrackDb.withStoreTx {
             issueA.deleteLink(linkName, issueB)
@@ -603,25 +599,18 @@ class YTDBEntityTest : OTestMixin {
             val links = issueA.getLinks(linkName)
             assertEquals(1, links.size())
             assertTrue(links.any { it.id == issueD.id })
-
-            val bag = issueA.vertex.raw().getTargetLocalEntityIds(linkName)
-            assertEquals(1, bag.size())
-            assertTrue(bag.contains(issueD.vertex.id()))
+        }
+        youTrackDb.withStoreTx { tx ->
+            tx.assertIndexOwners(linkName, issueB)
+            tx.assertIndexOwners(linkName, issueC)
+            tx.assertIndexOwners(linkName, issueD, issueA)
         }
     }
 
     @Test
     fun `set links`() {
         val linkName = "link"
-        youTrackDb.withSession { session ->
-            session.schema.createEdgeClass(YTDBVertexEntity.edgeClassName(linkName))
-            val oClass = session.schema.getClass(Issues.CLASS)!!
-            // pretend that the link is indexed
-            oClass.createProperty(
-                linkTargetEntityIdPropertyName(linkName),
-                PropertyType.LINKBAG
-            )
-        }
+        createLinkClass(linkName, indexed = true)
 
         val issueA = youTrackDb.createIssue("A")
         val issueB = youTrackDb.createIssue("B")
@@ -630,45 +619,36 @@ class YTDBEntityTest : OTestMixin {
         youTrackDb.withStoreTx {
             assertTrue(issueA.setLink(linkName, issueB))
             assertFalse(issueA.setLink(linkName, issueB))
-
             assertEquals(issueB, issueA.getLink(linkName))
-            val bag = issueA.vertex.raw().getTargetLocalEntityIds(linkName)
-            assertEquals(1, bag.size())
-            assertTrue(bag.contains(issueB.vertex.id()))
         }
+        prepareLinkIndex(linkName)
 
-        youTrackDb.withStoreTx {
+        youTrackDb.withStoreTx { tx ->
+            tx.assertIndexOwners(linkName, issueB, issueA)
             assertTrue(issueA.setLink(linkName, issueC))
-
             assertEquals(issueC, issueA.getLink(linkName))
-            val bag = issueA.vertex.raw().getTargetLocalEntityIds(linkName)
-            assertEquals(1, bag.size())
-            assertTrue(bag.contains(issueC.vertex.id()))
         }
 
-        youTrackDb.withStoreTx {
+        youTrackDb.withStoreTx { tx ->
+            tx.assertIndexOwners(linkName, issueB)
+            tx.assertIndexOwners(linkName, issueC, issueA)
             assertTrue(issueA.setLink(linkName, issueB.id))
             assertFalse(issueA.setLink(linkName, issueB.id))
-
             assertEquals(issueB, issueA.getLink(linkName))
-            val bag = issueA.vertex.raw().getTargetLocalEntityIds(linkName)
-            assertEquals(1, bag.size())
-            assertTrue(bag.contains(issueB.vertex.id()))
         }
+        youTrackDb.withStoreTx { tx ->
+            tx.assertIndexOwners(linkName, issueB, issueA)
+            tx.assertIndexOwners(linkName, issueC)
+            assertTrue(issueA.setLink(linkName, null))
+            assertNull(issueA.getLink(linkName))
+        }
+        youTrackDb.withStoreTx { tx -> tx.assertIndexOwners(linkName, issueB) }
     }
 
     @Test
     fun `should delete all links`() {
         val linkName = "link"
-        youTrackDb.withSession { session ->
-            session.schema.createEdgeClass(YTDBVertexEntity.edgeClassName(linkName))
-            val oClass = session.schema.getClass(Issues.CLASS)!!
-            // pretend that the link is indexed
-            oClass.createProperty(
-                linkTargetEntityIdPropertyName(linkName),
-                PropertyType.LINKBAG
-            )
-        }
+        createLinkClass(linkName, indexed = true)
 
         val issueA = youTrackDb.createIssue("A")
         val issueB = youTrackDb.createIssue("B")
@@ -678,14 +658,15 @@ class YTDBEntityTest : OTestMixin {
             issueA.addLink(linkName, issueB)
             issueA.addLink(linkName, issueC)
         }
+        prepareLinkIndex(linkName)
 
         youTrackDb.withStoreTx {
             issueA.deleteLinks(linkName)
-            val links = issueA.getLinks(linkName)
-            assertEquals(0, links.size())
-            // the complementary property must also be cleared
-            val bag = issueA.vertex.raw().getTargetLocalEntityIds(linkName)
-            assertEquals(0, bag.size())
+            assertEquals(0, issueA.getLinks(linkName).size())
+        }
+        youTrackDb.withStoreTx { tx ->
+            tx.assertIndexOwners(linkName, issueB)
+            tx.assertIndexOwners(linkName, issueC)
         }
     }
 
@@ -778,19 +759,42 @@ class YTDBEntityTest : OTestMixin {
         }
     }
 
+    private fun outgoingBag(linkName: String) =
+        VertexEntityImpl.getEdgeLinkFieldName(Direction.OUT, YTDBVertexEntity.edgeClassName(linkName), true)
+
+    private fun linkIndexName(linkName: String) = "${Issues.CLASS}_${outgoingBag(linkName)}"
+
     private fun createLinkClass(linkName: String, indexed: Boolean = false) {
         youTrackDb.withSession { session ->
-            session.schema.createEdgeClass(YTDBVertexEntity.edgeClassName(linkName))
+            val edge = session.schema.createEdgeClass(YTDBVertexEntity.edgeClassName(linkName))
             if (indexed) {
-                // pretend that the link is indexed
                 session.schema.getClass(Issues.CLASS)!!
-                    .createProperty(linkTargetEntityIdPropertyName(linkName), PropertyType.LINKBAG)
+                    .createProperty(outgoingBag(linkName), PropertyType.LINKBAG, edge)
             }
         }
     }
 
+    private fun prepareLinkIndex(linkName: String) {
+        youTrackDb.withSession { session ->
+            val source = session.schema.getClass(Issues.CLASS)!!
+            source.createIndex(linkIndexName(linkName), "NOTUNIQUE", null,
+                mapOf("ignoreNullValues" to true), *arrayOf("${outgoingBag(linkName)} by value"))
+            assertFalse(source.existsProperty(linkTargetEntityIdPropertyName(linkName)))
+        }
+    }
+
+    private fun YTDBStoreTransactionImpl.assertIndexOwners(
+        linkName: String, target: YTDBVertexEntity, vararg owners: YTDBVertexEntity,
+    ) {
+        val session = activeYtdbSession()
+        val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, linkIndexName(linkName)))
+        val actual = index.getRids(session, target.vertex.id()).use { it.toList() }
+        assertEquals(owners.map { it.vertex.id() }.toSet(), actual.toSet(), "Index owners for ${target.id}")
+        assertEquals(owners.size, actual.size, "Index entry count for ${target.id}")
+    }
+
     @Test
-    fun `deleteLinksToAll removes exactly thdfffggghghgdd selected edges in order and clears the companion bag`() {
+    fun `deleteLinksToAll removes exactly the selected edges in order and clears their index entries`() {
         val linkName = "link"
         createLinkClass(linkName, indexed = true)
         val source = youTrackDb.createIssue("source")
@@ -798,10 +802,11 @@ class YTDBEntityTest : OTestMixin {
         val targets = (1..4).map { youTrackDb.createIssue("target$it") }
         youTrackDb.withStoreTx {
             targets.forEach { source.addLink(linkName, it) }
-            // an incoming edge and another link name must not be touched
+            // Incoming edges and edges from another source must not be touched.
             targets[0].addLink(linkName, source)
             other.addLink(linkName, targets[0])
         }
+        prepareLinkIndex(linkName)
 
         youTrackDb.withStoreTx {
             val selection = listOf(targets[2], targets[0], targets[3], targets[1])
@@ -809,15 +814,16 @@ class YTDBEntityTest : OTestMixin {
             assertTrue(source.deleteLinksToAll(linkName, selection) { removed.add(it) })
             assertEquals(listOf(0, 1, 2, 3), removed)
             assertEquals(0, source.countLinksUpTo(linkName, 10))
-            assertEquals(0, source.vertex.raw().getTargetLocalEntityIds(linkName).size())
             assertEquals(listOf(source.id), targets[0].getLinks(linkName).map { it.id })
             assertEquals(listOf(targets[0].id), other.getLinks(linkName).map { it.id })
         }
 
-        youTrackDb.withStoreTx {
+        youTrackDb.withStoreTx { tx ->
             assertEquals(0, source.countLinksUpTo(linkName, 10))
-            assertEquals(0, source.vertex.raw().getTargetLocalEntityIds(linkName).size())
             assertEquals(listOf(source.id), targets[0].getLinks(linkName).map { it.id })
+            tx.assertIndexOwners(linkName, source, targets[0])
+            tx.assertIndexOwners(linkName, targets[0], other)
+            targets.drop(1).forEach { tx.assertIndexOwners(linkName, it) }
         }
     }
 
@@ -829,12 +835,12 @@ class YTDBEntityTest : OTestMixin {
         val unlinked = youTrackDb.createIssue("unlinked")
         val targets = (1..3).map { youTrackDb.createIssue("target$it") }
         youTrackDb.withStoreTx { targets.forEach { source.addLink(linkName, it) } }
+        prepareLinkIndex(linkName)
 
-        youTrackDb.withStoreTx { tx ->
-            fun assertDeclined(selection: List<YTDBVertexEntity>, edges: Int = 3) {
+        val extra = youTrackDb.withStoreTx { tx ->
+            fun assertDeclined(selection: List<YTDBVertexEntity>, expected: List<YTDBVertexEntity> = targets) {
                 assertFalse(source.deleteLinksToAll(linkName, selection) { fail("nothing may be removed") })
-                assertEquals(edges, source.countLinksUpTo(linkName, 10))
-                assertEquals(edges, source.vertex.raw().getTargetLocalEntityIds(linkName).size())
+                assertEquals(expected.map { it.id }, source.getLinks(linkName).map { it.id })
             }
             // an adjacent edge that is not selected
             assertDeclined(targets.take(2))
@@ -848,7 +854,13 @@ class YTDBEntityTest : OTestMixin {
             // a new edge is seen by the guard: the selection is no longer complete
             val extra = tx.createIssue("extra")
             source.addLink(linkName, extra)
-            assertDeclined(targets, edges = 4)
+            assertDeclined(targets, expected = targets + extra)
+            extra
+        }
+        youTrackDb.withStoreTx { tx ->
+            targets.forEach { tx.assertIndexOwners(linkName, it, source) }
+            tx.assertIndexOwners(linkName, unlinked)
+            tx.assertIndexOwners(linkName, extra, source)
             assertTrue(source.deleteLinksToAll(linkName, targets + extra) { })
             assertEquals(0, source.countLinksUpTo(linkName, 10))
         }
@@ -876,6 +888,7 @@ class YTDBEntityTest : OTestMixin {
         val source = youTrackDb.createIssue("source")
         val targets = (1..4).map { youTrackDb.createIssue("target$it") }
         youTrackDb.withStoreTx { targets.forEach { source.addLink(linkName, it) } }
+        prepareLinkIndex(linkName)
 
         youTrackDb.withStoreTx {
             val seen = mutableListOf<Int>()
@@ -887,12 +900,13 @@ class YTDBEntityTest : OTestMixin {
             }
             assertEquals("boom", failure.message)
             assertEquals(listOf(0, 1), seen)
-            // both removed edges are gone from the adjacency and from the companion bag, the rest stays
             assertEquals(listOf(targets[2].id, targets[3].id), source.getLinks(linkName).map { it.id })
-            val bag = source.vertex.raw().getTargetLocalEntityIds(linkName)
-            assertEquals(2, bag.size())
-            assertTrue(bag.contains(targets[2].vertex.id()))
-            assertTrue(bag.contains(targets[3].vertex.id()))
+        }
+        youTrackDb.withStoreTx { tx ->
+            tx.assertIndexOwners(linkName, targets[0])
+            tx.assertIndexOwners(linkName, targets[1])
+            tx.assertIndexOwners(linkName, targets[2], source)
+            tx.assertIndexOwners(linkName, targets[3], source)
         }
     }
 
@@ -953,30 +967,24 @@ class YTDBEntityTest : OTestMixin {
     }
 
     @Test
-    fun `setLink replaces the previous edge and keeps the complementary bag in sync`() {
+    fun `setLink replaces the previous edge and updates the native index`() {
         val linkName = "link"
-        youTrackDb.withSession { session ->
-            session.schema.createEdgeClass(YTDBVertexEntity.edgeClassName(linkName))
-            session.schema.getClass(Issues.CLASS)!!.createProperty(
-                linkTargetEntityIdPropertyName(linkName),
-                PropertyType.LINKBAG
-            )
-        }
+        createLinkClass(linkName, indexed = true)
 
         val issueA = youTrackDb.createIssue("A")
         val issueB = youTrackDb.createIssue("B")
         val issueC = youTrackDb.createIssue("C")
 
         youTrackDb.withStoreTx { issueA.setLink(linkName, issueB) }
+        prepareLinkIndex(linkName)
         youTrackDb.withStoreTx {
             assertTrue(issueA.setLink(linkName, issueC))
             assertEquals(listOf(issueC.id), issueA.getLinks(linkName).map { it.id })
-            val bag = issueA.vertex.raw().getTargetLocalEntityIds(linkName)
-            assertEquals(1, bag.size())
-            assertTrue(bag.contains(issueC.vertex.id()))
         }
-        youTrackDb.withStoreTx {
+        youTrackDb.withStoreTx { tx ->
             assertEquals(listOf(issueC.id), issueA.getLinks(linkName).map { it.id })
+            tx.assertIndexOwners(linkName, issueB)
+            tx.assertIndexOwners(linkName, issueC, issueA)
         }
     }
 
@@ -986,20 +994,10 @@ class YTDBEntityTest : OTestMixin {
     private fun incomingCount(tx: YTDBStoreTransaction, target: YTDBVertexEntity, linkName: String): Long =
         tx.g().V(target.vertex.id()).inE(YTDBVertexEntity.edgeClassName(linkName)).count().next()
 
-    private fun createIndexedLink(linkName: String) {
-        youTrackDb.withSession { session ->
-            session.schema.createEdgeClass(YTDBVertexEntity.edgeClassName(linkName))
-            session.schema.getClass(Issues.CLASS)!!.createProperty(
-                linkTargetEntityIdPropertyName(linkName),
-                PropertyType.LINKBAG
-            )
-        }
-    }
-
     @Test
     fun `deleteLink removes the edge record and the target's incoming adjacency`() {
         val linkName = "link"
-        createIndexedLink(linkName)
+        createLinkClass(linkName, indexed = true)
 
         val issueA = youTrackDb.createIssue("A")
         val issueB = youTrackDb.createIssue("B")
@@ -1008,27 +1006,27 @@ class YTDBEntityTest : OTestMixin {
             issueA.addLink(linkName, issueB)
             issueA.addLink(linkName, issueC)
         }
+        prepareLinkIndex(linkName)
 
         youTrackDb.withStoreTx { tx ->
             assertTrue(issueA.deleteLink(linkName, issueB.id))
             assertEquals(1, edgeCount(tx, linkName))
             assertEquals(0, incomingCount(tx, issueB, linkName))
             assertEquals(1, incomingCount(tx, issueC, linkName))
-            val bag = issueA.vertex.raw().getTargetLocalEntityIds(linkName)
-            assertEquals(1, bag.size())
-            assertTrue(bag.contains(issueC.vertex.id()))
         }
         youTrackDb.withStoreTx { tx ->
             assertEquals(1, edgeCount(tx, linkName))
             assertEquals(0, incomingCount(tx, issueB, linkName))
             assertEquals(1, incomingCount(tx, issueC, linkName))
+            tx.assertIndexOwners(linkName, issueB)
+            tx.assertIndexOwners(linkName, issueC, issueA)
         }
     }
 
     @Test
     fun `deleteLinks removes every edge record and target adjacency including a self link`() {
         val linkName = "link"
-        createIndexedLink(linkName)
+        createLinkClass(linkName, indexed = true)
 
         val issueA = youTrackDb.createIssue("A")
         val issueB = youTrackDb.createIssue("B")
@@ -1037,28 +1035,33 @@ class YTDBEntityTest : OTestMixin {
             issueA.addLink(linkName, issueB)
             issueB.addLink(linkName, issueA)
         }
+        prepareLinkIndex(linkName)
 
         youTrackDb.withStoreTx { tx ->
             issueA.deleteLinks(linkName)
             assertEquals(1, edgeCount(tx, linkName)) // only B -> A remains
             assertEquals(0, incomingCount(tx, issueB, linkName))
             assertEquals(1, incomingCount(tx, issueA, linkName))
-            assertEquals(0, issueA.vertex.raw().getTargetLocalEntityIds(linkName).size())
         }
         youTrackDb.withStoreTx { tx ->
             assertEquals(1, edgeCount(tx, linkName))
             assertEquals(listOf(issueA.id), issueB.getLinks(linkName).map { it.id })
+            tx.assertIndexOwners(linkName, issueA, issueB)
+            tx.assertIndexOwners(linkName, issueB)
         }
     }
 
     @Test
     fun `links added and removed in the same transaction leave no trace`() {
         val linkName = "link"
-        createIndexedLink(linkName)
+        createLinkClass(linkName, indexed = true)
 
         val issueA = youTrackDb.createIssue("A")
         val issueB = youTrackDb.createIssue("B")
         val issueC = youTrackDb.createIssue("C")
+
+        youTrackDb.withStoreTx { issueB.addLink(linkName, issueC) }
+        prepareLinkIndex(linkName)
 
         youTrackDb.withStoreTx { tx ->
             assertTrue(issueA.addLink(linkName, issueB))
@@ -1071,23 +1074,22 @@ class YTDBEntityTest : OTestMixin {
             assertTrue(issueA.setLink(linkName, issueB))
             assertTrue(issueA.setLink(linkName, issueC))
 
-            assertEquals(1, edgeCount(tx, linkName))
+            assertEquals(2, edgeCount(tx, linkName))
             assertEquals(0, incomingCount(tx, issueB, linkName))
-            val bag = issueA.vertex.raw().getTargetLocalEntityIds(linkName)
-            assertEquals(1, bag.size())
-            assertTrue(bag.contains(issueC.vertex.id()))
         }
         youTrackDb.withStoreTx { tx ->
             assertEquals(listOf(issueC.id), issueA.getLinks(linkName).map { it.id })
-            assertEquals(1, edgeCount(tx, linkName))
+            assertEquals(2, edgeCount(tx, linkName))
             assertEquals(0, incomingCount(tx, issueB, linkName))
+            tx.assertIndexOwners(linkName, issueB)
+            tx.assertIndexOwners(linkName, issueC, issueA, issueB)
         }
     }
 
     @Test
     fun `aborted deleteLink and deleteLinks leave the committed edges untouched`() {
         val linkName = "link"
-        createIndexedLink(linkName)
+        createLinkClass(linkName, indexed = true)
 
         val issueA = youTrackDb.createIssue("A")
         val issueB = youTrackDb.createIssue("B")
@@ -1096,6 +1098,8 @@ class YTDBEntityTest : OTestMixin {
             issueA.addLink(linkName, issueB)
             issueA.addLink(linkName, issueC)
         }
+
+        prepareLinkIndex(linkName)
 
         val tx = youTrackDb.store.beginTransaction()
         try {
@@ -1109,7 +1113,8 @@ class YTDBEntityTest : OTestMixin {
         youTrackDb.withStoreTx { tx2 ->
             assertEquals(2, edgeCount(tx2, linkName))
             assertEquals(setOf(issueB.id, issueC.id), issueA.getLinks(linkName).map { it.id }.toSet())
-            assertEquals(2, issueA.vertex.raw().getTargetLocalEntityIds(linkName).size())
+            tx2.assertIndexOwners(linkName, issueB, issueA)
+            tx2.assertIndexOwners(linkName, issueC, issueA)
         }
     }
 

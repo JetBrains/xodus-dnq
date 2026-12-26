@@ -24,10 +24,12 @@ import com.jetbrains.youtrackdb.api.config.GlobalConfiguration
 import com.jetbrains.youtrackdb.api.exception.RecordDuplicatedException
 import com.jetbrains.youtrackdb.internal.core.collate.DefaultCollate
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
 import com.jetbrains.youtrackdb.internal.core.exception.ValidationException
 import com.jetbrains.youtrackdb.internal.core.index.CompositeIndexDefinition
+import com.jetbrains.youtrackdb.internal.core.index.CompositeKey
 import com.jetbrains.youtrackdb.internal.core.index.Index
 import com.jetbrains.youtrackdb.internal.core.index.IndexException
 import com.jetbrains.youtrackdb.internal.core.index.PropertyIndexDefinition
@@ -35,6 +37,7 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeIntern
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
+import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import com.sun.management.ThreadMXBean
 import jetbrains.exodus.database.TransientEntityStore
 import jetbrains.exodus.entitystore.Entity
@@ -47,7 +50,6 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_SEQUENCE_NAME
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.localEntityIdSequenceName
 import jetbrains.exodus.entitystore.youtrackdb.createSequencesIfAbsent
-import jetbrains.exodus.entitystore.youtrackdb.getTargetLocalEntityIds
 import jetbrains.exodus.entitystore.youtrackdb.setClassIdIfAbsent
 import jetbrains.exodus.entitystore.youtrackdb.withTx
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
@@ -89,6 +91,7 @@ import kotlinx.dnq.util.DeclarationFactKind.Companion.INDEXES
 import kotlinx.dnq.util.DeclarationFactKind.Companion.INHERITED_SCALAR_INDEXES
 import kotlinx.dnq.util.ExplicitIndexFacts
 import kotlinx.dnq.util.InheritedScalarBindings
+import kotlinx.dnq.util.bag
 import kotlinx.dnq.util.captureModelDeclarations
 import kotlinx.dnq.util.initMetaData
 import kotlinx.dnq.util.planIndexes
@@ -316,7 +319,6 @@ class InheritedIndexSchemaTest {
         var originalRoutes = emptyList<Pair<Boolean, List<String>>>()
         var desired = emptyMap<String, Set<DeferredIndex>>()
         val routes = ArrayList<Pair<Boolean, List<String>>>()
-        val backfills = ArrayList<Map<String, Set<String>>>()
         val active = ArrayList<String>()
         val lookups = ArrayList<Pair<String, Boolean>>()
 
@@ -344,13 +346,11 @@ class InheritedIndexSchemaTest {
             builds.addAll(names)
         }
 
-        override fun backfill(links: Map<String, Set<String>>) { backfills.add(links) }
         override fun activeName(name: String) { active.add(name) }
         override fun associationLookup(name: String, hit: Boolean) { lookups.add(name to hit) }
 
-        fun assertNoBuildOrBackfill() {
+        fun assertNoBuild() {
             assertEquals(0, buildCalls)
-            assertEquals(emptyList(), backfills)
         }
     }
 
@@ -399,7 +399,7 @@ class InheritedIndexSchemaTest {
                 } else {
                     assertTrue(assertFailsWith<IllegalStateException> { initialize(store) }.message.orEmpty().contains(pinName))
                     assertEquals(emptyList(), work.active)
-                    work.assertNoBuildOrBackfill()
+                    work.assertNoBuild()
                 }
                 assertEquals(before, indexSnapshot(provider))
             }
@@ -1206,7 +1206,7 @@ class InheritedIndexSchemaTest {
             PinChild.nonUniqueIndexedProperties = listOf(reference)
             val work = observeWork(store)
             assertTrue(assertFailsWith<RuntimeException> { initialize(store) }.message.orEmpty().contains(message))
-            work.assertNoBuildOrBackfill()
+            work.assertNoBuild()
             assertTrue(work.active.isEmpty())
             if (reference == PinRoot::ridAlias) provider.withSession { session ->
                 val field = session.schema.getClass("PinChild").getProperty("@rid")
@@ -1232,7 +1232,7 @@ class InheritedIndexSchemaTest {
                     initialize(store)
                 } else assertTrue(assertFailsWith<IllegalStateException> { initialize(store) }
                     .message.orEmpty().contains("Cannot bind explicit index '$name'"))
-                work.assertNoBuildOrBackfill()
+                work.assertNoBuild()
                 assertEquals(seed, indexSnapshot(provider))
             }
         }
@@ -1255,7 +1255,7 @@ class InheritedIndexSchemaTest {
                 val work = observeWork(store)
                 assertEquals("Conflicting planned index requests for '$pinName'",
                     assertFailsWith<IllegalStateException> { initialize(store) }.message)
-                work.assertNoBuildOrBackfill()
+                work.assertNoBuild()
                 assertEquals(before, indexSnapshot(provider))
             }
         }
@@ -1264,7 +1264,7 @@ class InheritedIndexSchemaTest {
     open class LateRoot(entity: Entity) : XdEntity(entity) {
         companion object : XdNaturalEntityType<LateRoot>()
         var endpoint by xdNullableProp<LateRoot, Int>(dbName = "link_in_out_unique", indexed = true)
-        var pair by xdNullableProp<LateRoot, Int>(dbName = "a_targetEntityId_b_targetEntityId_unique", indexed = false)
+        var pair by xdNullableProp<LateRoot, Int>(dbName = "out_a_link_out_b_link_unique", indexed = false)
     }
 
     class LateChild(entity: Entity) : LateRoot(entity) {
@@ -1296,7 +1296,7 @@ class InheritedIndexSchemaTest {
                 val work = observeWork(store)
                 assertTrue(assertFailsWith<IllegalArgumentException> { initialize(store) }
                     .message.orEmpty().contains("expected an unambiguous inherited scalar"))
-                work.assertNoBuildOrBackfill()
+                work.assertNoBuild()
                 assertCatalog(provider, child.entityType, emptySet())
             }
         }
@@ -1336,7 +1336,7 @@ class InheritedIndexSchemaTest {
     }
 
     private val endpointIndex = "Back_link_in_out_unique"
-    private val compositeIndex = "Back_a_targetEntityId_b_targetEntityId_unique"
+    private val compositeIndex = "Back_out_a_link_out_b_link_unique"
 
     private fun withLateModel(block: () -> Unit) = withModel(LateChild, controls = emptyList(), block = block)
 
@@ -1364,7 +1364,7 @@ class InheritedIndexSchemaTest {
             assertFailsWith<IllegalStateException>(block = block).message)
 
     @Test
-    fun rejectsDirectedAndWholeBatchBeforeBuildOrBackfill() = withLateModel {
+    fun rejectsDirectedAndWholeBatchBeforeBuild() = withLateModel {
         for (legacy in listOf(false, true)) for (batch in listOf("directed", "batch", "body")) {
             withStore("late-$legacy-$batch", autoIndex = batch == "directed", allowLegacy = legacy) { provider, store ->
                 initialize(store)
@@ -1387,7 +1387,7 @@ class InheritedIndexSchemaTest {
                     }
                 }
                 assertEquals(endpointIndex to true, work.lookups.single { it.second })
-                work.assertNoBuildOrBackfill()
+                work.assertNoBuild()
                 assertEquals(before, lateState(provider))
             }
         }
@@ -1401,16 +1401,16 @@ class InheritedIndexSchemaTest {
                 val model = store.modelMetaData as YTDBModelMetaData
                 val edge = if (composite) provider.withSession { session ->
                     model.getOrCreateEdgeClass(session, "a", "Back", "Back")
-                    val ids = session.withTx {
-                        val source = it.activeTransaction.newVertex("Back").apply { setProperty("localEntityId", 1L) }
-                        val target = it.activeTransaction.newVertex("Back").apply { setProperty("localEntityId", 2L) }
-                        source.addEdge(target, "a_link")
-                        source.identity to target.identity
+                    val (source, target, added) = session.withTx {
+                        val from = it.activeTransaction.newVertex("Back").apply { setProperty("localEntityId", 1L) }
+                        val to = it.activeTransaction.newVertex("Back").apply { setProperty("localEntityId", 2L) }
+                        Triple(from, to, from.addEdge(to, "a_link"))
                     }
-                    assertTrue("a_link_in_out_unique" in indexSnapshot(session))
+                    val stock = indexSnapshot(session).getValue("a_link_in_out_unique")
                     model.composite("a", "b")
-                    ids
+                    Triple(source.identity, target.identity, added.identity) to stock
                 } else null
+                val beforeConflict = indexSnapshot(provider)
                 val work = observeWork(store)
                 val rejected = if (composite) "b" else "Back"
                 val hit = if (composite) compositeIndex else endpointIndex
@@ -1418,19 +1418,31 @@ class InheritedIndexSchemaTest {
                     model.link("a", rejected, if (composite) AssociationType.Undirected else AssociationType.Aggregation)
                 }
                 assertEquals(hit to true, work.lookups.single { it.second })
-                assertEquals(if (composite && legacy) emptyList() else listOf("a_link_in_out_unique"), work.builds)
-                assertEquals(if (composite) listOf(mapOf("Back" to setOf("a"))) else emptyList(), work.backfills)
+                val stockName = "a_link_in_out_unique"
+                if (edge == null) assertEquals(listOf(stockName), work.builds)
+                else assertTrue(work.builds.all { it == stockName })
                 val (schema, catalog) = lateState(provider)
                 assertTrue("a_link" in schema)
                 assertFalse("${rejected}_link" in schema)
-                assertTrue("a_link_in_out_unique" in catalog)
-                assertFalse("b_targetEntityId" in schema.getValue("Back"))
+                assertEquals(beforeConflict - stockName, catalog - stockName)
+                assertTrue(stockName in catalog)
+                val fields = schema.getValue("Back")
+                assertTrue("out_a_link" in fields && "in_a_link" in fields)
+                assertFalse("out_${rejected}_link" in fields || "in_${rejected}_link" in fields)
+                assertFalse(fields.any { it.endsWith("_targetEntityId") })
                 if (edge != null) provider.withSession { session ->
-                    assertTrue("a_targetEntityId" in schema.getValue("Back"))
+                    val (identity, originalStock) = edge
+                    val (source, target, rid) = identity
+                    assertEquals(originalStock, catalog.getValue(stockName))
                     session.withTx {
-                        val bag = it.activeTransaction.loadVertex(edge.first).getTargetLocalEntityIds("a")
-                        assertEquals(1, bag.size())
-                        assertTrue(bag.contains(edge.second))
+                        val from = it.activeTransaction.loadVertex(source) as VertexEntityImpl
+                        val to = it.activeTransaction.loadVertex(target) as VertexEntityImpl
+                        val forward = checkNotNull(from.bag("out_a_link")).iterator().asSequence().single()
+                        val incoming = checkNotNull(to.bag("in_a_link")).iterator().asSequence().single()
+                        assertEquals(rid to target, forward.primaryRid() to forward.secondaryRid())
+                        assertEquals(rid to source, incoming.primaryRid() to incoming.secondaryRid())
+                        assertEquals(rid, it.activeTransaction.loadEdge(rid).identity)
+                        assertNativeEntries(it, "a_link", stockName, listOf("in", "out"), mapOf(CompositeKey(target, source) to rid))
                     }
                 }
             }
@@ -1445,7 +1457,7 @@ class InheritedIndexSchemaTest {
                 model.composite("a", "b", "missing")
                 for (i in 1..4) model.link("miss$i")
                 model.batchAssociations { model.link("mixed"); model.link("a", "b") }
-                model.composite("c", "d")
+                model.composite("d", "c")
                 model.link("c", "d")
                 expectAssociationConflict(endpointIndex) { model.link("Back") }
                 model.link("BACK")
@@ -1456,9 +1468,43 @@ class InheritedIndexSchemaTest {
                 assertFalse("Back_link" in schema)
                 assertTrue(listOf("BACK_link_in_out_unique", "mixed_link_in_out_unique",
                     "a_link_in_out_unique", "b_link_in_out_unique",
-                    "Back_c_targetEntityId_d_targetEntityId_unique").all { it in catalog })
+                    "Back_out_c_link_out_d_link_unique").all { it in catalog })
                 assertEquals(before.getValue(compositeIndex), catalog.getValue(compositeIndex))
+                provider.withSession { session ->
+                    val rows = session.withTx {
+                        val entities = List(3) { n ->
+                            it.activeTransaction.newVertex("Back").apply { setProperty("localEntityId", n.toLong()) }
+                        }
+                        for ((n, source) in entities.withIndex()) {
+                            val target = entities[(n + 1) % entities.size]
+                            source.addEdge(target, "c_link")
+                            target.addEdge(source, "d_link")
+                        }
+                        entities
+                    }.map { it.identity }
+                    session.withTx {
+                        val expected = rows.withIndex().associate { (n, source) ->
+                            CompositeKey(rows[(n + rows.lastIndex) % rows.size], rows[(n + 1) % rows.size]) to source
+                        }
+                        assertNativeEntries(it, "Back", "Back_out_c_link_out_d_link_unique",
+                            listOf("out_d_link by value", "out_c_link by value"), expected)
+                    }
+                }
             }
+        }
+    }
+
+    private fun assertNativeEntries(
+        session: DatabaseSessionEmbedded, owner: String, name: String, fields: List<String>, expected: Map<CompositeKey, RID>,
+    ) {
+        val index = checkNotNull(session.sharedContext.indexManager.getIndex(session, name))
+        assertEquals(owner, index.definition.className, name)
+        assertEquals(fields, index.definition.fieldsToIndex, name)
+        val rows = index.stream(session).use { it.map { entry -> entry.first to entry.second }.toList() }
+        assertEquals(expected.size, rows.size, name)
+        assertEquals(expected.map { (key, rid) -> key to rid }.toSet(), rows.toSet(), name)
+        for ((key, rid) in expected) {
+            assertEquals(listOf(rid), index.getRids(session, key).use { it.toList() }, "$name key=$key")
         }
     }
 
@@ -1556,7 +1602,7 @@ class InheritedIndexSchemaTest {
             assertEquals(endpointIndex, hit.indexName)
             val requests = SchemaApplicationResult(linkedMapOf(
                 miss.ownerVertexName to setOf(miss), hit.ownerVertexName to setOf(hit)
-            ), emptyMap())
+            ))
             for (size in listOf(0, 1, 128)) {
                 val names = if (size == 0) emptySet() else (1 until size).map { "untouched$it" }.toSet() + endpointIndex
                 val probes = mutableListOf<String>()
@@ -1755,7 +1801,7 @@ class InheritedIndexSchemaTest {
 
         var target by xdLink0_1(IndexRoot, "b")
         var z by xdIntProp()
-        var scalar by xdIntProp(dbName = "b_targetEntityId_z_unique")
+        var scalar by xdIntProp(dbName = "out_b_link_z_unique")
     }
 
     class MixedIndexes(entity: Entity) : XdEntity(entity) {
@@ -2911,36 +2957,42 @@ class InheritedIndexSchemaTest {
     @Test
     fun completeBatchCollisions() {
         for ((type, shared, fields) in listOf(
-            Triple(ScalarCollision, "a_b_unique", setOf("a", "b")),
-            Triple(LinkCollision, "b_targetEntityId_z_unique", setOf("b_targetEntityId", "z"))
+            Triple(ScalarCollision, "a_b_unique", listOf("a", "b")),
+            Triple(LinkCollision, "out_b_link_z_unique", listOf("out_b_link by value", "z"))
         )) withModel(type, *if (type == LinkCollision) arrayOf(IndexRoot) else emptyArray()) {
             val name = "${type.entityType}_$shared"
+            // A link and a scalar requesting the same name conflict even with an empty catalog.
+            fun assertPlanConflict(attempt: () -> Unit) {
+                val failure = assertFailsWith<IllegalStateException>(block = attempt)
+                assertTrue(failure.message.orEmpty().contains(name))
+            }
             val seed = withStore("${type.entityType}-seed") { provider, store ->
                 interruptAfterDdl(store, provider)
                 seedIndex(provider, type.entityType, name, "NOTUNIQUE", listOf(shared))
             }
             for (allowLegacy in listOf(false, true)) {
                 withStore("${type.entityType}-seed", allowLegacy = allowLegacy) { provider, store ->
-                    assertStartupConflict(name, "kind requested UNIQUE, installed NOTUNIQUE") { initialize(store) }
+                    if (type == LinkCollision) assertPlanConflict { initialize(store) }
+                    else assertStartupConflict(name, "kind requested UNIQUE, installed NOTUNIQUE") { initialize(store) }
                     assertEquals(seed, indexSnapshot(provider))
                 }
                 fun absent(candidate: Boolean) = withStore(
                     "${type.entityType}-$allowLegacy-$candidate", allowLegacy = allowLegacy
                 ) { provider, store ->
                     println("collision start $name fallback=$allowLegacy candidate=$candidate")
-                    val failure = assertFailsWith<IndexException> {
-                        initialize(store, provider, candidate)
+                    if (type == LinkCollision) assertPlanConflict { initialize(store, provider, candidate) }
+                    else {
+                        val failure = assertFailsWith<IndexException> { initialize(store, provider, candidate) }
+                        assertTrue(failure.message.orEmpty().contains(name))
                     }
-                    assertTrue(failure.message.orEmpty().contains(name))
                     assertCatalog(provider, "collision rollback", emptySet())
-                    println("collision end $name fallback=$allowLegacy candidate=$candidate failure=$failure")
                 }
                 absent(false)
                 absent(true)
             }
             withStore("${type.entityType}-noncollision", autoIndex = false) { provider, store ->
                 initialize(store, provider, candidate = true)
-                assertEquals(fields, indexSnapshot(provider).getValue(name).second.toSet())
+                assertEquals(fields, indexSnapshot(provider).getValue(name).second)
                 inventory(provider, "noncollision permits reduction", reduced)
             }
         }

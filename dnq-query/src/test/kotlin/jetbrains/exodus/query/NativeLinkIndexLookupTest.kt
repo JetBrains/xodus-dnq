@@ -17,7 +17,9 @@ package jetbrains.exodus.query
 
 import YouTrackDBFactory
 import com.jetbrains.youtrackdb.api.DatabaseType.DISK
+import com.jetbrains.youtrackdb.api.config.GlobalConfiguration
 import com.jetbrains.youtrackdb.api.exception.RecordDuplicatedException
+import com.jetbrains.youtrackdb.internal.core.collate.CaseInsensitiveCollate
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import jetbrains.exodus.entitystore.Entity
@@ -25,10 +27,12 @@ import jetbrains.exodus.entitystore.EntityId
 import jetbrains.exodus.entitystore.EntityIterable
 import jetbrains.exodus.entitystore.StoreTransaction
 import jetbrains.exodus.entitystore.youtrackdb.NativeLinkIndexLookup
+import jetbrains.exodus.entitystore.youtrackdb.NativeIndexKey
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProviderImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBPersistentEntityStore
 import jetbrains.exodus.entitystore.youtrackdb.YTDBSchemaBuddyImpl
+import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransactionImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity
 import jetbrains.exodus.entitystore.youtrackdb.createSequencesIfAbsent
 import jetbrains.exodus.entitystore.youtrackdb.setClassIdIfAbsent
@@ -49,13 +53,17 @@ import kotlin.test.assertNull
 class NativeLinkIndexLookupTest {
     @Rule @JvmField val disk = TemporaryFolder()
 
-    private val lookup = NativeLinkIndexLookup(
-        "application_unique", "Issue", "reviewer", "out_reviewer_link", "reviewer_link", "Reviewer", "scope"
-    )
-    private val byPriority = lookup.copy(indexName = "reviewer_priority", scopeProperty = "priority")
-    private val byApprover = lookup.copy(
-        indexName = "approver_scope", linkName = "approver", outgoingBag = "out_approver_link", edgeClass = "approver_link"
-    )
+    private val reviewer = link("reviewer")
+    private val approver = link("approver")
+    private val observers = link("observers")
+    private val scopeKey = NativeIndexKey.Scalar("scope", PropertyType.INTEGER, false)
+    private val priority = scopeKey.copy(name = "priority")
+    private val code = NativeIndexKey.Scalar("code", PropertyType.STRING, true)
+    private val lookup = NativeLinkIndexLookup("application_unique", "Issue", listOf(reviewer, scopeKey), unique = true)
+    private val byPriority = lookup.copy(indexName = "reviewer_priority", fields = listOf(priority, reviewer))
+    private val byApprover = lookup.copy(indexName = "approver_scope", fields = listOf(approver, scopeKey))
+
+    private fun link(name: String) = NativeIndexKey.Link(name, "out_${name}_link", "${name}_link", "Reviewer")
 
     @Test
     fun ordinaryConjunctionUsesIndexForHitsAndMissesAcrossReopen() {
@@ -140,7 +148,7 @@ class NativeLinkIndexLookupTest {
                 assertLookup(store, tx, target, 9, listOf(otherHit), indexed = true, binding = byApprover)
                 assertLookup(store, tx, target, 5, emptyList(), indexed = true, binding = byPriority)
                 assertLookup(store, tx, target, 4, listOf(otherHit), indexed = false,
-                    binding = byApprover.copy(scopeProperty = "priority"))
+                    binding = byApprover.copy(fields = listOf(approver, priority)))
             }
             val duplicate = assertFailsWith<RecordDuplicatedException> {
                 store.computeInTransaction { tx ->
@@ -153,6 +161,7 @@ class NativeLinkIndexLookupTest {
             }
             assertEquals(byPriority.indexName, duplicate.indexName)
             assertEquals(byPriority, store.admittedNativeLinkIndex(duplicate.indexName))
+            assertEquals("priority", store.admittedNativeLinkIndex(duplicate.indexName)?.fields?.first()?.name)
             assertNull(store.admittedNativeLinkIndex(duplicate.indexName.uppercase()))
         }
     }
@@ -164,13 +173,10 @@ class NativeLinkIndexLookupTest {
                 store.admitNativeLinkIndexLookups(listOf(lookup, byPriority.copy(indexName = lookup.indexName)))
             }
             assertNull(store.admittedNativeLinkIndex(lookup.indexName))
-            assertFailsWith<IllegalArgumentException> {
-                store.admitNativeLinkIndexLookups(listOf(lookup, lookup.copy(indexName = "ambiguous")))
-            }
-            assertNull(store.admittedNativeLinkIndex(lookup.indexName))
-
-            val supplied = mutableListOf(lookup)
+            val keys = lookup.fields.toMutableList()
+            val supplied = mutableListOf(lookup.copy(fields = keys))
             store.admitNativeLinkIndexLookups(supplied)
+            keys.reverse()
             supplied[0] = byPriority
             assertFailsWith<IllegalStateException> {
                 store.admitNativeLinkIndexLookups(supplied)
@@ -182,8 +188,168 @@ class NativeLinkIndexLookupTest {
             }
             store.computeInTransaction { tx ->
                 assertLookup(store, tx, target, 9, listOf(hit), indexed = true)
+                val node = NodeFactory.and(NodeFactory.hasLinkTo("reviewer", tx.getEntity(target)), NodeFactory.propEqual("scope", 9))
+                val pending = filter(store, node).iterator()
+                store.replaceNativeLinkIndexLookups(emptyList())
+                assertRoutes(null) {
+                    try {
+                        assertEquals(listOf(hit), pending.asSequence().map { it.id }.toList())
+                    } finally {
+                        pending.dispose()
+                    }
+                }
+                assertLookup(store, tx, target, 9, listOf(hit), indexed = false)
             }
+            assertNull(store.admittedNativeLinkIndex(lookup.indexName))
             assertNull(store.admittedNativeLinkIndex(byPriority.indexName))
+        }
+    }
+
+    @Test
+    fun fullKeysCoverCollectionsAndInheritedUntypedStorageWithoutChangingFilterSemantics() {
+        val single = lookup.copy(indexName = "observer_members", fields = listOf(observers), unique = false)
+        val mixed = lookup.copy(
+            indexName = "ordered_mixed", fields = listOf(code, approver, observers, scopeKey), unique = false,
+        )
+        val duplicateShape = lookup.copy(indexName = "mixed_permutation", fields = mixed.fields.reversed(), unique = false)
+        val alternate = lookup.copy(indexName = "reviewer_scope_nonunique", fields = lookup.fields.reversed(), unique = false)
+        val indexes = listOf(alternate, mixed, single, duplicateShape, lookup)
+        val params = params()
+        val (target, base, child) = open(params, create = true, indexes = indexes, inherited = true, typed = false) { store ->
+            store.computeInTransaction { tx ->
+                val person = tx.newEntity("ReviewerChild")
+                val other = tx.newEntity("Reviewer")
+                fun seed(type: String, rank: Int, reviewerTarget: Entity, approverTarget: Entity, text: String) =
+                    tx.newEntity(type).apply {
+                        setProperty("scope", rank)
+                        setProperty("code", text)
+                        setLink("reviewer", reviewerTarget)
+                        setLink("approver", approverTarget)
+                        addLink("observers", person)
+                        addLink("observers", other)
+                    }
+                val base = seed("Issue", 7, person, person, "Alpha")
+                val child = seed("IssueChild", 7, other, person, "Alpha")
+                seed("IssueChild", 8, person, other, "Beta")
+                Triple(person.id, base.id, child.id)
+            }
+        }
+        open(params) { store ->
+            store.computeInTransaction { tx ->
+                val config = checkNotNull((tx as YTDBStoreTransactionImpl).activeYtdbSession().configuration)
+                val person = tx.getEntity(target)
+                val membership = NodeFactory.hasLinkTo("observers", person)
+                val approval = NodeFactory.hasLinkTo("approver", person)
+                val scope = NodeFactory.propEqual("scope", 7)
+                fun mixedQuery(spelling: String, rank: NodeBase = scope) = NodeFactory.and(
+                    NodeFactory.and(membership, rank),
+                    NodeFactory.and(approval, NodeFactory.propEqual("code", spelling)),
+                )
+                val baselinePage = filter(store, membership).take(1).idsWhere { true }
+                val candidateModes = listOf(true, false)
+                val variants = candidateModes.associateWith { match ->
+                    config.setValue(GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED, match)
+                    filter(store, mixedQuery("ALPHA")).idsWhere { true }.toSet()
+                }
+                config.setValue(GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED, true)
+
+                store.replaceNativeLinkIndexLookups(indexes)
+                assertRoutes(null) {
+                    assertEquals(setOf(base, child), filter(store, mixedQuery("Alpha")).idsWhere { true }.toSet())
+                }
+
+                store.replaceNativeLinkIndexLookups(indexes - duplicateShape)
+                assertRoutes(lookup.indexName) {
+                    val node = NodeFactory.and(scope, NodeFactory.hasLinkTo("reviewer", person))
+                    assertEquals(listOf(base), filter(store, node).idsWhere { true })
+                }
+                assertRoutes(single.indexName) {
+                    val independent = tx.getAll("IssueChild").idsWhere { issue ->
+                        issue.getLinks("observers").idsWhere { it.id == person.id }.isNotEmpty()
+                    }
+                    assertEquals(independent.toSet(), filter(store, membership, "IssueChild").idsWhere { true }.toSet())
+                }
+                assertRoutes(mixed.indexName) {
+                    assertEquals(setOf(base, child), filter(store, mixedQuery("Alpha")).idsWhere { true }.toSet())
+                }
+                assertRoutes(mixed.indexName) {
+                    assertEquals(listOf(base), filter(store, mixedQuery("Alpha"), polymorphic = false).idsWhere { true })
+                }
+                assertRoutes(null) {
+                    val wrongType = NodeFactory.propEqual("scope", 7L)
+                    assertEquals(setOf(base, child), filter(store, mixedQuery("Alpha", wrongType)).idsWhere { true }.toSet())
+                }
+                assertRoutes(null) {
+                    config.setValue(GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED, true)
+                    assertEquals(baselinePage, filter(store, membership).take(1).idsWhere { true })
+                }
+                for (match in candidateModes) {
+                    config.setValue(GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED, match)
+                    assertRoutes(null) {
+                        assertEquals(variants.getValue(match), filter(store, mixedQuery("ALPHA")).idsWhere { true }.toSet())
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun trueBooleanAndLongUseTheFullKeyButFalseRetainsGremlinSemantics() {
+        val rank = NativeIndexKey.Scalar("rank", PropertyType.LONG, false)
+        val active = NativeIndexKey.Scalar("active", PropertyType.BOOLEAN, false)
+        val alternateReviewer = link("reviewed_by")
+        val binding = lookup.copy(
+            indexName = "rank_reviewer_active", fields = listOf(rank, alternateReviewer, active), unique = false,
+        )
+        val distinctLong = Int.MAX_VALUE.toLong() + 1
+        open(params(), create = true, indexes = listOf(binding), optionalScalars = setOf(active)) { store ->
+            val (target, hit) = store.computeInTransaction { tx ->
+                val person = tx.newEntity("Reviewer")
+                fun seed(flag: Boolean?, at: Long = distinctLong) = tx.newEntity("Issue").apply {
+                    setProperty(rank.name, at)
+                    if (flag != null) setProperty(active.name, flag)
+                    setLink(alternateReviewer.name, person)
+                }
+                val hit = seed(true)
+                seed(true, distinctLong + 1)
+                seed(false)
+                seed(null)
+                person.id to hit.id
+            }
+            store.computeInTransaction { tx ->
+                val targetFilter = NodeFactory.hasLinkTo(alternateReviewer.name, tx.getEntity(target))
+                val rankFilter = NodeFactory.propEqual(rank.name, distinctLong)
+                fun conjunction(flag: Boolean) = NodeFactory.and(
+                    targetFilter, NodeFactory.and(NodeFactory.propEqual(active.name, flag), rankFilter)
+                )
+                val baselineFalse = filter(store, conjunction(false)).idsWhere { true }
+                store.admitNativeLinkIndexLookups(listOf(binding))
+                assertRoutes(binding.indexName) {
+                    assertEquals(listOf(hit), filter(store, conjunction(true)).idsWhere { true })
+                }
+                assertRoutes(null) {
+                    assertEquals(baselineFalse, filter(store, conjunction(false)).idsWhere { true })
+                }
+            }
+        }
+    }
+
+    private fun filter(
+        store: YTDBPersistentEntityStore, node: NodeBase, source: String = "Issue", polymorphic: Boolean = true,
+    ): EntityIterable {
+        val engine = QueryEngine(null, store)
+        return engine.query(engine.queryGetAll(source, polymorphic), source, node)
+    }
+
+    private fun assertRoutes(indexName: String?, action: () -> Unit) {
+        GremlinQueryCollector.withCollection {
+            val before = GremlinQueryCollector.snapshot()
+            action()
+            val observed = GremlinQueryCollector.snapshot().filter { (shape, count) ->
+                shape.startsWith("NativeLinkIndex(") && count != before[shape]
+            }.mapValues { (shape, count) -> count - (before[shape] ?: 0) }
+            val wanted = if (indexName == null) emptyMap() else mapOf("NativeLinkIndex($indexName)" to 1)
+            assertEquals(wanted, observed)
         }
     }
 
@@ -192,23 +358,17 @@ class NativeLinkIndexLookupTest {
         expected: List<EntityId>, indexed: Boolean, reverse: Boolean = false, binding: NativeLinkIndexLookup = lookup,
     ) {
         val target = tx.getEntity(targetId)
+        val linkKey = binding.fields.filterIsInstance<NativeIndexKey.Link>().single()
+        val scalarKey = binding.fields.filterIsInstance<NativeIndexKey.Scalar>().single()
         val enumerated = tx.getAll(binding.sourceClass).idsWhere {
-            it.getProperty(binding.scopeProperty) == scope && it.getLink(binding.linkName)?.id == target.id
+            it.getProperty(scalarKey.name) == scope && it.getLink(linkKey.name)?.id == target.id
         }
         assertEquals(expected, enumerated)
-        val engine = QueryEngine(null, store)
-        val link = NodeFactory.hasLinkTo(binding.linkName, target)
-        val scalar = NodeFactory.propEqual(binding.scopeProperty, scope)
+        val link = NodeFactory.hasLinkTo(linkKey.name, target)
+        val scalar = NodeFactory.propEqual(scalarKey.name, scope)
         val node = if (reverse) NodeFactory.and(scalar, link) else NodeFactory.and(link, scalar)
-        val filtered = engine.query(engine.queryGetAll(binding.sourceClass), binding.sourceClass, node)
-        GremlinQueryCollector.withCollection {
-            val before = GremlinQueryCollector.snapshot()
-            assertEquals(enumerated, filtered.idsWhere { true })
-            val observed = GremlinQueryCollector.snapshot().filter { (shape, count) ->
-                shape.startsWith("NativeLinkIndex(") && count != before[shape]
-            }.mapValues { (shape, count) -> count - (before[shape] ?: 0) }
-            val wanted = if (indexed) mapOf("NativeLinkIndex(${binding.indexName})" to 1) else emptyMap()
-            assertEquals(wanted, observed, "Native query routes for ${binding.linkName}, ${binding.scopeProperty}=$scope")
+        assertRoutes(binding.indexName.takeIf { indexed }) {
+            assertEquals(enumerated, filter(store, node, binding.sourceClass).idsWhere { true })
         }
     }
 
@@ -233,38 +393,49 @@ class NativeLinkIndexLookupTest {
     private fun <R> open(
         params: YTDBDatabaseParams, create: Boolean = false, reversedIndex: Boolean = false,
         indexes: List<NativeLinkIndexLookup> = listOf(lookup),
+        inherited: Boolean = false, typed: Boolean = true,
+        optionalScalars: Set<NativeIndexKey.Scalar> = emptySet(),
         work: (YTDBPersistentEntityStore) -> R,
     ): R = (YouTrackDBFactory.createEmbedded(params) as YouTrackDBImpl).use { manager ->
         if (create) manager.create(params.databaseName, DISK, params.youTrackDBConfig, "admin", "password", "admin")
         val provider = YTDBDatabaseProviderImpl(params, manager)
         try {
             if (create) provider.withSession { session ->
-                val types = listOf("Issue", "Reviewer")
+                val types = if (inherited) listOf("Issue", "Reviewer", "IssueChild", "ReviewerChild") else listOf("Issue", "Reviewer")
                 session.createSequencesIfAbsent(listOf(YTDBVertexEntity.CLASS_ID_SEQUENCE_NAME) +
                     types.map(YTDBVertexEntity::localEntityIdSequenceName))
                 val schema = session.withTx {
                     val source = session.schema.createVertexClass("Issue")
-                    session.schema.createVertexClass("Reviewer")
-                    types.forEach { session.setClassIdIfAbsent(session.schema.getClass(it)) }
-                    for (scope in indexes.map { it.scopeProperty }.distinct()) {
-                        source.createProperty(scope, PropertyType.INTEGER).setMandatory(true).setNotNull(true)
+                    val target = session.schema.createVertexClass("Reviewer")
+                    if (inherited) {
+                        session.schema.createClass("IssueChild", source)
+                        session.schema.createClass("ReviewerChild", target)
                     }
-                    // The opt-in startup prepares typed outgoing bags before the stock edge indexes.
-                    indexes.distinctBy { it.linkName }.map { binding ->
-                        val edge = session.schema.createEdgeClass(binding.edgeClass)
-                        source.createProperty(binding.outgoingBag, PropertyType.LINKBAG, edge)
-                        val cardinality = if (binding.linkName == byApprover.linkName) {
-                            AssociationEndCardinality._1
-                        } else {
-                            AssociationEndCardinality._0_1
+                    types.forEach { session.setClassIdIfAbsent(session.schema.getClass(it)) }
+                    val keys = indexes.flatMap { it.fields }.distinct()
+                    for (scalar in keys.filterIsInstance<NativeIndexKey.Scalar>()) {
+                        val property = source.createProperty(scalar.name, scalar.type)
+                        if (scalar !in optionalScalars) property.setMandatory(true).setNotNull(true)
+                        if (scalar.caseInsensitive) property.setCollate(CaseInsensitiveCollate.NAME)
+                    }
+                    // Opt-in prepares typed BAGs; ordinary association setup leaves them untyped.
+                    keys.filterIsInstance<NativeIndexKey.Link>().map { binding ->
+                        if (typed) {
+                            val edge = session.schema.createEdgeClass(binding.edgeClass)
+                            source.createProperty(binding.outgoingBag, PropertyType.LINKBAG, edge)
                         }
-                        session.addAssociation(LinkMetadata(binding.linkName, "Issue", "Reviewer", cardinality), emptyList())
+                        val cardinality = when (binding) {
+                            approver -> AssociationEndCardinality._1
+                            observers -> AssociationEndCardinality._0_n
+                            else -> AssociationEndCardinality._0_1
+                        }
+                        session.addAssociation(LinkMetadata(binding.name, "Issue", binding.targetClass, cardinality), emptyList())
                     }.merged()
                 }
                 session.initializeIndicesInTx(schema)
                 for (binding in indexes) {
-                    val fields = listOf("${binding.outgoingBag} by value", binding.scopeProperty)
-                    session.schema.getClass("Issue").createIndex(binding.indexName, "UNIQUE", null,
+                    val fields = binding.fields.map { if (it is NativeIndexKey.Link) "${it.outgoingBag} by value" else it.name }
+                    session.schema.getClass(binding.sourceClass).createIndex(binding.indexName, if (binding.unique) "UNIQUE" else "NOTUNIQUE", null,
                         mapOf("ignoreNullValues" to false), *(if (reversedIndex) fields.reversed() else fields).toTypedArray())
                 }
             }

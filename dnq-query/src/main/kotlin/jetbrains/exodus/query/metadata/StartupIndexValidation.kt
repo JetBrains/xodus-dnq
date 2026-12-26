@@ -31,6 +31,7 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaClassInterna
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
+import java.util.Locale
 
 internal fun InheritedScalarDeclaration.nonUniqueIndex(owner: String) = DeferredIndex(owner, setOf(key), unique = false)
 
@@ -106,6 +107,64 @@ internal class BoundExplicitIndex(val request: DeferredIndex, val definition: In
     }
 }
 
+/** A physical name is independent of declaration order, so reject collisions before planning DDL. */
+internal fun DatabaseSessionEmbedded.validateNativeIndexRequests(indices: Map<String, Set<DeferredIndex>>) {
+    if (indices.values.none { requests -> requests.any { it.nativeFields != null } }) return
+    val requestsByName = HashMap<String, DeferredIndex>()
+    for (requests in indices.values) for (request in requests) {
+        val key = request.indexName.lowercase(Locale.ROOT)
+        val previous = requestsByName.putIfAbsent(key, request)
+        check(previous == null || request == previous ||
+            (request.nativeFields == null && previous.nativeFields == null)
+        ) { "Conflicting planned index requests for '${request.indexName}'" }
+        if (request.nativeFields != null) validateInstalledNativeIndex(request)
+    }
+}
+
+internal fun DatabaseSessionEmbedded.validateInstalledNativeIndex(request: DeferredIndex) {
+    val name = request.indexName
+    fun conflict(detail: String): Nothing =
+        error("Native index '$name' conflicts with schema request: $detail")
+    val owner = schema.getClass(request.ownerVertexName)
+        ?.takeIf { it.name == request.ownerVertexName && it.isVertexType }
+        ?: conflict("missing exact vertex owner ${request.ownerVertexName}")
+    val fields = StartupIndexFields(owner)
+    val specifications = checkNotNull(request.nativeFields)
+    for ((field, specification) in request.properties.zip(specifications)) {
+        if (specification == "$field by value" &&
+            fields.getProperty(field)?.let { it.name == field && it.type == PropertyType.LINKBAG } != true
+        ) conflict("expected outgoing LINKBAG ${owner.name}.$field")
+    }
+    val kind = if (request.unique) "UNIQUE" else "NOTUNIQUE"
+    val expected = fields.definition(request, kind) ?: conflict("cannot resolve requested field definitions")
+    if (!expected.isAutomatic || expected.className != owner.name || expected.properties != request.properties.toList() ||
+        specifications.withIndex().any { (i, specification) ->
+            specification.endsWith(" by value") && expected.fieldsToIndex.getOrNull(i) != specification
+        }
+    ) conflict("cannot resolve BY VALUE fields in declaration order")
+
+    val installed = sharedContext.indexManager.getIndex(this, name)
+    if (installed == null) {
+        if (schema.indexExists(name)) conflict("cannot resolve installed index")
+        return
+    }
+    val actual = installed.definition ?: conflict("installed index has no definition")
+    val ignoreNulls = storage.contextConfiguration.getValueAsBoolean(GlobalConfiguration.INDEX_IGNORE_NULL_VALUES_DEFAULT)
+    expected.isNullValuesIgnored = ignoreNulls
+    if (installed.name != name || installed.type != kind ||
+        installed.algorithm != Indexes.chooseDefaultIndexAlgorithm(kind) ||
+        installed.isRebuilding || installed.indexId < 0 || !schema.indexExists(name) ||
+        !installed.metadata.isNullOrEmpty() && installed.metadata != mapOf("ignoreNullValues" to ignoreNulls) ||
+        !actual.isAutomatic || actual.className != owner.name || actual.isNullValuesIgnored != ignoreNulls
+    ) conflict("installed name, kind, owner, options, or build state differ")
+    expected.differenceFrom(actual, null)?.let { conflict(it) }
+    if (expected != actual || expected.fieldsToIndex != actual.fieldsToIndex) conflict("installed definition differs")
+    val coverage = owner.polymorphicCollectionIds.mapTo(HashSet()) { getCollectionNameById(it) }
+    if (coverage.isEmpty() || null in coverage || coverage != installed.collections) {
+        conflict(difference("covered collections", coverage, installed.collections))
+    }
+}
+
 internal fun DatabaseSessionEmbedded.validateInstalledStartupIndexes(
     indices: Map<String, Set<DeferredIndex>>,
     additionalValidationRequests: List<DeferredIndex>,
@@ -127,7 +186,9 @@ internal fun DatabaseSessionEmbedded.validateInstalledStartupIndexes(
         }
     val bound = explicitByName?.let { HashMap<String, BoundExplicitIndex>() }
     val explicitCoverage = explicitByName?.let { omissionCheck ?: StartupIndexOmissionCheck() }
+    validateNativeIndexRequests(indices)
     for (request in indices.values.asSequence().flatten() + additionalValidationRequests) {
+        if (request.nativeFields != null) continue
         val explicit = explicitByName?.get(request.indexName)
         if (explicit != null) {
             check(explicit.first == request) { "Conflicting planned index requests for '${request.indexName}'" }
@@ -371,7 +432,7 @@ internal class StartupIndexFields(private val owner: SchemaClass) : SchemaClass 
     }
 
     fun definition(request: DeferredIndex, kind: String): IndexDefinition? =
-        definition(request.properties.toList(), kind)
+        definition(request.nativeFields ?: request.properties.toList(), kind)
 
     fun definition(fields: List<String>, kind: String): IndexDefinition? {
         // Use creation order and mirror the pin's extractFieldTypes through the same cache.

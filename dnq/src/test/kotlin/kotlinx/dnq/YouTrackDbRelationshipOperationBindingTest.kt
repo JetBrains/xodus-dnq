@@ -114,39 +114,11 @@ class YouTrackDbRelationshipOperationBindingTest {
         }
     }
 
-    @Test
-    fun requiresAnExactUnambiguousHelperAtItsOriginalAddress() {
-        val installedHelpers = listOf(null to "Target", "Base" to "Target", "Child" to "Other", "Child" to "Target")
-        for ((helperOwner, helperTarget) in installedHelpers) withStore {
-            val binder = YouTrackDbRelationshipOperationBinding(model(indexed = true))
-            val selection = base.copy(requiredHelpers = setOf(baseIndex))
-            write {
-                seedClasses(); install(baseStore)
-                if (helperOwner != null) schema.getClass(helperOwner).createProperty("Shared_targetEntityId", LINKBAG,
-                    schema.getClass(helperTarget))
-            }
-            observe {
-                val result = binder.bind(this, selection, "Child")
-                if (helperOwner == "Child" && helperTarget == "Target") {
-                    val helper = assertIs<Prepared>(result).requiredHelpers.getValue(baseIndex)
-                    assertEquals(listOf("Child", "Shared_targetEntityId", "Target"), listOf(helper.owner, helper.name, helper.referent))
-                    assertEquals("Target", schema.getClass("Child").getProperty("Shared_targetEntityId").linkedClass.name)
-                    val scalar = IndexFieldAddress("Child", 0, 0)
-                    val wrongPosition = binder.bind(this, selection.copy(requiredHelpers = setOf(scalar)), "Child")
-                    assertEquals(scalar, rejected(wrongPosition, CONFLICT, "selects null").helperAddress)
-                    val ambiguous = YouTrackDbRelationshipOperationBinding(model(indexed = true, shared = true))
-                    assertEquals(baseIndex, rejected(ambiguous.bind(this, selection, "Child"), CONFLICT, "Unusable helper").helperAddress)
-                } else {
-                    val failure = rejected(result, if (helperOwner == null) UNVERIFIABLE else CONFLICT, "Shared_targetEntityId")
-                    if (helperTarget == "Other") assertContains(failure.reason, "REFERENT expected [Target], found [Other]")
-                    assertEquals(baseIndex, failure.helperAddress)
-                }
-            }
-        }
+    private fun rejected(result: RelationshipOperationCheck, failure: RelationshipBindingFailure, part: String) {
+        val rejected = assertIs<Rejected>(result)
+        assertEquals(failure, rejected.failure, rejected.reason)
+        assertContains(rejected.reason, part)
     }
-
-    private fun rejected(result: RelationshipOperationCheck, failure: RelationshipBindingFailure, part: String): Rejected =
-        assertIs<Rejected>(result).also { assertEquals(failure, it.failure, it.reason); assertContains(it.reason, part) }
 
     private data class Stored(val owner: String, val label: String, val outgoing: String, val incoming: String)
 
@@ -176,29 +148,18 @@ class YouTrackDbRelationshipOperationBindingTest {
         schema.getClass("Target").createProperty(stored.incoming, LINKBAG, edge)
     }
 
-    private fun model(indexed: Boolean = false, shared: Boolean = false): CompleteDeclarationCapture {
-        val addresses = buildMap {
-            if (indexed) put(baseIndex, base.slot)
-            if (shared) put(IndexFieldAddress("Child", 1, 0), child.slot)
-        }
-        val indexes = buildList {
-            if (indexed) add(IndexDeclaration("Child", listOf(IndexFieldDeclaration("code", true), IndexFieldDeclaration("Shared", false))))
-            if (shared) add(IndexDeclaration("Child", listOf(IndexFieldDeclaration("Shared", false))))
-        }
-        return capture(listOf(vertex("Base", ends = listOf(end(base, "Shared"))),
-            TypeDeclaration("Child", false, listOf("Base"), NATURAL, indexes = indexes, endpoints = listOf(end(child, "Shared"))),
-            vertex("Target"), vertex("TargetChild", listOf("Target"))), addresses = addresses)
-    }
+    private fun model() = capture(listOf(vertex("Base", ends = listOf(end(base, "Shared"))),
+        vertex("Child", listOf("Base"), listOf(end(child, "Shared"))),
+        vertex("Target"), vertex("TargetChild", listOf("Target"))))
 
-    private fun capture(types: List<TypeDeclaration>, origins: Map<LinkSlotId, String> = emptyMap(),
-                        addresses: Map<IndexFieldAddress, LinkSlotId> = emptyMap()): CompleteDeclarationCapture =
+    private fun capture(types: List<TypeDeclaration>, origins: Map<LinkSlotId, String> = emptyMap()): CompleteDeclarationCapture =
         CompleteDeclarationCapture(ModelDeclarations(types.associateBy { it.name }), types.flatMap { type ->
             type.endpoints.map {
                 val slot = LinkSlotId(type.name, it.property.kotlinName)
                 slot to LinkProvenance(NATURAL, emptyList(), origins[slot] ?: type.name)
             }
         }.toMap(), emptyList(), emptyList(), emptyMap(),
-            inheritedScalarIndexes = emptyMap(), indexKeys = emptyMap(), indexLinkSlots = addresses)
+            inheritedScalarIndexes = emptyMap(), indexKeys = emptyMap(), indexLinkSlots = emptyMap())
 
     private fun vertex(name: String, ancestors: List<String> = emptyList(), ends: List<EndpointDeclaration> = emptyList()) =
         TypeDeclaration(name, false, ancestors, NATURAL, endpoints = ends)
@@ -228,7 +189,6 @@ class YouTrackDbRelationshipOperationBindingTest {
 
     private val base = RelationshipSchemaSelection(DeclarationPropertyId("Base", "link"), LinkSlotId("Base", "link"))
     private val child = RelationshipSchemaSelection(DeclarationPropertyId("Child", "link"), LinkSlotId("Child", "link"))
-    private val baseIndex = IndexFieldAddress("Child", 0, 1)
     private val baseStore = Stored("Base", "Base__Shared_link", "out_Base__Shared_link", "in_Base__Shared_link")
     private val childStore = Stored("Child", "Child__Shared_link", "out_Child__Shared_link", "in_Child__Shared_link")
 }

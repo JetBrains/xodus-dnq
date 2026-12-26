@@ -112,41 +112,6 @@ class YouTrackDbRelationshipSchemaPreparationTest {
         }
     }
 
-    @Test
-    fun requiredHelperIsVerifiedAtTheIndexingOwnerAndNeverCreated() {
-        val setup = YouTrackDbRelationshipSchemaPreparation(capture(indexed = true),
-            listOf(base.copy(requiredHelpers = setOf(baseIndex))))
-        for (owner in listOf(null, "Base", "Child")) withStore {
-            write {
-                seedClasses()
-                if (owner != null) schema.getClass(owner).createProperty("shared_targetEntityId", LINKBAG,
-                    schema.getClass("Target"))
-                if (owner == "Child") setup.prepareNewStore(this)
-                else assertContains(assertFailsWith<IllegalStateException> { setup.prepareNewStore(this) }.message.orEmpty(),
-                    "Child.shared_targetEntityId")
-            }
-            observe {
-                if (owner == "Child") {
-                    setup.verifyInstalled(this)
-                    assertField("Child", "shared_targetEntityId", "Child", LINKBAG, "Target")
-                    assertField("Child", "out_Base__shared_link", "Base", LINKBAG, "Base__shared_link", "0", "1")
-                } else {
-                    assertNull(schema.getClass("Base__shared_link"))
-                    assertFalse(schema.getClass("Child").declaredProperties.any { it.name == "shared_targetEntityId" })
-                }
-            }
-        }
-    }
-
-    @Test
-    fun equalTargetTypesDoNotEstablishSharedHelperOwnership() {
-        val error = assertFailsWith<IllegalArgumentException> {
-            YouTrackDbRelationshipSchemaPreparation(capture(indexed = true, shared = true),
-                listOf(base.copy(requiredHelpers = setOf(baseIndex))))
-        }
-        assertContains(error.message.orEmpty(), "Ambiguous helper [Child.shared_targetEntityId]")
-    }
-
     private fun DatabaseSessionEmbedded.seedClasses(childBase: String = "Base") {
         schema.createVertexClass("Base")
         val child = schema.createVertexClass("Child")
@@ -193,16 +158,11 @@ class YouTrackDbRelationshipSchemaPreparationTest {
         try { it.block() } finally { it.activeTransaction.rollback() }
     }
 
-    private fun capture(indexed: Boolean = false, shared: Boolean = false, abstractBase: Boolean = false): CompleteDeclarationCapture {
-        val childIndex = IndexFieldAddress("Child", 1, 0)
-        val indexes = if (!indexed) emptyList() else buildList {
-            add(IndexDeclaration("Child", listOf(IndexFieldDeclaration("code", true), IndexFieldDeclaration("shared", false))))
-            if (shared) add(IndexDeclaration("Child", listOf(IndexFieldDeclaration("shared", false))))
-        }
+    private fun capture(abstractBase: Boolean = false): CompleteDeclarationCapture {
         val types = listOf(
             TypeDeclaration("Base", abstractBase, emptyList(), NATURAL,
                 endpoints = listOf(endpoint("Base", "link", "shared", _0_1), endpoint("Base", "ahead", "ahead", _0_n))),
-            TypeDeclaration("Child", false, listOf("Base"), NATURAL, indexes = indexes,
+            TypeDeclaration("Child", false, listOf("Base"), NATURAL,
                 endpoints = listOf(endpoint("Child", "link", "shared", _1_n))),
             TypeDeclaration("Target", false, emptyList(), NATURAL),
             TypeDeclaration("TargetChild", false, listOf("Target"), NATURAL)
@@ -210,10 +170,7 @@ class YouTrackDbRelationshipSchemaPreparationTest {
         return CompleteDeclarationCapture(ModelDeclarations(types.associateBy { it.name }), types.flatMap { type ->
             type.endpoints.map { LinkSlotId(type.name, it.property.kotlinName) to LinkProvenance(NATURAL, emptyList(), type.name) }
         }.toMap(), emptyList(), emptyList(), emptyMap(),
-            inheritedScalarIndexes = emptyMap(), indexKeys = emptyMap(), indexLinkSlots = buildMap {
-                if (indexed) put(baseIndex, base.slot)
-                if (shared) put(childIndex, child.slot)
-            })
+            inheritedScalarIndexes = emptyMap(), indexKeys = emptyMap(), indexLinkSlots = emptyMap())
     }
 
     private fun endpoint(owner: String, name: String, stored: String, bounds: AssociationEndCardinality) =
@@ -225,5 +182,4 @@ class YouTrackDbRelationshipSchemaPreparationTest {
 
     private val base = selection("Base", "link")
     private val child = selection("Child", "link")
-    private val baseIndex = IndexFieldAddress("Child", 0, 1)
 }

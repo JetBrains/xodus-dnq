@@ -34,6 +34,7 @@ import jetbrains.exodus.query.metadata.*
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_n
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._1
+import jetbrains.exodus.query.metadata.AssociationEndCardinality._1_n
 import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
 import jetbrains.exodus.query.metadata.AssociationEndType.UndirectedAssociationEnd
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.CLEAR
@@ -44,6 +45,8 @@ import kotlinx.dnq.query.XdMutableQuery
 import kotlinx.dnq.util.CHILD_TO_PARENT_FIELD
 import kotlinx.dnq.util.CompleteDeclarationCapture
 import kotlinx.dnq.util.ExistingRelationshipMove
+import kotlinx.dnq.util.LinkProvenance
+import kotlinx.dnq.util.LinkSlotId
 import kotlinx.dnq.util.PARENT_TO_CHILD_FIELD
 import kotlinx.dnq.util.RelationshipLabelLayout
 import kotlinx.dnq.util.RelationshipLabelLayout.DNQ_RUNTIME
@@ -1571,6 +1574,205 @@ class ExistingRelationshipMoveDiskTest {
             read {
                 val evenIfNamed = ExistingRelationshipMove.selectOperationLocalGroups(capture, setOf(name, wrong))
                 assertContains(assertFailsWith<IllegalStateException> { evenIfNamed.acquireOriginal(this) }.message.orEmpty(), wrong)
+            }
+        }
+    }
+
+    @Test
+    fun inheritedAliasedBagsAndMultipleNativeIndexPositionsFollowDiskEdits() {
+        val issueOwner = "IssueBase"
+        val child = "IssueChild"
+        val sibling = "IssueOther"
+        val targetType = "ProjectBase"
+        val leaf = "ProjectLeaf"
+        val observed = DeclarationPropertyId(issueOwner, "watchers")
+        val inverse = DeclarationPropertyId(targetType, "watchedIssues")
+        val pick = DeclarationPropertyId(issueOwner, "project")
+        val capture = candidateCapture(listOf(
+            TypeDeclaration(issueOwner, true, emptyList(), NATURAL, endpoints = listOf(
+                EndpointDeclaration(observed, "observed", "observed", targetType, inverse, "subscribed", _0_n,
+                    UndirectedAssociationEnd, CLEAR, FAIL, NATURAL),
+                EndpointDeclaration(pick, "picked", "picked", targetType, null, null, _0_1,
+                    DirectedAssociationEnd, CLEAR, FAIL, NATURAL),
+            )),
+            TypeDeclaration(child, false, listOf(issueOwner), NATURAL, endpoints = listOf(
+                EndpointDeclaration(DeclarationPropertyId(child, "project"), "child_pick", "child_pick", targetType,
+                    null, null, _0_1, DirectedAssociationEnd, CLEAR, FAIL, NATURAL),
+            )),
+            TypeDeclaration(sibling, false, listOf(issueOwner), NATURAL),
+            TypeDeclaration(targetType, true, emptyList(), NATURAL, endpoints = listOf(
+                EndpointDeclaration(inverse, "subscribed", "subscribed", issueOwner, observed, "observed", _0_n,
+                    UndirectedAssociationEnd, CLEAR, FAIL, NATURAL),
+            )),
+            TypeDeclaration(leaf, false, listOf(targetType), NATURAL),
+        ))
+        val competing = capture.copy(
+            declarations = ModelDeclarations(capture.declarations.types.mapValues { (name, type) ->
+                if (name != child) type else type.copy(endpoints = type.endpoints + listOf(
+                    EndpointDeclaration(DeclarationPropertyId(child, "conflict"), "OBSERVED", "OBSERVED", targetType,
+                        null, null, _0_1, DirectedAssociationEnd, CLEAR, FAIL, NATURAL),
+                ))
+            }),
+            links = capture.links + (LinkSlotId(child, "conflict") to LinkProvenance(NATURAL, emptyList(), child)),
+        )
+        assertFailsWith<IllegalArgumentException> { ExistingRelationshipMove.selectOperationLocalGroups(competing) }
+        val composite = "native_scope_observed_picked"
+        val unique = "native_picked"
+        val admitted = ExistingRelationshipMove.selectOperationLocalGroups(capture, setOf(composite, unique))
+        val params = params()
+        val ids = open(params, create = true) {
+            val init = begin()
+            val issueBase = schema.createAbstractClass(issueOwner, schema.getClass("V"))
+            issueBase.createProperty("scope", INTEGER)
+            schema.createVertexClass(child).addSuperClass(issueBase)
+            schema.createVertexClass(sibling).addSuperClass(issueBase)
+            val projectBase = schema.createAbstractClass(targetType, schema.getClass("V"))
+            schema.createVertexClass(leaf).addSuperClass(projectBase)
+            admitted.prepareNewStore(this)
+            for (label in admitted.footprint.edgeLabels) {
+                schema.getClass(label).createIndex("${label}_in_out_unique", INDEX_TYPE.UNIQUE, "in", "out")
+            }
+            init.commit()
+
+            schema.getClass(child).createIndex(composite, INDEX_TYPE.NOTUNIQUE,
+                "scope", "out_observed_link by value", "out_picked_link by value")
+            schema.getClass(child).createIndex(unique, INDEX_TYPE.UNIQUE, "out_picked_link by value")
+            val tx = begin()
+            val source = newVertex(child) as VertexEntityImpl
+            val other = newVertex(sibling) as VertexEntityImpl
+            val old = newVertex(leaf) as VertexEntityImpl
+            val destination = newVertex(leaf) as VertexEntityImpl
+            source.setProperty("scope", 7)
+            source.addEdge(old, "observed_link")
+            old.addEdge(source, "subscribed_link")
+            other.addEdge(old, "observed_link")
+            old.addEdge(other, "subscribed_link")
+            source.addEdge(old, "picked_link")
+            tx.commit()
+            listOf(source, other, old, destination).map { it.identity.key() }
+        }
+
+        fun DatabaseSessionEmbedded.lookup(name: String, key: Any) =
+            assertNotNull(sharedContext.indexManager.getIndex(this, name)).getRids(this, key).use { rids ->
+                rids.map { it.key() }.toList()
+            }
+        fun DatabaseSessionEmbedded.compositeKey(observedId: Int, pickedId: Int) =
+            CompositeKey(7, load(ids[observedId]).identity, load(ids[pickedId]).identity)
+
+        open(params) {
+            val scope = read {
+                val partial = ExistingRelationshipMove.selectOperationLocalGroups(capture, setOf(unique))
+                assertContains(assertFailsWith<IllegalStateException> { partial.acquireOriginal(this) }.message.orEmpty(), composite)
+                assertEquals(listOf(ids[0]), lookup(composite, compositeKey(2, 2)))
+                admitted.acquireOriginal(this)
+            }
+            assertNull(scope.legacyInstalled)
+            val tx = begin()
+            val (source, other, old, destination) = ids.map { load(it) }
+            val operations = scope.open(this)
+            assertFailsWith<IllegalArgumentException> { operations.linkedRows(child, "watchers", targetType, source) }
+            assertFailsWith<IllegalArgumentException> { operations.linkedRows(child, "observed", targetType, other) }
+            assertFailsWith<IllegalArgumentException> { operations.setLink(child, "picked", targetType, source, other) }
+            source.setProperty("OBSERVED_targetEntityId", "not a native bag")
+            assertFailsWith<IllegalStateException> { operations.linkedRows(child, "observed", targetType, source) }
+            source.removeProperty<String>("OBSERVED_targetEntityId")
+            assertEquals(setOf(source, other), operations.linkedRows(leaf, "subscribed", issueOwner, old).toSet())
+            operations.addLink(child, "observed", targetType, source, destination)
+            operations.removeLink(leaf, "subscribed", issueOwner, old, source)
+            operations.setLink(issueOwner, "picked", targetType, source, destination)
+            operations.setLink(child, "child_pick", targetType, source, old)
+            assertSame(old, operations.linkedRow(child, "child_pick", targetType, source))
+            assertEquals(listOf(destination), operations.linkedRows(child, "observed", targetType, source))
+            assertEquals(listOf(other), operations.linkedRows(leaf, "subscribed", issueOwner, old))
+            assertEquals(listOf(source), operations.linkedRows(leaf, "subscribed", issueOwner, destination))
+            assertSame(destination, operations.linkedRow(child, "picked", targetType, source))
+            assertNull(operations.finish())
+            tx.commit()
+        }
+        open(params) {
+            read {
+                assertFalse(admitted.acquireOriginal(this).hasAbsent)
+                assertTrue(lookup(composite, compositeKey(2, 2)).isEmpty())
+                assertEquals(listOf(ids[0]), lookup(composite, compositeKey(3, 3)))
+                assertTrue(lookup(unique, load(ids[2]).identity).isEmpty())
+                assertEquals(listOf(ids[0]), lookup(unique, load(ids[3]).identity))
+                val (source, other, old, destination) = ids.map { load(it) }
+                assertEquals(other.identity, old.bag("out_subscribed_link")!!.iterator().asSequence().single().secondaryRid())
+                assertEquals(old.identity, source.bag("out_child_pick_link")!!.iterator().asSequence().single().secondaryRid())
+                val forward = source.bag("out_observed_link")!!.iterator().asSequence().single()
+                val back = destination.bag("in_observed_link")!!.iterator().asSequence().single()
+                assertEquals(forward.primaryRid(), back.primaryRid())
+                assertEquals(destination.identity, forward.secondaryRid())
+                assertEquals(source.identity, back.secondaryRid())
+            }
+        }
+    }
+
+    @Test
+    fun whollyAbsentReciprocalGroupCreatesBothExtentsAtomicallyOnDisk() {
+        val peers = DeclarationPropertyId("Issue", "peers")
+        val issues = DeclarationPropertyId("Project", "issues")
+        val capture = candidateCapture(listOf(
+            TypeDeclaration("Issue", false, emptyList(), NATURAL, endpoints = listOf(
+                EndpointDeclaration(peers, "peers", null, "Project", issues, null, _1_n,
+                    UndirectedAssociationEnd, CLEAR, FAIL, NATURAL),
+            )),
+            TypeDeclaration("Project", false, emptyList(), NATURAL, endpoints = listOf(
+                EndpointDeclaration(issues, "issues", null, "Issue", peers, null, _0_n,
+                    UndirectedAssociationEnd, CLEAR, FAIL, NATURAL),
+            )),
+        ))
+        val groups = ExistingRelationshipMove.selectOperationLocalGroups(capture)
+        val params = params()
+        val ids = open(params, create = true) {
+            val graph = begin()
+            schema.createVertexClass("Issue")
+            schema.createVertexClass("Project")
+            graph.commit()
+            val seed = begin()
+            val rows = listOf(newVertex("Issue"), newVertex("Project"), newVertex("Project"))
+            seed.commit()
+            rows.map { it.identity.key() }
+        }
+        fun attempt(commit: Boolean) = open(params) {
+            val scope = read { groups.acquireOriginal(this).also { assertTrue(it.hasAbsent) } }
+            val tx = begin()
+            val (issue, former, project) = ids.map { load(it) }
+            val operations = scope.open(this)
+            assertEquals(emptyList(), operations.linkedRows("Project", "issues", "Issue", project))
+            assertNull(schema.getClass("issues_link"))
+            assertNull(schema.getClass("peers_link"))
+            operations.addLink("Issue", "peers", "Project", issue, former)
+            assertFailsWith<IllegalArgumentException> { operations.removeLink("Issue", "peers", "Project", issue, former) }
+            operations.addLink("Project", "issues", "Issue", project, issue)
+            operations.removeLink("Issue", "peers", "Project", issue, former)
+            assertEquals(listOf(project), operations.linkedRows("Issue", "peers", "Project", issue))
+            assertEquals(listOf(issue), operations.linkedRows("Project", "issues", "Issue", project))
+            assertNull(operations.finish())
+            if (commit) tx.commit() else tx.rollback()
+        }
+        attempt(commit = false)
+        open(params) {
+            read {
+                assertTrue(groups.acquireOriginal(this).hasAbsent)
+                assertNull(load(ids[0]).bag("out_peers_link"))
+                assertNull(load(ids[1]).bag("out_issues_link"))
+            }
+        }
+        attempt(commit = true)
+        open(params) {
+            read {
+                assertFalse(groups.acquireOriginal(this).hasAbsent)
+                val issue = load(ids[0])
+                val project = load(ids[2])
+                assertTrue(load(ids[1]).bag("out_issues_link")?.iterator()?.hasNext() != true)
+                for ((name, from, to) in listOf(Triple("peers", issue, project), Triple("issues", project, issue))) {
+                    val forward = from.bag("out_${name}_link")!!.iterator().asSequence().single()
+                    val reverse = to.bag("in_${name}_link")!!.iterator().asSequence().single()
+                    assertEquals(to.identity, forward.secondaryRid())
+                    assertEquals(from.identity, reverse.secondaryRid())
+                    assertEquals(forward.primaryRid(), reverse.primaryRid())
+                }
             }
         }
     }

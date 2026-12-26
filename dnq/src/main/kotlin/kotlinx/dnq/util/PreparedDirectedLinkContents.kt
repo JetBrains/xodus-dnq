@@ -30,6 +30,8 @@ internal class PreparedDirectedLinkContents(
     private val outgoing: ExpectedLinkStorage,
     private val incoming: ExpectedLinkStorage,
     private val reserved: (String) -> Boolean,
+    private val contexts: Map<String, Set<String>>,
+    private val isOtherModeledBag: (String, String) -> Boolean,
 ) {
     private class Seen(val edge: Edge, var outgoing: Boolean = false, var incoming: Boolean = false)
 
@@ -49,6 +51,10 @@ internal class PreparedDirectedLinkContents(
     }
 
     fun requireCoverage(view: YouTrackDbBoundRelationshipView) = verify(view, required = true) {}
+
+    fun requireRequiredRows(view: YouTrackDbBoundRelationshipView, slot: LinkSlotId) {
+        visitFields(view.session, outgoing) { vertex, _, _ -> view.readOutgoing(vertex, slot) }
+    }
 
     private fun verify(view: YouTrackDbBoundRelationshipView, required: Boolean, observe: (Edge) -> Unit) {
         val stamp = view.stamp()
@@ -90,38 +96,41 @@ internal class PreparedDirectedLinkContents(
         visit: (VertexEntityImpl, LinkBag?, Boolean) -> Unit,
     ) {
         val schema = session.schema
-        val owner = field.owner
-        val cls = checkNotNull(schema.getClass(owner))
         val tx = session.activeTransaction
-        for (collection in cls.collectionIds) {
-            check(collection >= 0 && schema.getClassByCollectionId(collection)?.name == owner) {
-                "Uncertain prepared relationship extent for [$owner]"
-            }
-            YouTrackDbRelationshipEvidenceReader.openNativeExtent(session, collection).use { rows ->
-                while (rows.hasNext()) {
-                    if (Thread.currentThread().isInterrupted) throw InterruptedException("Prepared relationship verification interrupted")
-                    val row = rows.next()
-                    val rid = row.identity
-                    check(row is VertexEntityImpl && rid.collectionId == collection && rid.isPersistent) {
-                        "Unexpected prepared relationship endpoint $rid in [$owner]"
+        for (owner in contexts.getValue(field.owner)) {
+            val cls = checkNotNull(schema.getClass(owner))
+            if (cls.isAbstract) continue
+            for (collection in cls.collectionIds) {
+                check(collection >= 0 && schema.getClassByCollectionId(collection)?.name == owner) {
+                    "Uncertain prepared relationship extent for [$owner]"
+                }
+                YouTrackDbRelationshipEvidenceReader.openNativeExtent(session, collection).use { rows ->
+                    while (rows.hasNext()) {
+                        if (Thread.currentThread().isInterrupted) throw InterruptedException("Prepared relationship verification interrupted")
+                        val row = rows.next()
+                        val rid = row.identity
+                        check(row is VertexEntityImpl && rid.collectionId == collection && rid.isPersistent) {
+                            "Unexpected prepared relationship endpoint $rid in [$owner]"
+                        }
+                        // Read the caller's live vertex, including native BAG changes in the owned transaction.
+                        val vertex = tx.loadVertex(rid) as VertexEntityImpl
+                        check(vertex.identity == rid && vertex.getImmutableSchemaClass(session)?.name == owner) {
+                            "Uncertain prepared relationship endpoint $rid in [$owner]"
+                        }
+                        var found = false
+                        var bag: LinkBag? = null
+                        for ((key, entry) in vertex.rawEntries) {
+                            if (!reserved(key) || !entry.exists()) continue
+                            if (key != field.name && isOtherModeledBag(owner, key)) continue
+                            check(key == field.name && !found) { "Competing prepared link field [$owner.$key] on $rid" }
+                            found = true
+                            val value = entry.value
+                            check((entry.type == null || entry.type == PropertyTypeInternal.LINKBAG) &&
+                                (value == null || value is LinkBag)) { "Invalid prepared relationship bag [$owner.$key] on $rid" }
+                            bag = value as LinkBag?
+                        }
+                        visit(vertex, bag, found)
                     }
-                    // Read the caller's live vertex, including native BAG changes in the owned transaction.
-                    val vertex = tx.loadVertex(rid) as VertexEntityImpl
-                    check(vertex.identity == rid && vertex.getImmutableSchemaClass(session)?.name == owner) {
-                        "Uncertain prepared relationship endpoint $rid in [$owner]"
-                    }
-                    var found = false
-                    var bag: LinkBag? = null
-                    for ((key, entry) in vertex.rawEntries) {
-                        if (!reserved(key) || !entry.exists()) continue
-                        check(key == field.name && !found) { "Competing prepared link field [$owner.$key] on $rid" }
-                        found = true
-                        val value = entry.value
-                        check((entry.type == null || entry.type == PropertyTypeInternal.LINKBAG) &&
-                            (value == null || value is LinkBag)) { "Invalid prepared relationship bag [$owner.$key] on $rid" }
-                        bag = value as LinkBag?
-                    }
-                    visit(vertex, bag, found)
                 }
             }
         }

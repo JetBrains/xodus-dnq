@@ -722,7 +722,7 @@ class ModelDeclarationSchemaTargetTest {
     }
 
     @Test
-    fun sameOriginChecksEachSelectedUseBeforeSharingStorageAndBindingHelpers() {
+    fun sameOriginChecksEachSelectedUseBeforeSharingStorageAndBindingIndexFields() {
         val back = LinkSlotId("S", "back")
         val field = IndexFieldAddress("Sub", 0, 1)
         fun project(directedTarget: String) = projected(
@@ -744,10 +744,9 @@ class ModelDeclarationSchemaTargetTest {
             edge.uses.map { it.end.declaration.property })
         assertTrue(edge.uses.all { it.effectiveSources == setOf("S", "Sub") })
         assertEquals(listOf(IndexFieldAddress("Sub", 0, 0), field), conflict.indexFields.keys.toList())
-        assertEquals(ExpectedLinkIndexField(IndexFieldDeclaration("code", true), null),
+        assertEquals(ExpectedLinkIndexField(IndexFieldDeclaration("code", true), null, null),
             conflict.indexFields.getValue(IndexFieldAddress("Sub", 0, 0)))
-        val helper = ExpectedLinkStorage("Sub", "local_targetEntityId", INDEX_HELPER, null)
-        assertEquals(ExpectedLinkIndexField(IndexFieldDeclaration("local", false), back, helper, CONFLICT),
+        assertEquals(ExpectedLinkIndexField(IndexFieldDeclaration("local", false), back, CONFLICT),
             conflict.indexFields.getValue(field))
 
         val identical = project("Z")
@@ -761,10 +760,8 @@ class ModelDeclarationSchemaTargetTest {
             ExpectedLinkStorage("S", "out_S__local_link", OUTGOING, "S__local_link", _0_1),
             ExpectedLinkStorage("Z", "in_S__local_link", INCOMING, "S__local_link")
         ), shared.storage)
-        assertEquals(ExpectedLinkIndexField(IndexFieldDeclaration("local", false), back,
-            ExpectedLinkStorage("Sub", "local_targetEntityId", INDEX_HELPER, "Z"), RESOLVED),
+        assertEquals(ExpectedLinkIndexField(IndexFieldDeclaration("local", false), back, RESOLVED),
             identical.indexFields.getValue(field))
-        assertEquals(LinkStorageKind.LINKBAG, identical.indexFields.getValue(field).helper?.role?.kind)
     }
 
     private fun vertex(name: String, vararg ends: EndpointDeclaration) =
