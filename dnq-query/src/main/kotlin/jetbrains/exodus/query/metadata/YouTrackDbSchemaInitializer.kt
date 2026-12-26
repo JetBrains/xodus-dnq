@@ -66,7 +66,7 @@ internal fun Iterable<SchemaApplicationResult>.merged(): SchemaApplicationResult
     val createdClasses = HashSet<String>()
     for (result in this) {
         for ((className, classIndices) in result.indices) {
-            indices.getOrPut(className) { HashSet() }.addAll(classIndices)
+            indices.getOrPut(className) { LinkedHashSet() }.addAll(classIndices)
         }
         createdClasses.addAll(result.createdClasses)
     }
@@ -510,7 +510,9 @@ internal class YouTrackDbSchemaInitializer(
         inheritedNonUniqueRequests?.record(index, automaticScalar)
         inheritedUniquePairRequests?.record(index, source)
         onIndexRequest?.invoke(index, explicit)
-        val added = indices.getOrPut(index.ownerVertexName) { HashSet() }.add(index)
+        // A failed non-transactional build leaves earlier indexes installed. Keep each owner's
+        // submission order (declared scalar constraints before automatic indexes) independent of hashes.
+        val added = indices.getOrPut(index.ownerVertexName) { LinkedHashSet() }.add(index)
         // Set equality ignores field order. Keep possible alternative orders for validation only.
         if (!added && index.properties.size > 1) {
             additionalValidationRequests?.add(index)

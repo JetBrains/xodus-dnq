@@ -23,6 +23,7 @@ import com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag
 import com.jetbrains.youtrackdb.internal.core.index.CompositeKey
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
+import jetbrains.exodus.database.exceptions.CardinalityViolationException
 import jetbrains.exodus.database.exceptions.ConstraintsValidationException
 import jetbrains.exodus.database.exceptions.UniqueIndexViolationException
 import jetbrains.exodus.entitystore.Entity
@@ -3633,13 +3634,26 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
-    fun refusesARequiredLinkBeforeCreatingStorage() = isolated {
+    fun enforcesRequiredReciprocalLinkOnCreationAndPreservesBothEndsOnReopen() = isolated {
         install(RequiredProject, RequiredIssue)
-        val failure = rejectStart(CREATE_ONLY)
-        val message = failure.message.orEmpty()
-        assertTrue(failure is IllegalArgumentException && "singleton" in message && "optional-many" in message,
-            "Expected reciprocal-required cardinality refusal, got $failure")
-        assertFalse(Files.exists(base.resolve(NAME)))
+        start(CREATE_ONLY) { store ->
+            val failure = assertFailsWith<ConstraintsValidationException> {
+                store.transactional { RequiredIssue.new() }
+            }
+            assertIs<CardinalityViolationException>(failure.causes.single())
+            store.transactional {
+                val owner = RequiredProject.new()
+                RequiredIssue.new { project = owner }
+            }
+        }
+        start(OPEN_EXISTING) { store ->
+            store.transactional(readonly = true) {
+                val issue = RequiredIssue.all().toList().single()
+                val project = RequiredProject.all().toList().single()
+                assertEquals(project, issue.project)
+                assertEquals(listOf(issue), project.issues.toList())
+            }
+        }
     }
 
     private fun verifyRolledBack(catalog: List<MigrationScript>) = readDisk { session ->
