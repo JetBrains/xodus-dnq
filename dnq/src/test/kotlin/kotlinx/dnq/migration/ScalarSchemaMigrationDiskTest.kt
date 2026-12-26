@@ -21,8 +21,12 @@ import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
 import com.jetbrains.youtrackdb.internal.core.exception.ValidationException
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.INTEGER
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINK
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINKBAG
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.STRING
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass.INDEX_TYPE
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
+import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import jetbrains.exodus.entitystore.Entity
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
 import jetbrains.exodus.entitystore.youtrackdb.withTx
@@ -31,6 +35,7 @@ import kotlinx.dnq.XdEntity
 import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.util.CompleteDeclarationCapture
+import kotlinx.dnq.util.RelationshipFootprint
 import kotlinx.dnq.util.captureModelDeclarations
 import kotlinx.dnq.withPreparationHierarchy
 import kotlinx.dnq.xdRequiredStringProp
@@ -323,6 +328,115 @@ class ScalarSchemaMigrationDiskTest {
                 assertEquals(12, session.rows().single { it.label() == "child" }.getProperty<Int>("memo"))
             }
         }
+    }
+
+    class Observer(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<Observer>(storeContainer = PreparationNoStore)
+    }
+
+    @Test
+    fun preservesOneOrBothRetainedTypedRelationshipsWithoutReadingRows() = withPreparationHierarchy {
+        XdModel.registerNode(Observer)
+        val target = capture().onlyLabel()
+        val params = databaseParams()
+        val project = RelationshipFootprint(setOf("project_link"),
+            mapOf("ChildLedger" to setOf("out_project_link"), "Observer" to setOf("in_project_link")))
+        val original = open(params, create = true) { session ->
+            session.seed()
+            session.withTx {
+                session.schema.createVertexClass("Observer")
+                session.prepareTypedLane("reviewer_link", "Ledger")
+                // Optional to-many shares the same safe physical layout with no outgoing max.
+                session.prepareTypedLane("project_link", "ChildLedger", maximum = null)
+            }
+            session.withTx {
+                for (label in listOf("reviewer_link", "project_link")) session.stockEdgeIndex(label)
+                val receiver = session.newVertex("Observer") as VertexEntityImpl
+                val child = session.rows().single { it.label() == "child" } as VertexEntityImpl
+                child.addEdge(receiver, "reviewer_link")
+                child.addEdge(receiver, "project_link")
+            }
+            session.read { listOf(session.edgeRows("reviewer_link"), session.edgeRows("project_link")) }
+        }
+        open(params) { session ->
+            session.read {
+                val loaded = session.stats.loadedRecords
+                // The caller-owned active footprint remains separate from the discovered one.
+                for (active in listOf(project, null)) {
+                    val plan = ScalarSchemaMigration.preflight(target, session, relationship = active)
+                    assertFalse(plan.needsPreparation || plan.needsFinalization)
+                    assertEquals(setOf("label"), plan.writableFields.getValue("ChildLedger"))
+                    plan.verifyPersisted(session)
+                }
+                assertEquals(loaded, session.stats.loadedRecords)
+                val failure = assertFailsWith<IllegalStateException> {
+                    ScalarSchemaMigration.preflight(target, session, relationship = project, storedRelationship = null)
+                }
+                assertTrue(failure.message.orEmpty().contains("Unsupported class roster"), failure.toString())
+                assertEquals(original, listOf(session.edgeRows("reviewer_link"), session.edgeRows("project_link")))
+            }
+            session.withTx { session.schema.getClass("Observer").createProperty("unexplained", STRING) }
+            session.assertRefusal(target, "Unsupported stored fields on Observer")
+        }
+    }
+
+    @Test
+    fun refusesPartialAndMandatoryRetainedLayoutsBeforePreparingScalars() = withPreparationHierarchy {
+        XdModel.registerNode(Observer)
+        val desired = capture().keepingScalars("label", "reference")
+        val params = databaseParams()
+        open(params, create = true) { session ->
+            session.seed()
+            session.withTx {
+                session.schema.createVertexClass("Observer")
+                session.prepareTypedLane("reviewer_link", "Ledger", incoming = false)
+            }
+            session.assertRefusal(desired, "Missing retained relationship BAGs")
+            session.withTx {
+                session.schema.getClass("Observer").createProperty("in_reviewer_link", LINKBAG,
+                    session.schema.getClass("reviewer_link"))
+            }
+            session.assertRefusal(desired, "Missing retained relationship index")
+            session.withTx {
+                session.stockEdgeIndex("reviewer_link")
+                // Index setup is transactional only while the edge extent is empty.
+                session.schema.getClass("reviewer_link").createIndex("another_edge_index", INDEX_TYPE.NOTUNIQUE, "out")
+            }
+            session.assertRefusal(desired, "interfering retained relationship index")
+            session.withTx {
+                session.schema.getClass("Ledger").getProperty("out_reviewer_link").setMandatory(true).setNotNull(true)
+            }
+            session.assertRefusal(desired, "Incompatible or competing retained relationship field")
+            session.read { assertNull(session.schema.getClass("Ledger").getProperty("reference")) }
+        }
+    }
+
+    private fun DatabaseSessionEmbedded.prepareTypedLane(
+        label: String, source: String, maximum: String? = "1", incoming: Boolean = true,
+    ) {
+        val from = schema.getClass(source)
+        val to = schema.getClass("Observer")
+        val edge = schema.createClass(label, schema.getClass("E"))
+        edge.createProperty("out", LINK, from)
+        edge.createProperty("in", LINK, to)
+        val out = from.createProperty("out_$label", LINKBAG, edge).setMin("0")
+        maximum?.let { out.setMax(it) }
+        if (incoming) to.createProperty("in_$label", LINKBAG, edge)
+    }
+
+    private fun DatabaseSessionEmbedded.stockEdgeIndex(label: String) {
+        schema.getClass(label).createIndex("${label}_in_out_unique", INDEX_TYPE.UNIQUE, "in", "out")
+    }
+
+    private fun DatabaseSessionEmbedded.edgeRows(label: String): List<String> = buildList {
+        activeTransaction.query("select from $label").use { rows ->
+            while (rows.hasNext()) add(rows.next().asEntity().identity.toString())
+        }
+    }.also { assertEquals(1, it.size) }
+
+    private fun DatabaseSessionEmbedded.assertRefusal(target: CompleteDeclarationCapture, message: String) = read {
+        val failure = assertFailsWith<IllegalStateException> { ScalarSchemaMigration.preflight(target, this) }
+        assertTrue(failure.message.orEmpty().contains(message), failure.toString())
     }
 
     private fun capture(): CompleteDeclarationCapture {
