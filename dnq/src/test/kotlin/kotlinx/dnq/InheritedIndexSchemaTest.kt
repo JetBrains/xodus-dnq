@@ -93,6 +93,7 @@ import kotlinx.dnq.util.ExplicitIndexFacts
 import kotlinx.dnq.util.InheritedScalarBindings
 import kotlinx.dnq.util.bag
 import kotlinx.dnq.util.captureModelDeclarations
+import kotlinx.dnq.util.CompleteDeclarationCapture
 import kotlinx.dnq.util.initMetaData
 import kotlinx.dnq.util.planIndexes
 import kotlinx.dnq.util.planLiveDeclarationIndexes
@@ -3656,11 +3657,12 @@ class InheritedIndexSchemaTest {
     ): T = openStore(path, name, autoIndex = true, allowLegacy = allowLegacy, createOnly = true).use { (provider, store) ->
         val work = observeWork(store)
         val init = Class.forName("kotlinx.dnq.util.DNQMetaDataUtilKt").getDeclaredMethod(
-            "initMetaData", Map::class.java, TransientEntityStoreImpl::class.java, Function0::class.java
+            "initMetaData", Map::class.java, TransientEntityStoreImpl::class.java, Function0::class.java,
+            CompleteDeclarationCapture::class.java
         )
         init.isAccessible = true
         val before: () -> Unit = { beforeIndices(provider) }
-        init.invoke(null, XdModel.hierarchy, store, before)
+        init.invoke(null, XdModel.hierarchy, store, before, null)
         block(provider, store, work)
     }
 
