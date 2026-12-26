@@ -1449,6 +1449,119 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun preservesOmittedReviewerAcrossUpgradeAndRestartWithoutAnyScripts() = isolated {
+        install(HistoricalIssueV1, Reviewer)
+        val originalId = start(CREATE_ONLY) { store ->
+            store.transactional {
+                val kai = Reviewer.new { name = "Kai" }
+                HistoricalIssueV1.new { name = "linked"; reviewer = kai }.xdId
+            }
+        }
+        fun retainedEdge() = readDisk { session ->
+            val schema = session.schema
+            assertTrue(schema.indexExists("reviewer_link_in_out_unique"))
+            assertNotNull(schema.getClass("Issue").getProperty("out_reviewer_link"))
+            assertNotNull(schema.getClass("Reviewer").getProperty("in_reviewer_link"))
+            session.activeTransaction.query("select from reviewer_link").use { rows ->
+                val edge = rows.entityStream().iterator().asSequence().single() as EntityImpl
+                edge.identity.toString() to listOf("out", "in").map { key ->
+                    (edge.rawEntries.single { it.key == key }.value.value as RID).toString()
+                }
+            }
+        }
+        val originalEdge = retainedEdge()
+        install(IssueWithoutReviewer, Reviewer)
+        repeat(2) { launch ->
+            start(OPEN_EXISTING) { store ->
+                assertNull(assertNotNull(store.modelMetaData).getEntityMetaData("Issue")?.getAssociationEndMetaData("reviewer"))
+                store.transactional {
+                    val issue = IssueWithoutReviewer.all().toList().single { it.name == "linked" }
+                    assertEquals(originalId, issue.xdId)
+                    if (launch == 0) IssueWithoutReviewer.new { name = "new" }
+                }
+            }
+            assertEquals(originalEdge, retainedEdge())
+            assertHistoricalReviewers(NAME, mapOf("linked" to "Kai", "new" to null))
+        }
+        install(HistoricalIssueV1, Reviewer)
+        start(OPEN_EXISTING) { store ->
+            assertEquals(mapOf("linked" to "Kai", "new" to null), store.transactional {
+                HistoricalIssueV1.all().toList().associate { it.name to it.reviewer?.name }
+            })
+        }
+    }
+
+    @Test
+    fun preservesOmittedLinkIndependentlyOfTheRemainingModel() = isolated {
+        install(DualLinkIssue, Reviewer, IssueProject)
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                val kai = Reviewer.new { name = "Kai" }
+                val core = IssueProject.new { name = "Core" }
+                DualLinkIssue.new { name = "linked"; reviewer = kai; project = core }
+            }
+        }
+        install(HistoricalIssueV1, Reviewer, IssueProject)
+        start(OPEN_EXISTING) { store ->
+            store.transactional {
+                assertEquals("Kai", HistoricalIssueV1.all().toList().single().reviewer?.name)
+            }
+        }
+        install(IssueWithoutReviewer, Reviewer, IssueProject)
+        start(OPEN_EXISTING) { store ->
+            store.transactional { assertEquals("linked", IssueWithoutReviewer.all().toList().single().name) }
+        }
+        install(DualLinkIssue, Reviewer, IssueProject)
+        start(OPEN_EXISTING) { store ->
+            store.transactional {
+                val issue = DualLinkIssue.all().toList().single()
+                assertEquals("Kai", issue.reviewer?.name)
+                assertEquals("Core", issue.project?.name)
+            }
+        }
+    }
+
+    @Test
+    fun preservesBothDirectionsWhenAnAssociationDisappearsFromTheModel() = isolated {
+        seedRelationship()
+        install(IssueWithoutReviewer, IssueProject)
+        start(OPEN_EXISTING) { store ->
+            store.transactional {
+                assertEquals(setOf("move", "stay-left", "stay-right"), IssueWithoutReviewer.all().toList().map { it.name }.toSet())
+            }
+        }
+        install(Project, Issue)
+        start(OPEN_EXISTING) { assertNormalLinks(it, moved = false) }
+    }
+
+    @Test
+    fun refusesAnOmittedRelationshipThatStillEnforcesApplicationUniqueness() = isolated {
+        install(NativeIndexedIssue, Reviewer)
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                val kai = Reviewer.new { name = "Kai" }
+                NativeIndexedIssue.new { reviewer = kai; scope = 1 }
+            }
+        }
+        install(ScopeOnlyIssue, Reviewer)
+        var ran = false
+        val attempt = MigrationScript("change-scope") {
+            ran = true
+            rows("Issue").single().writeValue("scope", Int::class, 2)
+        }
+        rejectStart(OPEN_EXISTING, listOf(attempt))
+        assertFalse(ran)
+        install(NativeIndexedIssue, Reviewer)
+        start(OPEN_EXISTING) { store ->
+            store.transactional {
+                val issue = NativeIndexedIssue.all().toList().single()
+                assertEquals("Kai", issue.reviewer?.name)
+                assertEquals(1, issue.scope)
+            }
+        }
+    }
+
+    @Test
     fun skipsHistoricalReviewerVersionAndRecoversLikeASteppedUpgrade() = isolated {
         install(HistoricalIssueV1, Reviewer)
         val before = mapOf("moving" to "left", "stay-left" to "left", "stay-right" to "right")

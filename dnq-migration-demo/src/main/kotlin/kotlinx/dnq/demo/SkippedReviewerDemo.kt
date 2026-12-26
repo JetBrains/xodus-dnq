@@ -101,6 +101,21 @@ private data class ReviewState(
     }
 }
 
+/** Open the V1 store with neither a reviewer delegate nor a migration catalog. */
+internal fun openWithoutReviewer(base: Path) {
+    val demo = ReviewerLeapCase.REVIEWER
+    val before = readReviewState(base, demo)
+    before.checkEpoch(demo, ReviewEpoch.V1)
+    XdModel.registerNodes(LeapIssueWithoutReviewer, LeapReviewer)
+    withDemoStore(base, demo.database, OPEN_EXISTING) { store ->
+        store.transactional {
+            check(LeapIssueWithoutReviewer.all().toList().map { it.name }.toSet() == original.keys)
+        }
+    }
+    check(readReviewState(base, demo) == before) { "Omitting reviewer changed stored data or history" }
+    println("V3 opened without scripts; preserved ${before.links.size} reviewer assignments")
+}
+
 internal fun runSkippedReviewerDemo(base: Path, phase: DemoPhase, demo: ReviewerLeapCase) {
     val before = if (phase == DemoPhase.CREATE) null else readReviewState(base, demo)
     val prior = before?.let { state ->
@@ -265,6 +280,11 @@ class LeapIssueWithReviewer(entity: Entity) : XdEntity(entity) {
     companion object : XdNaturalEntityType<LeapIssueWithReviewer>("Issue")
     var name by xdRequiredStringProp()
     var reviewer by xdLink0_1(LeapReviewer)
+}
+
+class LeapIssueWithoutReviewer(entity: Entity) : XdEntity(entity) {
+    companion object : XdNaturalEntityType<LeapIssueWithoutReviewer>("Issue")
+    var name by xdRequiredStringProp()
 }
 
 class LeapIssueV3(entity: Entity) : XdEntity(entity) {

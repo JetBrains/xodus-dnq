@@ -120,6 +120,15 @@ fun main(args: Array<String>) {
         "required-project-leap" -> Scenario.REQUIRED_PROJECT_LEAP
         else -> Scenario.SCALAR
     }
+    if (scenario == Scenario.REVIEWER_LEAP && args.getOrNull(1) == "omit") {
+        require(args.size == 3) { "Usage: dnq-migration-demo reviewer-leap omit <directory>" }
+        val base = demoDirectory(args[2])
+        withDemoLock(base) {
+            XdModel.registerNode(MigrationDemoSeed)
+            openWithoutReviewer(base)
+        }
+        return
+    }
     if (scenario == Scenario.PROJECT_BACKFILL) {
         val qualification = when (args.getOrNull(1)) {
             "resolve" -> ProjectQualificationPhase.RESOLVE

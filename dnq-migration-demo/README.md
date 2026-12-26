@@ -236,6 +236,17 @@ stepped=$(mktemp -d)
 
 `fail` deliberately aborts the V3 script after it changes data. The direct path keeps both scripts pending; the stepped path preserves the already committed V2 data and completion. On retry the direct path runs both scripts, while the stepped path runs only V3. Each launch checks that the original row identities are retained. `compare` checks the same persisted values, constraints, and completed IDs across the two stores.
 
+## Omit a relationship without a migration script
+
+V1 assigns reviewers. This alternative V3 simply removes the reviewer delegate. It supplies **no migration scripts** and does not copy or erase any data. Run `omit` twice to check that both the upgrade and an ordinary restart preserve the stored assignments.
+
+```sh
+omitted=$(mktemp -d)
+"$demo" reviewer-leap v1 "$omitted"
+"$demo" reviewer-leap omit "$omitted"
+"$demo" reviewer-leap omit "$omitted"
+```
+
 ## Skip V2: read a historical reviewer link
 
 V2 moves `ISSUE-42` from Kai to Sam. V3 no longer declares `Issue.reviewer`, but its migration reads the retained link to populate required `Issue.reviewerName`. The old relationship remains on disk.
