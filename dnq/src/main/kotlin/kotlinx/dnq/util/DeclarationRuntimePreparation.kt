@@ -26,12 +26,7 @@ internal fun CompleteDeclarationCapture.prepareRuntimeModel(includeAssociations:
     contexts.requireClosedClasses()
     val validator = LinkValidator()
     // Pair all visits, including visits that selection omits or sees more than once.
-    for ((slot, end) in contexts.visits) {
-        if (end.endType != UndirectedAssociationEnd) continue
-        val opposite = end.oppositeDatabaseNameOverride ?: end.oppositeProperty?.kotlinName
-            ?: throw missingOppositeField(slot.host, end.databaseName)
-        validator.addPair(slot.host, end.databaseName, end.oppositeType, opposite)
-    }
+    for ((slot, end) in contexts.visits) validator.oneMore(slot.host, end)
     validator.validate()
 
     // The plain graph has no schema callbacks, including on later prepare and removal.

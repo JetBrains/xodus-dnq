@@ -34,6 +34,7 @@ import jetbrains.exodus.query.metadata.legacyIndexName
 import kotlinx.dnq.util.CompleteDeclarationCapture
 import kotlinx.dnq.util.ExistingRelationshipMove
 import kotlinx.dnq.util.IndexFieldAddress
+import kotlinx.dnq.util.LinkValidator
 import kotlinx.dnq.util.NativeLinkIndexes
 import kotlinx.dnq.util.RelationshipFootprint
 import kotlinx.dnq.util.prepareRuntimeModel
@@ -54,6 +55,15 @@ internal class ScalarMigrationRunner(
     private val retainedIntermediates = scripts.retainedIntermediates()
 
     init {
+        // Creation validates the same names in prepareRuntimeModel. Existing stores skip that
+        // bootstrap, so check the captured ends before opening the database or running scripts.
+        if (mode != DiskStartupMode.CREATE_ONLY && storage.links.isNotEmpty()) {
+            val validator = LinkValidator()
+            for (type in storage.declarations.types.values) {
+                for (end in type.endpoints) validator.oneMore(type.name, end)
+            }
+            validator.validate()
+        }
         ScalarSchemaMigration.validateTarget(storage, groups.footprint, retainedIntermediates)
     }
 

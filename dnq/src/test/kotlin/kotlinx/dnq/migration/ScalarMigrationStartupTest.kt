@@ -2193,6 +2193,49 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun rejectsMisspelledOppositeBeforeRunningPendingScripts() = isolated {
+        install(Issue, Project)
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                val group = Project.new { name = "Core" }
+                Issue.new { name = "before"; project = group }
+            }
+        }
+        var executions = 0
+        val rename = MigrationScript("rename-issue") {
+            executions++
+            rows("Issue").single().writeText("name", "after")
+        }
+        val catalog = listOf(rename)
+
+        // The registered Kotlin references still point at each other. Only the stored name is wrong.
+        install(MisspelledIssue, MisspelledProject)
+        for (mode in listOf(OPEN_EXISTING, MIGRATE_EXISTING)) {
+            val failure = rejectStart(mode, catalog)
+            assertTrue(generateSequence(failure) { it.cause }.any { it.message?.contains("Project.issuse") == true },
+                failure.toString())
+            assertEquals(0, executions)
+        }
+        readDisk { session ->
+            assertEquals(listOf(rename.id), ScalarMigrationScripts(catalog).pendingIds(session))
+            session.activeTransaction.query("select name from Issue").use {
+                assertEquals("before", it.toList().single().getProperty<String>("name"))
+            }
+        }
+
+        install(Issue, Project)
+        start(OPEN_EXISTING, catalog) { store ->
+            store.transactional(readonly = true) {
+                val issue = Project.all().toList().single().issues.toList().single()
+                assertEquals("after", issue.name)
+                assertEquals("Core", issue.project?.name)
+            }
+        }
+        assertEquals(1, executions)
+        readDisk { session -> assertTrue(ScalarMigrationScripts(catalog).pendingIds(session).isEmpty()) }
+    }
+
+    @Test
     fun clearsAnInheritedRenamedReciprocalLinkThroughItsNativeIndex() = isolated {
         install(NativeMemberBase, NativeMember, NativeGroup)
         val id = start(CREATE_ONLY) { store ->
@@ -4086,6 +4129,18 @@ class ScalarMigrationStartupTest {
         companion object : XdNaturalEntityType<Issue>()
         var name by xdRequiredStringProp()
         var project: Project? by xdLink0_1(Project::issues)
+    }
+
+    class MisspelledProject(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<MisspelledProject>("Project")
+        var name by xdRequiredStringProp()
+        val issues: XdMutableQuery<MisspelledIssue> by xdLink0_N(MisspelledIssue::project)
+    }
+
+    class MisspelledIssue(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<MisspelledIssue>("Issue")
+        var name by xdRequiredStringProp()
+        var project: MisspelledProject? by xdLink0_1(MisspelledProject::issues, dbOppositePropertyName = "issuse")
     }
 
     class Reviewer(entity: Entity) : XdEntity(entity) {

@@ -16,6 +16,7 @@
 package kotlinx.dnq.util
 
 import jetbrains.exodus.query.metadata.AssociationEndType
+import jetbrains.exodus.query.metadata.EndpointDeclaration
 
 internal class LinkValidator {
     private val undirectedLinksWithMissingOppositeSide = HashSet<UndirectedLinkInfo>()
@@ -32,6 +33,13 @@ internal class LinkValidator {
                 ?: sourceEnd.delegate.oppositeField?.name
                 ?: throw missingOppositeField(sourceEntity, sourceEnd.dbPropertyName)
         )
+    }
+
+    fun oneMore(sourceEntity: String, end: EndpointDeclaration) {
+        if (end.endType != AssociationEndType.UndirectedAssociationEnd) return
+        val opposite = end.oppositeDatabaseNameOverride ?: end.oppositeProperty?.kotlinName
+            ?: throw missingOppositeField(sourceEntity, end.databaseName)
+        addPair(sourceEntity, end.databaseName, end.oppositeType, opposite)
     }
 
     fun addPair(sourceEntity: String, sourceProp: String, targetEntity: String, targetProp: String) {
