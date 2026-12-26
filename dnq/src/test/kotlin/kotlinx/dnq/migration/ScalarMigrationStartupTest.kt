@@ -788,6 +788,57 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun r05SkippingOneToOneReplacementLeavesTheDisplacedIssueAssigned() = isolated {
+        val link = MigrationHistoricalDirectedLink("Issue", "approver", "Approver")
+        var executions = 0
+        val catalog = listOf(MigrationScript("assign-bob-to-42") {
+            executions++
+            val issue = rows("Issue").single { it.requireText("name") == "42" }
+            val bob = rows("Approver").single { it.requireText("name") == "Bob" }
+            issue.setLink(link, bob)
+        })
+
+        // V1 and V2 both enforce an optional one-to-one relationship.
+        install(ApprovalIssue, Approver)
+        for (database in listOf("stepped", "direct")) {
+            start(CREATE_ONLY, databaseName = database) { store ->
+                store.transactional {
+                    val alice = Approver.new { name = "Alice" }
+                    val bob = Approver.new { name = "Bob" }
+                    ApprovalIssue.new { name = "42"; approver = alice }
+                    ApprovalIssue.new { name = "43"; approver = bob }
+                }
+            }
+        }
+        start(OPEN_EXISTING, catalog, "stepped") { store ->
+            store.transactional(readonly = true) {
+                assertEquals(mapOf("Alice" to null, "Bob" to "42"),
+                    Approver.all().toList().associate { it.name to it.issue?.name })
+            }
+        }
+        assertEquals(1, executions)
+
+        // V3 drops only the inverse. The forward assignment remains application data.
+        install(DirectedApprovalIssue, DirectedApprover)
+        fun openV3(database: String) = start(OPEN_EXISTING, catalog, database) { store ->
+            store.transactional(readonly = true) {
+                DirectedApprovalIssue.all().toList().associate { it.name to it.approver?.name }
+            }
+        }
+        val stepped = openV3("stepped")
+        assertEquals(1, executions)
+        val direct = openV3("direct")
+        assertEquals(2, executions)
+        assertEquals(stepped, openV3("stepped"))
+        assertEquals(direct, openV3("direct"))
+        assertEquals(2, executions, "Neither V3 reopen should replay the V2 script")
+
+        assertEquals(mapOf("42" to "Bob", "43" to null), stepped)
+        // R05 reproducer: the direct upgrade uses V3 semantics instead of displacing Issue 43.
+        assertEquals(mapOf("42" to "Bob", "43" to "Bob"), direct)
+    }
+
+    @Test
     fun reassignsAnExistingRequiredOwnerWithoutWeakeningStoredConstraints() = isolated {
         install(OwnedIssue, Owner)
         val before = mapOf("moving" to "left", "untouched" to "right")
@@ -3832,6 +3883,17 @@ class ScalarMigrationStartupTest {
         companion object : XdNaturalEntityType<Approver>()
         var name by xdRequiredStringProp()
         var issue: ApprovalIssue? by xdLink0_1(ApprovalIssue::approver)
+    }
+
+    class DirectedApprovalIssue(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<DirectedApprovalIssue>("Issue")
+        var name by xdRequiredStringProp()
+        var approver: DirectedApprover? by xdLink0_1(DirectedApprover)
+    }
+
+    class DirectedApprover(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<DirectedApprover>("Approver")
+        var name by xdRequiredStringProp()
     }
 
     class OwnedIssue(entity: Entity) : XdEntity(entity) {
