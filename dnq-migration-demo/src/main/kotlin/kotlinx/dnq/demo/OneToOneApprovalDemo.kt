@@ -24,6 +24,8 @@ import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.MigrationRows
 import kotlinx.dnq.migration.MigrationScript
+import kotlinx.dnq.migration.bidirectional
+import kotlinx.dnq.migration.optionalOne
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink0_1
 import kotlinx.dnq.xdRequiredStringProp
@@ -51,6 +53,16 @@ internal fun runOneToOneApprovalDemo(base: Path, phase: DemoPhase) {
         "Unexpected script history for the selected approval launch"
     }
 
+    val approval = bidirectional(optionalOne("Issue", "approver"), optionalOne("Approver", "issue"))
+    fun MigrationRows.checkApprovalLinks(expected: Map<String, String?>) {
+        val (approver, issue) = approval
+        val byIssue = rows("Issue").associate { it.requireText("name") to it.linkedRow(approver)?.requireText("name") }
+        val byApprover = rows("Approver").associate { it.requireText("name") to it.linkedRow(issue)?.requireText("name") }
+        check(byIssue == expected && byApprover == invert(expected)) {
+            "Migration script saw unexpected approval pairs: issues=$byIssue, approvers=$byApprover"
+        }
+    }
+
     var moveRuns = 0
     var observerRuns = 0
     val scripts = if (create) emptyList() else listOf(
@@ -59,7 +71,7 @@ internal fun runOneToOneApprovalDemo(base: Path, phase: DemoPhase) {
             checkApprovalLinks(seeded)
             val issue = rows("Issue").single { it.requireText("name") == ISSUE }
             val approver = rows("Approver").single { it.requireText("name") == DESTINATION }
-            issue.moveExistingLink("approver", approver)
+            issue.setLink(approval.forward, approver)
         },
         MigrationScript(OBSERVE) {
             check(!repeat && ++observerRuns == 1) { "Unexpected execution of '$OBSERVE'" }
@@ -92,14 +104,6 @@ internal fun runOneToOneApprovalDemo(base: Path, phase: DemoPhase) {
     check(history == if (expectMove) completed else emptySet()) { "Unexpected persisted approval history: $history" }
     println("One-to-one approval ${phase.title}: completed=${history.sorted()}; move executions=$moveRuns; observer executions=$observerRuns")
     for ((issue, approver) in expected) println("$issue -> ${approver ?: "unassigned"}")
-}
-
-private fun MigrationRows.checkApprovalLinks(expected: Map<String, String?>) {
-    val byIssue = rows("Issue").associate { it.requireText("name") to it.linkedRow("approver")?.requireText("name") }
-    val byApprover = rows("Approver").associate { it.requireText("name") to it.linkedRow("issue")?.requireText("name") }
-    check(byIssue == expected && byApprover == invert(expected)) {
-        "Migration script saw unexpected approval pairs: issues=$byIssue, approvers=$byApprover"
-    }
 }
 
 private fun TransientEntityStoreImpl.checkApplicationApprovals(expected: Map<String, String?>) = transactional {

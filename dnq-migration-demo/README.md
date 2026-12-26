@@ -198,6 +198,21 @@ V2 adds Cam to `ISSUE-42`. The optional `fail` launch removes Ada, lets a later 
 
 Use a fresh directory. Both `Issue.approver` and `Approver.issue` are optional single links.
 
+Declare the two stored ends together so that the script keeps its one-to-one
+semantics even if a later application drops the inverse. Assigning a new
+approver also clears their previous issue. Do not write the reverse end separately.
+
+```kotlin
+val approval = bidirectional(optionalOne("Issue", "approver"), optionalOne("Approver", "issue"))
+val (approver, approvedIssue) = approval
+issue.setLink(approver, bob)
+check(bob.linkedRow(approvedIssue)?.localId == issue.localId)
+```
+
+`approval.forward` and `approval.reverse` are the same handles returned by
+destructuring. Creating the definition does not access storage. Historical
+ends must still exist when the script uses them.
+
 ```sh
 approvals=$(mktemp -d)
 "$demo" approval v1 "$approvals"

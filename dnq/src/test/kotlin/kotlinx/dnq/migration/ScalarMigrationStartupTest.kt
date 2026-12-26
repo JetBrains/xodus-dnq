@@ -788,14 +788,16 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
-    fun r05SkippingOneToOneReplacementLeavesTheDisplacedIssueAssigned() = isolated {
-        val link = MigrationHistoricalDirectedLink("Issue", "approver", "Approver")
+    fun r05DirectAndSteppedOneToOneReplacementDisplaceTheSameIssue() = isolated {
         var executions = 0
         val catalog = listOf(MigrationScript("assign-bob-to-42") {
             executions++
-            val issue = rows("Issue").single { it.requireText("name") == "42" }
+            val (approver, issue) = bidirectional(optionalOne("Issue", "approver"), optionalOne("Approver", "issue"))
+            val issues = rows("Issue").associateBy { it.requireText("name") }
             val bob = rows("Approver").single { it.requireText("name") == "Bob" }
-            issue.setLink(link, bob)
+            issues.getValue("42").setLink(approver, bob)
+            assertEquals("42", bob.linkedRow(issue)?.requireText("name"))
+            assertNull(issues.getValue("43").linkedRow(approver))
         })
 
         // V1 and V2 both enforce an optional one-to-one relationship.
@@ -818,7 +820,7 @@ class ScalarMigrationStartupTest {
         }
         assertEquals(1, executions)
 
-        // V3 drops only the inverse. The forward assignment remains application data.
+        // V3 omits the inverse from the current model, not from the script's relationship.
         install(DirectedApprovalIssue, DirectedApprover)
         fun openV3(database: String) = start(OPEN_EXISTING, catalog, database) { store ->
             store.transactional(readonly = true) {
@@ -834,8 +836,182 @@ class ScalarMigrationStartupTest {
         assertEquals(2, executions, "Neither V3 reopen should replay the V2 script")
 
         assertEquals(mapOf("42" to "Bob", "43" to null), stepped)
-        // R05 reproducer: the direct upgrade uses V3 semantics instead of displacing Issue 43.
-        assertEquals(mapOf("42" to "Bob", "43" to "Bob"), direct)
+        assertEquals(stepped, direct)
+    }
+
+    @Test
+    fun r05MovesThroughTheOmittedProjectInverseAndRestoresBothDelegates() = isolated {
+        val direct = "project-direct"
+        val stepped = "project-stepped"
+        val original = mapOf("moving" to "left", "stay-left" to "left", "stay-right" to "right")
+        val changed = original + ("moving" to "right")
+        fun members(assignments: Map<String, String?>) = listOf("left", "right").associateWith { project ->
+            assignments.filterValues { it == project }.keys
+        }
+
+        install(Issue, Project)
+        val identities = listOf(direct, stepped).associateWith { database ->
+            start(CREATE_ONLY, databaseName = database) { store ->
+                store.transactional {
+                    val projects = listOf("left", "right").associateWith { name -> Project.new { this.name = name } }
+                    val issues = original.map { (name, project) -> Issue.new { this.name = name; this.project = projects.getValue(project) } }
+                    issues.associate { it.name to it.xdId } to projects.mapValues { it.value.xdId }
+                }
+            }
+        }
+        fun assertStock(database: String, store: TransientEntityStoreImpl, assignments: Map<String, String?>) =
+            store.transactional(readonly = true) {
+                val issues = Issue.all().toList()
+                val projects = Project.all().toList()
+                assertEquals(assignments, issues.associate { it.name to it.project?.name })
+                assertEquals(members(assignments), projects.associate { it.name to it.issues.toList().map { row -> row.name }.toSet() })
+                assertEquals(identities.getValue(database), issues.associate { it.name to it.xdId } to
+                    projects.associate { it.name to it.xdId })
+            }
+
+        val move = "move-through-project-issues"
+        val observe = "observe-both-project-ends"
+        val abort = IllegalStateException("R05 observer abort after reciprocal edit")
+        var failObserver = true
+        fun catalog(executions: MutableList<String>) = listOf(
+            MigrationScript(move) {
+                executions += move
+                val relation = bidirectional(optionalOne("Issue", "project"), zeroOrMany("Project", "issues"))
+                val issue = rows("Issue").single { it.requireText("name") == "moving" }
+                val projects = rows("Project").associateBy { it.requireText("name") }
+                val left = projects.getValue("left")
+                val right = projects.getValue("right")
+                assertEquals("left", issue.linkedRow(relation.forward)?.requireText("name"))
+                left.removeLink(relation.reverse, issue)
+                assertNull(issue.linkedRow(relation.forward))
+                right.addLink(relation.reverse, issue)
+                assertEquals("right", issue.linkedRow(relation.forward)?.requireText("name"))
+            },
+            MigrationScript(observe) {
+                executions += observe
+                // A later script may describe the same pair starting at the other end.
+                val (issues, project) = bidirectional(zeroOrMany("Project", "issues"), optionalOne("Issue", "project"))
+                assertEquals(changed, rows("Issue").associate {
+                    it.requireText("name") to it.linkedRow(project)?.requireText("name")
+                })
+                assertEquals(members(changed), rows("Project").associate {
+                    it.requireText("name") to it.linkedRows(issues).map { row -> row.requireText("name") }.toSet()
+                })
+                if (failObserver) throw abort
+            },
+        )
+
+        val directRuns = mutableListOf<String>()
+        val steppedRuns = mutableListOf<String>()
+        val directCatalog = catalog(directRuns)
+        val steppedCatalog = catalog(steppedRuns)
+        start(OPEN_EXISTING, steppedCatalog.take(1), stepped) { assertStock(stepped, it, changed) }
+
+        install(IssueWithoutReviewer, IssueProject)
+        for ((database, scripts) in mapOf(direct to directCatalog, stepped to steppedCatalog)) {
+            val failure = rejectStart(OPEN_EXISTING, scripts, database)
+            assertTrue(generateSequence(failure) { it.cause }.any { it === abort }, "$database: $failure")
+            readDisk(database) { session ->
+                val state = ScalarMigrationScripts(scripts).readState(session)
+                assertEquals(if (database == direct) listOf(move, observe) else listOf(observe), state.pendingIds)
+                assertNull(state.relationshipReceipt)
+            }
+        }
+        assertEquals(listOf(move, observe), directRuns)
+        assertEquals(listOf(move, observe), steppedRuns)
+
+        var triedWrong = false
+        var returnedFromWrong = false
+        val invalid = listOf(MigrationScript("wrong-project-inverse") {
+            val relation = bidirectional(optionalOne("Issue", "project"), zeroOrMany("Project", "missingIssues"))
+            val issue = rows("Issue").single { it.requireText("name") == "moving" }
+            val right = rows("Project").single { it.requireText("name") == "right" }
+            triedWrong = true
+            issue.setLink(relation.forward, right)
+            returnedFromWrong = true
+        })
+        rejectStart(OPEN_EXISTING, invalid, direct)
+        assertTrue(triedWrong)
+        assertFalse(returnedFromWrong)
+        readDisk(direct) { session ->
+            val scripts = ScalarMigrationScripts(directCatalog + invalid)
+            val state = scripts.readState(session)
+            assertEquals(listOf(move, observe, "wrong-project-inverse"), state.pendingIds)
+            assertNull(state.relationshipReceipt)
+        }
+
+        install(Issue, Project)
+        start(OPEN_EXISTING, databaseName = direct) { assertStock(direct, it, original) }
+        start(OPEN_EXISTING, databaseName = stepped) { assertStock(stepped, it, changed) }
+
+        failObserver = false
+        install(IssueWithoutReviewer, IssueProject)
+        for ((database, scripts) in mapOf(direct to directCatalog, stepped to steppedCatalog)) {
+            start(OPEN_EXISTING, scripts, database) { store ->
+                val model = assertNotNull(store.modelMetaData)
+                assertNull(model.getEntityMetaData("Issue")?.getAssociationEndMetaData("project"))
+                assertNull(model.getEntityMetaData("Project")?.getAssociationEndMetaData("issues"))
+            }
+        }
+
+        install(Issue, Project)
+        for ((database, scripts) in mapOf(direct to directCatalog, stepped to steppedCatalog)) {
+            start(OPEN_EXISTING, scripts, database) { assertStock(database, it, changed) }
+            readDisk(database) { session ->
+                val state = ScalarMigrationScripts(scripts).readState(session)
+                assertTrue(state.pendingIds.isEmpty())
+                assertNull(state.relationshipReceipt)
+            }
+        }
+        assertEquals(listOf(move, observe, move, observe), directRuns)
+        assertEquals(listOf(move, observe, observe), steppedRuns)
+        assertUnpublished()
+    }
+
+    @Test
+    fun r05DoesNotInferPairingForIndependentExplicitlyDirectedEnds() = isolated {
+        install(IndependentApprovalIssue, IndependentApprover)
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                val alice = IndependentApprover.new { name = "Alice" }
+                val bob = IndependentApprover.new { name = "Bob" }
+                val first = IndependentApprovalIssue.new { name = "42"; approver = alice }
+                val second = IndependentApprovalIssue.new { name = "43"; approver = bob }
+                alice.issue = first
+                bob.issue = second
+            }
+        }
+        val conflict = MigrationScript("pair-independent-links") {
+            val (approver, _) = bidirectional(optionalOne("Issue", "approver"), optionalOne("Approver", "issue"))
+            val first = rows("Issue").single { it.requireText("name") == "42" }
+            first.setLink(approver, rows("Approver").single { it.requireText("name") == "Bob" })
+        }
+        val refusal = rejectStart(OPEN_EXISTING, listOf(conflict))
+        assertTrue(generateSequence(refusal) { it.cause }.any { it.message?.contains("conflicts with current ownership") == true },
+            refusal.toString())
+
+        var executions = 0
+        val scripts = listOf(MigrationScript("move-only-independent-approver") {
+            executions++
+            val approver = directed(optionalOne("Issue", "approver"), target = "Approver")
+            val issue = directed(optionalOne("Approver", "issue"), target = "Issue")
+            val first = rows("Issue").single { it.requireText("name") == "42" }
+            val bob = rows("Approver").single { it.requireText("name") == "Bob" }
+            assertEquals("Alice", first.linkedRow(approver)?.requireText("name"))
+            first.setLink(approver, bob)
+            assertEquals("43", bob.linkedRow(issue)?.requireText("name"))
+        })
+        repeat(2) {
+            start(OPEN_EXISTING, scripts) { store ->
+                store.transactional(readonly = true) {
+                    assertEquals(mapOf("42" to "Bob", "43" to "Bob"),
+                        IndependentApprovalIssue.all().toList().associate { it.name to it.approver?.name })
+                    assertEquals(mapOf("Alice" to "42", "Bob" to "43"),
+                        IndependentApprover.all().toList().associate { it.name to it.issue?.name })
+                }
+            }
+        }
+        assertEquals(1, executions)
     }
 
     @Test
@@ -1055,8 +1231,11 @@ class ScalarMigrationStartupTest {
         start(MIGRATE_EXISTING) { assertOwnership(it, "left") }
         val installed = backingIds()
         val move = MigrationScript("move-indexed-child") {
+            val (folder, documents) = aggregation(requiredOne("Document", "folder"), zeroOrMany("Folder", "documents"))
             val destination = rows("Folder").single { it.requireText("name") == "right" }
-            rows("Document").single().moveExistingLink("folder", destination)
+            val document = rows("Document").single()
+            document.setLink(folder, destination)
+            assertEquals(document.localId, destination.linkedRows(documents).single().localId)
         }
         start(OPEN_EXISTING, listOf(move)) { assertOwnership(it, "right") }
         start(OPEN_EXISTING, listOf(move)) { assertOwnership(it, "right") }
@@ -3086,9 +3265,10 @@ class ScalarMigrationStartupTest {
             }
         }
         val catalog = listOf(MigrationScript("change-team") {
-            val owner = MigrationHistoricalDirectedLink("Issue", "owner", "Owner")
-            val watchers = MigrationLinkCollection("Issue", "watchers", "Watcher")
-            val watched = MigrationLinkCollection("Watcher", "watchedIssues", "Issue")
+            val owner = directed(requiredOne("Issue", "owner"), target = "Owner")
+            val (watchers, watched) = bidirectional(
+                zeroOrMany("Issue", "watchers"), zeroOrMany("Watcher", "watchedIssues")
+            )
             val moving = rows("Issue").single { it.requireText("name") == "move" }
             val ada = rows("Watcher").single { it.requireText("name") == "Ada" }
             val cam = rows("Watcher").single { it.requireText("name") == "Cam" }
@@ -3894,6 +4074,18 @@ class ScalarMigrationStartupTest {
     class DirectedApprover(entity: Entity) : XdEntity(entity) {
         companion object : XdNaturalEntityType<DirectedApprover>("Approver")
         var name by xdRequiredStringProp()
+    }
+
+    class IndependentApprovalIssue(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<IndependentApprovalIssue>("Issue")
+        var name by xdRequiredStringProp()
+        var approver: IndependentApprover? by xdLink0_1(IndependentApprover)
+    }
+
+    class IndependentApprover(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<IndependentApprover>("Approver")
+        var name by xdRequiredStringProp()
+        var issue: IndependentApprovalIssue? by xdLink0_1(IndependentApprovalIssue)
     }
 
     class OwnedIssue(entity: Entity) : XdEntity(entity) {

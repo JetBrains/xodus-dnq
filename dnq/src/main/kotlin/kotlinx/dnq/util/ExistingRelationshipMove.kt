@@ -41,6 +41,8 @@ import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.Phys
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.Property
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.SchemaFacts
 import jetbrains.exodus.query.metadata.legacyIndexName
+import kotlinx.dnq.migration.ScriptRelationship
+import kotlinx.dnq.migration.ScriptRelationshipEnd
 import kotlinx.dnq.util.LinkStorageRole.INCOMING
 import kotlinx.dnq.util.LinkStorageRole.OUTGOING
 import java.io.DataOutputStream
@@ -249,7 +251,23 @@ internal class ExistingRelationshipMove private constructor(
             require(plans.flatMap { it.edgeLabels }.let { labels ->
                 labels.map { it.lowercase() }.toSet().size == labels.size
             }) { "Competing declared relationship labels" }
-            return OperationLocalGroups(capture, mapping, plans)
+            return OperationLocalGroups(capture, mapping, plans, names)
+        }
+
+        private fun ExpectedRelationshipBinding.storedLink() = LocalLink(use.source, use.end.declaration.databaseName, use.target)
+
+        private fun selectScriptGroup(
+            capture: CompleteDeclarationCapture, definition: ScriptRelationship, admittedIndexes: Set<String>,
+        ): ExistingRelationshipMove {
+            val projected = capture.forScriptRelationship(definition)
+            val layout = RelationshipLabelLayout.DNQ_RUNTIME
+            val mapping = ExpectedRelationshipMapping(projected, layout)
+            val bindings = selectBindings(projected, mapping, layout, nativeGroup = true)
+            require(bindings.size == if (definition.reverse == null) 1 else 2) {
+                "Invalid script relationship [${definition.forward.owner}.${definition.forward.name}]"
+            }
+            return selectGroup(projected, mapping, layout, bindings, admittedIndexes)
+                .also { it.requireUncontestedStockDeclarations() }
         }
 
         private fun selectBindings(
@@ -386,11 +404,29 @@ internal class ExistingRelationshipMove private constructor(
     }
 
     internal interface OperationLocalAccess {
-        fun linkedRow(owner: String, name: String, targetType: String, source: VertexEntityImpl): VertexEntityImpl?
-        fun linkedRows(owner: String, name: String, targetType: String, source: VertexEntityImpl): List<VertexEntityImpl>
-        fun setLink(owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl?)
-        fun addLink(owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl)
-        fun removeLink(owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl)
+        fun linkedRow(
+            owner: String, name: String, targetType: String, source: VertexEntityImpl, definition: ScriptRelationship? = null,
+        ): VertexEntityImpl?
+
+        fun linkedRows(
+            owner: String, name: String, targetType: String, source: VertexEntityImpl, definition: ScriptRelationship? = null,
+        ): List<VertexEntityImpl>
+
+        fun setLink(
+            owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl?,
+            definition: ScriptRelationship? = null,
+        )
+
+        fun addLink(
+            owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl,
+            definition: ScriptRelationship? = null,
+        )
+
+        fun removeLink(
+            owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl,
+            definition: ScriptRelationship? = null,
+        )
+
         fun finish(): Outcome?
     }
 
@@ -398,6 +434,7 @@ internal class ExistingRelationshipMove private constructor(
         private val capture: CompleteDeclarationCapture,
         private val mapping: ExpectedRelationshipMapping,
         private val plans: List<ExistingRelationshipMove>,
+        private val admittedIndexes: Set<String>,
     ) {
         val footprint = relationshipFootprint(plans)
 
@@ -410,7 +447,7 @@ internal class ExistingRelationshipMove private constructor(
         fun acquireOriginal(session: DatabaseSessionEmbedded): OperationLocalScope {
             requireCommitted(session)
             requireCallerView(session)
-            return OperationLocalScope(capture, mapping, plans.map { it.localLayout(session) }, session.storage, footprint)
+            return OperationLocalScope(capture, mapping, plans.map { it.localLayout(session) }, session.storage, footprint, admittedIndexes)
         }
 
         fun isOperationLocalReceipt(evidence: String): Boolean {
@@ -498,6 +535,7 @@ internal class ExistingRelationshipMove private constructor(
         private val bindings: List<LocalLayout>,
         private val storage: Storage,
         footprint: RelationshipFootprint,
+        private val admittedIndexes: Set<String>,
     ) {
         val needsFinalization = bindings.any { it.tightenTo != null }
         val needsRelaxation = bindings.any { it.relaxFrom != null }
@@ -539,12 +577,27 @@ internal class ExistingRelationshipMove private constructor(
             val owned = preparedSchema
             check(!needsRelaxation || owned != null) { "Relationship writer has not prepared required relaxation" }
             requireCallerView(session, owned)
-            return LocalOperations(capture, mapping, bindings, session, owned ?: OwnedRelationshipSchema(session))
+            return LocalOperations(capture, mapping, bindings, session, owned ?: OwnedRelationshipSchema(session), admittedIndexes)
         }
     }
 
     private data class LocalLink(val owner: String, val name: String, val target: String)
-    private data class LocalEnd(val plan: ExistingRelationshipMove, val end: ExpectedRelationshipBinding)
+    private data class LocalEnd(
+        val plan: ExistingRelationshipMove,
+        val end: ExpectedRelationshipBinding,
+        val cardinality: AssociationEndCardinality = end.use.end.declaration.cardinality,
+    )
+
+    private fun matches(definition: ScriptRelationship): Boolean {
+        fun matchesEnd(end: ScriptRelationshipEnd, target: String) = directions.any {
+            val declaration = it.use.end.declaration
+            it.use.source == end.owner && it.use.target == target && declaration.databaseName == end.name &&
+                declaration.cardinality == end.cardinality && declaration.endType == definition.role(end)
+        }
+        val reverse = definition.reverse
+        return (reverse == null) == (reciprocal == null) && matchesEnd(definition.forward, definition.target) &&
+            (reverse == null || matchesEnd(reverse, definition.forward.owner))
+    }
     private enum class LocalEdit { SET, ADD, REMOVE }
 
     private class LocalOperations(
@@ -553,6 +606,7 @@ internal class ExistingRelationshipMove private constructor(
         layouts: List<LocalLayout>,
         private val session: DatabaseSessionEmbedded,
         private val schema: OwnedRelationshipSchema,
+        private val admittedIndexes: Set<String>,
     ) : OperationLocalAccess {
         private val tx = session.activeTransaction
         private val original = layouts.associateBy { it.plan }
@@ -566,7 +620,9 @@ internal class ExistingRelationshipMove private constructor(
             }
         }
         private val historical = mutableMapOf<LocalLink, LocalEnd>()
+        private val scriptGroups = mutableMapOf<ScriptRelationship, ExistingRelationshipMove>()
         private val active = mutableMapOf<ExistingRelationshipMove, LocalBinding>()
+        private val activeLabels = hashSetOf<String>()
         private var finished = false
 
         private fun guard() {
@@ -576,9 +632,10 @@ internal class ExistingRelationshipMove private constructor(
             }
         }
 
-        private fun resolve(link: LocalLink, multiple: Boolean): LocalEnd {
+        private fun resolve(link: LocalLink, multiple: Boolean, definition: ScriptRelationship?): LocalEnd {
             guard()
-            val resolved = current[link] ?: historical.getOrPut(link) {
+            val resolved = if (definition != null) resolveScript(link, definition)
+            else current[link] ?: historical.getOrPut(link) {
                 val (owner, name, target) = link
                 val ownerType = capture.declarations.types[owner]
                 val visible = ownerType?.let { it.ancestors + owner }.orEmpty()
@@ -594,10 +651,43 @@ internal class ExistingRelationshipMove private constructor(
                 require(session.schema.getClass(binding.label) != null) { "No installed historical link [$owner.$name]" }
                 LocalEnd(stockDirected(capture, retained, binding, owner, target), binding)
             }
-            require(resolved.end.use.end.declaration.cardinality.isMultiple == multiple) {
+            require(resolved.cardinality.isMultiple == multiple) {
                 "Wrong cardinality for typed relationship [${link.owner}.${link.name}]"
             }
             return resolved
+        }
+
+        private fun resolveScript(link: LocalLink, definition: ScriptRelationship): LocalEnd {
+            val plan = scriptGroups.getOrPut(definition) { selectScript(definition) }
+            val end = plan.directions.single { it.use.source == link.owner }
+            val selected = if (link.owner == definition.forward.owner) definition.forward else checkNotNull(definition.reverse)
+            return LocalEnd(plan, end, selected.cardinality)
+        }
+
+        private fun selectScript(definition: ScriptRelationship): ExistingRelationshipMove {
+            val (owner, name) = definition.forward
+            val candidate = current[LocalLink(owner, name, definition.target)]?.plan
+            if (candidate != null && (candidate.matches(definition) ||
+                    original.getValue(candidate).tightenTo?.matches(definition) == true)) return candidate
+
+            val declared = selectScriptGroup(capture, definition, admittedIndexes)
+
+            val overlaps = original.values.filter { layout ->
+                layout.plan.edgeLabels.any { label -> declared.edgeLabels.any { it.equals(label, ignoreCase = true) } }
+            }
+            if (overlaps.isNotEmpty()) {
+                // A retained pair may extend one unchanged current directed end. It cannot replace a
+                // modeled inverse, invent a pair between two current groups, or share pending DDL.
+                val surviving = overlaps.singleOrNull()
+                val end = surviving?.plan?.directions?.singleOrNull()
+                require(surviving != null && surviving.installed != null && surviving.tightenTo == null &&
+                    surviving.relaxFrom == null && end != null && declared.reciprocal != null &&
+                    declared.directions.any { it.storedLink() == end.storedLink() &&
+                        it.use.end.declaration.cardinality == end.use.end.declaration.cardinality }) {
+                    "Script relationship conflicts with current ownership of ${declared.edgeLabels}"
+                }
+            }
+            return declared
         }
 
         private fun operand(row: VertexEntityImpl, type: String) {
@@ -613,6 +703,9 @@ internal class ExistingRelationshipMove private constructor(
 
         private fun bind(plan: ExistingRelationshipMove, write: Boolean, onlyIfEmpty: Boolean = false): LocalBinding? {
             active[plan]?.let { return it }
+            for (label in plan.edgeLabels) {
+                check(label.lowercase() !in activeLabels) { "Conflicting active relationship writer for [$label]" }
+            }
             val declared = original[plan]
             val installed = declared?.installed
             val absent = declared != null && installed == null
@@ -630,21 +723,29 @@ internal class ExistingRelationshipMove private constructor(
             } else null
             val facts = plan.observeBound(session, layout)
             declared?.verifyWriterBinding(facts)
-            return LocalBinding(plan, session, schema, layout, facts).also { active[plan] = it }
+            return LocalBinding(plan, session, schema, layout, facts).also { binding ->
+                active[plan] = binding
+                for (label in plan.edgeLabels) activeLabels.add(label.lowercase())
+            }
         }
 
-        private fun read(link: LocalLink, source: VertexEntityImpl, multiple: Boolean): List<BoundRelationshipEdge> {
-            val (plan, end) = resolve(link, multiple)
+        private fun read(
+            link: LocalLink, source: VertexEntityImpl, multiple: Boolean, definition: ScriptRelationship?,
+        ): List<BoundRelationshipEdge> {
+            val (plan, end) = resolve(link, multiple, definition)
             operand(source, link.owner)
             return bind(plan, write = false)?.read(source, end).orEmpty()
         }
 
-        private fun edit(link: LocalLink, source: VertexEntityImpl, target: VertexEntityImpl?, operation: LocalEdit) {
-            val (plan, end) = resolve(link, multiple = operation != LocalEdit.SET)
+        private fun edit(
+            link: LocalLink, source: VertexEntityImpl, target: VertexEntityImpl?, operation: LocalEdit,
+            definition: ScriptRelationship?,
+        ) {
+            val (plan, end, cardinality) = resolve(link, multiple = operation != LocalEdit.SET, definition = definition)
             operand(source, link.owner)
             if (target == null) {
                 val declared = original[plan]
-                require(operation == LocalEdit.SET && end.use.end.declaration.cardinality == _0_1 &&
+                require(operation == LocalEdit.SET && cardinality == _0_1 &&
                     (declared == null || declared.installed != null)) {
                     "Clearing requires an installed optional singleton [${link.owner}.${link.name}]"
                 }
@@ -652,20 +753,30 @@ internal class ExistingRelationshipMove private constructor(
             checkNotNull(bind(plan, write = target != null)).edit(source, target, end, operation)
         }
 
-        override fun linkedRow(owner: String, name: String, targetType: String, source: VertexEntityImpl): VertexEntityImpl? =
-            read(LocalLink(owner, name, targetType), source, multiple = false).singleOrNull()?.target
+        override fun linkedRow(
+            owner: String, name: String, targetType: String, source: VertexEntityImpl, definition: ScriptRelationship?,
+        ): VertexEntityImpl? = read(LocalLink(owner, name, targetType), source, multiple = false, definition = definition)
+            .singleOrNull()?.target
 
-        override fun linkedRows(owner: String, name: String, targetType: String, source: VertexEntityImpl): List<VertexEntityImpl> =
-            read(LocalLink(owner, name, targetType), source, multiple = true).map { it.target }
+        override fun linkedRows(
+            owner: String, name: String, targetType: String, source: VertexEntityImpl, definition: ScriptRelationship?,
+        ): List<VertexEntityImpl> = read(LocalLink(owner, name, targetType), source, multiple = true, definition = definition)
+            .map { it.target }
 
-        override fun setLink(owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl?) =
-            edit(LocalLink(owner, name, targetType), source, target, LocalEdit.SET)
+        override fun setLink(
+            owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl?,
+            definition: ScriptRelationship?,
+        ) = edit(LocalLink(owner, name, targetType), source, target, LocalEdit.SET, definition)
 
-        override fun addLink(owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl) =
-            edit(LocalLink(owner, name, targetType), source, target, LocalEdit.ADD)
+        override fun addLink(
+            owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl,
+            definition: ScriptRelationship?,
+        ) = edit(LocalLink(owner, name, targetType), source, target, LocalEdit.ADD, definition)
 
-        override fun removeLink(owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl) =
-            edit(LocalLink(owner, name, targetType), source, target, LocalEdit.REMOVE)
+        override fun removeLink(
+            owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl,
+            definition: ScriptRelationship?,
+        ) = edit(LocalLink(owner, name, targetType), source, target, LocalEdit.REMOVE, definition)
 
         override fun finish(): Outcome? {
             guard()
