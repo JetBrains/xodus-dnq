@@ -24,6 +24,8 @@ import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.MigrationRows
 import kotlinx.dnq.migration.MigrationScript
+import kotlinx.dnq.migration.bidirectional
+import kotlinx.dnq.migration.zeroOrMany
 import kotlinx.dnq.query.XdMutableQuery
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink0_N
@@ -44,6 +46,7 @@ private val removed = seeded + (ISSUE to setOf("Bea"))
 private val added = removed + (ISSUE to setOf("Bea", "Cam"))
 private val afterRemoval = setOf(REMOVE, OBSERVE)
 private val afterAddition = afterRemoval + setOf(ADD, OBSERVE_ADD)
+private val watcherMembership = bidirectional(zeroOrMany("Issue", "watchers"), zeroOrMany("Watcher", "watchedIssues"))
 
 internal fun runWatchersDemo(base: Path, phase: DemoPhase) {
     XdModel.registerNode(WatchIssue)
@@ -70,7 +73,7 @@ internal fun runWatchersDemo(base: Path, phase: DemoPhase) {
             checkWatcherLinks(seeded)
             val issue = rows("Issue").single { it.requireText("name") == ISSUE }
             val watcher = rows("Watcher").single { it.requireText("name") == WATCHER }
-            issue.removeExistingLink("watchers", watcher)
+            issue.removeLink(watcherMembership.forward, watcher)
         })
         add(MigrationScript(OBSERVE) {
             check(removing && ++observations == 1) { "Unexpected execution of '$OBSERVE'" }
@@ -82,7 +85,7 @@ internal fun runWatchersDemo(base: Path, phase: DemoPhase) {
                 checkWatcherLinks(removed)
                 val issue = rows("Issue").single { it.requireText("name") == ISSUE }
                 val cam = rows("Watcher").single { it.requireText("name") == "Cam" }
-                issue.addExistingLink("watchers", cam)
+                issue.addLink(watcherMembership.forward, cam)
             })
             add(MigrationScript(OBSERVE_ADD) {
                 check(adding && ++observations == 1) { "Unexpected execution of '$OBSERVE_ADD'" }
@@ -140,11 +143,12 @@ private fun TransientEntityStoreImpl.checkApplicationWatchers(expected: Map<Stri
 }
 
 private fun MigrationRows.checkWatcherLinks(expected: Map<String, Set<String>>) {
+    val (watchersLink, issuesLink) = watcherMembership
     val byIssue = rows("Issue").associate { issue ->
-        issue.requireText("name") to issue.linkedRows("watchers").map { it.requireText("name") }.toSet()
+        issue.requireText("name") to issue.linkedRows(watchersLink).map { it.requireText("name") }.toSet()
     }
     val byWatcher = rows("Watcher").associate { watcher ->
-        watcher.requireText("name") to watcher.linkedRows("watchedIssues").map { it.requireText("name") }.toSet()
+        watcher.requireText("name") to watcher.linkedRows(issuesLink).map { it.requireText("name") }.toSet()
     }
     check(byIssue == expected && byWatcher == invert(expected)) {
         "Migration script saw unexpected memberships: issues=$byIssue, watchers=$byWatcher"

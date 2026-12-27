@@ -24,6 +24,8 @@ import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.MigrationRows
 import kotlinx.dnq.migration.MigrationScript
+import kotlinx.dnq.migration.directed
+import kotlinx.dnq.migration.zeroOrMany
 import kotlinx.dnq.query.XdMutableQuery
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink0_N
@@ -43,6 +45,7 @@ private val added = seeded + (ISSUE to setOf("Ada", "Bea", "Cam"))
 private val removed = seeded + (ISSUE to setOf("Bea", "Cam"))
 private val afterAdd = setOf(ADD, CHECK_ADD)
 private val afterRemove = afterAdd + setOf(REMOVE, CHECK_REMOVE)
+private val subscriptions = directed(zeroOrMany("Issue", "watchers"), "Watcher")
 
 internal fun runDirectedWatchersDemo(base: Path, phase: DemoPhase) {
     XdModel.registerNode(SubscriptionIssue)
@@ -69,7 +72,7 @@ internal fun runDirectedWatchersDemo(base: Path, phase: DemoPhase) {
             checkMembership(seeded)
             val issue = rows("Issue").single { it.requireText("name") == ISSUE }
             val cam = rows("Watcher").single { it.requireText("name") == "Cam" }
-            issue.addExistingLink("watchers", cam)
+            issue.addLink(subscriptions, cam)
         })
         add(MigrationScript(CHECK_ADD) {
             check(adding && ++observerRuns == 1) { "Unexpected execution of '$CHECK_ADD'" }
@@ -81,7 +84,7 @@ internal fun runDirectedWatchersDemo(base: Path, phase: DemoPhase) {
                 checkMembership(added)
                 val issue = rows("Issue").single { it.requireText("name") == ISSUE }
                 val ada = rows("Watcher").single { it.requireText("name") == "Ada" }
-                issue.removeExistingLink("watchers", ada)
+                issue.removeLink(subscriptions, ada)
             })
             add(MigrationScript(CHECK_REMOVE) {
                 check(!repeat && ++observerRuns == 1) { "Unexpected execution of '$CHECK_REMOVE'" }
@@ -134,7 +137,7 @@ internal fun runDirectedWatchersDemo(base: Path, phase: DemoPhase) {
 
 private fun MigrationRows.checkMembership(expected: Map<String, Set<String>>) {
     val actual = rows("Issue").associate { issue ->
-        issue.requireText("name") to issue.linkedRows("watchers").map { it.requireText("name") }.toSet()
+        issue.requireText("name") to issue.linkedRows(subscriptions).map { it.requireText("name") }.toSet()
     }
     check(actual == expected) { "Migration script saw unexpected directed memberships: $actual" }
 }

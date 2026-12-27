@@ -137,7 +137,7 @@ internal class ScalarMigrationRunner(
             check(!links.needsRelaxation && !links.needsFinalization && (!current.isOperationLocalReceipt(receipt) || !pending)) {
                 "${target.description}: finish the committed relationship migration before changing its schema"
             }
-            verifyReceipt(target, session, current, links.legacyInstalled, receipt)
+            verifyReceipt(target, session, current, links.receiptBinding, receipt)
         }
         return Preflight(state, scalars, current, links)
     }
@@ -153,8 +153,7 @@ internal class ScalarMigrationRunner(
             target.inTransaction(writable = true) { session ->
                 if (relax) links.prepareWriter(session, if (scalars.needsRelaxation) scalars::relaxSchema else null)
                 val result = if (runScripts) {
-                    scripts.runPending(session, scalars.writableFields, relationship = links.legacyInstalled,
-                        operationLocalLink = links)
+                    scripts.runPending(session, scalars.writableFields, operationLocalLink = links)
                 } else null
                 scalars.finalizeSchema(session)
                 result

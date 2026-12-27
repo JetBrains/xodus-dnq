@@ -24,6 +24,9 @@ import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.MigrationRows
 import kotlinx.dnq.migration.MigrationScript
+import kotlinx.dnq.migration.bidirectional
+import kotlinx.dnq.migration.optionalOne
+import kotlinx.dnq.migration.zeroOrMany
 import kotlinx.dnq.query.XdMutableQuery
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink0_1
@@ -41,6 +44,7 @@ private const val OBSERVE = "check-issue-42-move"
 private val seeded = mapOf("ISSUE-17" to TRIAGE, ISSUE to TRIAGE, "ISSUE-99" to DELIVERY)
 private val moved = seeded + (ISSUE to DELIVERY)
 private val projects = listOf(DELIVERY, TRIAGE)
+private val projectMembership = bidirectional(optionalOne("Issue", "project"), zeroOrMany("Project", "issues"))
 
 internal fun runIssueProjectDemo(base: Path, phase: DemoPhase) {
     XdModel.registerNode(Issue)
@@ -63,7 +67,7 @@ internal fun runIssueProjectDemo(base: Path, phase: DemoPhase) {
             checkScriptLinks(seeded)
             val issue = rows("Issue").single { it.requireText("name") == ISSUE }
             val delivery = rows("Project").single { it.requireText("name") == DELIVERY }
-            issue.moveExistingLink("project", delivery)
+            issue.setLink(projectMembership.forward, delivery)
         },
         MigrationScript(OBSERVE) {
             check(!repeat && ++observerRuns == 1) { "Unexpected execution of '$OBSERVE'" }
@@ -110,9 +114,10 @@ private fun TransientEntityStoreImpl.checkApplicationLinks(expected: Map<String,
 }
 
 private fun MigrationRows.checkScriptLinks(expected: Map<String, String>) {
-    val assignments = rows("Issue").associate { it.requireText("name") to it.linkedRow("project")?.requireText("name") }
+    val (projectLink, issuesLink) = projectMembership
+    val assignments = rows("Issue").associate { it.requireText("name") to it.linkedRow(projectLink)?.requireText("name") }
     val members = rows("Project").associate { project ->
-        project.requireText("name") to project.linkedRows("issues").map { it.requireText("name") }.toSet()
+        project.requireText("name") to project.linkedRows(issuesLink).map { it.requireText("name") }.toSet()
     }
     check(assignments == expected && members == memberships(expected)) {
         "Migration script saw unexpected links: assignments=$assignments, memberships=$members"

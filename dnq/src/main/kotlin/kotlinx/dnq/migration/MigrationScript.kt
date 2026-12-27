@@ -49,9 +49,6 @@ interface MigrationRow {
     /** Write this script's declared output to the approved stored scalar. */
     fun <T : Any> writeIntermediate(field: MigrationIntermediateScalar<T>, value: T)
 
-    /** Reads the bound optional-one end by its stored name in the current script attempt. */
-    fun linkedRow(name: String): MigrationRow?
-
     /** Reads an exact to-one end; an operation-local read never creates storage. */
     fun linkedRow(link: MigrationHistoricalDirectedLink): MigrationRow?
 
@@ -63,9 +60,6 @@ interface MigrationRow {
 
     /** Sets the selected to-one end and maintains its described inverse. Null clears an installed optional end. */
     fun setLink(link: MigrationLink<MigrationLink.Kind.One>, target: MigrationRow?)
-
-    /** Reads the bound to-many end by its stored name; order is unspecified. */
-    fun linkedRows(name: String): List<MigrationRow>
 
     /** Reads an exact installed collection declared in the current model; order is unspecified. */
     fun linkedRows(link: MigrationLinkCollection): List<MigrationRow>
@@ -84,13 +78,4 @@ interface MigrationRow {
 
     /** Removes a member from the selected collection and maintains its described inverse, if present. */
     fun removeLink(link: MigrationLink<MigrationLink.Kind.Many>, target: MigrationRow)
-
-    /** Moves an already attached row; both row handles must come from this script attempt. */
-    fun moveExistingLink(name: String, target: MigrationRow)
-
-    /** Adds a member to a bound existing directed to-many end; both handles must come from this attempt. */
-    fun addExistingLink(name: String, target: MigrationRow)
-
-    /** Removes a member from a bound existing to-many end; both handles must come from this attempt. */
-    fun removeExistingLink(name: String, target: MigrationRow)
 }

@@ -42,7 +42,6 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
-import kotlin.test.fail
 
 class OperationLocalLinkScriptsTest {
     @Rule @JvmField val disk = historicalDisk()
@@ -56,7 +55,7 @@ class OperationLocalLinkScriptsTest {
     ))
 
     @Test
-    fun ordinaryScriptsUseOnlyTheSelectedRelationshipPathAndObservePendingAssignments() {
+    fun ordinaryScriptsObservePendingAssignmentsAndComposeBothTypedForms() {
         val selected = ExistingRelationshipMove.selectOperationLocalGroups(capture)
         val store = RelationshipCandidateStore(disk.newFolder(), DISK)
         store.open {
@@ -129,6 +128,14 @@ class OperationLocalLinkScriptsTest {
             }
         }
 
+        val definedProject = directed(optionalOne(project.owner, project.name), target = project.target)
+        val mixed = ScalarMigrationScripts(listOf(MigrationScript("typed-move") {
+            assertAssignments()
+            val source = issue("a")
+            source.setLink(definedProject, target("q"))
+            assertEquals("q", assertNotNull(source.linkedRow(project)).requireText("marker"))
+            assertEquals("p", assertNotNull(issue("b").linkedRow(definedProject)).requireText("marker"))
+        }))
         store.open(create = false) {
             val installed = candidateRead {
                 assertAssignment("a", "p")
@@ -138,27 +145,10 @@ class OperationLocalLinkScriptsTest {
                 selected.acquireOriginal(this)
             }
             candidateWrite { success.clearRelationshipVerification(this, outcome.evidence) }
-            val legacy = assertNotNull(installed.legacyInstalled)
-            val unrelatedProof = candidateRead { assertNotNull(selected.acquireOriginal(this).legacyInstalled) }
-            val mismatched = ScalarMigrationScripts(listOf(MigrationScript("foreign-proof") {
-                fail("A script ran with a legacy proof not granted by its operation-local scope")
-            }))
-            assertFailsWith<IllegalStateException> {
-                candidateWrite { mismatched.runPending(this, emptyMap(), relationship = unrelatedProof, operationLocalLink = installed) }
-            }
-            val mixed = ScalarMigrationScripts(listOf(MigrationScript("legacy-move") {
-                assertAssignments()
-                caught = assertFailsWith<IllegalStateException> { issue("a").moveExistingLink(project.name, target("q")) }
-            }))
-            val conflict = assertFailsWith<IllegalStateException> {
-                candidateWrite { mixed.runPending(this, emptyMap(), relationship = legacy, operationLocalLink = installed) }
-            }
-            assertSame(assertNotNull(caught), conflict)
-            val legacyOnly = ScalarMigrationScripts(listOf(MigrationScript("legacy-move") {
-                issue("a").moveExistingLink(project.name, target("q"))
-            }))
             candidateWrite {
-                assertNotNull(legacyOnly.runPending(this, emptyMap(), relationship = legacy, operationLocalLink = installed))
+                val native = activeTransaction
+                assertNull(mixed.runPending(this, emptyMap(), operationLocalLink = installed))
+                assertSame(native, activeTransaction)
             }
         }
         store.open(create = false) {
@@ -166,6 +156,9 @@ class OperationLocalLinkScriptsTest {
                 assertAssignment("a", "q")
                 assertAssignment("b", "p")
                 assertEquals(emptyList(), success.pendingIds(this))
+                val state = mixed.readState(this)
+                assertEquals(emptyList(), state.pendingIds)
+                assertNull(state.relationshipReceipt)
             }
         }
     }

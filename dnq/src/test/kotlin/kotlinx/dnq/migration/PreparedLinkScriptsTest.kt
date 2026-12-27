@@ -46,7 +46,7 @@ import kotlin.test.assertTrue
 class PreparedLinkScriptsTest {
     @Rule @JvmField val disk = historicalDisk()
 
-    private val project = MigrationHistoricalDirectedLink("Issue", "project", "Project")
+    private val project = directed(optionalOne("Issue", "project"), "Project")
     private val capture = candidateCapture(listOf(
         TypeDeclaration(project.owner, false, emptyList(), NATURAL, endpoints = listOf(
             EndpointDeclaration(DeclarationPropertyId(project.owner, project.name), project.name, null, project.target,
@@ -62,11 +62,10 @@ class PreparedLinkScriptsTest {
             assertTrue(rows(project.owner).none())
         }))
         store.open(create = false) {
-            val scope = candidateRead {
-                assertNull(schema.getClass(LABEL))
-                groups.acquireOriginal(this)
+            candidateRead { assertNull(schema.getClass(LABEL)) }
+            candidateWrite {
+                assertNull(scripts.runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this)))
             }
-            candidateWrite { assertNull(scripts.runPending(this, emptyMap(), operationLocalLink = scope)) }
         }
         store.open(create = false) {
             candidateRead {
@@ -99,31 +98,34 @@ class PreparedLinkScriptsTest {
         var caught: Throwable? = null
         val wrongDescriptor = MigrationScript(OBSERVE) {
             assertAssignments()
-            caught = assertFails { issue("a").linkedRow(project.copy(name = "different")) }
+            val other = directed(optionalOne(project.owner, "different"), project.target)
+            caught = assertFails { issue("a").linkedRow(other) }
         }
         val scripts = ScalarMigrationScripts(listOf(assign, observe))
         val outcome = store.open(create = false) {
-            val original = candidateRead { groups.acquireOriginal(this) }
             val failure = assertFails {
                 candidateWrite {
-                    ScalarMigrationScripts(listOf(assign, wrongDescriptor)).runPending(this, emptyMap(), operationLocalLink = original)
+                    ScalarMigrationScripts(listOf(assign, wrongDescriptor)).runPending(this, emptyMap(),
+                        operationLocalLink = groups.acquireOriginal(this))
                 }
             }
             assertSame(caught ?: throw failure, failure)
             val foreign = assertNotNull(oldHandle)
             val bad = MigrationScript(ASSIGN) { issue("a").setLink(project, foreign) }
-            val absent = candidateRead {
+            candidateRead {
                 assertNull(schema.getClass(LABEL))
-                assertEquals(listOf(ASSIGN, OBSERVE), scripts.pendingIds(this))
-                assertNull(scripts.readState(this).relationshipReceipt)
-                groups.acquireOriginal(this)
+                val state = scripts.readState(this)
+                assertEquals(listOf(ASSIGN, OBSERVE), state.pendingIds)
+                assertNull(state.relationshipReceipt)
             }
             assertFailsWith<IllegalArgumentException> {
-                candidateWrite { ScalarMigrationScripts(listOf(bad)).runPending(this, emptyMap(), operationLocalLink = absent) }
+                candidateWrite {
+                    ScalarMigrationScripts(listOf(bad)).runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this))
+                }
             }
             candidateWrite {
                 val tx = activeTransaction
-                val result = assertNotNull(scripts.runPending(this, emptyMap(), operationLocalLink = absent))
+                val result = assertNotNull(scripts.runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this)))
                 assertSame(tx, activeTransaction)
                 result
             }

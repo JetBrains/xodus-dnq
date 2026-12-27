@@ -35,13 +35,11 @@ import kotlinx.dnq.candidateRow
 import kotlinx.dnq.candidateVertex
 import kotlinx.dnq.candidateWrite
 import kotlinx.dnq.util.ExistingRelationshipMove
-import kotlinx.dnq.util.RelationshipLabelLayout.DNQ_RUNTIME
 import kotlinx.dnq.util.bag
 import org.junit.Rule
 import org.junit.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.fail
@@ -49,6 +47,7 @@ import kotlin.test.fail
 class HistoricalDirectedMembershipScriptTest {
     @Rule @JvmField val disk = historicalDisk()
 
+    private val watchersLink = directed(zeroOrMany(ISSUE, WATCHERS), WATCHER)
     private val capture = candidateCapture(listOf(
         TypeDeclaration(ISSUE, false, emptyList(), NATURAL, endpoints = listOf(
             EndpointDeclaration(DeclarationPropertyId(ISSUE, WATCHERS), WATCHERS, null, WATCHER, null, null,
@@ -58,13 +57,13 @@ class HistoricalDirectedMembershipScriptTest {
 
     @Test
     fun laterScriptsReadSeparateDirectedEditsAndFailedAttemptsLeaveNoHistory() {
-        val selected = assertNotNull(ExistingRelationshipMove.select(capture, DNQ_RUNTIME))
+        val groups = ExistingRelationshipMove.selectOperationLocalGroups(capture)
         val store = RelationshipCandidateStore(disk.newFolder(), DISK)
         store.open {
             candidateWrite {
                 candidateClass(ISSUE, 1)
                 candidateClass(WATCHER, 2)
-                selected.prepareNewStore(this)
+                groups.prepareNewStore(this)
                 ScalarMigrationScripts(emptyList()).initializeNewDatabase(this)
             }
             candidateWrite {
@@ -91,39 +90,36 @@ class HistoricalDirectedMembershipScriptTest {
             entered += "add-watcher"
             val source = row(ISSUE, "change")
             assertEquals(before.sorted(), source.watchers())
-            source.addExistingLink(WATCHERS, row(WATCHER, "new"))
+            source.addLink(watchersLink, row(WATCHER, "new"))
         }, observer("observe-add", added))
         val v3 = v2 + listOf(MigrationScript("remove-watcher") {
             entered += "remove-watcher"
             val source = row(ISSUE, "change")
             assertEquals(added.sorted(), source.watchers())
-            source.removeExistingLink(WATCHERS, row(WATCHER, "drop"))
+            source.removeLink(watchersLink, row(WATCHER, "drop"))
         }, observer("observe-remove", removed))
 
-        fun attempt(scripts: List<MigrationScript>, abort: IllegalStateException? = null): String = store.open(create = false) {
-            val installed = candidateRead { selected.acquireOriginal(this) }
+        fun attempt(scripts: List<MigrationScript>, abort: IllegalStateException? = null) = store.open(create = false) {
             candidateWrite {
                 val tx = activeTransaction
                 val catalog = ScalarMigrationScripts(scripts)
-                val receipt = assertNotNull(catalog.runPending(this, emptyMap(), installed)).evidence
+                assertNull(catalog.runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this)))
                 assertSame(tx, activeTransaction)
-                assertEquals(emptyList(), catalog.pendingIds(this))
-                assertEquals(receipt, catalog.readState(this).relationshipReceipt)
+                val state = catalog.readState(this)
+                assertEquals(emptyList(), state.pendingIds)
+                assertNull(state.relationshipReceipt)
                 if (abort != null) throw abort
-                receipt
             }
         }
 
         val full = ScalarMigrationScripts(v3)
-        fun reopen(expected: Set<String>, pending: List<String>, receipt: String? = null) = store.open(create = false) {
+        fun reopen(expected: Set<String>, pending: List<String>) = store.open(create = false) {
             candidateRead {
                 assertPhysicalBags(expected)
                 val state = full.readState(this)
                 assertEquals(pending, state.pendingIds)
-                assertEquals(receipt, state.relationshipReceipt)
-                if (receipt != null) selected.acquireOriginal(this).verifyPersistedOutcome(this, receipt)
+                assertNull(state.relationshipReceipt)
             }
-            if (receipt != null) candidateWrite { full.clearRelationshipVerification(this, receipt) }
         }
 
         val addIds = v2.map { it.id }
@@ -132,13 +128,15 @@ class HistoricalDirectedMembershipScriptTest {
         val addFailure = IllegalStateException("caller aborted after the add batch")
         assertSame(addFailure, assertFailsWith<IllegalStateException> { attempt(v2, addFailure) })
         reopen(before, allIds)
-        reopen(added, removeIds, attempt(v2))
+        attempt(v2)
+        reopen(added, removeIds)
         assertEquals(addIds + addIds, entered)
 
         val removeFailure = IllegalStateException("caller aborted after the remove batch")
         assertSame(removeFailure, assertFailsWith<IllegalStateException> { attempt(v3, removeFailure) })
         reopen(added, removeIds)
-        reopen(removed, emptyList(), attempt(v3))
+        attempt(v3)
+        reopen(removed, emptyList())
         assertEquals(addIds + addIds + removeIds + removeIds, entered)
 
         store.open(create = false) {
@@ -148,7 +146,7 @@ class HistoricalDirectedMembershipScriptTest {
     }
 
     private fun MigrationRows.row(type: String, marker: String) = rows(type, false).single { it.requireText("marker") == marker }
-    private fun MigrationRow.watchers() = linkedRows(WATCHERS).map { it.requireText("marker") }.sorted()
+    private fun MigrationRow.watchers() = linkedRows(watchersLink).map { it.requireText("marker") }.sorted()
 
     private fun DatabaseSessionEmbedded.assertPhysicalBags(expected: Set<String>) {
         val changed = candidateRow(ISSUE, "change")

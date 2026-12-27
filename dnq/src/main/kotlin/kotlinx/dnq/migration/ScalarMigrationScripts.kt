@@ -115,7 +115,6 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
     fun runPending(
         session: DatabaseSessionEmbedded,
         writableFields: Map<String, Set<String>>,
-        relationship: ExistingRelationshipMove.Installed? = null,
         reportFailure: (String) -> Unit = {},
         operationLocalLink: ExistingRelationshipMove.OperationLocalScope? = null,
     ): ExistingRelationshipMove.Outcome? {
@@ -124,10 +123,7 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
         val completed = record.completedIds()
         val pending = catalog.filterNot { it.id in completed }
         if (pending.isEmpty() && !operationLocalLink.requiresFinish()) return null
-        check(operationLocalLink == null || relationship == null || relationship === operationLocalLink.legacyInstalled) {
-            "Legacy relationship access must use the exact fallback from the operation-local scope"
-        }
-        val outcome = HistoricalScriptEngine().run(session, writableFields, pending, managedFields, relationship, operationLocalLink) {
+        val outcome = HistoricalScriptEngine().run(session, writableFields, pending, managedFields, operationLocalLink) {
             reportFailure(pending[it - 1].id)
         }
         if (outcome != null) record.setProperty(RELATIONSHIP_RECEIPT, requireReceipt(outcome.evidence))

@@ -50,7 +50,7 @@ import kotlin.test.fail
 class HistoricalReviewerScriptsTest {
     @Rule @JvmField val disk = historicalDisk()
 
-    private val reviewer = MigrationHistoricalDirectedLink(ISSUE, "reviewer", REVIEWER)
+    private val reviewer = directed(optionalOne(ISSUE, "reviewer"), REVIEWER)
     private val issue = TypeDeclaration(ISSUE, false, emptyList(), NATURAL)
     private val reviewerType = TypeDeclaration(REVIEWER, false, emptyList(), NATURAL)
     private val current = candidateCapture(listOf(issue.copy(endpoints = listOf(
@@ -76,21 +76,22 @@ class HistoricalReviewerScriptsTest {
         val scripts = ScalarMigrationScripts(listOf(move, read(false)))
         assertSame(failure, assertFailsWith<IllegalStateException> {
             store.open(create = false) {
-                val scope = candidateRead { groups.acquireOriginal(this) }
-                candidateWrite { ScalarMigrationScripts(listOf(move, read(true))).runPending(this, writes, operationLocalLink = scope) }
+                candidateWrite {
+                    ScalarMigrationScripts(listOf(move, read(true))).runPending(this, writes,
+                        operationLocalLink = groups.acquireOriginal(this))
+                }
             }
         })
         store.open(create = false) {
-            val scope = candidateRead {
+            candidateRead {
                 assertPersisted("old", reviewerName = null)
                 val state = scripts.readState(this)
                 assertEquals(listOf("move-reviewer", "derive-reviewer-name"), state.pendingIds)
                 assertNull(state.relationshipReceipt)
-                groups.acquireOriginal(this)
             }
             candidateWrite {
                 val tx = activeTransaction
-                assertNull(scripts.runPending(this, writes, operationLocalLink = scope))
+                assertNull(scripts.runPending(this, writes, operationLocalLink = groups.acquireOriginal(this)))
                 assertSame(tx, activeTransaction)
             }
         }
@@ -109,13 +110,12 @@ class HistoricalReviewerScriptsTest {
     }
 
     @Test
-    fun historicalAccessNeedsExactDescriptorAndRejectsLegacyNames() {
+    fun historicalAccessNeedsAnExactTypedDescriptorAndValidOperands() {
         val store = store()
         val groups = ExistingRelationshipMove.selectOperationLocalGroups(retained)
         val unbound = ScalarMigrationScripts(listOf(MigrationScript("unbound") { issue().linkedRow(reviewer) }))
         val operations: List<MigrationRows.() -> Unit> = listOf(
-            { issue().linkedRow(reviewer.name) },
-            { issue().linkedRow(reviewer.copy(name = "different")) },
+            { issue().linkedRow(directed(optionalOne(ISSUE, "different"), REVIEWER)) },
             { rows(REVIEWER).first().linkedRow(reviewer) },
             { issue().setLink(reviewer, issue()) },
         )
@@ -126,11 +126,17 @@ class HistoricalReviewerScriptsTest {
                 val scripts = ScalarMigrationScripts(listOf(MigrationScript("wrong-operation-$index") {
                     caught = assertFails { operation(this) }
                 }))
-                val scope = candidateRead { groups.acquireOriginal(this) }
                 val failure = assertFails {
-                    candidateWrite { scripts.runPending(this, emptyMap(), operationLocalLink = scope) }
+                    candidateWrite {
+                        scripts.runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this))
+                    }
                 }
                 assertSame(caught ?: throw failure, failure)
+                candidateRead {
+                    val state = scripts.readState(this)
+                    assertEquals(listOf("wrong-operation-$index"), state.pendingIds)
+                    assertNull(state.relationshipReceipt)
+                }
             }
             candidateRead { assertPersisted("old", reviewerName = null) }
         }
@@ -144,11 +150,10 @@ class HistoricalReviewerScriptsTest {
         val scripts = ScalarMigrationScripts(listOf(skipped, later))
         val groups = ExistingRelationshipMove.selectOperationLocalGroups(retained)
         store.open(create = false) {
-            val scope = candidateRead {
-                assertEquals(listOf("unrelated"), scripts.pendingIds(this))
-                groups.acquireOriginal(this)
+            candidateRead { assertEquals(listOf("unrelated"), scripts.pendingIds(this)) }
+            candidateWrite {
+                assertNull(scripts.runPending(this, writes, operationLocalLink = groups.acquireOriginal(this)))
             }
-            candidateWrite { assertNull(scripts.runPending(this, writes, operationLocalLink = scope)) }
             candidateRead {
                 assertNull(schema.getClass(LABEL))
                 assertNull(schema.getClass(ISSUE).getProperty("out_$LABEL"))

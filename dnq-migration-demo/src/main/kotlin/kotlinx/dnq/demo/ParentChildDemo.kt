@@ -24,6 +24,9 @@ import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.MigrationRows
 import kotlinx.dnq.migration.MigrationScript
+import kotlinx.dnq.migration.aggregation
+import kotlinx.dnq.migration.requiredOne
+import kotlinx.dnq.migration.zeroOrMany
 import kotlinx.dnq.query.XdMutableQuery
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdChildren0_N
@@ -44,6 +47,7 @@ private val folders = listOf(OLD_FOLDER, NEW_FOLDER)
 private val seeded = mapOf("Changelog" to NEW_FOLDER, CHILD to OLD_FOLDER, "Notes" to OLD_FOLDER)
 private val moved = seeded + (CHILD to NEW_FOLDER)
 private val completed = setOf(MOVE, OBSERVE)
+private val folderOwnership = aggregation(requiredOne("Document", "folder"), zeroOrMany("Folder", "documents"))
 
 internal fun runParentChildDemo(base: Path, phase: DemoPhase) {
     XdModel.registerNode(Folder)
@@ -63,7 +67,7 @@ internal fun runParentChildDemo(base: Path, phase: DemoPhase) {
             checkOwnership(seeded)
             val document = rows("Document").single { it.requireText("name") == CHILD }
             val published = rows("Folder").single { it.requireText("name") == NEW_FOLDER }
-            document.moveExistingLink("folder", published)
+            document.setLink(folderOwnership.forward, published)
         },
         MigrationScript(OBSERVE) {
             check(!repeat && ++observerRuns == 1) { "Unexpected execution of '$OBSERVE'" }
@@ -99,9 +103,10 @@ internal fun runParentChildDemo(base: Path, phase: DemoPhase) {
 }
 
 private fun MigrationRows.checkOwnership(expected: Map<String, String>) {
-    val parents = rows("Document").associate { it.requireText("name") to it.linkedRow("folder")?.requireText("name") }
+    val (folderLink, documentsLink) = folderOwnership
+    val parents = rows("Document").associate { it.requireText("name") to it.linkedRow(folderLink)?.requireText("name") }
     val children = rows("Folder").associate { folder ->
-        folder.requireText("name") to folder.linkedRows("documents").map { it.requireText("name") }.toSet()
+        folder.requireText("name") to folder.linkedRows(documentsLink).map { it.requireText("name") }.toSet()
     }
     check(parents == expected && children == members(expected)) { "Unexpected pending folder ownership: $parents / $children" }
 }

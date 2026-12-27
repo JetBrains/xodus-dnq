@@ -27,21 +27,22 @@ import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
 import jetbrains.exodus.query.metadata.TypeDeclaration
 import kotlinx.dnq.CandidateEdge
 import kotlinx.dnq.RelationshipCandidateStore
-import kotlinx.dnq.assertCandidateGraph
 import kotlinx.dnq.candidateCapture
+import kotlinx.dnq.candidateClass
 import kotlinx.dnq.candidateRead
 import kotlinx.dnq.candidateRow
-import kotlinx.dnq.candidateSetup
 import kotlinx.dnq.candidateVertex
 import kotlinx.dnq.candidateWrite
 import kotlinx.dnq.util.ExistingRelationshipMove
+import kotlinx.dnq.util.ExpectedRelationshipMapping
 import kotlinx.dnq.util.LinkSlotId
+import kotlinx.dnq.util.RelationshipLabelLayout.DNQ_RUNTIME
 import kotlinx.dnq.util.RelationshipSchemaSelection
+import kotlinx.dnq.util.YouTrackDbRelationshipMembership
 import org.junit.Rule
 import org.junit.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.fail
@@ -49,6 +50,7 @@ import kotlin.test.fail
 class HistoricalMembershipRemovalScriptTest {
     @Rule @JvmField val disk = historicalDisk()
 
+    private val relationship = bidirectional(zeroOrMany("Article", "tags"), zeroOrMany("Tag", "articles"))
     private val tags = DeclarationPropertyId("Article", "tagRefs")
     private val articles = DeclarationPropertyId("Tag", "articleRefs")
     private val selections = listOf(tags, articles).map { RelationshipSchemaSelection(it, LinkSlotId(it.owner, it.kotlinName)) }
@@ -59,12 +61,17 @@ class HistoricalMembershipRemovalScriptTest {
             EndpointDeclaration(articles, "articles", "articles", "Article", tags, "tags", _0_n, UndirectedAssociationEnd, CLEAR, FAIL, NATURAL))),
     ))
 
+    private val membership = YouTrackDbRelationshipMembership(capture, selections, ExpectedRelationshipMapping(capture, DNQ_RUNTIME))
+
     @Test
     fun laterScriptReadsBothEndsAndCallerAbortRestoresRemovalAndHistory() {
+        val groups = ExistingRelationshipMove.selectOperationLocalGroups(capture)
         val store = RelationshipCandidateStore(disk.newFolder(), DISK)
         store.open {
             candidateWrite {
-                candidateSetup(capture, selections)
+                candidateClass("Article", 1)
+                candidateClass("Tag", 2)
+                groups.prepareNewStore(this)
                 ScalarMigrationScripts(emptyList()).initializeNewDatabase(this)
             }
             candidateWrite {
@@ -78,62 +85,63 @@ class HistoricalMembershipRemovalScriptTest {
                 }
             }
         }
-        val selection = assertNotNull(ExistingRelationshipMove.select(capture))
         val remove = MigrationScript("remove-existing-tag") {
             val x = row("Tag", "X")
-            assertEquals(listOf("A", "B"), x.members("articles"))
-            x.removeExistingLink("articles", row("Article", "A"))
+            assertEquals(listOf("A", "B"), x.members(relationship.reverse))
+            x.removeLink(relationship.reverse, row("Article", "A"))
         }
         val observe = MigrationScript("observe-removed-tag") {
-            assertEquals(listOf("Y"), row("Article", "A").members("tags"))
-            assertEquals(listOf("B"), row("Tag", "X").members("articles"))
-            assertEquals(listOf("X"), row("Article", "B").members("tags"))
-            assertEquals(listOf("A"), row("Tag", "Y").members("articles"))
+            assertEquals(listOf("Y"), row("Article", "A").members(relationship.forward))
+            assertEquals(listOf("B"), row("Tag", "X").members(relationship.reverse))
+            assertEquals(listOf("X"), row("Article", "B").members(relationship.forward))
+            assertEquals(listOf("A"), row("Tag", "Y").members(relationship.reverse))
         }
         val scripts = ScalarMigrationScripts(listOf(remove, observe))
         val scriptIds = listOf(remove.id, observe.id)
         val abort = IllegalStateException("caller rejected finalization after removal")
         assertSame(abort, assertFailsWith<IllegalStateException> {
             store.open(create = false) {
-                val installed = candidateRead { selection.acquireOriginal(this) }
                 candidateWrite {
                     val tx = activeTransaction
-                    val outcome = assertNotNull(scripts.runPending(this, emptyMap(), installed))
+                    assertNull(scripts.runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this)))
                     assertSame(tx, activeTransaction)
-                    assertEquals(emptyList(), scripts.pendingIds(this))
-                    assertEquals(outcome.evidence, scripts.readState(this).relationshipReceipt)
+                    val state = scripts.readState(this)
+                    assertEquals(emptyList(), state.pendingIds)
+                    assertNull(state.relationshipReceipt)
                     throw abort
                 }
             }
         })
 
-        val receipt = store.open(create = false) {
-            val installed = candidateRead {
+        store.open(create = false) {
+            candidateRead {
                 assertMembership("A" to "X", "A" to "Y", "B" to "X")
-                assertEquals(scriptIds, scripts.pendingIds(this))
-                assertNull(scripts.readState(this).relationshipReceipt)
-                selection.acquireOriginal(this)
+                val state = scripts.readState(this)
+                assertEquals(scriptIds, state.pendingIds)
+                assertNull(state.relationshipReceipt)
             }
-            candidateWrite { assertNotNull(scripts.runPending(this, emptyMap(), installed)).evidence }
+            candidateWrite {
+                assertNull(scripts.runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this)))
+            }
         }
 
         store.open(create = false) {
             candidateRead {
                 assertMembership("A" to "Y", "B" to "X")
-                assertEquals(emptyList(), scripts.pendingIds(this))
-                assertEquals(receipt, scripts.readState(this).relationshipReceipt)
-                selection.acquireOriginal(this).verifyPersistedOutcome(this, receipt)
+                val state = scripts.readState(this)
+                assertEquals(emptyList(), state.pendingIds)
+                assertNull(state.relationshipReceipt)
             }
-            candidateWrite { scripts.clearRelationshipVerification(this, receipt) }
-        }
-        val replay = ScalarMigrationScripts(scriptIds.map { id -> MigrationScript(id) { fail("Script $id replayed") } })
-        store.open(create = false) {
-            candidateWrite { assertNull(replay.runPending(this, emptyMap())) }
+            val replay = ScalarMigrationScripts(scriptIds.map { id -> MigrationScript(id) { fail("Script $id replayed") } })
+            candidateWrite {
+                assertNull(replay.runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this)))
+            }
         }
     }
 
     private fun MigrationRows.row(type: String, marker: String) = rows(type, false).single { it.requireText("marker") == marker }
-    private fun MigrationRow.members(name: String) = linkedRows(name).map { it.requireText("marker") }.sorted()
+    private fun MigrationRow.members(link: MigrationLink<MigrationLink.Kind.Many>) =
+        linkedRows(link).map { it.requireText("marker") }.sorted()
 
     private fun DatabaseSessionEmbedded.assertMembership(vararg memberships: Pair<String, String>) {
         val edges = memberships.flatMap { (article, tag) ->
@@ -141,11 +149,11 @@ class HistoricalMembershipRemovalScriptTest {
             val target = candidateRow("Tag", tag).identity
             listOf(CandidateEdge(FORWARD, source, target), CandidateEdge(REVERSE, target, source))
         }
-        assertCandidateGraph(capture, selections, *edges.toTypedArray())
+        assertRuntimeGraph(membership, edges)
     }
 
     private companion object {
-        const val FORWARD = "Article__tags_link"
-        const val REVERSE = "Tag__articles_link"
+        const val FORWARD = "tags_link"
+        const val REVERSE = "articles_link"
     }
 }

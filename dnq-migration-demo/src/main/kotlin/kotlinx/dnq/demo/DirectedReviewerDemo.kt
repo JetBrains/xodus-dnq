@@ -23,6 +23,8 @@ import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.MigrationRows
 import kotlinx.dnq.migration.MigrationScript
+import kotlinx.dnq.migration.directed
+import kotlinx.dnq.migration.optionalOne
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink0_1
 import kotlinx.dnq.xdRequiredStringProp
@@ -38,6 +40,7 @@ private const val OBSERVE = "check-reviewer-reassignment"
 private val reviewers = listOf(OLD_REVIEWER, NEW_REVIEWER)
 private val seeded = mapOf("ISSUE-00" to null, "ISSUE-17" to OLD_REVIEWER, ISSUE to OLD_REVIEWER, "ISSUE-99" to NEW_REVIEWER)
 private val moved = seeded + (ISSUE to NEW_REVIEWER)
+private val reviewerLink = directed(optionalOne("Issue", "reviewer"), "Reviewer")
 
 internal fun runDirectedReviewerDemo(base: Path, phase: DemoPhase) {
     XdModel.registerNode(ReviewIssue)
@@ -59,7 +62,7 @@ internal fun runDirectedReviewerDemo(base: Path, phase: DemoPhase) {
             checkReviewerLinks(seeded)
             val issue = rows("Issue").single { it.requireText("name") == ISSUE }
             val reviewer = rows("Reviewer").single { it.requireText("name") == NEW_REVIEWER }
-            issue.moveExistingLink("reviewer", reviewer)
+            issue.setLink(reviewerLink, reviewer)
         },
         MigrationScript(OBSERVE) {
             check(!repeat && ++observerRuns == 1) { "Unexpected execution of '$OBSERVE'" }
@@ -92,7 +95,7 @@ internal fun runDirectedReviewerDemo(base: Path, phase: DemoPhase) {
 }
 
 private fun MigrationRows.checkReviewerLinks(expected: Map<String, String?>) {
-    val actual = rows("Issue").associate { it.requireText("name") to it.linkedRow("reviewer")?.requireText("name") }
+    val actual = rows("Issue").associate { it.requireText("name") to it.linkedRow(reviewerLink)?.requireText("name") }
     check(actual == expected) { "Migration script saw unexpected reviewer assignments: $actual" }
 }
 
