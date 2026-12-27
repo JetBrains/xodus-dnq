@@ -355,6 +355,8 @@ class FreshNativeLinkIndexDiskTest {
             val occupied = assertFailsWith<IllegalStateException> { candidateRead { plan.inspect(this, allowMissing = true) } }
             assertContains(occupied.message.orEmpty(), "Index '$projectIndex': INCOMPATIBLE. Planned index catalog name is occupied")
         }
+
+        // Both components may have predecessor bounds while the other planned index is missing.
         RelationshipCandidateStore(folder.newFolder(), DISK).open {
             setup(capture(extraLinks = true, projectRequired = false), scopeRequired = false)
             candidateRead { assertTrue(plan.inspect(this, allowMissing = true).isEmpty()) }
@@ -362,8 +364,33 @@ class FreshNativeLinkIndexDiskTest {
                 val keys = arrayOf("out_project_link by value", "scope")
                 schema.getClass(source).createIndex(projectIndex, "UNIQUE", null, mapOf("ignoreNullValues" to false), *keys)
             }
-            val occupied = assertFailsWith<IllegalStateException> { candidateRead { plan.inspect(this, allowMissing = true) } }
-            assertContains(occupied.message.orEmpty(), "Index '$projectIndex': INCOMPATIBLE. Planned index catalog name is occupied")
+            candidateRead { assertEquals(setOf(projectIndex), plan.inspect(this, allowMissing = true)) }
+        }
+    }
+
+    @Test fun onlyPreflightAcceptsAnExactScalarPredecessorOnAnInstalledIndex() {
+        val predecessor = capture()
+        val predecessorPlan = assertNotNull(NativeLinkIndexes.select(predecessor))
+        RelationshipCandidateStore(folder.newFolder(), DISK).open {
+            setup(predecessor, scopeRequired = false)
+            candidateRead { assertTrue(predecessorPlan.inspect(this, allowMissing = true, allowPredecessor = true).isEmpty()) }
+            session {
+                val keys = arrayOf("$bag by value", "scope")
+                schema.getClass(source).createIndex(appIndex, "UNIQUE", null, mapOf("ignoreNullValues" to false), *keys)
+            }
+            candidateRead {
+                assertEquals(setOf(appIndex), predecessorPlan.inspect(this, allowMissing = true, allowPredecessor = true))
+            }
+            val notReady = assertFailsWith<IllegalStateException> {
+                candidateRead { predecessorPlan.inspect(this, allowMissing = false, allowPredecessor = false) }
+            }
+            assertContains(notReady.message.orEmpty(), "$source.scope")
+
+            candidateWrite { schema.getClass(source).getProperty("scope").setMandatory(true) }
+            val mismatched = assertFailsWith<IllegalStateException> {
+                candidateRead { predecessorPlan.inspect(this, allowMissing = true, allowPredecessor = true) }
+            }
+            assertContains(mismatched.message.orEmpty(), "$source.scope")
         }
     }
 

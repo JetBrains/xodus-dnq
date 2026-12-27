@@ -66,7 +66,9 @@ internal class NativeLinkIndexes private constructor(
         allowPredecessor: Boolean = allowMissing,
     ): Set<String> {
         val origin = CommittedIndexView(session)
-        val installed = session.inPhysicalIndexView<Set<String>>({ throw it.rejection("native application indexes") }) { view ->
+        val installed = session.inPhysicalIndexView<Set<String>>(
+            { throw it.rejection("native application indexes") }, allowScalarPredecessor = allowPredecessor,
+        ) { view ->
             verifyCatalog(view)
             val predecessors = mutableMapOf<String, AssociationEndCardinality>()
             val installedLinkOnly = mutableMapOf<IndexFieldAddress, NativeLinkBindingRequest>()
@@ -78,7 +80,7 @@ internal class NativeLinkIndexes private constructor(
                     for (input in entry.links.values) if (linkPresence.getOrPut(input) {
                         input.checkInstalled(schema, entry.name, allowPredecessor, predecessors)
                     }) present++
-                    if (entry.scalarsReady(schema) && present == entry.links.size) continue
+                    if (entry.scalarsReady(schema, allowPredecessor) && present == entry.links.size) continue
                     check(allowMissing) { "Unprepared index key fields for [${entry.name}]" }
                     // This is just an unused catalog name, not missing native definition evidence.
                     view.requireAbsentCatalogName(entry.name)
@@ -127,7 +129,7 @@ internal class NativeLinkIndexes private constructor(
         val links: Map<IndexFieldAddress, LinkInput>,
         val requestOwners: Set<String>,
     ) {
-        fun scalarsReady(schema: Schema): Boolean {
+        fun scalarsReady(schema: Schema, allowPredecessor: Boolean): Boolean {
             val owner = checkNotNull(schema.getClass(backing.owner)?.takeIf { it.name == backing.owner }) {
                 "Missing native index owner [${backing.owner}]"
             }
@@ -136,11 +138,11 @@ internal class NativeLinkIndexes private constructor(
                 if (!scalar.field.isProperty) continue
                 val name = scalar.field.databaseName
                 val installed = owner.getProperty(name)
-                if (installed?.matchesScalar(name, scalar) == true) continue
-                check(installed == null || scalar.optional == false && installed.matchesScalar(name, scalar.copy(optional = true))) {
+                if (installed == null) {
+                    ready = false
+                } else check(installed.matchesScalar(name, scalar, allowPredecessor)) {
                     "Incompatible native index scalar [${backing.owner}.$name]"
                 }
-                ready = false
             }
             return ready
         }

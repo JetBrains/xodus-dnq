@@ -158,11 +158,12 @@ internal fun DatabaseSessionEmbedded.requireAbsentPhysicalIndexCatalogName(
 internal fun <Result> DatabaseSessionEmbedded.inPhysicalIndexView(
     unavailable: (IndexDefinitionCheck) -> Result,
     reads: PhysicalIndexReads = LivePhysicalIndexReads,
+    allowScalarPredecessor: Boolean = false,
     compare: (PhysicalIndexView) -> Result
 ): Result {
     check(isTxActive) { "Index comparison requires an active caller transaction" }
     val view = try {
-        PhysicalIndexView(this, reads)
+        PhysicalIndexView(this, reads, allowScalarPredecessor)
     } catch (e: RuntimeException) {
         if (e is CancellationException) throw e
         return unavailable(unknown("Cannot read index roster", e))
@@ -172,7 +173,8 @@ internal fun <Result> DatabaseSessionEmbedded.inPhysicalIndexView(
 
 internal class PhysicalIndexView(
     private val session: DatabaseSessionEmbedded,
-    private val reads: PhysicalIndexReads
+    private val reads: PhysicalIndexReads,
+    private val allowScalarPredecessor: Boolean,
 ) {
     private val schema = session.schema
     private val manager = session.sharedContext.indexManager
@@ -413,7 +415,7 @@ internal class PhysicalIndexView(
         val key = component.property
         val field = lookups.fields(scope).getProperty(key) ?: return unknown("Missing effective field ${scope.name}.$key")
         val matches = when (component) {
-            is NativeIndexComponent.Scalar -> field.matchesScalar(key, component.binding)
+            is NativeIndexComponent.Scalar -> field.matchesScalar(key, component.binding, allowScalarPredecessor)
             is NativeIndexComponent.LinkBagByValue ->
                 field.name == key && field.ownerClass.name == component.declaringClass &&
                     field.type == PropertyType.LINKBAG &&
@@ -482,10 +484,14 @@ private fun IndexDefinition.hasNativeComponents(components: List<NativeIndexComp
         }
 }
 
-internal fun SchemaProperty.matchesScalar(key: String, desired: ModelIndexField): Boolean {
+/** Only migration preflight may accept the other DNQ requiredness state. Index definitions stay exact. */
+internal fun SchemaProperty.matchesScalar(
+    key: String, desired: ModelIndexField, allowPredecessor: Boolean = false,
+): Boolean {
     val required = desired.optional == false
     return name == key && ownerClass.name == desired.declaration?.owner && type == desired.keyType &&
-        isMandatory == required && isNotNull == required && collate?.javaClass?.name == desired.comparison
+        isMandatory == isNotNull && (isMandatory == required || allowPredecessor) &&
+        collate?.javaClass?.name == desired.comparison
 }
 
 internal fun ModelIndexField.isPlainScalar(key: String): Boolean =

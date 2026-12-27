@@ -2040,6 +2040,114 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun retainsNonuniqueNativeIndexWhileClearingAndRequiringItsScalarComponent() = isolated {
+        val indexName = "Issue_out_reviewer_link_projectCode"
+        install(RequiredIndexedProjectCodeIssue, Reviewer)
+        val issueIds = start(CREATE_ONLY) { store ->
+            store.transactional {
+                val kai = Reviewer.new { name = "Kai" }
+                val moving = RequiredIndexedProjectCodeIssue.new { name = "moving"; reviewer = kai; projectCode = "old" }
+                val untouched = RequiredIndexedProjectCodeIssue.new { name = "untouched"; reviewer = kai; projectCode = "keep" }
+                listOf(moving.xdId, untouched.xdId)
+            }
+        }
+        val (originalIndex, originalRids) = readDisk { session ->
+            assertNotNull(session.sharedContext.indexManager.getIndex(session, indexName)).indexId to namedNativeRids(session, "Issue")
+        }
+
+        fun assertPersisted(code: String?, required: Boolean, catalog: List<MigrationScript>, pending: List<String>) =
+            readDisk { session ->
+                val state = ScalarMigrationScripts(catalog).readState(session)
+                assertEquals(pending, state.pendingIds)
+                assertNull(state.relationshipReceipt)
+                val property = session.schema.getClass("Issue").getProperty("projectCode")
+                assertEquals(required, property.isMandatory)
+                assertEquals(required, property.isNotNull)
+                val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, indexName))
+                assertEquals(originalIndex, index.indexId)
+                assertEquals("NOTUNIQUE", index.type)
+                assertEquals(originalRids, namedNativeRids(session, "Issue"))
+                session.activeTransaction.query("select name, projectCode from Issue").use { rows ->
+                    assertEquals(mapOf("moving" to code, "untouched" to "keep"), rows.toList().associate {
+                        assertNotNull(it.getProperty<String>("name")) to it.getProperty<String>("projectCode")
+                    })
+                }
+                val reviewer = namedNativeRids(session, "Reviewer").getValue("Kai")
+                for (key in listOf(null, "old", "filled", "keep")) {
+                    val expected = when (key) {
+                        code -> listOf(originalRids.getValue("moving"))
+                        "keep" -> listOf(originalRids.getValue("untouched"))
+                        else -> emptyList()
+                    }
+                    index.getRids(session, CompositeKey(reviewer, key)).use { assertEquals(expected, it.toList(), "$key") }
+                }
+            }
+
+        val abort = IllegalStateException("R09 abort after editing the indexed scalar")
+        var fail = true
+        var clears = 0
+        val clear = MigrationScript("clear-indexed-project-code") {
+            val row = rows("Issue").single { it.requireText("name") == "moving" }
+            assertEquals("old", row.requireText("projectCode"))
+            row.writeText("projectCode", null)
+            assertNull(row.text("projectCode"))
+            clears++
+            if (fail) throw abort
+        }
+        val optionalCatalog = listOf(clear)
+        install(OptionalIndexedProjectCodeIssue, Reviewer)
+        assertSame(abort, rejectStart(OPEN_EXISTING, optionalCatalog))
+        assertPersisted("old", required = true, optionalCatalog, listOf(clear.id))
+
+        fail = false
+        repeat(2) {
+            start(OPEN_EXISTING, optionalCatalog) { store ->
+                store.transactional {
+                    val issues = OptionalIndexedProjectCodeIssue.all().toList().associateBy { it.name }
+                    assertEquals(issueIds, listOf(issues.getValue("moving").xdId, issues.getValue("untouched").xdId))
+                    assertNull(issues.getValue("moving").projectCode)
+                    assertEquals("keep", issues.getValue("untouched").projectCode)
+                }
+            }
+        }
+        assertPersisted(null, required = false, optionalCatalog, emptyList())
+
+        var fills = 0
+        val fill = MigrationScript("fill-indexed-project-code") {
+            val row = rows("Issue").single { it.requireText("name") == "moving" }
+            assertNull(row.text("projectCode"))
+            row.writeText("projectCode", "filled")
+            assertEquals("filled", row.requireText("projectCode"))
+            fills++
+            if (fail) throw abort
+        }
+        val requiredCatalog = optionalCatalog + fill
+        install(RequiredIndexedProjectCodeIssue, Reviewer)
+        fail = true
+        assertSame(abort, rejectStart(OPEN_EXISTING, requiredCatalog))
+        assertPersisted(null, required = false, requiredCatalog, listOf(fill.id))
+
+        fail = false
+        repeat(2) {
+            start(OPEN_EXISTING, requiredCatalog) { store ->
+                store.transactional(readonly = true) {
+                    val kai = Reviewer.all().toList().single()
+                    assertExactNativeRoute(indexName, setOf(issueIds[0])) {
+                        RequiredIndexedProjectCodeIssue.filter { (it.reviewer eq kai) and (it.projectCode eq "filled") }
+                            .toList().map { it.xdId }
+                    }
+                    assertEquals(mapOf("moving" to "filled", "untouched" to "keep"),
+                        RequiredIndexedProjectCodeIssue.all().toList().associate { it.name to it.projectCode })
+                }
+            }
+        }
+        assertPersisted("filled", required = true, requiredCatalog, emptyList())
+        assertEquals(2, clears)
+        assertEquals(2, fills)
+        assertUnpublished()
+    }
+
+    @Test
     fun explicitlyPreparesAPopulatedNativeCompositeWithoutProvisioningOnNormalOpen() = isolated {
         val nativeName = "Issue_out_reviewer_link_scope_unique"
         install(UnindexedNativeIssue, Reviewer)
@@ -4461,6 +4569,26 @@ class ScalarMigrationStartupTest {
         var reviewer: Reviewer? by xdLink0_1(Reviewer)
         var project: IssueProject by xdLink1(IssueProject)
         var scope by xdRequiredIntProp()
+    }
+
+    class RequiredIndexedProjectCodeIssue(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<RequiredIndexedProjectCodeIssue>("Issue") {
+            override val nonUniqueCompositeIndices =
+                listOf(listOf(RequiredIndexedProjectCodeIssue::reviewer, RequiredIndexedProjectCodeIssue::projectCode))
+        }
+        var name by xdRequiredStringProp()
+        var reviewer: Reviewer? by xdLink0_1(Reviewer)
+        var projectCode by xdRequiredStringProp()
+    }
+
+    class OptionalIndexedProjectCodeIssue(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<OptionalIndexedProjectCodeIssue>("Issue") {
+            override val nonUniqueCompositeIndices =
+                listOf(listOf(OptionalIndexedProjectCodeIssue::reviewer, OptionalIndexedProjectCodeIssue::projectCode))
+        }
+        var name by xdRequiredStringProp()
+        var reviewer: Reviewer? by xdLink0_1(Reviewer)
+        var projectCode by xdStringProp()
     }
 
     class RequiredIndexedIssue(entity: Entity) : XdEntity(entity) {
