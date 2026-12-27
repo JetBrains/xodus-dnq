@@ -21,6 +21,7 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyTyp
 import kotlinx.dnq.RelationshipCandidateStore
 import kotlinx.dnq.candidateClass
 import kotlinx.dnq.candidateRead
+import kotlinx.dnq.candidateRow
 import kotlinx.dnq.candidateVertex
 import kotlinx.dnq.candidateWrite
 import org.junit.Rule
@@ -30,6 +31,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
+import kotlin.test.assertTrue
 import kotlin.test.fail
 
 class IntermediateScalarScriptsTest {
@@ -174,6 +176,59 @@ class IntermediateScalarScriptsTest {
                 assertEquals(absent, nameValues(NORMALIZED))
             }
         }
+    }
+
+    @Test
+    fun inheritedIntermediateGuardsAreScopedToTheDeclaringHierarchy() = newStore().open(create = false) {
+        val child = "IntermediateChild"
+        val control = "IntermediateControl"
+        candidateWrite {
+            schema.getClass(PERSON).createProperty(NORMALIZED, PropertyType.STRING)
+            candidateClass(child, 2, parent = PERSON)
+            candidateClass(control, 3)
+            schema.getClass(control).createProperty(NORMALIZED, PropertyType.STRING)
+            candidateVertex(child, 3, "child").setProperty(NORMALIZED, "managed")
+            candidateVertex(control, 1, "control").setProperty(NORMALIZED, "ordinary")
+        }
+
+        val writes = listOf(PERSON, child, control).associateWith { setOf(NORMALIZED) }
+        fun rejects(case: String, consumer: Boolean = false, operation: (MigrationRow, MigrationRow) -> Unit) {
+            var caught: IllegalArgumentException? = null
+            val body: MigrationRows.() -> Unit = {
+                val unrelated = rows(control).single()
+                assertTrue(unrelated.has(NORMALIZED), case)
+                assertEquals("ordinary", unrelated.requireText(NORMALIZED), case)
+                unrelated.writeText(NORMALIZED, "must roll back")
+                val inherited = rows(child).single()
+                caught = assertFailsWith<IllegalArgumentException>(case) { operation(inherited, unrelated) }
+            }
+            val catalog = if (consumer) listOf(
+                MigrationScript(PRODUCER, produces = normalized) {},
+                MigrationScript(CONSUMER, consumes = normalized, body = body),
+            ) else listOf(MigrationScript(PRODUCER, produces = normalized, body = body))
+            val scripts = ScalarMigrationScripts(catalog)
+            val failure = assertFailsWith<IllegalArgumentException>(case) {
+                candidateWrite { scripts.runPending(this, writes) }
+            }
+            assertSame(assertNotNull(caught, case), failure, case)
+            candidateRead {
+                assertState(scripts, catalog.map { it.id }, IntermediateScalarNeed.PRODUCE)
+                assertEquals("managed", candidateRow(child, "child").getProperty<String>(NORMALIZED), case)
+                assertEquals("ordinary", candidateRow(control, "control").getProperty<String>(NORMALIZED), case)
+            }
+        }
+
+        for (name in listOf(NORMALIZED, NORMALIZED.uppercase())) {
+            rejects("ordinary has($name)") { inherited, _ -> inherited.has(name) }
+            rejects("ordinary text($name)") { inherited, _ -> inherited.text(name) }
+            rejects("ordinary write($name)") { inherited, _ -> inherited.writeText(name, "bypass") }
+        }
+        rejects("producer reads managed value") { inherited, _ -> inherited.requireIntermediate(normalized) }
+        rejects("consumer writes managed value", consumer = true) { inherited, _ ->
+            inherited.writeIntermediate(normalized, "wrong role")
+        }
+        rejects("typed write on unrelated row") { _, unrelated -> unrelated.writeIntermediate(normalized, "wrong owner") }
+        rejects("typed read on unrelated row", consumer = true) { _, unrelated -> unrelated.requireIntermediate(normalized) }
     }
 
     @Test

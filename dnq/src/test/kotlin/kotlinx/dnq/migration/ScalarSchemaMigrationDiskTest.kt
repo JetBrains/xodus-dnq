@@ -420,6 +420,28 @@ class ScalarSchemaMigrationDiskTest {
     }
 
     @Test
+    fun childOwnedMemoCannotServeAsAnInheritedIntermediate() = withPreparationHierarchy {
+        val target = capture().onlyLabel()
+        val memo = MigrationIntermediateScalar("Ledger", "memo", String::class)
+        open(databaseParams(), create = true) { session ->
+            session.seed()
+            session.withTx {
+                session.schema.getClass("ChildLedger").createProperty("memo", STRING)
+                session.rows().single { it.label() == "child" }.setProperty("memo", "child value")
+            }
+            session.read {
+                assertFailsWith<IllegalStateException> {
+                    ScalarSchemaMigration.preflight(target, session,
+                        historical = listOf(IntermediateScalarPlan(memo, IntermediateScalarNeed.PRODUCE)))
+                }
+                assertNull(session.schema.getClass("Ledger").getProperty("memo"))
+                assertEquals("ChildLedger", session.schema.getClass("ChildLedger").getProperty("memo").ownerClass.name)
+                assertEquals("child value", session.rows().single { it.label() == "child" }.getProperty<String>("memo"))
+            }
+        }
+    }
+
+    @Test
     fun refusesMissingConsumerStorageAndUnapprovedOrIncompatibleIntermediateBeforePreparation() = withPreparationHierarchy {
         val target = capture()
         val v2 = target.keepingScalars("label", "memo")

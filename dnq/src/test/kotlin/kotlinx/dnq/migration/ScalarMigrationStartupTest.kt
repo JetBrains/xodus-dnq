@@ -286,6 +286,109 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun protectsInheritedIntermediateWritesAcrossDirectAndSteppedUpgrades() = isolated {
+        val memo = MigrationIntermediateScalar("Ledger", "memo", String::class)
+        val memos = mapOf("base" to "memo:base", "child" to "memo:child")
+        val summaries = memos.mapValues { "final:${it.value}" }
+        val direct = "ledger-direct"
+        val stepped = "ledger-stepped"
+        val produce = "produce-ledger-memos"
+        val unrelated = "unrelated-ledger-edit"
+        val consume = "consume-ledger-memos"
+        val attempt = listOf(produce, unrelated, consume)
+        install(LedgerV1, ChildLedgerV1)
+        val ids = listOf(direct, stepped).associateWith { database ->
+            start(CREATE_ONLY, databaseName = database) { store ->
+                store.transactional {
+                    mapOf("base" to LedgerV1.new { name = "base" }.xdId, "child" to ChildLedgerV1.new { name = "child" }.xdId)
+                }
+            }
+        }
+
+        var tryOrdinaryWrite = true
+        var memoAttempts = 0
+        var returnedFromOrdinaryWrite = false
+        fun catalog(executions: MutableList<String>) = listOf(
+            MigrationScript(produce, produces = memo) {
+                for (row in rows("Ledger")) row.writeIntermediate(memo, "memo:${row.requireText("name")}")
+                executions += produce
+            },
+            MigrationScript(unrelated) {
+                executions += unrelated
+                if (tryOrdinaryWrite) {
+                    val child = rows("ChildLedger").single()
+                    child.writeText("summary", "must roll back")
+                    memoAttempts++
+                    child.writeText("memo", "not the producer")
+                    returnedFromOrdinaryWrite = true
+                }
+            },
+            MigrationScript(consume, consumes = memo) {
+                for (row in rows("Ledger")) row.writeText("summary", "final:${row.requireIntermediate(memo)}")
+                executions += consume
+            },
+        )
+        val directRuns = mutableListOf<String>()
+        val steppedRuns = mutableListOf<String>()
+        val directCatalog = catalog(directRuns)
+        val steppedCatalog = catalog(steppedRuns)
+        install(LedgerV2, ChildLedgerV2)
+        start(OPEN_EXISTING, steppedCatalog.take(1), stepped) { store ->
+            assertEquals(memos, store.transactional {
+                LedgerV2.all().toList().associate { it.name to it.memo }
+            })
+        }
+
+        fun assertPersisted(
+            database: String, catalog: List<MigrationScript>, pending: List<String>,
+            expectedMemos: Map<String, String?>, expectedSummaries: Map<String, String?>,
+        ) = readDisk(database) { session ->
+            val state = ScalarMigrationScripts(catalog).readState(session)
+            assertEquals(pending, state.pendingIds)
+            assertNull(state.relationshipReceipt)
+            session.activeTransaction.query("select name, memo, summary from Ledger").use { rows ->
+                val data = rows.toList()
+                assertEquals(expectedMemos, data.associate {
+                    assertNotNull(it.getProperty<String>("name")) to it.getProperty<String>("memo")
+                })
+                assertEquals(expectedSummaries, data.associate {
+                    assertNotNull(it.getProperty<String>("name")) to it.getProperty<String>("summary")
+                })
+            }
+        }
+
+        install(LedgerV3, ChildLedgerV3)
+        val absent = memos.mapValues { null }
+        rejectStart(OPEN_EXISTING, directCatalog, direct)
+        assertEquals(1, memoAttempts)
+        assertFalse(returnedFromOrdinaryWrite)
+        assertPersisted(direct, directCatalog, attempt, absent, absent)
+        rejectStart(OPEN_EXISTING, steppedCatalog, stepped)
+        assertEquals(2, memoAttempts)
+        assertFalse(returnedFromOrdinaryWrite)
+        assertPersisted(stepped, steppedCatalog, listOf(unrelated, consume), memos, absent)
+        assertEquals(listOf(produce, unrelated), directRuns)
+        assertEquals(listOf(produce, unrelated), steppedRuns)
+
+        tryOrdinaryWrite = false
+        for ((database, scripts) in mapOf(direct to directCatalog, stepped to steppedCatalog)) {
+            repeat(2) {
+                start(OPEN_EXISTING, scripts, database) { store ->
+                    store.transactional {
+                        val entries = LedgerV3.all().toList()
+                        assertEquals(summaries, entries.associate { it.name to it.summary })
+                        assertEquals(ids.getValue(database), entries.associate { it.name to it.xdId })
+                    }
+                }
+            }
+            assertPersisted(database, scripts, emptyList(), memos, summaries)
+        }
+        assertEquals(listOf(produce, unrelated) + attempt, directRuns)
+        assertEquals(listOf(produce, unrelated, unrelated, consume), steppedRuns)
+        assertUnpublished()
+    }
+
+    @Test
     fun freshFinalVersionSkipsScriptsWithoutCreatingTheirIntermediateField() = isolated {
         install(PersonV2)
         val catalog = SkippedCatalog()
@@ -4546,6 +4649,35 @@ class ScalarMigrationStartupTest {
         }
         var firstName by xdRequiredStringProp()
         var lastName by xdRequiredStringProp()
+    }
+
+    open class LedgerV1(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<LedgerV1>("Ledger")
+        var name by xdRequiredStringProp()
+    }
+
+    class ChildLedgerV1(entity: Entity) : LedgerV1(entity) {
+        companion object : XdNaturalEntityType<ChildLedgerV1>("ChildLedger")
+    }
+
+    open class LedgerV2(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<LedgerV2>("Ledger")
+        var name by xdRequiredStringProp()
+        var memo by xdStringProp()
+    }
+
+    class ChildLedgerV2(entity: Entity) : LedgerV2(entity) {
+        companion object : XdNaturalEntityType<ChildLedgerV2>("ChildLedger")
+    }
+
+    open class LedgerV3(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<LedgerV3>("Ledger")
+        var name by xdRequiredStringProp()
+        var summary by xdRequiredStringProp()
+    }
+
+    class ChildLedgerV3(entity: Entity) : LedgerV3(entity) {
+        companion object : XdNaturalEntityType<ChildLedgerV3>("ChildLedger")
     }
 
     class PersonWithNormalizedName(entity: Entity) : XdEntity(entity) {

@@ -85,7 +85,7 @@ internal class HistoricalScriptEngine(
         check(transaction.getStore().getCurrentTransaction() === transaction) { "Not the caller's current transaction" }
         run(
             transaction.activeYtdbSession(), writableFields, scripts, reportFailure, transaction,
-            managedFields = emptyMap(), operationLocalLink = null,
+            intermediates = emptyList(), operationLocalLink = null,
         ) { script -> script(this) }
     }
 
@@ -93,10 +93,10 @@ internal class HistoricalScriptEngine(
         session: DatabaseSessionEmbedded,
         writableFields: Map<String, Set<String>>,
         scripts: List<MigrationScript>,
-        managedFields: Map<String, Set<String>>,
+        intermediates: List<MigrationIntermediateScalar<*>>,
         operationLocalLink: ExistingRelationshipMove.OperationLocalScope?,
         reportFailure: (position: Int) -> Unit,
-    ) = run(session, writableFields, scripts, reportFailure, null, managedFields, operationLocalLink) { script ->
+    ) = run(session, writableFields, scripts, reportFailure, null, intermediates, operationLocalLink) { script ->
         execute(script)
     }
 
@@ -106,7 +106,7 @@ internal class HistoricalScriptEngine(
         scripts: List<S>,
         reportFailure: (position: Int) -> Unit,
         owner: YTDBStoreTransactionImpl?,
-        managedFields: Map<String, Set<String>>,
+        intermediates: List<MigrationIntermediateScalar<*>>,
         operationLocalLink: ExistingRelationshipMove.OperationLocalScope?,
         invoke: Run.(S) -> Unit,
     ): ExistingRelationshipMove.Outcome? {
@@ -114,7 +114,7 @@ internal class HistoricalScriptEngine(
         check(executingRun.get() == null) { "Historical script runs cannot overlap on one thread" }
         val run = Run(
             session, owner, writableFields.mapValues { it.value.toSet() }, undeclaredFields,
-            creation, afterNativeWrite, managedFields, operationLocalLink,
+            creation, afterNativeWrite, managedIntermediates(session, intermediates), operationLocalLink,
         )
         executingRun.set(run)
         try {
@@ -143,6 +143,31 @@ internal class HistoricalScriptEngine(
         }
     }
 
+    private fun managedIntermediates(
+        session: DatabaseSessionEmbedded,
+        intermediates: List<MigrationIntermediateScalar<*>>,
+    ): Map<String, Map<String, MigrationIntermediateScalar<*>?>> {
+        if (intermediates.isEmpty()) return emptyMap()
+        return buildMap<String, MutableMap<String, MigrationIntermediateScalar<*>?>> {
+            for (field in intermediates) {
+                val owner = session.schema.getClass(field.owner)?.takeIf { it.name == field.owner } ?: continue
+                val name = field.name.lowercase()
+                val nativeType = scalarType(field.type)
+                for (cls in sequenceOf(owner) + owner.allSubclasses.asSequence()) {
+                    if (cls.isAbstract) continue
+                    val fields = getOrPut(cls.name) { mutableMapOf() }
+                    val property = declarations(cls, field.name).singleOrNull()
+                    // Null reserves the name without authorizing typed access to absent or ambiguous storage.
+                    fields[name] = field.takeIf {
+                        name !in fields && property != null && property.ownerClass.name == field.owner &&
+                            property.name == field.name && property.type == nativeType &&
+                            property.linkedType == null && property.linkedClass == null
+                    }
+                }
+            }
+        }
+    }
+
     private class Run(
         private val session: DatabaseSessionEmbedded,
         private val owner: YTDBStoreTransactionImpl?,
@@ -150,7 +175,7 @@ internal class HistoricalScriptEngine(
         private val undeclaredFields: Map<String, Map<String, ValueType>>,
         creation: HistoricalCreation?,
         private val afterNativeWrite: () -> Unit,
-        private val managedFields: Map<String, Set<String>>,
+        private val managedFields: Map<String, Map<String, MigrationIntermediateScalar<*>?>>,
         private val operationLocalLink: ExistingRelationshipMove.OperationLocalScope?,
     ) : Scope {
         private val allocation = creation?.Allocation(session, ::checkActive)
@@ -529,7 +554,8 @@ internal class HistoricalScriptEngine(
                 check(executingRun.get() === this@Run) { "Only the executing run can access intermediate scalars" }
                 try {
                     checkActive()
-                    require(field == allowed && row.schemaClassName == field.owner) {
+                    val fields = row.schemaClassName?.let { managedFields[it] }
+                    require(field == allowed && fields?.get(field.name.lowercase()) == field) {
                         "Not a declared intermediate scalar for this script and row: ${field.owner}.${field.name}"
                     }
                     return operation()
@@ -541,7 +567,7 @@ internal class HistoricalScriptEngine(
             private fun requireOrdinaryAccess(name: String) {
                 if (managedFields.isEmpty()) return
                 val owner = row.schemaClassName ?: return
-                val fields = managedFields[owner.lowercase()] ?: return
+                val fields = managedFields[owner] ?: return
                 if (name.lowercase() in fields) {
                     throw invalidate(IllegalArgumentException("Use declared intermediate scalar access: $owner.$name"))
                 }
@@ -555,7 +581,7 @@ internal class HistoricalScriptEngine(
                 if (stored != null && values.isEmpty()) {
                     val storedType = checkNotNull(row.schemaClassName)
                     val cls = storedClass(storedType)
-                    val declarations = declarations(cls, name)
+                    val declarations = declarations(cls, name).toList()
                     val compatible = if (declarations.isNotEmpty()) {
                         declarations.all { it.matches(name, nativeType, set = true) }
                     } else {
@@ -575,7 +601,11 @@ internal class HistoricalScriptEngine(
             private fun writeScalar(name: String, type: KClass<*>, value: Any?, intermediate: Boolean) {
                 requireWritable(name, intermediate)
                 val shape = ValueType(type)
-                val slot = destination(name, shape)
+                val slot = if (intermediate) {
+                    // The exact destination declaration was resolved before scripts began.
+                    checkedValue(name, type, row.field(name)?.value)
+                    name
+                } else destination(name, shape)
                 val next = writableValue(name, type, value)
                 if (next == null) clear(name)
                 else change(name, slot, shape, next) { row.setProperty(slot, next, scalarType(type)) }
@@ -673,7 +703,7 @@ internal class HistoricalScriptEngine(
                 val type = checkNotNull(row.schemaClassName)
                 val nativeType = scalarType(shape.scalar)
                 val cls = storedClass(type)
-                val declarations = declarations(cls, name)
+                val declarations = declarations(cls, name).toList()
                 val target = targets[type]?.get(name)
                 val ordinary = row.field(name)?.value
                 if (target == null) {
@@ -699,15 +729,9 @@ internal class HistoricalScriptEngine(
                 }
                 if (target == shape) return name
                 val slot = TEMP + name
-                require(!cls.isStrictMode && declarations(cls, slot).isEmpty()) { "Unsafe temporary field: $type.$name" }
+                require(!cls.isStrictMode && declarations(cls, slot).none()) { "Unsafe temporary field: $type.$name" }
                 return slot
             }
-
-            private fun declarations(cls: SchemaClass, name: String): List<SchemaProperty> =
-                (sequenceOf(cls) + cls.allSuperClasses.asSequence())
-                    .flatMap { it.declaredProperties.asSequence() }
-                    .filter { it.name.equals(name, ignoreCase = true) }
-                    .toList()
 
             private inline fun change(name: String, slot: String, shape: ValueType, expected: Any, edit: () -> Unit) =
                 mutate {
@@ -740,6 +764,11 @@ internal class HistoricalScriptEngine(
 
         private fun reserved(name: String) =
             name.startsWith(TEMP, true) || name.startsWith("_$TEMP", true)
+
+        private fun declarations(cls: SchemaClass, name: String): Sequence<SchemaProperty> =
+            (sequenceOf(cls) + cls.allSuperClasses.asSequence())
+                .flatMap { it.declaredProperties.asSequence() }
+                .filter { it.name.equals(name, ignoreCase = true) }
 
         private fun checkStored(name: String, shape: ValueType, entry: EntityEntry) {
             val value = entry.value

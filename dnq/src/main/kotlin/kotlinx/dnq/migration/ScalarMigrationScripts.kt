@@ -37,7 +37,6 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
     }
 
     private val intermediates: List<Intermediate>
-    private val managedFields: Map<String, Set<String>>
 
     init {
         val ids = HashSet<String>()
@@ -61,8 +60,6 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
             }
         }
         intermediates = producers.values.toList()
-        managedFields = intermediates.groupBy({ it.field.owner.lowercase() }, { it.field.name.lowercase() })
-            .mapValues { it.value.toSet() }
     }
 
     fun retainedIntermediates(): List<IntermediateScalarPlan> =
@@ -123,7 +120,9 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
         val completed = record.completedIds()
         val pending = catalog.filterNot { it.id in completed }
         if (pending.isEmpty() && !operationLocalLink.requiresFinish()) return null
-        val outcome = HistoricalScriptEngine().run(session, writableFields, pending, managedFields, operationLocalLink) {
+        val outcome = HistoricalScriptEngine().run(
+            session, writableFields, pending, intermediates.map { it.field }, operationLocalLink,
+        ) {
             reportFailure(pending[it - 1].id)
         }
         if (outcome != null) record.setProperty(RELATIONSHIP_RECEIPT, requireReceipt(outcome.evidence))
