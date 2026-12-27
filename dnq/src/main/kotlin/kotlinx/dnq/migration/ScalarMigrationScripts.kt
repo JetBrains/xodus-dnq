@@ -114,6 +114,7 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
         writableFields: Map<String, Set<String>>,
         reportFailure: (String) -> Unit = {},
         operationLocalLink: ExistingRelationshipMove.OperationLocalScope? = null,
+        requiredFields: Map<String, Set<String>> = emptyMap(),
     ): ExistingRelationshipMove.Outcome? {
         val record = session.readHistory(writable = true)
         check(record.relationshipReceipt() == null) { "An existing relationship receipt must be verified before running migrations" }
@@ -121,7 +122,7 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
         val pending = catalog.filterNot { it.id in completed }
         if (pending.isEmpty() && !operationLocalLink.requiresFinish()) return null
         val outcome = HistoricalScriptEngine().run(
-            session, writableFields, pending, intermediates.map { it.field }, operationLocalLink,
+            session, writableFields, pending, intermediates.map { it.field }, operationLocalLink, requiredFields,
         ) {
             reportFailure(pending[it - 1].id)
         }

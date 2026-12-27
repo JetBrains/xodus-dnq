@@ -85,7 +85,7 @@ internal class HistoricalScriptEngine(
         check(transaction.getStore().getCurrentTransaction() === transaction) { "Not the caller's current transaction" }
         run(
             transaction.activeYtdbSession(), writableFields, scripts, reportFailure, transaction,
-            intermediates = emptyList(), operationLocalLink = null,
+            intermediates = emptyList(), operationLocalLink = null, requiredFields = emptyMap(),
         ) { script -> script(this) }
     }
 
@@ -95,10 +95,11 @@ internal class HistoricalScriptEngine(
         scripts: List<MigrationScript>,
         intermediates: List<MigrationIntermediateScalar<*>>,
         operationLocalLink: ExistingRelationshipMove.OperationLocalScope?,
+        requiredFields: Map<String, Set<String>>,
         reportFailure: (position: Int) -> Unit,
-    ) = run(session, writableFields, scripts, reportFailure, null, intermediates, operationLocalLink) { script ->
-        execute(script)
-    }
+    ) = run(
+        session, writableFields, scripts, reportFailure, null, intermediates, operationLocalLink, requiredFields,
+    ) { script -> execute(script) }
 
     private inline fun <S> run(
         session: DatabaseSessionEmbedded,
@@ -108,13 +109,14 @@ internal class HistoricalScriptEngine(
         owner: YTDBStoreTransactionImpl?,
         intermediates: List<MigrationIntermediateScalar<*>>,
         operationLocalLink: ExistingRelationshipMove.OperationLocalScope?,
+        requiredFields: Map<String, Set<String>>,
         invoke: Run.(S) -> Unit,
     ): ExistingRelationshipMove.Outcome? {
         if (scripts.isEmpty() && targets.isEmpty() && !operationLocalLink.requiresFinish()) return null
         check(executingRun.get() == null) { "Historical script runs cannot overlap on one thread" }
         val run = Run(
             session, owner, writableFields.mapValues { it.value.toSet() }, undeclaredFields,
-            creation, afterNativeWrite, managedIntermediates(session, intermediates), operationLocalLink,
+            creation, afterNativeWrite, managedIntermediates(session, intermediates), operationLocalLink, requiredFields,
         )
         executingRun.set(run)
         try {
@@ -177,6 +179,7 @@ internal class HistoricalScriptEngine(
         private val afterNativeWrite: () -> Unit,
         private val managedFields: Map<String, Map<String, MigrationIntermediateScalar<*>?>>,
         private val operationLocalLink: ExistingRelationshipMove.OperationLocalScope?,
+        private val requiredFields: Map<String, Set<String>>,
     ) : Scope {
         private val allocation = creation?.Allocation(session, ::checkActive)
         private var operationLocalOperations: ExistingRelationshipMove.OperationLocalAccess? = null
@@ -610,11 +613,12 @@ internal class HistoricalScriptEngine(
                 if (next == null) clear(name)
                 else change(name, slot, shape, next) { row.setProperty(slot, next, scalarType(type)) }
 
-                // Relaxation already ran. Newly required fields are still optional here and
-                // get full coverage in finalizeSchema. A later script may repair this write.
-                if (activeScript == null || intermediate) return
+                // Track only changed rows; finalization covers any required checks on untouched rows.
+                // A later script may repair a null or empty write before completion.
+                if (requiredFields.isEmpty()) return
                 if (isEmptyPrimitiveProperty(next)) {
-                    if (storedClass(checkNotNull(row.schemaClassName)).getProperty(name)?.isMandatory == true) {
+                    val typeName = checkNotNull(row.schemaClassName)
+                    if (requiredFields[typeName]?.contains(name) == true) {
                         undefinedRequired.getOrPut(row.identity) { mutableSetOf() }.add(name)
                     }
                 } else if (undefinedRequired.isNotEmpty()) {

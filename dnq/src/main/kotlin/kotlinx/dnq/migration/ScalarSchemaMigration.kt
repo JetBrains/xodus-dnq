@@ -62,6 +62,7 @@ internal class ScalarSchemaMigration private constructor(
     private val relationship: RelationshipFootprint?,
     private val original: Comparison,
     val writableFields: Map<String, Set<String>>,
+    val requirements: ScalarRequirementPlan,
 ) {
     private data class HistoricalSlot(val type: PropertyType, val need: IntermediateScalarNeed, val modeled: Boolean)
     private data class StorageTarget(
@@ -80,7 +81,10 @@ internal class ScalarSchemaMigration private constructor(
 
     val needsPreparation: Boolean get() = original.changes.values.any { it.original == null }
     val needsRelaxation: Boolean get() = original.changes.values.any { it.relaxesRequirement }
-    val needsFinalization: Boolean get() = original.changes.values.any { it.required }
+    private val tightening = buildMap {
+        for ((slot, change) in original.changes) if (change.required) put(slot, change.type)
+    }
+    val needsFinalization: Boolean get() = tightening.isNotEmpty() || requirements.byExtent.isNotEmpty()
 
     /** May commit independently. New fields start optional, including fields required by the target. */
     fun prepare(session: DatabaseSessionEmbedded) {
@@ -118,10 +122,9 @@ internal class ScalarSchemaMigration private constructor(
     fun finalizeSchema(session: DatabaseSessionEmbedded) {
         if (!needsFinalization) return
         session.checkMigrationView()
-        val required = original.changes.filterValues { it.required }
-        validateRequiredRows(session, required)
-        for ((slot, change) in required) {
-            val property = changedProperty(session, slot, change.type)
+        validateRequiredRows(session, requirements.byExtent)
+        for ((slot, type) in tightening) {
+            val property = changedProperty(session, slot, type)
             if (!property.isMandatory) property.setMandatory(true)
             if (!property.isNotNull) property.setNotNull(true)
         }
@@ -146,15 +149,17 @@ internal class ScalarSchemaMigration private constructor(
         check(current.retainedRelationships == original.retainedRelationships) {
             "Retained relationship schema changed during scalar migration"
         }
-        if (needsFinalization) validateRequiredRows(session, original.changes.filterValues { it.required })
+        if (tightening.isNotEmpty()) validateRequiredRows(session, emptyMap())
     }
 
-    private fun validateRequiredRows(session: DatabaseSessionEmbedded, required: Map<MigrationSlot, Change>) {
-        visitAffectedRows(session, target.classes, required) { row, fields ->
-            for ((slot, change) in fields) {
+    private fun validateRequiredRows(
+        session: DatabaseSessionEmbedded, scoped: Map<String, Map<MigrationSlot, PropertyType>>,
+    ) {
+        visitAffectedRows(session, target.classes, tightening, scoped) { row, fields ->
+            for ((slot, type) in fields) {
                 val value = row.rawEntries.firstOrNull { it.key == slot.name && it.value.exists() }?.value?.value
-                check(value?.javaClass == scalarTypes.getValue(change.type).javaClass && !isEmptyPrimitiveProperty(value)) {
-                    "Required scalar ${slot.owner}.${slot.name} missing, null, empty or wrong type at ${row.identity}"
+                check(value?.javaClass == scalarTypes.getValue(type).javaClass && !isEmptyPrimitiveProperty(value)) {
+                    "Required scalar ${slot.owner}.${slot.name} missing, null, empty or wrong type on ${row.schemaClassName} at ${row.identity}"
                 }
             }
         }
@@ -178,6 +183,8 @@ internal class ScalarSchemaMigration private constructor(
             historical: List<IntermediateScalarPlan> = emptyList(),
             storedRelationship: RelationshipFootprint? = relationship,
             requireUnchanged: Boolean = false,
+            declarations: CompleteDeclarationCapture? = null,
+            validateScopedRequirements: Boolean = false,
         ): ScalarSchemaMigration {
             session.checkCleanView()
             val desired = projectHistorical(projectTarget(target, relationship), historical)
@@ -217,7 +224,11 @@ internal class ScalarSchemaMigration private constructor(
                     })
                 }
             }
-            return ScalarSchemaMigration(desired, relationship, original, writable)
+            val requirements = if (declarations == null) ScalarRequirementPlan.EMPTY else ScalarRequirementPlan(
+                desired.classes, if (declarations === target) emptyMap() else declarations.expectedScalarOwnership(),
+                validateScopedRequirements,
+            )
+            return ScalarSchemaMigration(desired, relationship, original, writable, requirements)
         }
 
         private const val HISTORY_CLASS = "DnqMigrationHistory"
@@ -443,11 +454,13 @@ internal class ScalarSchemaMigration private constructor(
             session: DatabaseSessionEmbedded,
             target: Map<String, ExpectedStoredScalarClass>,
             fields: Map<MigrationSlot, T>,
+            byExtent: Map<String, Map<MigrationSlot, T>> = emptyMap(),
             visit: (EntityImpl, Map<MigrationSlot, T>) -> Unit,
         ) {
             val schema = session.schema
             for ((name, cls) in target) {
                 val relevant = buildMap {
+                    byExtent[name]?.let { putAll(it) }
                     for (lookup in cls.lookups.values) {
                         val slot = checkNotNull(lookup.slot)
                         fields[slot]?.let { put(slot, it) }

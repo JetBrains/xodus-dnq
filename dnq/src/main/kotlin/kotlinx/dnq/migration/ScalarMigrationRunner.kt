@@ -132,6 +132,10 @@ internal class ScalarMigrationRunner(
         val scalars = ScalarSchemaMigration.preflight(
             storage, session, current.footprint, state.intermediates,
             storedRelationship = links.installedFootprint,
+            // Explicit migration checks constraints not represented by storage flags even if the
+            // index already exists. Ordinary opens only need the rules for pending script writes.
+            declarations = runtimeDeclarations.takeIf { pending || mayBuild && indexes != null },
+            validateScopedRequirements = mayBuild,
         )
         if (receipt != null) {
             check(!links.needsRelaxation && !links.needsFinalization && (!current.isOperationLocalReceipt(receipt) || !pending)) {
@@ -153,7 +157,8 @@ internal class ScalarMigrationRunner(
             target.inTransaction(writable = true) { session ->
                 if (relax) links.prepareWriter(session, if (scalars.needsRelaxation) scalars::relaxSchema else null)
                 val result = if (runScripts) {
-                    scripts.runPending(session, scalars.writableFields, operationLocalLink = links)
+                    scripts.runPending(session, scalars.writableFields, operationLocalLink = links,
+                        requiredFields = scalars.requirements.onWrite)
                 } else null
                 scalars.finalizeSchema(session)
                 result

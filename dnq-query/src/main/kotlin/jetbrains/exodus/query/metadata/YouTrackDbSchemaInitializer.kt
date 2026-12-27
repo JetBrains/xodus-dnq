@@ -938,6 +938,9 @@ internal class YouTrackDbSchemaInitializer(
         val oClass = oSession.schema.getClass(dnqEntity.type)
         val ownUniqueProperties = dnqEntity.ownIndexes.asSequence().filter { it.isUnique }
             .flatMap { it.fields.asSequence() }.filter { it.isProperty }.map { it.name }.toSet()
+        val parent = if (ownUniqueProperties.isEmpty()) null else dnqEntity.superType?.let {
+            dnqEntity.modelMetaData.getEntityMetaData(it)
+        }
 
         withPadding {
             for (propertyMetaData in dnqEntity.propertiesMetaData) {
@@ -950,7 +953,8 @@ internal class YouTrackDbSchemaInitializer(
                      Xodus explicitly prohibits empty values for indexed simple properties (it throws more or less understandable exception).
                      Xodus implicitly prohibits empty values for indexed links (it crashes with null pointer exception).
                      */
-                    val ownUniqueScalar = propertyName in ownUniqueProperties
+                    // A descendant's unique index constrains its rows, not its parent's optional property.
+                    val ownUniqueScalar = propertyName in ownUniqueProperties && parent?.getPropertyMetaData(propertyName) == null
                     oClass.applySimpleProperty(
                         propertyMetaData, required || ownUniqueScalar, requiredIndexedScalars, ownUniqueScalar
                     )

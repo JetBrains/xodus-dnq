@@ -25,6 +25,7 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyTyp
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import jetbrains.exodus.database.exceptions.CardinalityViolationException
 import jetbrains.exodus.database.exceptions.ConstraintsValidationException
+import jetbrains.exodus.database.exceptions.NullPropertyException
 import jetbrains.exodus.database.exceptions.UniqueIndexViolationException
 import jetbrains.exodus.entitystore.Entity
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinQueryCollector
@@ -2434,6 +2435,145 @@ class ScalarMigrationStartupTest {
         assertEquals(2, clears)
         assertEquals(2, fills)
         assertUnpublished()
+    }
+
+    @Test
+    fun refusesNativeUniqueBuildWithMissingInheritedComponentOnAnExistingGrandchild() = isolated {
+        val indexName = "Bug_code_out_reviewer_link_unique"
+        val original = mapOf("base" to null, "feature" to null, "bug" to "present", "critical" to null)
+        val corrected = original + mapOf("bug" to "updated", "critical" to "urgent")
+        install(IndexedCodeTask, IndexedCodeFeature, UnindexedCodeBug, UnindexedCodeCriticalBug, Reviewer)
+        val ids = start(CREATE_ONLY) { store ->
+            store.transactional {
+                val kai = Reviewer.new { name = "Kai" }
+                val sam = Reviewer.new { name = "Sam" }
+                IndexedCodeTask.new { name = "base" }
+                IndexedCodeFeature.new { name = "feature" }
+                UnindexedCodeBug.new { name = "bug"; code = "present"; reviewer = kai }
+                UnindexedCodeCriticalBug.new { name = "critical"; reviewer = sam }
+                IndexedCodeTask.all().toList().associate { it.name to it.xdId }
+            }
+        }
+        fun checkCodes(session: DatabaseSessionEmbedded, expected: Map<String, String?>) {
+            val code = session.schema.getClass("Task").getProperty("code")
+            assertFalse(code.isMandatory || code.isNotNull)
+            session.activeTransaction.query("select name, code from Task").use { rows ->
+                assertEquals(expected, rows.toList().associate {
+                    assertNotNull(it.getProperty<String>("name")) to it.getProperty<String>("code")
+                })
+            }
+        }
+        install(IndexedCodeTask, IndexedCodeFeature, IndexedCodeBug, IndexedCodeCriticalBug, Reviewer)
+        val missing = rejectStart(MIGRATE_EXISTING)
+        assertTrue(missing.message.orEmpty().contains("Task.code") && missing.message.orEmpty().contains("CriticalBug"),
+            missing.toString())
+        readDisk { session ->
+            assertFalse(session.schema.indexExists(indexName))
+            checkCodes(session, original)
+        }
+
+        var writes = 0
+        val backfill = MigrationScript("fill-inherited-bug-code") {
+            val bugs = rows("Bug").associateBy { it.requireText("name") }
+            assertEquals(setOf("bug", "critical"), bugs.keys)
+            bugs.getValue("bug").writeText("code", "updated")
+            bugs.getValue("critical").writeText("code", "")
+            writes++
+        }
+        rejectStart(MIGRATE_EXISTING, listOf(backfill))
+        assertEquals(1, writes)
+        readDisk { session ->
+            assertFalse(session.schema.indexExists(indexName))
+            checkCodes(session, original)
+            assertEquals(listOf(backfill.id), ScalarMigrationScripts(listOf(backfill)).pendingIds(session))
+        }
+        val repair = MigrationScript("repair-empty-critical-code") {
+            val critical = rows("CriticalBug").single()
+            assertEquals("", critical.text("code"))
+            critical.writeText("code", "urgent")
+        }
+        val catalog = listOf(backfill, repair)
+        fun assertReopens(mode: DiskStartupMode) = start(mode, catalog) { store ->
+            store.transactional(readonly = true) {
+                val tasks = IndexedCodeTask.all().toList()
+                assertEquals(corrected, tasks.associate { it.name to it.code })
+                assertEquals(ids, tasks.associate { it.name to it.xdId })
+            }
+        }
+        fun checkIndex(session: DatabaseSessionEmbedded) = run {
+            val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, indexName))
+            val tasks = namedNativeRids(session, "Task")
+            val reviewers = namedNativeRids(session, "Reviewer")
+            for ((task, reviewer) in mapOf("bug" to "Kai", "critical" to "Sam")) {
+                val target = reviewers.getValue(reviewer)
+                index.getRids(session, CompositeKey(corrected.getValue(task), target)).use {
+                    assertEquals(listOf(tasks.getValue(task)), it.toList())
+                }
+                for (stale in listOf(null, "", "present")) index.getRids(session, CompositeKey(stale, target)).use {
+                    assertFalse(it.iterator().hasNext())
+                }
+            }
+            index.indexId
+        }
+        assertReopens(MIGRATE_EXISTING)
+        val indexId = readDisk { session ->
+            assertTrue(ScalarMigrationScripts(catalog).pendingIds(session).isEmpty())
+            checkIndex(session)
+        }
+        assertReopens(OPEN_EXISTING)
+
+        for ((type, invalid) in listOf("Bug" to null, "CriticalBug" to "")) {
+            var ran = false
+            val erase = MigrationScript("erase-$type-code") {
+                val row = rows(type, includeDescendants = false).single()
+                ran = true
+                row.writeText("code", invalid)
+            }
+            val edits = catalog + erase
+            rejectStart(OPEN_EXISTING, edits)
+            assertTrue(ran)
+            readDisk { session ->
+                checkCodes(session, corrected)
+                assertEquals(listOf(erase.id), ScalarMigrationScripts(edits).pendingIds(session))
+                assertEquals(indexId, checkIndex(session))
+            }
+        }
+        val code = MigrationIntermediateScalar("Task", "code", String::class)
+        val invalidProducer = MigrationScript("produce-empty-code", produces = code) {
+            rows("CriticalBug").single().writeIntermediate(code, "")
+        }
+        val invalid = rejectStart(OPEN_EXISTING, catalog + invalidProducer)
+        assertTrue(invalid.message.orEmpty().contains("CriticalBug.code"), invalid.toString())
+        assertReopens(OPEN_EXISTING)
+        assertEquals(2, writes)
+    }
+
+    @Test
+    fun nativeUniqueInheritedComponentsAreRequiredForBugDescendantsOnlyAtRuntime() = isolated {
+        install(IndexedCodeTask, IndexedCodeFeature, IndexedCodeBug, IndexedCodeCriticalBug, Reviewer)
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                val kai = Reviewer.new { name = "Kai" }
+                val sam = Reviewer.new { name = "Sam" }
+                IndexedCodeTask.new { name = "base" }
+                IndexedCodeFeature.new { name = "feature" }
+                IndexedCodeBug.new { name = "bug"; code = "present"; reviewer = kai }
+                IndexedCodeCriticalBug.new { name = "critical"; code = "urgent"; reviewer = sam }
+            }
+            fun assertMissingCode(create: () -> Unit) {
+                val failure = assertFailsWith<ConstraintsValidationException> { store.transactional { create() } }
+                assertTrue(failure.causes.filterIsInstance<NullPropertyException>().any { it.propertyName == "code" }, "$failure")
+            }
+            fun reviewer(name: String) = Reviewer.all().toList().single { it.name == name }
+            assertMissingCode { IndexedCodeBug.new { name = "invalid-bug"; reviewer = reviewer("Kai") } }
+            assertMissingCode { IndexedCodeCriticalBug.new { name = "invalid-critical"; reviewer = reviewer("Sam") } }
+        }
+        start(OPEN_EXISTING) { store ->
+            store.transactional(readonly = true) {
+                assertEquals(mapOf("base" to null, "feature" to null, "bug" to "present", "critical" to "urgent"),
+                    IndexedCodeTask.all().toList().associate { it.name to it.code })
+            }
+        }
     }
 
     @Test
@@ -4916,6 +5056,35 @@ class ScalarMigrationStartupTest {
         var reviewer: Reviewer? by xdLink0_1(Reviewer)
         var project: IssueProject by xdLink1(IssueProject)
         var scope by xdRequiredIntProp()
+    }
+
+    open class IndexedCodeTask(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<IndexedCodeTask>("Task")
+        var name by xdRequiredStringProp()
+        var code by xdStringProp()
+        var reviewer: Reviewer? by xdLink0_1(Reviewer)
+    }
+
+    class IndexedCodeFeature(entity: Entity) : IndexedCodeTask(entity) {
+        companion object : XdNaturalEntityType<IndexedCodeFeature>("Feature")
+    }
+
+    open class UnindexedCodeBug(entity: Entity) : IndexedCodeTask(entity) {
+        companion object : XdNaturalEntityType<UnindexedCodeBug>("Bug")
+    }
+
+    class UnindexedCodeCriticalBug(entity: Entity) : UnindexedCodeBug(entity) {
+        companion object : XdNaturalEntityType<UnindexedCodeCriticalBug>("CriticalBug")
+    }
+
+    open class IndexedCodeBug(entity: Entity) : IndexedCodeTask(entity) {
+        companion object : XdNaturalEntityType<IndexedCodeBug>("Bug") {
+            override val compositeIndices = listOf(listOf(IndexedCodeBug::code, IndexedCodeBug::reviewer))
+        }
+    }
+
+    class IndexedCodeCriticalBug(entity: Entity) : IndexedCodeBug(entity) {
+        companion object : XdNaturalEntityType<IndexedCodeCriticalBug>("CriticalBug")
     }
 
     class RequiredIndexedProjectCodeIssue(entity: Entity) : XdEntity(entity) {
