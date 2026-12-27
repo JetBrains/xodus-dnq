@@ -412,6 +412,7 @@ internal class ExistingRelationshipMove private constructor(
             definition: ScriptRelationship? = null,
         )
 
+        fun scalarChanged()
         fun finish(): Outcome?
     }
 
@@ -702,11 +703,13 @@ internal class ExistingRelationshipMove private constructor(
             val installed = declared?.installed
             val absent = declared != null && installed == null
             val layout = if (absent) {
+                // Preflight proved this exact layout absent. Only this writer can install it.
+                // Raw field collisions still have to be ruled out immediately before DDL.
+                if (!write) return null
                 plan.verifyGroupFootprint(session, present = false)
                 for (direction in plan.directions) {
                     plan.directedContents(direction).requireAbsent(session, requireEmptySources = onlyIfEmpty, work = schema.work)
                 }
-                if (!write) return null
                 plan.prepareNewStore(session)
                 for (label in plan.edgeLabels) {
                     check(schema.ownsTransaction(session)) { "Relationship layout lost the owned writer" }
@@ -725,7 +728,7 @@ internal class ExistingRelationshipMove private constructor(
 
         private fun read(
             link: LocalLink, source: VertexEntityImpl, multiple: Boolean, definition: ScriptRelationship?,
-        ): List<BoundRelationshipEdge> {
+        ): Collection<BoundRelationshipEdge> {
             val (plan, end) = resolve(link, multiple, definition)
             operand(source, link.owner)
             return bind(plan, write = false)?.read(source, end).orEmpty()
@@ -772,6 +775,8 @@ internal class ExistingRelationshipMove private constructor(
             definition: ScriptRelationship?,
         ) = edit(LocalLink(owner, name, targetType), source, target, LocalEdit.REMOVE, definition)
 
+        override fun scalarChanged() = schema.changed()
+
         override fun finish(): Outcome? {
             guard()
             for ((plan, installed, tightenTo) in original.values) {
@@ -794,7 +799,7 @@ internal class ExistingRelationshipMove private constructor(
         }
     }
 
-    /** In-memory expectations for edited adjacencies, derived from the exact native plan and checked on readback. */
+    /** One graph per bound group, retained until final verification in the same writer. */
     private class LocalBinding(
         private val plan: ExistingRelationshipMove, private val session: DatabaseSessionEmbedded,
         private val schema: OwnedRelationshipSchema, private val layout: OwnedNewRelationshipLayout?, private val facts: BindingFacts,
@@ -802,132 +807,44 @@ internal class ExistingRelationshipMove private constructor(
         private val view = YouTrackDbBoundRelationshipView.prepare(
             session, plan.capture, plan.selections, mapping = plan.mapping, ownedSchema = schema, newLayout = layout,
         )
-        private data class Adjacency(val row: VertexEntityImpl, val end: ExpectedRelationshipBinding, val outgoing: Boolean)
-        private val expected = mutableMapOf<Adjacency, Map<Physical, Physical>>()
-        private val expectedParents = mutableMapOf<VertexEntityImpl, ParentLinks?>()
+        private val graph = OwnedRelationshipGraph(view, schema, plan.primary, plan.reciprocal, plan.ownership, layout != null)
 
-        private fun opposite(end: ExpectedRelationshipBinding) = if (end === plan.primary) plan.reciprocal else plan.primary
-
-        private fun outgoing(
-            row: VertexEntityImpl, end: ExpectedRelationshipBinding, allowUnassigned: Boolean = false,
-        ): List<BoundRelationshipEdge> {
-            val slot = end.use.end.slot
-            val edges = if (allowUnassigned) view.outgoing(row, slot) else view.readOutgoing(row, slot)
-            val inverse = opposite(end)
-            if (inverse != null) view.checkReciprocal(row, inverse.use.end.slot, edges)
-            else if (edges.size > 1) {
-                check(edges.mapTo(hashSetOf()) { it.target.identity }.size == edges.size) {
-                    "Duplicate relationship member on ${row.identity}"
-                }
-            }
-            val roles = plan.ownership
-            if (roles != null) {
-                if (end === plan.primary) {
-                    // An unassigned child in a new layout must have neither role until its first edit.
-                    verifyParent(row, roles.takeUnless { allowUnassigned && edges.isEmpty() })
-                } else {
-                    for (edge in edges) verifyParent(edge.target, roles)
-                }
-            }
-            return edges
-        }
-
-        fun read(
-            row: VertexEntityImpl, end: ExpectedRelationshipBinding, allowUnassigned: Boolean = false,
-        ): List<BoundRelationshipEdge> {
-            val edges = outgoing(row, end, allowUnassigned)
-            opposite(end)?.let { inverse ->
-                for (edge in edges) check(outgoing(edge.target, inverse).any { it.target === row }) {
-                    "Missing reciprocal bag member for ${edge.rid}"
-                }
-            }
-            expected[Adjacency(row, end, outgoing = true)]?.let { peers ->
-                check(edges.size == peers.size && edges.all { peers[it.target.identity.key()] == it.rid.key() }) {
-                    "Pending outgoing membership changed"
-                }
-            }
-            return edges
-        }
-
-        private fun membership(key: Adjacency, allowUnassigned: Boolean = false): MutableMap<Physical, Physical> = with(key) {
-            val peers = mutableMapOf<Physical, Physical>()
-            fun record(peer: Physical, edge: Physical) {
-                check(peers.put(peer, edge) == null) { "Duplicate physical relationship member" }
-            }
-            if (outgoing) {
-                for (edge in outgoing(row, end, allowUnassigned)) record(edge.target.identity.key(), edge.rid.key())
-            } else {
-                for (edge in view.readIncoming(row, end.use.end.slot)) {
-                    record(edge.source.key(), edge.rid.key())
-                }
-            }
-            peers
-        }
+        fun read(row: VertexEntityImpl, end: ExpectedRelationshipBinding): Collection<BoundRelationshipEdge> =
+            graph.members(row, end, allowUnassigned = false).values
 
         fun edit(source: VertexEntityImpl, target: VertexEntityImpl?, end: ExpectedRelationshipBinding, operation: LocalEdit) {
-            val current = read(source, end, allowUnassigned = layout != null)
-            val alreadyLinked = current.any { it.target === target }
-            if (operation == LocalEdit.ADD && alreadyLinked || operation == LocalEdit.REMOVE && !alreadyLinked) return
-
+            val current = graph.members(source, end, allowUnassigned = layout != null)
             val slot = end.use.end.slot
             val edit = when (operation) {
-                LocalEdit.SET -> YouTrackDbRelationshipEditPlan.set(view, source, slot, target)
-                LocalEdit.ADD -> YouTrackDbRelationshipEditPlan.add(view, source, slot, checkNotNull(target))
-                LocalEdit.REMOVE -> YouTrackDbRelationshipEditPlan.remove(view, source, slot, checkNotNull(target))
-            }
-            val changed = mutableMapOf<Adjacency, MutableMap<Physical, Physical>>()
-            fun inspect(key: Adjacency): MutableMap<Physical, Physical> = changed.getOrPut(key) {
-                membership(key, allowUnassigned = layout != null).also { current ->
-                    expected[key]?.let { check(it == current) { "Pending physical membership changed" } }
+                LocalEdit.SET -> YouTrackDbRelationshipEditPlan.set(view, source, slot, target, graph)
+                LocalEdit.ADD -> {
+                    if (checkNotNull(target).identity in current) return
+                    YouTrackDbRelationshipEditPlan.add(view, source, slot, target, graph)
+                }
+                LocalEdit.REMOVE -> {
+                    if (checkNotNull(target).identity !in current) return
+                    YouTrackDbRelationshipEditPlan.remove(view, source, slot, target, graph)
                 }
             }
-            fun inspectEdge(from: VertexEntityImpl, to: VertexEntityImpl, binding: ExpectedRelationshipBinding) {
-                inspect(Adjacency(from, binding, outgoing = true))
-                inspect(Adjacency(to, binding, outgoing = false))
-            }
-            for (edge in edit.removals) inspectEdge(edge.source, edge.target, edge.binding.expected)
-            for (edge in edit.additions) inspectEdge(edge.source, edge.target, edge.binding.expected)
-            for ((child, before) in edit.parentChanges) {
-                check(child !in expectedParents || expectedParents[child] == before) { "Pending physical parent roles changed" }
-                verifyParent(child, before)
-            }
-            val written = YouTrackDbRelationshipWriter(session).apply(edit)
-            fun update(edge: BoundRelationshipEdge, added: Boolean) {
-                val (from, to, binding, rid) = edge
-                fun updateMembers(key: Adjacency, peer: Physical) {
-                    val members = changed.getValue(key)
-                    if (added) check(members.put(peer, rid.key()) == null)
-                    else check(members.remove(peer) == rid.key())
-                }
-                updateMembers(Adjacency(from, binding.expected, outgoing = true), to.identity.key())
-                updateMembers(Adjacency(to, binding.expected, outgoing = false), from.identity.key())
-            }
-            for (edge in written.removals) update(edge, added = false)
-            for (edge in written.additions) update(edge, added = true)
-            for ((key, peers) in changed) check(membership(key) == peers) { "Unexpected native relationship membership" }
-            for ((child, _, after) in written.parentChanges) {
-                verifyParent(child, after)
-                expectedParents[child] = after
-            }
-            expected.putAll(changed)
+            graph.apply(edit)
         }
 
         fun verifyPending(required: Boolean): Map<Physical, Physical>? {
             check(plan.observeBound(session, layout) == facts) { "Relationship layout changed within the owned writer" }
-            for ((key, peers) in expected) check(membership(key) == peers) { "Pending physical membership changed" }
-            for ((child, roles) in expectedParents) verifyParent(child, roles)
+            graph.verifyPending()
             if (layout != null) {
                 if (plan.exactStockDirected) return firstUseAssignments(required)
                 for (direction in plan.directions) {
                     view.visitScopeEdges(direction.label) { edge ->
                         val source = session.activeTransaction.loadVertex(edge.source) as VertexEntityImpl
-                        val installed = expected[Adjacency(source, direction, outgoing = true)]
-                        check(installed?.get(edge.target.key()) == edge.rid.key()) {
+                        check(graph.assignments(source, direction)[edge.target]?.rid == edge.rid) {
                             "Untracked relationship membership in new extent [${direction.label}]"
                         }
                     }
                     if (direction.use.end.declaration.cardinality.requiresLink) {
-                        plan.directedContents(direction).requireRequiredRows(view, direction.use.end.slot)
+                        plan.directedContents(direction).requireRequiredRows(session, direction.use.end.slot) { source ->
+                            graph.assignments(source, direction).isNotEmpty()
+                        }
                     }
                 }
             }
@@ -946,14 +863,7 @@ internal class ExistingRelationshipMove private constructor(
 
         private fun firstUseAssignments(required: Boolean): Map<Physical, Physical> {
             val assignments = plan.directedContents().read(view, required)
-            var sources = 0
-            for ((adjacency, peers) in expected) if (adjacency.outgoing) {
-                sources++
-                check(peers.keys.single() == assignments[adjacency.row.identity.key()]) {
-                    "Unexpected operation-local relationship membership in new extent"
-                }
-            }
-            check(sources == assignments.size) { "Unexpected assignments in new extent" }
+            graph.verifyFirstAssignments(assignments)
             return assignments
         }
 
@@ -1439,7 +1349,7 @@ private inline fun compoundWitness(
 }
 
 /** Only the child stores these roles. Its parent may carry roles for a different aggregation. */
-private fun verifyParent(child: VertexEntityImpl, roles: ParentLinks?) {
+internal fun verifyParent(child: VertexEntityImpl, roles: ParentLinks?) {
     var parentRole = false
     var childRole = false
     for ((key, entry) in child.rawEntries) {

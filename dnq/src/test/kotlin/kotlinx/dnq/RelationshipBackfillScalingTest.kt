@@ -104,6 +104,11 @@ class RelationshipBackfillScalingTest {
                 println("R14 scenario=${shape.label} N=$size operations=${work.operations} dirtyChecks=${work.dirtyChecks} " +
                     "bagPairs=${work.bagPairs} absenceRows=${work.absenceRows} absenceOpens=${work.absenceOpens} " +
                     "peerVisits=${work.peerVisits} elapsedMs=$elapsedMs")
+                // The native overlay and touched bags may be traversed in full, but not once per edit.
+                assertTrue(work.operations <= 8L * size, "Repeated transaction overlay scans")
+                assertEquals(0L, work.dirtyChecks, "The owned writer polled unrelated dirty records")
+                assertTrue(work.bagPairs <= 12L * size, "Repeated membership scans")
+                assertTrue(work.peerVisits <= 8L * size, "Repeated planning over existing peers")
             }
             candidateRead {
                 for (edge in groups.footprint.edgeLabels) assertNull(schema.getClass(edge))

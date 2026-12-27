@@ -1802,6 +1802,20 @@ class ExistingRelationshipMoveDiskTest {
             tx.rollback()
         }
 
+        // A native change outside the typed writer must not be certified by its own pending state.
+        open(params) {
+            val scope = read { selected.acquireOriginal(this) }
+            val tx = begin()
+            val operations = scope.open(this)
+            val issue = load(ids[0])
+            val project = load(ids[3])
+            operations.setLink("Issue", "project", "Project", issue, project)
+            val rid = assertNotNull(issue.bag("out_project_link")).iterator().next().primaryRid()
+            tx.loadEdge(rid).delete()
+            assertFailsWith<IllegalStateException> { operations.finish() }
+            tx.rollback()
+        }
+
         fun attempt(commit: Boolean): ExistingRelationshipMove.Outcome = open(params) {
             val original = read {
                 assertLayoutAbsent()

@@ -63,8 +63,8 @@ class YouTrackDbBoundRelationshipViewTest {
         block()
     }
 
-    private fun DatabaseSessionEmbedded.view(extentOpens: ExtentOpens? = null) =
-        YouTrackDbBoundRelationshipView.prepare(this, capture, listOf(selection), setOf(address), extentOpens = extentOpens)
+    private fun DatabaseSessionEmbedded.view(extentOpens: ExtentOpens? = null, work: RelationshipWork? = null) =
+        YouTrackDbBoundRelationshipView.prepare(this, capture, listOf(selection), setOf(address), extentOpens = extentOpens, work = work)
 
     @Test fun activeOverlayIncludesTemporaryRecordsAndTracksAddDeleteAndRollback() = fixture {
         val old = candidateWrite(commit = false) {
@@ -165,13 +165,15 @@ class YouTrackDbBoundRelationshipViewTest {
         candidateWrite(false) {
             val source = candidateRow("Child", "source")
             val target = candidateRow("Target", "target")
-            val view = view()
+            val work = RelationshipWork()
+            val view = view(work = work)
             val repeated = source.addEdge(target, EDGE)
             assertEquals(listOf(5L, 5L), view.targets(source, slot).map { it.localId })
             source.setProperty("marker", "dirty")
             val plan = YouTrackDbRelationshipEditPlan.clear(view, source, slot)
             source.setProperty("marker", "dirtier")
             assertFailsWith<IllegalStateException> { plan.claim(this) }
+            assertTrue(work.dirtyChecks > 0, "Unowned callers still require dirty-counter verification")
             repeated.delete()
             assertEquals(listOf(5L), view.targets(source, slot).map { it.localId })
             assertEquals(listOf(7L), view.sources(target, slot, "Child").map { it.localId })

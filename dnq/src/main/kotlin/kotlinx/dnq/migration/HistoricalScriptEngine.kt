@@ -755,6 +755,7 @@ internal class HistoricalScriptEngine(
                 checkActive()
                 try {
                     edit()
+                    operationLocalOperations?.scalarChanged()
                 } catch (failure: Throwable) {
                     throw invalidate(failure)
                 }

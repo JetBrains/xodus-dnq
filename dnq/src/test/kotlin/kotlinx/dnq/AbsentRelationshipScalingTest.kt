@@ -75,12 +75,15 @@ class AbsentRelationshipScalingTest {
                         assertEquals(size, reads)
                         val readRows = work.absenceRows
                         val readOpens = work.absenceOpens
+                        assertEquals(0L, readRows, "Absent reads enumerated endpoint rows")
+                        assertEquals(0L, readOpens, "Absent reads reopened endpoint extents")
                         try {
                             if (lastMatch) {
                                 ops.setLink(ISSUE, NAME, PROJECT, assertNotNull(last), candidateRow(PROJECT, "p$size"),
                                     projectLink.definition)
                             }
                             ops.finish()
+                            assertEquals(2L * size, work.absenceRows, "First write should check each endpoint once")
                         } finally {
                             val scenario = if (lastMatch) "last-match" else "no-match"
                             println("R15 scenario=$scenario N=$size afterReadsRows=$readRows afterReadsOpens=$readOpens " +
@@ -117,6 +120,7 @@ class AbsentRelationshipScalingTest {
                 val extra = candidateRow(PROJECT, "p2")
                 assertEquals("stray", extra.rawEntries.single { it.key == stray }.value.value)
                 val ops = groups.acquireOriginal(this).open(this, RelationshipWork())
+                assertNull(ops.linkedRow(ISSUE, NAME, PROJECT, source, projectLink.definition))
                 val failure = assertFailsWith<IllegalStateException> {
                     ops.setLink(ISSUE, NAME, PROJECT, source, target, projectLink.definition)
                 }

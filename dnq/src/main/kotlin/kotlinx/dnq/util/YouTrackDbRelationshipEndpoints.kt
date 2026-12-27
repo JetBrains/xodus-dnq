@@ -24,10 +24,17 @@ import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader
 
 /** Only layout changes made by the operation-local writer are admitted into its endpoint views. */
 internal class OwnedRelationshipSchema(private val session: DatabaseSessionEmbedded) {
-    var work: RelationshipWork? = null
     private val tx = session.activeTransaction
     private val atomic = checkNotNull(tx.atomicOperation)
     private var schemaState = session.txSchemaState
+    var work: RelationshipWork? = null
+    var editEpoch = 0L
+        private set
+
+    fun changed() {
+        check(isCurrent(session)) { "Relationship change lost the owned writer" }
+        editEpoch++
+    }
 
     fun ownsTransaction(candidate: DatabaseSessionEmbedded): Boolean =
         candidate === session && session.activeTransactionOrNull === tx && tx.isActive &&
@@ -41,11 +48,13 @@ internal class OwnedRelationshipSchema(private val session: DatabaseSessionEmbed
         change()
         check(ownsTransaction(session)) { "Relationship schema change lost the owned writer" }
         schemaState = session.txSchemaState
+        changed()
     }
 
     fun claimNewLayout(labels: Set<String>): OwnedNewRelationshipLayout {
         check(ownsTransaction(session)) { "New relationship schema lost the owned writer" }
         schemaState = checkNotNull(session.txSchemaState) { "Expected transaction-local relationship schema" }
+        changed()
         return OwnedNewRelationshipLayout(this, labels)
     }
 }
@@ -73,6 +82,7 @@ internal class YouTrackDbRelationshipEndpoints(
     extentOpens: YouTrackDbRelationshipEvidenceReader.ExtentOpens?,
     private val newLayout: OwnedNewRelationshipLayout? = null,
     private val ownedSchema: OwnedRelationshipSchema? = null,
+    private val work: RelationshipWork? = null,
 ) {
     data class Edge(val rid: RID, val source: RID, val target: RID)
 
@@ -91,6 +101,8 @@ internal class YouTrackDbRelationshipEndpoints(
     private val base = hashMapOf<String, Buckets>()
     private val pending = hashMapOf<String, Buckets>()
     private val dirty = arrayListOf<Pair<RecordAbstract, Long>>()
+    // The writer maintains edited adjacencies itself. Freeze native suppressions as well as additions.
+    private var ownedRecords: Set<RID>? = null
     private var version = -1L
     private var generation = 0L
 
@@ -142,37 +154,66 @@ internal class YouTrackDbRelationshipEndpoints(
         if (Thread.currentThread().isInterrupted) throw InterruptedException("Relationship operation interrupted")
     }
 
-    // Several writes to an already dirty row can share one native mutation version.
     fun stamp(): Long {
         guard()
+        val schema = ownedSchema
+        if (schema != null) {
+            if (ownedRecords == null) refreshOwned()
+            return generation + schema.editEpoch
+        }
+        // Several writes to an already dirty row can share one native mutation version.
         if (version == tx.mutationVersion && dirty.size == tx.recordOperationsCount &&
             dirty.all { (row, counter) ->
-                ownedSchema?.work?.let { it.dirtyChecks++ }
+                work?.let { it.dirtyChecks++ }
                 row.dirtyCounter == counter
             }) return generation
         version = -1L
-        pending.clear()
         dirty.clear()
-        for (operation in tx.recordOperationsInternal) {
-            ownedSchema?.work?.let { it.operations++ }
-            val row = operation.record
-            dirty.add(row to row.dirtyCounter)
-            if (operation.type == RecordOperation.DELETED) continue
-            val label = owners[row.identity.collectionId] ?: continue
-            pending.getOrPut(label) { Buckets() }.add(read(row, label))
-        }
+        rebuildPending(owned = null)
         version = tx.mutationVersion
         return ++generation
     }
 
+    /** Replace the writer's cold snapshot with a fresh native view for final readback. */
+    fun refreshOwned() {
+        checkNotNull(ownedSchema) { "Endpoint refresh requires an owned writer" }
+        guard()
+        val before = tx.mutationVersion
+        ownedRecords = null
+        val records = hashSetOf<RID>()
+        rebuildPending(records)
+        guard()
+        check(tx.mutationVersion == before) { "Caller changed during endpoint refresh" }
+        ownedRecords = records
+        generation++
+    }
+
+    private fun rebuildPending(owned: MutableSet<RID>?) {
+        pending.clear()
+        for (operation in tx.recordOperationsInternal) {
+            work?.let { it.operations++ }
+            val row = operation.record
+            if (owned == null) dirty.add(row to row.dirtyCounter)
+            val label = owners[row.identity.collectionId] ?: continue
+            owned?.add(row.identity)
+            if (operation.type != RecordOperation.DELETED) {
+                pending.getOrPut(label) { Buckets() }.add(read(row, label))
+            }
+        }
+    }
+
+    private fun isSuppressed(rid: RID): Boolean =
+        if (ownedSchema == null) tx.getRecordEntry(rid) != null else rid in checkNotNull(ownedRecords)
+
     fun edges(label: String, endpoint: RID, outgoing: Boolean): List<Edge> {
         fun Buckets.at() = (if (outgoing) this.outgoing else incoming)[endpoint].orEmpty()
         val stored = base.getValue(label).at()
-        if (dirty.isEmpty()) return stored
+        val overlayEmpty = if (ownedSchema == null) dirty.isEmpty() else checkNotNull(ownedRecords).isEmpty()
+        if (overlayEmpty) return stored
         val added = pending[label]?.at().orEmpty()
         if (stored.isEmpty()) return added
         return buildList {
-            for (edge in stored) if (tx.getRecordEntry(edge.rid) == null) add(edge)
+            for (edge in stored) if (!isSuppressed(edge.rid)) add(edge)
             addAll(added)
         }
     }
@@ -181,7 +222,7 @@ internal class YouTrackDbRelationshipEndpoints(
     fun visitScopeEdges(label: String, visit: (Edge) -> Unit) {
         val version = stamp()
         for (edges in base.getValue(label).outgoing.values) {
-            for (edge in edges) if (tx.getRecordEntry(edge.rid) == null) visit(edge)
+            for (edge in edges) if (!isSuppressed(edge.rid)) visit(edge)
         }
         for (edges in pending[label]?.outgoing?.values.orEmpty()) edges.forEach(visit)
         check(stamp() == version) { "Caller changed while reading relationship extent [$label]" }

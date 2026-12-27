@@ -53,8 +53,10 @@ internal class PreparedDirectedLinkContents(
 
     fun requireCoverage(view: YouTrackDbBoundRelationshipView) = verify(view, required = true) {}
 
-    fun requireRequiredRows(view: YouTrackDbBoundRelationshipView, slot: LinkSlotId) {
-        visitFields(view.session, outgoing) { vertex, _, _ -> view.readOutgoing(vertex, slot) }
+    fun requireRequiredRows(session: DatabaseSessionEmbedded, slot: LinkSlotId, assigned: (VertexEntityImpl) -> Boolean) {
+        visitFields(session, outgoing) { vertex, _, _ ->
+            check(assigned(vertex)) { "Missing required link $slot on ${vertex.identity}" }
+        }
     }
 
     private fun verify(view: YouTrackDbBoundRelationshipView, required: Boolean, observe: (Edge) -> Unit) {

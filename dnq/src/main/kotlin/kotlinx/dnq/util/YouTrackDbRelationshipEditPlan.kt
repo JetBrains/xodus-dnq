@@ -51,14 +51,20 @@ internal class YouTrackDbRelationshipEditPlan private constructor(
     }
 
     companion object {
-        fun add(view: YouTrackDbBoundRelationshipView, source: VertexEntityImpl, slot: LinkSlotId, target: VertexEntityImpl) =
-            Planner(view).plan(source, slot, target, Action.ADD)
+        fun add(
+            view: YouTrackDbBoundRelationshipView, source: VertexEntityImpl, slot: LinkSlotId,
+            target: VertexEntityImpl, graph: OwnedRelationshipGraph? = null,
+        ) = Planner(view, graph).plan(source, slot, target, Action.ADD)
 
-        fun set(view: YouTrackDbBoundRelationshipView, source: VertexEntityImpl, slot: LinkSlotId, target: VertexEntityImpl?) =
-            Planner(view).plan(source, slot, target, Action.SET)
+        fun set(
+            view: YouTrackDbBoundRelationshipView, source: VertexEntityImpl, slot: LinkSlotId,
+            target: VertexEntityImpl?, graph: OwnedRelationshipGraph? = null,
+        ) = Planner(view, graph).plan(source, slot, target, Action.SET)
 
-        fun remove(view: YouTrackDbBoundRelationshipView, source: VertexEntityImpl, slot: LinkSlotId, target: VertexEntityImpl) =
-            Planner(view).plan(source, slot, target, Action.REMOVE)
+        fun remove(
+            view: YouTrackDbBoundRelationshipView, source: VertexEntityImpl, slot: LinkSlotId,
+            target: VertexEntityImpl, graph: OwnedRelationshipGraph? = null,
+        ) = Planner(view, graph).plan(source, slot, target, Action.REMOVE)
 
         fun clear(view: YouTrackDbBoundRelationshipView, source: VertexEntityImpl, slot: LinkSlotId) =
             Planner(view).plan(source, slot, null, Action.CLEAR)
@@ -67,12 +73,20 @@ internal class YouTrackDbRelationshipEditPlan private constructor(
     private enum class Action { ADD, SET, REMOVE, CLEAR }
     private data class EndKey(val owner: RID, val slot: LinkSlotId)
     private data class PairKey(val source: RID, val target: RID, val slot: LinkSlotId)
-    private data class Occupancy(
-        val source: VertexEntityImpl, val slot: LinkSlotId,
-        val edges: List<BoundRelationshipEdge>, val binding: RelationshipOperationCheck.Prepared
-    )
+    private class Occupancy(
+        val source: VertexEntityImpl, val slot: LinkSlotId, val binding: RelationshipOperationCheck.Prepared,
+        private val rows: List<BoundRelationshipEdge>? = null,
+        val byTarget: Map<RID, BoundRelationshipEdge>? = null,
+    ) {
+        val size: Int get() = byTarget?.size ?: checkNotNull(rows).size
+        val edges: Collection<BoundRelationshipEdge> get() = byTarget?.values ?: checkNotNull(rows)
+        var delta = 0
+    }
 
-    private class Planner(private val view: YouTrackDbBoundRelationshipView) {
+    private class Planner(
+        private val view: YouTrackDbBoundRelationshipView,
+        private val graph: OwnedRelationshipGraph? = null,
+    ) {
         private val version = view.stamp()
         private val occupied = linkedMapOf<EndKey, Occupancy>()
         private val affected = linkedSetOf<EndKey>()
@@ -88,27 +102,34 @@ internal class YouTrackDbRelationshipEditPlan private constructor(
             require(if (action == Action.ADD) end.cardinality.isMultiple else if (action == Action.SET) !end.cardinality.isMultiple else true) {
                 "$action is incompatible with cardinality of $slot"
             }
-            if (target != null) view.binding(source, slot, target).also { view.checkIncoming(target, it) }
+            if (target != null) checkIncoming(target, view.binding(source, slot, target))
             when (action) {
                 Action.ADD -> {
                     val destination = requireNotNull(target)
-                    current.edges.forEach { pair(it) }
-                    require(current.edges.none { it.target.identity == destination.identity }) { "Duplicate relationship at $slot to ${destination.identity}" }
+                    if (graph == null) {
+                        current.edges.forEach { pair(it) }
+                        require(current.edges.none { it.target.identity == destination.identity }) {
+                            "Duplicate relationship at $slot to ${destination.identity}"
+                        }
+                    }
                     insert(source, slot, destination)
                 }
                 Action.SET -> {
-                    val unchanged = target != null && current.edges.size == 1 && current.edges.single().target.identity == target.identity
-                    if (unchanged) {
-                        val edge = current.edges.single()
+                    val edge = if (target != null && current.size == 1) peer(current, target.identity) else null
+                    if (edge != null) {
                         touchContainment(edge.source, edge.target, edge.binding)
                         pair(edge)
                     } else {
-                        current.edges.forEach(::erase)
+                        eraseEdges(current)
                         if (target != null) insert(source, slot, target)
                     }
                 }
-                Action.REMOVE -> current.edges.filter { it.target.identity == target!!.identity }.forEach(::erase)
-                Action.CLEAR -> current.edges.forEach(::erase)
+                Action.REMOVE -> {
+                    val destination = checkNotNull(target).identity
+                    if (graph != null) peer(current, destination)?.let(::erase)
+                    else current.edges.filter { it.target.identity == destination }.forEach(::erase)
+                }
+                Action.CLEAR -> eraseEdges(current)
             }
             val parentChanges = children.values.mapNotNull { (child, before) ->
                 val after = parentLinks(child)
@@ -116,8 +137,11 @@ internal class YouTrackDbRelationshipEditPlan private constructor(
             }
             for (key in affected) {
                 val endState = occupied.getValue(key)
-                val count = endState.edges.count { it.rid !in removed } +
-                    added.values.count { it.source.identity == endState.source.identity && it.binding.expected.use.end.slot == endState.slot }
+                val count = if (graph != null) endState.size + endState.delta else {
+                    endState.edges.count { it.rid !in removed } + added.values.count {
+                        it.source.identity == endState.source.identity && it.binding.expected.use.end.slot == endState.slot
+                    }
+                }
                 val bounds = endState.binding.expected.use.end.declaration.cardinality
                 require((count > 0 || !bounds.requiresLink) && (bounds.isMultiple || count <= 1)) {
                     "Final cardinality $bounds at ${endState.slot} on ${endState.source.identity}: $count"
@@ -131,10 +155,38 @@ internal class YouTrackDbRelationshipEditPlan private constructor(
             val key = EndKey(source.identity, slot)
             return occupied.getOrPut(key) {
                 val binding = view.binding(source, slot)
-                val edges = view.outgoing(source, slot)
-                opposite(binding)?.let { view.checkReciprocal(source, it, edges) }
-                Occupancy(source, slot, edges, binding)
+                if (graph != null) {
+                    opposite(binding)
+                    Occupancy(source, slot, binding, byTarget = graph.outgoing(source, slot))
+                } else {
+                    val edges = view.outgoing(source, slot)
+                    opposite(binding)?.let { view.checkReciprocal(source, it, edges) }
+                    Occupancy(source, slot, binding, rows = edges)
+                }
             }
+        }
+
+        private fun checkIncoming(target: VertexEntityImpl, binding: RelationshipOperationCheck.Prepared) {
+            if (graph == null) view.checkIncoming(target, binding) else graph.checkIncoming(target, binding)
+        }
+
+        private fun visit(edge: BoundRelationshipEdge): BoundRelationshipEdge {
+            graph?.work?.let { it.peerVisits++ }
+            return edge
+        }
+
+        private fun peer(state: Occupancy, target: RID): BoundRelationshipEdge? {
+            val keyed = state.byTarget
+            return if (keyed != null) keyed[target]?.let(::visit)
+            else state.edges.singleOrNull { it.target.identity == target }
+        }
+
+        private fun hasLivePeer(state: Occupancy, target: RID): Boolean =
+            if (graph != null) peer(state, target)?.let { it.rid !in removed } == true
+            else state.edges.any { it.target.identity == target && it.rid !in removed }
+
+        private fun eraseEdges(state: Occupancy) {
+            for (edge in state.edges) if (visit(edge).rid !in removed) erase(edge)
         }
 
         private fun opposite(binding: RelationshipOperationCheck.Prepared): LinkSlotId? {
@@ -151,10 +203,9 @@ internal class YouTrackDbRelationshipEditPlan private constructor(
         }
 
         private fun pair(edge: BoundRelationshipEdge): BoundRelationshipEdge? {
-            view.work?.let { it.peerVisits++ }
             val slot = opposite(edge.binding) ?: return null
             val reverse = load(edge.target, slot)
-            val match = reverse.edges.singleOrNull { it.target.identity == edge.source.identity }
+            val match = peer(reverse, edge.source.identity)
             require(match != null && match.rid != edge.rid && opposite(reverse.binding) == edge.binding.expected.use.end.slot) {
                 "Missing or ambiguous reciprocal edge for ${edge.rid} at $slot"
             }
@@ -166,19 +217,29 @@ internal class YouTrackDbRelationshipEditPlan private constructor(
             touchContainment(edge.source, edge.target, edge.binding)
             val reverse = pair(edge)
             if (reverse != null) touchContainment(reverse.source, reverse.target, reverse.binding)
-            removed[edge.rid] = edge
-            affected += EndKey(edge.source.identity, edge.binding.expected.use.end.slot)
-            if (reverse != null) {
-                removed[reverse.rid] = reverse
-                affected += EndKey(reverse.source.identity, reverse.binding.expected.use.end.slot)
-            }
+            recordRemoval(edge)
+            if (reverse != null) recordRemoval(reverse)
+        }
+
+        private fun recordRemoval(edge: BoundRelationshipEdge) {
+            val key = EndKey(edge.source.identity, edge.binding.expected.use.end.slot)
+            if (removed.put(edge.rid, edge) == null && graph != null) occupied.getValue(key).delta--
+            affected += key
+        }
+
+        private fun recordAddition(source: VertexEntityImpl, target: VertexEntityImpl, binding: RelationshipOperationCheck.Prepared) {
+            val slot = binding.expected.use.end.slot
+            val key = EndKey(source.identity, slot)
+            val previous = added.put(PairKey(source.identity, target.identity, slot), PlannedRelationship(source, target, binding))
+            if (previous == null && graph != null) occupied.getValue(key).delta++
+            affected += key
         }
 
         private fun insert(source: VertexEntityImpl, slot: LinkSlotId, target: VertexEntityImpl) {
             val binding = view.binding(source, slot, target)
-            view.checkIncoming(target, binding)
+            checkIncoming(target, binding)
             val current = load(source, slot)
-            require(current.edges.none { it.target.identity == target.identity && it.rid !in removed } &&
+            require(!hasLivePeer(current, target.identity) &&
                 PairKey(source.identity, target.identity, slot) !in added) { "Duplicate relationship at $slot to ${target.identity}" }
             touchContainment(source, target, binding)
             val child = when (binding.expected.use.end.declaration.endType) {
@@ -188,7 +249,7 @@ internal class YouTrackDbRelationshipEditPlan private constructor(
             }
             if (child != null) {
                 for (childSlot in childSlots(child)) {
-                    load(child, childSlot).edges.filter { it.rid !in removed }.forEach(::erase)
+                    eraseEdges(load(child, childSlot))
                 }
             }
             val reverseSlot = opposite(binding)
@@ -197,23 +258,21 @@ internal class YouTrackDbRelationshipEditPlan private constructor(
                     "Self-reciprocal relationship has no unique physical pairing at $slot"
                 }
                 val reverseBinding = view.binding(target, reverseSlot, source)
-                view.checkIncoming(source, reverseBinding)
+                checkIncoming(source, reverseBinding)
                 require(opposite(reverseBinding) == slot) { "Inconsistent reciprocal binding at $reverseSlot" }
                 val reverse = load(target, reverseSlot)
-                reverse.edges.forEach { pair(it) }
-                require(reverse.edges.none { it.target.identity == source.identity && it.rid !in removed } &&
+                if (graph == null) reverse.edges.forEach { pair(it) }
+                require(!hasLivePeer(reverse, source.identity) &&
                     PairKey(target.identity, source.identity, reverseSlot) !in added) {
                     "Duplicate reciprocal relationship at $reverseSlot"
                 }
                 if (!reverseBinding.expected.use.end.declaration.cardinality.isMultiple) {
-                    reverse.edges.filter { it.rid !in removed }.forEach(::erase)
+                    eraseEdges(reverse)
                 }
                 touchContainment(target, source, reverseBinding)
-                added[PairKey(target.identity, source.identity, reverseSlot)] = PlannedRelationship(target, source, reverseBinding)
+                recordAddition(target, source, reverseBinding)
             }
-            added[PairKey(source.identity, target.identity, slot)] = PlannedRelationship(source, target, binding)
-            affected += EndKey(source.identity, slot)
-            if (reverseSlot != null) affected += EndKey(target.identity, reverseSlot)
+            recordAddition(source, target, binding)
         }
 
         private fun touchContainment(source: VertexEntityImpl, target: VertexEntityImpl, binding: RelationshipOperationCheck.Prepared) {
@@ -238,10 +297,12 @@ internal class YouTrackDbRelationshipEditPlan private constructor(
                 val parentName = child.getProperty<String>(PARENT_TO_CHILD_FIELD)
                 val childName = child.getProperty<String>(CHILD_TO_PARENT_FIELD)
                 require((parentName == null) == (childName == null)) { "Incomplete containment hints on ${child.identity}" }
-                val slots = childSlots(child)
-                val edges = slots.flatMap { load(child, it).edges }
-                require(edges.size <= 1) { "Multiple physical parents for ${child.identity}" }
-                val edge = edges.singleOrNull()
+                var edge: BoundRelationshipEdge? = null
+                for (slot in childSlots(child)) for (candidate in load(child, slot).edges) {
+                    val current = visit(candidate)
+                    require(edge == null) { "Multiple physical parents for ${child.identity}" }
+                    edge = current
+                }
                 require((edge == null) == (parentName == null)) { "Containment hints disagree with physical parent on ${child.identity}" }
                 if (edge != null) {
                     require(edge.binding.expected.use.end.declaration.databaseName == childName &&
@@ -257,14 +318,16 @@ internal class YouTrackDbRelationshipEditPlan private constructor(
         }
 
         private fun parentLinks(child: VertexEntityImpl): ParentLinks? {
-            val final = childSlots(child).flatMap { slot ->
-                val state = load(child, slot)
-                state.edges.filter { it.rid !in removed }.map { it.binding } +
-                    added.values.filter { it.source.identity == child.identity && it.binding.expected.use.end.slot == slot }
-                        .map { it.binding }
+            var final: RelationshipOperationCheck.Prepared? = null
+            fun retain(binding: RelationshipOperationCheck.Prepared) {
+                require(final == null) { "Multiple final parents for ${child.identity}" }
+                final = binding
             }
-            require(final.size <= 1) { "Multiple final parents for ${child.identity}" }
-            val binding = final.singleOrNull() ?: return null
+            for (slot in childSlots(child)) {
+                for (edge in load(child, slot).edges) if (visit(edge).rid !in removed) retain(edge.binding)
+                for ((key, edge) in added) if (key.source == child.identity && key.slot == slot) retain(edge.binding)
+            }
+            val binding = final ?: return null
             val end = binding.expected.use.end.declaration
             val parent = requireNotNull(view.contexts.localOpposite(end)) { "Missing parent declaration for ${child.identity}" }
             return ParentLinks(parent.declaration.databaseName, end.databaseName)

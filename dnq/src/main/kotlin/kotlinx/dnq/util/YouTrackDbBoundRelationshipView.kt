@@ -40,6 +40,7 @@ internal class YouTrackDbBoundRelationshipView private constructor(
     mapping: ExpectedRelationshipMapping,
     newLayout: OwnedNewRelationshipLayout?,
     private val ownedSchema: OwnedRelationshipSchema?,
+    private val work: RelationshipWork?,
 ) {
     companion object {
         fun prepare(
@@ -49,7 +50,8 @@ internal class YouTrackDbBoundRelationshipView private constructor(
             mapping: ExpectedRelationshipMapping = ExpectedRelationshipMapping(capture),
             ownedSchema: OwnedRelationshipSchema? = null,
             newLayout: OwnedNewRelationshipLayout? = null,
-        ) = YouTrackDbBoundRelationshipView(session, capture, selections, nativeIndexes, extentOpens, mapping, newLayout, ownedSchema)
+            work: RelationshipWork? = ownedSchema?.work,
+        ) = YouTrackDbBoundRelationshipView(session, capture, selections, nativeIndexes, extentOpens, mapping, newLayout, ownedSchema, work)
     }
 
     val contexts = DeclarationSchemaContexts(capture)
@@ -76,10 +78,18 @@ internal class YouTrackDbBoundRelationshipView private constructor(
             labels.add(expected.label)
         }
         require(nativeIndexes.all { mapping.indexFields[it]?.link in selected }) { "Unknown native relationship index scope" }
-        endpoints = YouTrackDbRelationshipEndpoints(session, labels, extentOpens, newLayout, ownedSchema)
+        endpoints = YouTrackDbRelationshipEndpoints(session, labels, extentOpens, newLayout, ownedSchema, work)
     }
 
-    val work get() = ownedSchema?.work
+    /** Snapshot of one physical bag, without re-reading every neighbor's opposite bag. */
+    fun snapshotSide(row: VertexEntityImpl, slot: LinkSlotId, outgoing: Boolean): List<Edge> {
+        checkNotNull(ownedSchema)
+        stamp()
+        return if (outgoing) checkedOutgoing(row, binding(row, slot))
+        else incoming(row, bind(slot, slot.host, type(row)))
+    }
+
+    fun refreshOwned() = endpoints.refreshOwned()
 
     fun stamp() = endpoints.stamp()
 
