@@ -972,11 +972,18 @@ internal class ExistingRelationshipMove private constructor(
 
     internal data class BindingFacts(val schema: SchemaFacts, val collections: Map<String, Set<Int>>) {
         fun withBounds(outgoing: ExpectedLinkStorage, required: Boolean): BindingFacts {
-            val row = schema.classes.getValue(outgoing.owner)
-            fun adjust(fields: Map<String, Property>): Map<String, Property> = fields + (outgoing.name to
-                fields.getValue(outgoing.name).copy(min = if (required) "1" else "0", mandatory = required, notNull = required))
-            val bound = row.copy(declared = adjust(row.declared), effective = adjust(row.effective))
-            return copy(schema = schema.copy(classes = schema.classes + (outgoing.owner to bound)))
+            val property = schema.classes.getValue(outgoing.owner).declared.getValue(outgoing.name)
+            val bound = property.copy(min = if (required) "1" else "0", mandatory = required, notNull = required)
+            val entry = outgoing.name to bound
+            // One declaration changes every lookup that resolves to it, but not a shadowing field.
+            val classes = schema.classes.mapValues { (name, row) ->
+                when {
+                    name == outgoing.owner -> row.copy(declared = row.declared + entry, effective = row.effective + entry)
+                    row.effective[outgoing.name]?.owner == outgoing.owner -> row.copy(effective = row.effective + entry)
+                    else -> row
+                }
+            }
+            return copy(schema = schema.copy(classes = classes))
         }
 
         fun digest(allocatedEdge: String? = null) = witness {

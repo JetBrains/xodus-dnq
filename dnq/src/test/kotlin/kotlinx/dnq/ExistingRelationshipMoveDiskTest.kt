@@ -1484,6 +1484,83 @@ class ExistingRelationshipMoveDiskTest {
     }
 
     @Test
+    fun inheritedAssigneeTightensAndRelaxesWithoutChangingTheSeparatelyStoredOverride() {
+        fun end(owner: String, name: String, bounds: AssociationEndCardinality) = EndpointDeclaration(
+            DeclarationPropertyId(owner, "assignee"), name, name, "User", null, null,
+            bounds, DirectedAssociationEnd, CLEAR, FAIL, NATURAL,
+        )
+        fun groups(bounds: AssociationEndCardinality) = ExistingRelationshipMove.selectOperationLocalGroups(
+            candidateCapture(listOf(
+                TypeDeclaration("Task", true, emptyList(), NATURAL, endpoints = listOf(end("Task", "assignee", bounds))),
+                TypeDeclaration("Feature", false, listOf("Task"), NATURAL),
+                TypeDeclaration("Bug", false, listOf("Task"), NATURAL,
+                    endpoints = listOf(end("Bug", "bug_assignee", _0_1))),
+                TypeDeclaration("User", false, emptyList(), NATURAL),
+            ))
+        )
+        val optional = groups(_0_1)
+        val required = groups(_1)
+        val params = params()
+        val ids = open(params, create = true) {
+            val init = begin()
+            val task = schema.createAbstractClass("Task", schema.getClass("V"))
+            schema.createVertexClass("Feature").addSuperClass(task)
+            schema.createVertexClass("Bug").addSuperClass(task)
+            schema.createVertexClass("User")
+            optional.prepareNewStore(this)
+            for (label in optional.footprint.edgeLabels) {
+                schema.getClass(label).createIndex("${label}_in_out_unique", INDEX_TYPE.UNIQUE, "in", "out")
+            }
+            init.commit()
+
+            val tx = begin()
+            val user = newVertex("User") as VertexEntityImpl
+            val feature = newVertex("Feature") as VertexEntityImpl
+            val bug = newVertex("Bug") as VertexEntityImpl
+            feature.addEdge(user, "assignee_link")
+            bug.addEdge(user, "assignee_link")
+            tx.commit()
+            listOf(user, feature, bug).map { it.identity.key() }
+        }
+
+        fun assertStored(mandatory: Boolean) = open(params) {
+            read {
+                for (type in listOf("Task", "Feature", "Bug")) {
+                    val field = schema.getClass(type).getProperty("out_assignee_link")
+                    assertEquals("Task", field.ownerClass.name)
+                    assertEquals(if (mandatory) "1" else "0", field.min)
+                    assertEquals("1", field.max)
+                    assertEquals(mandatory, field.isMandatory)
+                    assertEquals(mandatory, field.isNotNull)
+                }
+                val other = schema.getClass("Bug").getProperty("out_bug_assignee_link")
+                assertEquals("Bug", other.ownerClass.name)
+                assertEquals("0", other.min)
+                assertFalse(other.isMandatory || other.isNotNull)
+                for (id in ids.drop(1)) {
+                    val pair = assertNotNull(load(id).bag("out_assignee_link")).iterator().asSequence().single()
+                    assertEquals(ids.first(), pair.secondaryRid().key())
+                }
+            }
+        }
+        open(params) {
+            val scope = read { required.acquireOriginal(this) }
+            val tx = begin()
+            scope.open(this).finish()
+            tx.commit()
+        }
+        assertStored(mandatory = true)
+        open(params) {
+            val scope = read { optional.acquireOriginal(this) }
+            val tx = begin()
+            scope.prepareWriter(this)
+            scope.open(this).finish()
+            tx.commit()
+        }
+        assertStored(mandatory = false)
+    }
+
+    @Test
     fun inheritedAliasedBagsAndMultipleNativeIndexPositionsFollowDiskEdits() {
         val issueOwner = "IssueBase"
         val child = "IssueChild"
