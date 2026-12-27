@@ -1373,6 +1373,99 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun movesDocumentBetweenNestedFoldersWithoutChangingEitherWorkspace() = isolated {
+        val workspaces = mapOf("left" to "personal", "right" to "team")
+        val foldersByWorkspace = mapOf("personal" to setOf("left"), "team" to setOf("right"))
+        val before = mapOf("moving" to "left", "stay-left" to "left", "stay-right" to "right")
+        val after = before + ("moving" to "right")
+        fun childrenByFolder(owners: Map<String, String>) =
+            owners.entries.groupBy({ it.value }, { it.key }).mapValues { it.value.toSet() }
+
+        install(NestedWorkspace, NestedFolder, NestedDocument)
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                val owners = workspaces.values.associateWith { key -> NestedWorkspace.new { name = key } }
+                val folders = workspaces.mapValues { (key, owner) ->
+                    NestedFolder.new { name = key; workspace = owners.getValue(owner) }
+                }
+                for ((key, parent) in before) NestedDocument.new { name = key; folder = folders.getValue(parent) }
+            }
+        }
+        fun checkRoles(session: DatabaseSessionEmbedded): Map<String, Map<String, RID>> {
+            val folderRoles = mapOf(PARENT_TO_CHILD_FIELD to "folders", CHILD_TO_PARENT_FIELD to "workspace")
+            return mapOf("Folder" to folderRoles, "Document" to AGGREGATION_ROLES).mapValues { (type, expected) ->
+                session.activeTransaction.query("select from $type").use { rows ->
+                    rows.entityStream().iterator().asSequence().map { it as EntityImpl }.associate { row ->
+                        val roles = row.rawEntries.filter { it.key in expected && it.value.exists() }.associate { it.key to it.value.value }
+                        assertEquals(expected, roles)
+                        assertNotNull(row.getProperty<String>("name")) to row.identity
+                    }
+                }
+            }
+        }
+        val originalRids = readDisk(block = ::checkRoles)
+
+        val folderTree = aggregation(requiredOne("Folder", "workspace"), zeroOrMany("Workspace", "folders"))
+        val documentTree = aggregation(requiredOne("Document", "folder"), zeroOrMany("Folder", "documents"))
+        val abort = IllegalStateException("R11 abort after observing nested ownership")
+        var fail = true
+        val executions = mutableListOf<String>()
+        val catalog = listOf(
+            MigrationScript("move-nested-document") {
+                val moving = rows("Document").single { it.requireText("name") == "moving" }
+                moving.setLink(documentTree.forward, rows("Folder").single { it.requireText("name") == "right" })
+                executions += "move-nested-document"
+            },
+            MigrationScript("observe-nested-ownership") {
+                val folders = rows("Folder").toList()
+                assertEquals(after, rows("Document").associate {
+                    it.requireText("name") to it.linkedRow(documentTree.forward)?.requireText("name")
+                })
+                assertEquals(childrenByFolder(after), folders.associate {
+                    it.requireText("name") to it.linkedRows(documentTree.reverse).map { doc -> doc.requireText("name") }.toSet()
+                })
+                assertEquals(workspaces, folders.associate {
+                    it.requireText("name") to it.linkedRow(folderTree.forward)?.requireText("name")
+                })
+                assertEquals(foldersByWorkspace, rows("Workspace").associate {
+                    it.requireText("name") to it.linkedRows(folderTree.reverse).map { folder -> folder.requireText("name") }.toSet()
+                })
+                executions += "observe-nested-ownership"
+                if (fail) throw abort
+            },
+        )
+        val attempt = catalog.map { it.id }
+        val scripts = ScalarMigrationScripts(catalog)
+        fun checkPersisted(pending: List<String>) = readDisk { session ->
+            val state = scripts.readState(session)
+            assertEquals(pending, state.pendingIds)
+            assertNull(state.relationshipReceipt)
+            assertEquals(originalRids, checkRoles(session))
+        }
+        fun assertOwnership(store: TransientEntityStoreImpl, owners: Map<String, String>) = store.transactional(readonly = true) {
+            val folders = NestedFolder.all().toList()
+            assertEquals(owners, NestedDocument.all().toList().associate { it.name to it.folder.name })
+            assertEquals(childrenByFolder(owners), folders.associate { it.name to it.documents.toList().map { doc -> doc.name }.toSet() })
+            assertEquals(workspaces, folders.associate { it.name to it.workspace.name })
+            assertEquals(foldersByWorkspace, NestedWorkspace.all().toList().associate {
+                it.name to it.folders.toList().map { folder -> folder.name }.toSet()
+            })
+        }
+
+        val failure = rejectStart(OPEN_EXISTING, catalog)
+        assertTrue(generateSequence(failure) { it.cause }.any { it === abort }, "$failure")
+        assertEquals(attempt, executions)
+        checkPersisted(attempt)
+        start(OPEN_EXISTING) { assertOwnership(it, before) }
+
+        fail = false
+        repeat(2) { start(OPEN_EXISTING, catalog) { assertOwnership(it, after) } }
+        assertEquals(attempt + attempt, executions)
+        checkPersisted(emptyList())
+        assertUnpublished()
+    }
+
+    @Test
     fun movesAnExistingDocumentBetweenFoldersAndPreservesParentRoles() = isolated {
         install(Folder, Document)
         val before = mapOf("moving" to "left", "stay-left" to "left", "stay-right" to "right", "independent" to "separate")
@@ -4589,6 +4682,25 @@ class ScalarMigrationStartupTest {
     class Owner(entity: Entity) : XdEntity(entity) {
         companion object : XdNaturalEntityType<Owner>()
         var name by xdRequiredStringProp()
+    }
+
+    class NestedWorkspace(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<NestedWorkspace>("Workspace")
+        var name by xdRequiredStringProp()
+        val folders: XdMutableQuery<NestedFolder> by xdChildren0_N(NestedFolder::workspace)
+    }
+
+    class NestedFolder(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<NestedFolder>("Folder")
+        var name by xdRequiredStringProp()
+        var workspace: NestedWorkspace by xdParent(NestedWorkspace::folders)
+        val documents: XdMutableQuery<NestedDocument> by xdChildren0_N(NestedDocument::folder)
+    }
+
+    class NestedDocument(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<NestedDocument>("Document")
+        var name by xdRequiredStringProp()
+        var folder: NestedFolder by xdParent(NestedFolder::documents)
     }
 
     class IndependentDocument(entity: Entity) : XdEntity(entity) {

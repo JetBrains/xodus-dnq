@@ -818,10 +818,12 @@ internal class ExistingRelationshipMove private constructor(
             }
             val roles = plan.ownership
             if (roles != null) {
-                // An unassigned child in a new layout must have neither role until its first edit.
-                val firstAssignment = allowUnassigned && edges.isEmpty()
-                verifyParent(row, roles.takeIf { end === plan.primary && !firstAssignment })
-                for (edge in edges) verifyParent(edge.target, roles.takeIf { end !== plan.primary })
+                if (end === plan.primary) {
+                    // An unassigned child in a new layout must have neither role until its first edit.
+                    verifyParent(row, roles.takeUnless { allowUnassigned && edges.isEmpty() })
+                } else {
+                    for (edge in edges) verifyParent(edge.target, roles)
+                }
             }
             return edges
         }
@@ -856,20 +858,6 @@ internal class ExistingRelationshipMove private constructor(
                 }
             }
             peers
-        }
-
-        private fun verifyParent(child: VertexEntityImpl, roles: ParentLinks?) {
-            fun property(name: String, expected: String?) {
-                var found = false
-                for ((key, entry) in child.rawEntries) if (key.equals(name, ignoreCase = true) && entry.exists()) {
-                    check(!found && expected != null && key == name && entry.value == expected &&
-                        (entry.type == null || entry.type == PropertyTypeInternal.STRING)) { "Invalid physical parent role [$name]" }
-                    found = true
-                }
-                check(found == (expected != null)) { "Missing physical parent role [$name]" }
-            }
-            property(PARENT_TO_CHILD_FIELD, roles?.parentToChild)
-            property(CHILD_TO_PARENT_FIELD, roles?.childToParent)
         }
 
         fun edit(source: VertexEntityImpl, target: VertexEntityImpl?, end: ExpectedRelationshipBinding, operation: LocalEdit) {
@@ -1362,32 +1350,15 @@ internal class ExistingRelationshipMove private constructor(
 
         private fun opposite(binding: ExpectedRelationshipBinding) = if (binding === primary) reciprocal else primary
 
-        private fun checkOwnership(vertex: VertexEntityImpl, child: Boolean) {
-            val roles = ownership ?: return
-            var parentRole = false
-            var childRole = false
-            for ((key, entry) in vertex.rawEntries) {
-                val parent = key.equals(PARENT_TO_CHILD_FIELD, ignoreCase = true)
-                if ((!parent && !key.equals(CHILD_TO_PARENT_FIELD, ignoreCase = true)) || !entry.exists()) continue
-                val name = if (parent) PARENT_TO_CHILD_FIELD else CHILD_TO_PARENT_FIELD
-                val value = if (parent) roles.parentToChild else roles.childToParent
-                check(child && key == name && !(if (parent) parentRole else childRole) &&
-                    (entry.type == null || entry.type == PropertyTypeInternal.STRING) && value == entry.value) {
-                    "Contradictory aggregation role [$key] on ${vertex.identity}"
-                }
-                if (parent) parentRole = true else childRole = true
-            }
-            check(!child || parentRole && childRole) { "Missing aggregation roles on ${vertex.identity}" }
-        }
-
         private fun checked(source: VertexEntityImpl, binding: ExpectedRelationshipBinding): List<BoundRelationshipEdge> {
             check(view.type(source) == binding.use.source)
-            checkOwnership(source, child = binding === primary)
+            val roles = ownership
+            if (roles != null && binding === primary) verifyParent(source, roles)
             val outgoing = view.readOutgoing(source, binding.use.end.slot)
             val reciprocal = opposite(binding)
             if (reciprocal != null) {
                 view.checkReciprocal(source, reciprocal.use.end.slot, outgoing)
-                if (ownership != null && binding !== primary) outgoing.forEach { checkOwnership(it.target, child = true) }
+                if (roles != null && binding !== primary) outgoing.forEach { verifyParent(it.target, roles) }
             } else {
                 check(!directedCollection || outgoing.size <= 1 ||
                     outgoing.mapTo(hashSetOf()) { it.target.identity }.size == outgoing.size) {
@@ -1461,6 +1432,24 @@ private inline fun compoundWitness(
         // The per-move digest binds its decoded operands as well as both checked adjacency roles.
         writeUTF(membership(index, installed))
     }
+}
+
+/** Only the child stores these roles. Its parent may carry roles for a different aggregation. */
+private fun verifyParent(child: VertexEntityImpl, roles: ParentLinks?) {
+    var parentRole = false
+    var childRole = false
+    for ((key, entry) in child.rawEntries) {
+        val parent = key.equals(PARENT_TO_CHILD_FIELD, ignoreCase = true)
+        if ((!parent && !key.equals(CHILD_TO_PARENT_FIELD, ignoreCase = true)) || !entry.exists()) continue
+        val name = if (parent) PARENT_TO_CHILD_FIELD else CHILD_TO_PARENT_FIELD
+        val value = if (parent) roles?.parentToChild else roles?.childToParent
+        check(value != null && key == name && !(if (parent) parentRole else childRole) &&
+            (entry.type == null || entry.type == PropertyTypeInternal.STRING) && entry.value == value) {
+            "Contradictory aggregation role [$key] on ${child.identity}"
+        }
+        if (parent) parentRole = true else childRole = true
+    }
+    check(roles == null || parentRole && childRole) { "Missing aggregation roles on ${child.identity}" }
 }
 
 private fun setOutgoingBounds(session: DatabaseSessionEmbedded, outgoing: ExpectedLinkStorage, required: Boolean) {
