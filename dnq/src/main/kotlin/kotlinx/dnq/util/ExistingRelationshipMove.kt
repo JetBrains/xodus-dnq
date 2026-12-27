@@ -557,12 +557,14 @@ internal class ExistingRelationshipMove private constructor(
             preparedSchema = owned
         }
 
-        fun open(session: DatabaseSessionEmbedded): OperationLocalAccess {
+        fun open(session: DatabaseSessionEmbedded, work: RelationshipWork? = null): OperationLocalAccess {
             check(session.storage === storage) { "Wrong operation-local relationship target" }
             val owned = preparedSchema
             check(!needsRelaxation || owned != null) { "Relationship writer has not prepared required relaxation" }
             requireCallerView(session, owned)
-            return LocalOperations(capture, mapping, bindings, session, owned ?: OwnedRelationshipSchema(session), admittedIndexes)
+            val schema = owned ?: OwnedRelationshipSchema(session)
+            schema.work = work
+            return LocalOperations(capture, mapping, bindings, session, schema, admittedIndexes)
         }
     }
 
@@ -701,7 +703,9 @@ internal class ExistingRelationshipMove private constructor(
             val absent = declared != null && installed == null
             val layout = if (absent) {
                 plan.verifyGroupFootprint(session, present = false)
-                for (direction in plan.directions) plan.directedContents(direction).requireAbsent(session, requireEmptySources = onlyIfEmpty)
+                for (direction in plan.directions) {
+                    plan.directedContents(direction).requireAbsent(session, requireEmptySources = onlyIfEmpty, work = schema.work)
+                }
                 if (!write) return null
                 plan.prepareNewStore(session)
                 for (label in plan.edgeLabels) {

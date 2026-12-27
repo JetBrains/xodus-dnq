@@ -24,6 +24,7 @@ import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader
 
 /** Only layout changes made by the operation-local writer are admitted into its endpoint views. */
 internal class OwnedRelationshipSchema(private val session: DatabaseSessionEmbedded) {
+    var work: RelationshipWork? = null
     private val tx = session.activeTransaction
     private val atomic = checkNotNull(tx.atomicOperation)
     private var schemaState = session.txSchemaState
@@ -145,11 +146,15 @@ internal class YouTrackDbRelationshipEndpoints(
     fun stamp(): Long {
         guard()
         if (version == tx.mutationVersion && dirty.size == tx.recordOperationsCount &&
-            dirty.all { (row, counter) -> row.dirtyCounter == counter }) return generation
+            dirty.all { (row, counter) ->
+                ownedSchema?.work?.let { it.dirtyChecks++ }
+                row.dirtyCounter == counter
+            }) return generation
         version = -1L
         pending.clear()
         dirty.clear()
         for (operation in tx.recordOperationsInternal) {
+            ownedSchema?.work?.let { it.operations++ }
             val row = operation.record
             dirty.add(row to row.dirtyCounter)
             if (operation.type == RecordOperation.DELETED) continue

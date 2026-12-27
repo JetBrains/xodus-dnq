@@ -35,9 +35,10 @@ internal class PreparedDirectedLinkContents(
 ) {
     private class Seen(val edge: Edge, var outgoing: Boolean = false, var incoming: Boolean = false)
 
-    fun requireAbsent(session: DatabaseSessionEmbedded, requireEmptySources: Boolean = false) {
+    fun requireAbsent(session: DatabaseSessionEmbedded, requireEmptySources: Boolean = false, work: RelationshipWork? = null) {
         for (field in listOf(outgoing, incoming)) {
-            visitFields(session, field) { vertex, _, present ->
+            visitFields(session, field, work) { vertex, _, present ->
+                work?.let { it.absenceRows++ }
                 check(!requireEmptySources || field != outgoing) {
                     "Scripts did not create missing relationship storage [${field.owner}.${field.name}] for ${vertex.identity}"
                 }
@@ -93,6 +94,7 @@ internal class PreparedDirectedLinkContents(
 
     private inline fun visitFields(
         session: DatabaseSessionEmbedded, field: ExpectedLinkStorage,
+        work: RelationshipWork? = null,
         visit: (VertexEntityImpl, LinkBag?, Boolean) -> Unit,
     ) {
         val schema = session.schema
@@ -104,6 +106,7 @@ internal class PreparedDirectedLinkContents(
                 check(collection >= 0 && schema.getClassByCollectionId(collection)?.name == owner) {
                     "Uncertain prepared relationship extent for [$owner]"
                 }
+                work?.let { it.absenceOpens++ }
                 YouTrackDbRelationshipEvidenceReader.openNativeExtent(session, collection).use { rows ->
                     while (rows.hasNext()) {
                         if (Thread.currentThread().isInterrupted) throw InterruptedException("Prepared relationship verification interrupted")

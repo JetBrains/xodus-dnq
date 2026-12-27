@@ -151,6 +151,7 @@ internal class YouTrackDbRelationshipEditPlan private constructor(
         }
 
         private fun pair(edge: BoundRelationshipEdge): BoundRelationshipEdge? {
+            view.work?.let { it.peerVisits++ }
             val slot = opposite(edge.binding) ?: return null
             val reverse = load(edge.target, slot)
             val match = reverse.edges.singleOrNull { it.target.identity == edge.source.identity }

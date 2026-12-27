@@ -39,7 +39,7 @@ internal class YouTrackDbBoundRelationshipView private constructor(
     selections: List<RelationshipSchemaSelection>, nativeIndexes: Set<IndexFieldAddress>, extentOpens: ExtentOpens?,
     mapping: ExpectedRelationshipMapping,
     newLayout: OwnedNewRelationshipLayout?,
-    ownedSchema: OwnedRelationshipSchema?,
+    private val ownedSchema: OwnedRelationshipSchema?,
 ) {
     companion object {
         fun prepare(
@@ -78,6 +78,8 @@ internal class YouTrackDbBoundRelationshipView private constructor(
         require(nativeIndexes.all { mapping.indexFields[it]?.link in selected }) { "Unknown native relationship index scope" }
         endpoints = YouTrackDbRelationshipEndpoints(session, labels, extentOpens, newLayout, ownedSchema)
     }
+
+    val work get() = ownedSchema?.work
 
     fun stamp() = endpoints.stamp()
 
@@ -244,6 +246,7 @@ internal class YouTrackDbBoundRelationshipView private constructor(
     private fun verifyBag(owner: VertexEntityImpl, field: ExpectedLinkStorage, rows: List<Edge>) {
         val wanted = rows.associateByTo(hashMapOf()) { it.rid }
         owner.bag(field.name)?.iterator()?.forEach { pair ->
+            work?.let { it.bagPairs++ }
             val edge = wanted.remove(pair.primaryRid())
             check(edge != null && pair.secondaryRid() == if (field.role == LinkStorageRole.OUTGOING) edge.target else edge.source) {
                 "Wrong stored pair in [${field.name}] on ${owner.identity}: $pair"
