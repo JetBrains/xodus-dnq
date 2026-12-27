@@ -1280,6 +1280,99 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun introducesRequiredAggregationFromEitherEndAndRollsBackOwnershipOnAbort() = isolated {
+        val owners = mapOf("alpha" to "left", "beta" to "right")
+        val children = mapOf("left" to setOf("alpha"), "right" to setOf("beta"))
+        install(IndependentDocument, IndependentFolder)
+        val identities = start(CREATE_ONLY) { store ->
+            store.transactional {
+                val documents = owners.keys.associateWith { key -> IndependentDocument.new { name = key }.xdId }
+                val folders = children.keys.associateWith { key -> IndependentFolder.new { name = key }.xdId }
+                documents to folders
+            }
+        }
+
+        install(Document, Folder)
+        val injected = IllegalStateException("R10 abort after reading both aggregation ends")
+        var fail = true
+        val executions = mutableListOf<String>()
+        val (folder, documents) = aggregation(requiredOne("Document", "folder"), zeroOrMany("Folder", "documents"))
+        val catalog = listOf(
+            MigrationScript("assign-required-folders") {
+                val childrenByName = rows("Document").associateBy { it.requireText("name") }
+                val parents = rows("Folder").associateBy { it.requireText("name") }
+                childrenByName.getValue("alpha").setLink(folder, parents.getValue("left"))
+                parents.getValue("right").addLink(documents, childrenByName.getValue("beta"))
+                executions += "assign-required-folders"
+            },
+            MigrationScript("observe-required-folders") {
+                assertEquals(owners, rows("Document").associate {
+                    it.requireText("name") to it.linkedRow(folder)?.requireText("name")
+                })
+                assertEquals(children, rows("Folder").associate {
+                    it.requireText("name") to it.linkedRows(documents).map { child -> child.requireText("name") }.toSet()
+                })
+                executions += "observe-required-folders"
+                if (fail) throw injected
+            },
+        )
+        val attempt = catalog.map { it.id }
+        val scripts = ScalarMigrationScripts(catalog)
+        fun assertPersisted(installed: Boolean) = readDisk { session ->
+            val state = scripts.readState(session)
+            assertEquals(if (installed) emptyList() else attempt, state.pendingIds)
+            assertNull(state.relationshipReceipt)
+            val field = session.schema.getClass("Document").getProperty("out_folder_link")
+            if (installed) {
+                val required = assertNotNull(field)
+                assertTrue(required.isMandatory && required.isNotNull && required.min == "1")
+            } else {
+                assertNull(field)
+                assertNull(session.schema.getClass("Folder").getProperty("out_documents_link"))
+                for (edge in listOf("folder_link", "documents_link")) assertNull(session.schema.getClass(edge))
+            }
+            session.activeTransaction.query("select from Document").use { rows ->
+                val documents = rows.entityStream().iterator().asSequence().map { it as EntityImpl }.toList()
+                assertEquals(owners.keys, documents.map { it.getProperty<String>("name") }.toSet())
+                for (document in documents) {
+                    val roles = document.rawEntries.filter { it.key in AGGREGATION_ROLES && it.value.exists() }
+                        .associate { it.key to it.value.value }
+                    assertEquals(if (installed) AGGREGATION_ROLES else emptyMap(), roles)
+                }
+            }
+        }
+
+        val partial = MigrationScript("assign-required-folders") {
+            rows("Document").first().setLink(folder, rows("Folder").first())
+        }
+        val incomplete = rejectStart(OPEN_EXISTING, listOf(partial))
+        assertTrue(generateSequence(incomplete) { it.cause }.any { it.message?.contains("Missing required link") == true },
+            incomplete.toString())
+        assertPersisted(installed = false)
+
+        val failure = rejectStart(OPEN_EXISTING, catalog)
+        assertTrue(generateSequence(failure) { it.cause }.any { it === injected }, "$failure")
+        assertEquals(attempt, executions)
+        assertPersisted(installed = false)
+
+        fail = false
+        repeat(2) {
+            start(OPEN_EXISTING, catalog) { store ->
+                store.transactional(readonly = true) {
+                    val documents = Document.all().toList()
+                    val folders = Folder.all().toList()
+                    assertEquals(owners, documents.associate { it.name to it.folder.name })
+                    assertEquals(children, folders.associate { it.name to it.documents.toList().map { doc -> doc.name }.toSet() })
+                    assertEquals(identities, documents.associate { it.name to it.xdId } to folders.associate { it.name to it.xdId })
+                }
+            }
+        }
+        assertEquals(attempt + attempt, executions)
+        assertPersisted(installed = true)
+        assertUnpublished()
+    }
+
+    @Test
     fun movesAnExistingDocumentBetweenFoldersAndPreservesParentRoles() = isolated {
         install(Folder, Document)
         val before = mapOf("moving" to "left", "stay-left" to "left", "stay-right" to "right", "independent" to "separate")
@@ -4495,6 +4588,16 @@ class ScalarMigrationStartupTest {
 
     class Owner(entity: Entity) : XdEntity(entity) {
         companion object : XdNaturalEntityType<Owner>()
+        var name by xdRequiredStringProp()
+    }
+
+    class IndependentDocument(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<IndependentDocument>("Document")
+        var name by xdRequiredStringProp()
+    }
+
+    class IndependentFolder(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<IndependentFolder>("Folder")
         var name by xdRequiredStringProp()
     }
 

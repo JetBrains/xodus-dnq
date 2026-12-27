@@ -818,7 +818,9 @@ internal class ExistingRelationshipMove private constructor(
             }
             val roles = plan.ownership
             if (roles != null) {
-                verifyParent(row, roles.takeIf { end === plan.primary })
+                // An unassigned child in a new layout must have neither role until its first edit.
+                val firstAssignment = allowUnassigned && edges.isEmpty()
+                verifyParent(row, roles.takeIf { end === plan.primary && !firstAssignment })
                 for (edge in edges) verifyParent(edge.target, roles.takeIf { end !== plan.primary })
             }
             return edges
