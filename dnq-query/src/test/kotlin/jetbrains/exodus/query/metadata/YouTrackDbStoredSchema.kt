@@ -47,9 +47,6 @@ internal data class YouTrackDbStoredClass(
 
 internal data class YouTrackDbStoredSchema(val classes: Map<String, YouTrackDbStoredClass>)
 
-internal val youTrackDbEngineSchemaClasses = setOf("O", "V", "E", "OIdentity", "OUser", "ORole",
-    "OFunction", "OSchedule", "OSequence", "OSecurityPolicy")
-
 private fun <K, V> Map<K, V>.frozen(): Map<K, V> = Collections.unmodifiableMap(LinkedHashMap(this))
 private fun <T> Collection<T>.frozen(): List<T> = Collections.unmodifiableList(ArrayList(this))
 

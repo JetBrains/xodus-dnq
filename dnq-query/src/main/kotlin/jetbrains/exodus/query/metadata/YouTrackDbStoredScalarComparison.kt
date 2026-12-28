@@ -18,6 +18,10 @@ package jetbrains.exodus.query.metadata
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType as EngineType
 import jetbrains.exodus.query.metadata.YouTrackDbStoredScalarSchema.Lookup
 
+internal data class MigrationSlot(val owner: String, val name: String)
+
+internal enum class PresenceState { PRESENT, ABSENT, UNRESOLVED }
+
 internal data class ScalarRegistration(val host: String, val key: String, val limits: YouTrackDbExpectedScalarLimits)
 
 /** A null expected fact is unknown. A reduced endpoint can separately prove that no bound is set. */

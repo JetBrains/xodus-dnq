@@ -22,84 +22,6 @@ import jetbrains.exodus.query.metadata.PhysicalIndexStatus.CONFIRMED_MISSING
 import jetbrains.exodus.query.metadata.PhysicalIndexStatus.INCOMPATIBLE
 import jetbrains.exodus.query.metadata.PhysicalIndexStatus.UNVERIFIABLE
 
-/**
- * Build a selected phase of the full lowered plan after prerequisite commits.
- * The caller must hold exclusive access to the catalog and covered data through build and
- * verification. All bindings must be ready for comparison. Missing deferred backings may wait.
- * [requiredInstalled] names earlier backings that must already be compatible.
- */
-internal fun DatabaseSessionEmbedded.buildPhysicalIndexPhase(
-    plan: List<PhysicalIndexDefinition>,
-    selected: Set<String>,
-    requiredInstalled: Set<String>
-) {
-    check(!isTxActive) { "Non-transactional index creation must not run inside an active transaction" }
-    val names = requireDistinctPhysicalIndexNames(plan)
-    require(names.containsAll(selected) && names.containsAll(requiredInstalled)) { "Index phase names are not in the plan" }
-    require(selected.none { it in requiredInstalled }) { "Selected indexes cannot also be required before the build" }
-    val missing = withTx { it.preflightPhysicalIndexes(plan, requiredInstalled) }
-    for (definition in missing) {
-        if (definition.name in selected) createPhysicalIndex(definition, Creation.SCALAR)
-    }
-}
-
-/**
- * Check the selected due backings in a fresh committed view, including every request they cover.
- * Also reject conflicts and unverifiable evidence elsewhere in the full lowered plan.
- * This verifies catalog definitions, not index contents or migration readiness.
- */
-internal fun DatabaseSessionEmbedded.verifyPhysicalIndexPhase(
-    plan: List<PhysicalIndexDefinition>,
-    due: Set<String>
-) {
-    check(!isTxActive) { "Index phase verification requires a fresh transaction" }
-    val names = requireDistinctPhysicalIndexNames(plan)
-    require(names.containsAll(due)) { "Index verification names are not in the plan" }
-    withTx { it.preflightPhysicalIndexes(plan, due) }
-}
-
-/**
- * Preflight the full plan and build the transactional subset of [selected] in the caller's
- * index transaction under exclusive access. The caller commits, then passes the returned names
- * and the same full plan to [buildPhysicalIndexPhase] for fresh preflight and tail creation.
- */
-internal fun DatabaseSessionEmbedded.buildStartupPhysicalIndexesInTransaction(
-    plan: List<PhysicalIndexDefinition>,
-    selected: Set<String>,
-    allowNonTransactionalIndexFallback: Boolean,
-    createdClasses: Set<String>
-): Set<String> {
-    check(isTxActive) { "Transactional index creation requires an active caller transaction" }
-    require(requireDistinctPhysicalIndexNames(plan).containsAll(selected)) { "Startup index names are not in the plan" }
-    val missing = preflightPhysicalIndexes(plan, emptySet()).filter { it.name in selected }
-    val emptyOwners = HashMap<String, Boolean>()
-    val (transactional, tail) = missing.partition { definition ->
-        !allowNonTransactionalIndexFallback || emptyOwners.getOrPut(definition.backing.owner) {
-            canCreateIndexTransactionally(definition.backing.owner, createdClasses)
-        }
-    }
-    for (definition in transactional) createPhysicalIndex(definition, Creation.TRANSACTIONAL)
-    return tail.mapTo(LinkedHashSet()) { checkNotNull(it.name) }
-}
-
-private fun DatabaseSessionEmbedded.preflightPhysicalIndexes(
-    plan: List<PhysicalIndexDefinition>,
-    requiredInstalled: Set<String>
-): List<PhysicalIndexDefinition> = comparePhysicalIndexes(plan).mapNotNull { result ->
-    when (result.status) {
-        COMPATIBLE -> null
-        CONFIRMED_MISSING -> {
-            check(result.planned.name !in requiredInstalled) { "Required index '${result.planned.name}' is missing" }
-            result.planned
-        }
-        INCOMPATIBLE, UNVERIFIABLE -> throw result.failure()
-    }
-}
-
-private fun PhysicalIndexComparison.failure() = IllegalStateException(
-    "Index '${planned.name ?: planned.keys}' on ${planned.backing.owner}: $status. $detail", cause
-)
-
 /** Preserve logical requests alongside the result of the declaration consumer's binding checks. */
 internal class BoundPhaseIndex(val modeled: PhysicalIndexDefinition, val native: NativeIndexDefinition?) {
     val name = checkNotNull(native?.name ?: modeled.name)
@@ -151,7 +73,7 @@ internal fun DatabaseSessionEmbedded.buildVerifiedIndexPhase(
         beforeCreate(index.name)
         check(!isTxActive) { "Non-transactional index creation requires no active transaction" }
         try {
-            createPhysicalIndex(index.modeled, Creation.VERIFIED, index.native)
+            createVerifiedIndex(index)
         } catch (failure: RecordDuplicatedException) {
             if (failure.indexName != index.name || !index.modeled.backing.unique) throw failure
             throw duplicate(index.modeled.backing, failure)
@@ -169,24 +91,20 @@ internal fun DatabaseSessionEmbedded.buildVerifiedIndexPhase(
 internal fun IndexDefinitionCheck.rejection(name: String) =
     IllegalStateException("Index '$name': $status. $detail", cause)
 
-private enum class Creation { TRANSACTIONAL, SCALAR, VERIFIED }
-
-private fun DatabaseSessionEmbedded.createPhysicalIndex(
-    definition: PhysicalIndexDefinition, mode: Creation, native: NativeIndexDefinition? = null
-) {
-    val name = checkNotNull(native?.name ?: definition.name)
+private fun DatabaseSessionEmbedded.createVerifiedIndex(index: BoundPhaseIndex) {
+    val definition = index.modeled
+    val native = index.native
+    val name = index.name
     val owner = checkNotNull(schema.getClass(definition.backing.owner))
     val kind = if (definition.backing.unique) "UNIQUE" else "NOTUNIQUE"
     val keys = (native?.specifications() ?: definition.keys.map { checkNotNull(it) }).toTypedArray()
     val options: Map<String, Any> = mapOf("ignoreNullValues" to !definition.backing.includesNulls)
     try {
         owner.createIndex(name, kind, null, options, *keys)
-    } catch (failure: Throwable) {
-        // Keep the existing scalar policy. For a verified phase only an attributed duplicate
-        // is a known failed fill. Do not drop a registration after an uncertain engine outcome.
-        if (mode == Creation.SCALAR || mode == Creation.VERIFIED && failure is RecordDuplicatedException &&
-            definition.backing.unique && failure.indexName == name
-        ) {
+    } catch (failure: RecordDuplicatedException) {
+        // Only an attributed duplicate is a known failed fill. An uncertain engine outcome
+        // may have left a live registration and must be reconciled by the caller.
+        if (definition.backing.unique && failure.indexName == name) {
             try {
                 check(!isTxActive) { "Failed index cleanup requires no active transaction" }
                 // Preflight proved this exact name absent. Exclusive access means any

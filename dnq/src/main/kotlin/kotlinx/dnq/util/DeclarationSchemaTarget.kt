@@ -27,8 +27,6 @@ import jetbrains.exodus.query.metadata.IndexFieldDeclaration
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
 import jetbrains.exodus.query.metadata.ScalarDeclaration
 import jetbrains.exodus.query.metadata.TypeDeclaration
-import jetbrains.exodus.query.metadata.YouTrackDbDeclarationTarget
-import kotlinx.dnq.XdModel
 
 internal data class VisibleScalar(val slot: ScalarSlotId, val declaration: ScalarDeclaration)
 internal data class SelectedEnd(val slot: LinkSlotId, val declaration: EndpointDeclaration)
@@ -118,15 +116,6 @@ internal class DeclarationSchemaContexts(capture: CompleteDeclarationCapture) {
         }
     }
 }
-
-internal fun XdModel.declarationSchemaTarget(
-    traversal: PluginTraversalFacts? = null, vararg facts: DeclarationFact<*>
-): Map<String, YouTrackDbDeclarationTarget> =
-    DeclarationSchemaContexts(captureModelDeclarations(traversal, *facts)).also { it.requireClosedClasses() }
-        .classes.mapValues { (name, context) ->
-            YouTrackDbDeclarationTarget(name, context.effectiveScalars.values.map { it.declaration },
-                context.required + context.indexesByScalar.filterValues { indexes -> indexes.any { it.unique } }.keys)
-        }
 
 internal enum class LinkStorageKind { LINK, LINKBAG }
 

@@ -20,8 +20,6 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyTyp
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME
 import jetbrains.exodus.query.metadata.YouTrackDbMigrationEvidenceReader.*
 
-internal data class MigrationSlot(val owner: String, val name: String)
-
 internal data class MigrationShape(val type: PropertyType, val mandatory: Boolean, val notNull: Boolean)
 internal data class MigrationProperty(
     val origin: DeclarationPropertyId,
@@ -45,7 +43,6 @@ internal data class OwnershipCheck(
 )
 internal data class OwnershipConflict(val slot: MigrationSlot, val requirements: List<OwnershipCheck>)
 
-internal enum class PresenceState { PRESENT, ABSENT, UNRESOLVED }
 internal data class PresenceWitness(val concrete: String, val physical: Physical, val member: Member)
 internal data class RawPresence(
     val state: PresenceState,

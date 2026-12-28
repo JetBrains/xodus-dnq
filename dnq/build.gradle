@@ -23,10 +23,14 @@ dependencies {
     testImplementation "org.jetbrains.kotlin:kotlin-test-junit:$kotlin_version"
 }
 
-// Model assembly and its test-only diagnostics share the internal startup evidence bridge.
+// Model assembly uses query metadata; only tests consume the detached diagnostic helpers.
 ['compileKotlin', 'compileTestKotlin'].each { taskName ->
     tasks.named(taskName) {
-        friendPaths.from(project(':dnq-query').tasks.named('jar').flatMap { it.archiveFile })
+        def queryTasks = project(':dnq-query').tasks
+        friendPaths.from(queryTasks.named('jar').flatMap { it.archiveFile })
+        if (taskName == 'compileTestKotlin') {
+            friendPaths.from(queryTasks.named('jarTest').flatMap { it.archiveFile })
+        }
     }
 }
 

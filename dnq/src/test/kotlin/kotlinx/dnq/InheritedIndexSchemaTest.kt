@@ -72,15 +72,15 @@ import jetbrains.exodus.query.metadata.StartupIndexBatch
 import jetbrains.exodus.query.metadata.StartupIndexFields
 import jetbrains.exodus.query.metadata.StartupIndexOmissionCheck
 import jetbrains.exodus.query.metadata.YTDBModelMetaData
+import jetbrains.exodus.query.metadata.applyFixtureStartupIndexes
 import jetbrains.exodus.query.metadata.applyIndices
 import jetbrains.exodus.query.metadata.applySchema
-import jetbrains.exodus.query.metadata.buildPhysicalIndexPhase
-import jetbrains.exodus.query.metadata.buildStartupPhysicalIndexesInTransaction
+import jetbrains.exodus.query.metadata.buildFixtureScalarIndexes
 import jetbrains.exodus.query.metadata.comparePhysicalIndexes
 import jetbrains.exodus.query.metadata.groupStartupRequests
 import jetbrains.exodus.query.metadata.omittedInheritedScalarIndices
 import jetbrains.exodus.query.metadata.planIndexCreation
-import jetbrains.exodus.query.metadata.verifyPhysicalIndexPhase
+import jetbrains.exodus.query.metadata.verifyFixtureScalarIndexes
 import jetbrains.exodus.query.metadata.validateInstalledStartupIndexes
 import kotlinx.dnq.query.eq
 import kotlinx.dnq.simple.xdNullableProp
@@ -706,7 +706,7 @@ class InheritedIndexSchemaTest {
                 }
 
                 val before = s.withTx { indexSnapshot(s) }
-                s.buildPhysicalIndexPhase(plan, names, emptySet())
+                s.buildFixtureScalarIndexes(plan, names, emptySet())
                 val built = s.withTx { indexSnapshot(s) }
                 assertEquals(names, built.keys - before.keys)
                 assertEquals(before, built - names)
@@ -726,7 +726,7 @@ class InheritedIndexSchemaTest {
                 assertEquals(seeds, committed.filterKeys { it in seeds })
 
                 fun checkContents(s: DatabaseSessionEmbedded) {
-                    s.verifyPhysicalIndexPhase(plan, names)
+                    s.verifyFixtureScalarIndexes(plan, names)
                     s.withTx {
                         assertEquals(committed, rows(s))
                         assertEquals(built, indexSnapshot(s))
@@ -847,7 +847,7 @@ class InheritedIndexSchemaTest {
         val names = plan.mapTo(linkedSetOf()) { checkNotNull(it.name) }
         fun verify(provider: YTDBDatabaseProvider, installed: Set<String>, corrected: Boolean = false) =
             provider.withSession { s ->
-                s.verifyPhysicalIndexPhase(plan, installed + rootUnique)
+                s.verifyFixtureScalarIndexes(plan, installed + rootUnique)
                 assertFalse(provider.autoIndexSimpleProperties)
                 assertFalse(s.storage.contextConfiguration.getValueAsBoolean(GlobalConfiguration.INDEX_IGNORE_NULL_VALUES_DEFAULT))
                 s.withTx {
@@ -908,8 +908,8 @@ class InheritedIndexSchemaTest {
                 provider.withSession { s ->
                     val tx = s.begin()
                     try {
-                        assertTrue(s.buildStartupPhysicalIndexesInTransaction(
-                            plan, setOf(childPin), provider.allowNonTransactionalIndexFallback, emptySet()
+                        assertTrue(s.applyFixtureStartupIndexes(
+                            plan, setOf(childPin), provider.allowNonTransactionalIndexFallback
                         ).isEmpty())
                         creationReturned = true
                         tx.commit()
@@ -926,12 +926,12 @@ class InheritedIndexSchemaTest {
 
         fun buildWithFallback(provider: YTDBDatabaseProvider, expectedTail: Set<String>) = provider.withSession { s ->
             val tail = s.withTx {
-                s.buildStartupPhysicalIndexesInTransaction(
-                    plan, names, provider.allowNonTransactionalIndexFallback, emptySet()
+                s.applyFixtureStartupIndexes(
+                    plan, names, provider.allowNonTransactionalIndexFallback
                 )
             }
             assertEquals(expectedTail, tail)
-            s.buildPhysicalIndexPhase(plan, selected = tail, requiredInstalled = names - tail)
+            s.buildFixtureScalarIndexes(plan, selected = tail, requiredInstalled = names - tail)
         }
 
         var surviving = before

@@ -50,6 +50,15 @@ import org.junit.Test
 import kotlin.reflect.KProperty1
 import kotlin.test.*
 
+private fun XdModel.declarationSchemaTarget(
+    traversal: PluginTraversalFacts? = null, vararg facts: DeclarationFact<*>
+): Map<String, YouTrackDbDeclarationTarget> =
+    DeclarationSchemaContexts(captureModelDeclarations(traversal, *facts)).also { it.requireClosedClasses() }
+        .classes.mapValues { (name, context) ->
+            YouTrackDbDeclarationTarget(name, context.effectiveScalars.values.map { it.declaration },
+                context.required + context.indexesByScalar.filterValues { indexes -> indexes.any { it.unique } }.keys)
+        }
+
 private val ModelDeclarationSchemaTargetTest.L.q by xdLink0_1(ModelDeclarationSchemaTargetTest.Z)
 private val ModelDeclarationSchemaTargetTest.L.r by xdLink0_1(ModelDeclarationSchemaTargetTest.Z)
 private val ModelDeclarationSchemaTargetTest.S.installed by xdStringProp()

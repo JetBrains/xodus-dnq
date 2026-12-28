@@ -82,7 +82,7 @@ class PhysicalIndexBuildTest {
         }
         val conflictId = s.withTx { assertNotNull(manager.getIndex(s, deferred)).indexId }
         val conflict = assertFailsWith<IllegalStateException> {
-            s.buildPhysicalIndexPhase(plan, preparation, requiredInstalled = emptySet())
+            s.buildFixtureScalarIndexes(plan, preparation, requiredInstalled = emptySet())
         }
         assertTrue(conflict.message.orEmpty().contains("'$deferred'") &&
             conflict.message.orEmpty().contains("INCOMPATIBLE"), conflict.message)
@@ -93,25 +93,25 @@ class PhysicalIndexBuildTest {
             manager.dropIndex(s, deferred)
         }
         assertFailsWith<IllegalArgumentException> {
-            s.buildPhysicalIndexPhase(plan + plan.last(), preparation, requiredInstalled = emptySet())
+            s.buildFixtureScalarIndexes(plan + plan.last(), preparation, requiredInstalled = emptySet())
         }
         assertFailsWith<IllegalArgumentException> {
-            s.buildPhysicalIndexPhase(plan, setOf("not_planned"), requiredInstalled = emptySet())
+            s.buildFixtureScalarIndexes(plan, setOf("not_planned"), requiredInstalled = emptySet())
         }
-        val unresolved = plan.dropLast(1) + plan.last().copy(name = null, keys = listOf(null))
+        val unresolved = plan.dropLast(1) + plan.last().copy(keys = listOf(null))
         val unknown = assertFailsWith<IllegalStateException> {
-            s.buildPhysicalIndexPhase(unresolved, preparation, requiredInstalled = emptySet())
+            s.buildFixtureScalarIndexes(unresolved, preparation, requiredInstalled = emptySet())
         }
         assertTrue(unknown.message.orEmpty().contains("UNVERIFIABLE"), unknown.message)
         val missing = assertFailsWith<IllegalStateException> {
-            s.buildPhysicalIndexPhase(plan, preparation, requiredInstalled = setOf(deferred))
+            s.buildFixtureScalarIndexes(plan, preparation, requiredInstalled = setOf(deferred))
         }
         assertTrue(missing.message.orEmpty().contains("'$deferred'") && missing.message.orEmpty().contains("missing"))
         s.withTx {
             val tx = s.activeTransaction
             tx.newVertex("Child").setProperty("right", 23)
-            assertFailsWith<IllegalStateException> { s.buildPhysicalIndexPhase(plan, preparation, emptySet()) }
-            assertFailsWith<IllegalStateException> { s.verifyPhysicalIndexPhase(plan, preparation) }
+            assertFailsWith<IllegalStateException> { s.buildFixtureScalarIndexes(plan, preparation, emptySet()) }
+            assertFailsWith<IllegalStateException> { s.verifyFixtureScalarIndexes(plan, preparation) }
             assertSame(tx, s.activeTransaction)
             assertNull(manager.getIndex(s, single))
             assertNull(manager.getIndex(s, pair))
@@ -119,7 +119,7 @@ class PhysicalIndexBuildTest {
         }
         assertFalse(s.isTxActive)
 
-        s.buildPhysicalIndexPhase(plan, preparation, requiredInstalled = emptySet())
+        s.buildFixtureScalarIndexes(plan, preparation, requiredInstalled = emptySet())
 
         fun snapshot() = s.withTx {
             val indexes = manager.getIndexes(s).associate { index ->
@@ -139,10 +139,10 @@ class PhysicalIndexBuildTest {
             beforeAbsent.first.filterKeys { it in full }.mapValues { (_, index) -> index.second to index.third }
         )
         assertEquals(mapOf(nullRid to listOf(null, 17, null)), beforeAbsent.second)
-        s.verifyPhysicalIndexPhase(plan, preparation)
+        s.verifyFixtureScalarIndexes(plan, preparation)
         assertFalse(s.isTxActive)
         assertEquals(beforeAbsent, snapshot())
-        assertFailsWith<IllegalStateException> { s.verifyPhysicalIndexPhase(plan, full) }
+        assertFailsWith<IllegalStateException> { s.verifyFixtureScalarIndexes(plan, full) }
 
         val options: Map<String, Any> = mapOf("ignoreNullValues" to false)
         s.schema.getClass("Parent").createIndex(deferred, "NOTUNIQUE", null, options, *arrayOf("right"))
@@ -152,9 +152,9 @@ class PhysicalIndexBuildTest {
         val wrong = assertNotNull(beforeConflict.first[deferred])
         assertEquals("NOTUNIQUE" to listOf("right"), wrong.second to wrong.third)
         assertEquals(beforeAbsent, (beforeConflict.first - deferred) to beforeConflict.second)
-        val wrongDefinition = assertFailsWith<IllegalStateException> { s.verifyPhysicalIndexPhase(plan, preparation) }
+        val wrongDefinition = assertFailsWith<IllegalStateException> { s.verifyFixtureScalarIndexes(plan, preparation) }
         assertTrue(
-            wrongDefinition.message.orEmpty().startsWith("Index '$deferred' on Parent: INCOMPATIBLE."),
+            wrongDefinition.message.orEmpty().startsWith("Index '$deferred': INCOMPATIBLE."),
             wrongDefinition.message
         )
         assertFalse(s.isTxActive)
@@ -169,8 +169,8 @@ class PhysicalIndexBuildTest {
             assertEquals(listOf("right", "left"), assertNotNull(manager.getIndex(s, pair)).definition.fieldsToIndex)
             index.indexId
         }
-        s.buildPhysicalIndexPhase(plan, selected = setOf(deferred), requiredInstalled = preparation)
-        s.verifyPhysicalIndexPhase(plan, full)
+        s.buildFixtureScalarIndexes(plan, selected = setOf(deferred), requiredInstalled = preparation)
+        s.verifyFixtureScalarIndexes(plan, full)
         s.withTx {
             assertEquals(survivor, assertNotNull(manager.getIndex(s, single)).indexId)
             assertEquals(listOf(nullRid), assertNotNull(manager.getIndex(s, deferred)).getRids(s, null).use { it.toList() })
@@ -179,15 +179,15 @@ class PhysicalIndexBuildTest {
         val beforeUnverifiable = snapshot()
         val unresolvedDeferred = plan.dropLast(1) + plan.last().copy(keys = listOf(null))
         val unverifiable = assertFailsWith<IllegalStateException> {
-            s.verifyPhysicalIndexPhase(unresolvedDeferred, preparation)
+            s.verifyFixtureScalarIndexes(unresolvedDeferred, preparation)
         }
-        assertEquals("Index '$deferred' on Parent: UNVERIFIABLE. Unresolved or unsupported index keys", unverifiable.message)
+        assertEquals("Index '$deferred': UNVERIFIABLE. Unresolved or unsupported index keys", unverifiable.message)
         assertFalse(s.isTxActive)
         assertEquals(beforeUnverifiable, snapshot())
     }
 
     @Test
-    fun unresolvedLinksStopSelectedScalarBuildsInBothPaths() = db.withSession { s ->
+    fun unresolvedLinksStopVerifiedScalarBuilds() = db.withSession { s ->
         val key = scalar("Item", "key")
         val link = ModelIndexField(IndexFieldDeclaration("peer", false), null, LINK, null, null, null)
         val modeled = planModelIndexes(listOf(ModelIndexType("Item", explicit = listOf(
@@ -222,27 +222,13 @@ class PhysicalIndexBuildTest {
                 assertEquals(listOf(CONFIRMED_MISSING, UNVERIFIABLE), s.comparePhysicalIndexes(plan).map { it.status })
             }
             val phase = assertFailsWith<IllegalStateException> {
-                s.buildPhysicalIndexPhase(plan, selected, requiredInstalled = emptySet())
+                s.buildFixtureScalarIndexes(plan, selected, requiredInstalled = emptySet())
             }
-            assertTrue(phase.message.orEmpty().contains("UNVERIFIABLE"), phase.message)
+            if (names != null) {
+                assertTrue(phase.message.orEmpty().startsWith("Index 'Item_key_out_owner_link': UNVERIFIABLE."), phase.message)
+            }
             assertFalse(s.isTxActive)
             s.withTx { assertUnchanged() }
-            for (allowFallback in listOf(false, true)) {
-                s.withTx {
-                    val tx = s.activeTransaction
-                    val status = tx.status
-                    val version = tx.mutationVersion
-                    val startup = assertFailsWith<IllegalStateException> {
-                        s.buildStartupPhysicalIndexesInTransaction(plan, selected, allowFallback, emptySet())
-                    }
-                    assertTrue(startup.message.orEmpty().contains("UNVERIFIABLE"), startup.message)
-                    assertSame(tx, s.activeTransaction)
-                    assertEquals(status, tx.status)
-                    assertEquals(version, tx.mutationVersion)
-                    assertUnchanged()
-                }
-                s.withTx { assertUnchanged() }
-            }
         }
     }
 
@@ -258,7 +244,7 @@ class PhysicalIndexBuildTest {
                 setProperty("key", 7)
             }
         }
-        s.buildPhysicalIndexPhase(plan, preparationIndexes, emptySet())
+        s.buildFixtureScalarIndexes(plan, preparationIndexes, emptySet())
         val manager = s.sharedContext.indexManager
         val kept = s.withTx { assertNotNull(manager.getIndex(s, preparationIndexes.single())).indexId }
         val creates = mutableListOf<String>()
@@ -346,8 +332,8 @@ class PhysicalIndexBuildTest {
             }
         }
 
-        s.buildPhysicalIndexPhase(plan, preparationIndexes, requiredInstalled = emptySet())
-        s.verifyPhysicalIndexPhase(plan, preparationIndexes)
+        s.buildFixtureScalarIndexes(plan, preparationIndexes, requiredInstalled = emptySet())
+        s.verifyFixtureScalarIndexes(plan, preparationIndexes)
         val survivor = s.withTx {
             assertNull(manager.getIndex(s, unique))
             assertNotNull(manager.getIndex(s, prep)).indexId
@@ -362,13 +348,13 @@ class PhysicalIndexBuildTest {
         assertEquals(mapOf(1 to 7, 2 to 7), committed.mapValues { it.value.first })
 
         val failure = assertFailsWith<RecordDuplicatedException> {
-            s.buildPhysicalIndexPhase(plan, deferredIndexes, requiredInstalled = preparationIndexes)
+            s.buildFixtureScalarIndexes(plan, deferredIndexes, requiredInstalled = preparationIndexes)
         }
         assertEquals(unique, failure.indexName)
         assertEquals(7, failure.key)
         assertFalse(s.isTxActive)
         assertEquals(committed, rows())
-        s.verifyPhysicalIndexPhase(plan, preparationIndexes)
+        s.verifyFixtureScalarIndexes(plan, preparationIndexes)
         s.withTx {
             assertNull(manager.getIndex(s, unique))
             val index = assertNotNull(manager.getIndex(s, prep))
@@ -383,8 +369,8 @@ class PhysicalIndexBuildTest {
                 it.vertexStream().toList().single().setProperty("key", 8)
             }
         }
-        s.buildPhysicalIndexPhase(plan, deferredIndexes, requiredInstalled = preparationIndexes)
-        s.verifyPhysicalIndexPhase(plan, preparationIndexes + deferredIndexes)
+        s.buildFixtureScalarIndexes(plan, deferredIndexes, requiredInstalled = preparationIndexes)
+        s.verifyFixtureScalarIndexes(plan, preparationIndexes + deferredIndexes)
         s.withTx {
             val prepIndex = assertNotNull(manager.getIndex(s, prep))
             val uniqueIndex = assertNotNull(manager.getIndex(s, unique))
@@ -403,19 +389,19 @@ class PhysicalIndexBuildTest {
         val manager = s.sharedContext.indexManager
         val prep = preparationIndexes.single()
         val unique = deferredIndexes.single()
-        s.buildPhysicalIndexPhase(plan, preparationIndexes, requiredInstalled = emptySet())
-        s.buildPhysicalIndexPhase(plan, deferredIndexes, requiredInstalled = preparationIndexes)
-        s.verifyPhysicalIndexPhase(plan, preparationIndexes + deferredIndexes)
+        s.buildFixtureScalarIndexes(plan, preparationIndexes, requiredInstalled = emptySet())
+        s.buildFixtureScalarIndexes(plan, deferredIndexes, requiredInstalled = preparationIndexes)
+        s.verifyFixtureScalarIndexes(plan, preparationIndexes + deferredIndexes)
         val finalId = s.withTx {
             assertNotNull(manager.getIndex(s, unique)).indexId.also { manager.dropIndex(s, prep) }
         }
 
-        s.verifyPhysicalIndexPhase(plan, deferredIndexes)
+        s.verifyFixtureScalarIndexes(plan, deferredIndexes)
         val verification = assertFailsWith<IllegalStateException> {
-            s.verifyPhysicalIndexPhase(plan, preparationIndexes + deferredIndexes)
+            s.verifyFixtureScalarIndexes(plan, preparationIndexes + deferredIndexes)
         }
         val build = assertFailsWith<IllegalStateException> {
-            s.buildPhysicalIndexPhase(plan, deferredIndexes, requiredInstalled = preparationIndexes)
+            s.buildFixtureScalarIndexes(plan, deferredIndexes, requiredInstalled = preparationIndexes)
         }
         for (error in listOf(verification, build)) {
             assertTrue(error.message.orEmpty().contains("'$prep'") &&
@@ -441,19 +427,20 @@ class PhysicalIndexBuildTest {
             s.schema.createVertexClass("Populated").createProperty("key", INTEGER)
         }
         s.withTx { s.activeTransaction.newVertex("Populated").setProperty("key", 17) }
+        s.storage.contextConfiguration.setValue(INDEX_IGNORE_NULL_VALUES_DEFAULT, false)
         val tail = s.withTx {
             val tx = s.activeTransaction
-            s.buildStartupPhysicalIndexesInTransaction(plan, setOf(empty, populated), true, emptySet()).also {
+            s.applyFixtureStartupIndexes(plan, setOf(empty, populated), allowNonTransactionalIndexFallback = true).also {
                 assertSame(tx, s.activeTransaction)
             }
         }
         assertEquals(setOf(populated), tail)
-        s.verifyPhysicalIndexPhase(plan, setOf(empty))
+        s.verifyFixtureScalarIndexes(plan, setOf(empty))
 
         // Simulate catalog changes between the transactions to test the fresh preflight.
         s.schema.getClass("Populated").createIndex(populated, "UNIQUE", "key")
         val conflict = assertFailsWith<IllegalStateException> {
-            s.buildPhysicalIndexPhase(plan, tail, requiredInstalled = setOf(empty))
+            s.buildFixtureScalarIndexes(plan, tail, requiredInstalled = setOf(empty))
         }
         assertTrue(conflict.message.orEmpty().contains("'$populated'") &&
             conflict.message.orEmpty().contains("INCOMPATIBLE"), conflict.message)

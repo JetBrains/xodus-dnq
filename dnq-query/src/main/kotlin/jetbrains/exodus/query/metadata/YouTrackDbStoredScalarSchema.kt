@@ -23,6 +23,9 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaPrope
 import jetbrains.exodus.query.metadata.YouTrackDbStoredScalarSchema.Lookup
 import java.util.Collections
 
+internal val youTrackDbEngineSchemaClasses = setOf("O", "V", "E", "OIdentity", "OUser", "ORole",
+    "OFunction", "OSchedule", "OSequence", "OSecurityPolicy")
+
 internal data class YouTrackDbStoredScalarSchema(val classes: List<ClassFact>) {
     data class Property(
         val owner: String, val name: String, val type: PropertyType,

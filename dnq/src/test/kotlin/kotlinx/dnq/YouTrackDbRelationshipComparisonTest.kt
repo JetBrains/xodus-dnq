@@ -927,10 +927,7 @@ class YouTrackDbRelationshipComparisonTest {
         val stored: YouTrackDbStoredClass = YouTrackDbStoredClass("A", emptyList(), emptyList(),
             mapOf("code" to code), mapOf("code" to code), application)
         val snapshot: YouTrackDbStoredSchema = YouTrackDbStoredSchema(mapOf("A" to stored))
-        // Kotlin IR resolves the cross-module internal overload to the session extension.
-        val bounded = Class.forName("jetbrains.exodus.query.metadata.YouTrackDbSchemaComparisonKt")
-            .getDeclaredMethod("compareYouTrackDbSchema", Map::class.java, YouTrackDbStoredSchema::class.java)
-            .invoke(null, mapOf("A" to owner), snapshot) as YouTrackDbSchemaComparison
+        val bounded = compareYouTrackDbSchema(mapOf("A" to owner), snapshot)
         val coverage = ScalarReader.Coverage(emptyList())
         val detached = ScalarReader.Evidence(emptyMap(), emptyList(), emptyMap(), emptyMap(), coverage, coverage)
         return YouTrackDbMigrationComparison(bounded, migrationDiagnostics(snapshot, emptyList(), detached))
