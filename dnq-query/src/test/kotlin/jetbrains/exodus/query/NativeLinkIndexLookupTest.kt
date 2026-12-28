@@ -21,7 +21,10 @@ import com.jetbrains.youtrackdb.api.config.GlobalConfiguration
 import com.jetbrains.youtrackdb.api.exception.RecordDuplicatedException
 import com.jetbrains.youtrackdb.internal.core.collate.CaseInsensitiveCollate
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
+import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
+import io.mockk.every
+import io.mockk.mockkObject
 import jetbrains.exodus.entitystore.Entity
 import jetbrains.exodus.entitystore.EntityId
 import jetbrains.exodus.entitystore.EntityIterable
@@ -32,6 +35,7 @@ import jetbrains.exodus.entitystore.youtrackdb.NativeLinkIndexLookup
 import jetbrains.exodus.entitystore.youtrackdb.NativeLinkIndexRegistration
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProviderImpl
+import jetbrains.exodus.entitystore.youtrackdb.YTDBEntityId
 import jetbrains.exodus.entitystore.youtrackdb.YTDBPersistentEntityStore
 import jetbrains.exodus.entitystore.youtrackdb.YTDBSchemaBuddyImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransactionImpl
@@ -53,7 +57,10 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertSame
+import kotlin.test.assertTrue
 
 class NativeLinkIndexLookupTest {
     @Rule @JvmField val disk = TemporaryFolder()
@@ -274,6 +281,166 @@ class NativeLinkIndexLookupTest {
     }
 
     @Test
+    fun nonUniqueFirstPullReadsOneRidAndDisposalDoesNotDrainTheBucket() = withNonUniqueBucket { store, target, ids ->
+        store.computeInTransaction { tx ->
+            val condition = nonUniqueQuery(tx, target)
+            withObservedRids(tx, nonUnique.indexName) { work ->
+                val unopened = filter(store, condition).iterator()
+                unopened.dispose()
+                assertEquals(0, work.opens)
+
+                assertRoutes(nonUnique.indexName) {
+                    val first = filter(store, condition).iterator()
+                    try {
+                        assertEquals(0, work.pulls)
+                        assertTrue(first.hasNext())
+                        assertTrue(first.nextId() in ids)
+                        assertEquals(1, work.pulls)
+                    } finally {
+                        first.dispose()
+                    }
+                    assertEquals(1, work.pulls, "Early disposal must not drain the bucket")
+                    assertEquals(1, work.closes)
+                }
+
+                val firstPull = work.pulls
+                assertRoutes(nonUnique.indexName) {
+                    assertEquals(ids, filter(store, condition).idsWhere { true }.toSet())
+                }
+                assertEquals(ids.size, work.pulls - firstPull)
+                assertEquals(2, work.closes)
+
+                val scopedPulls = work.pulls
+                assertRoutes(null) {
+                    assertEquals(emptyList(), filter(store, condition, "IssueChild").idsWhere { true })
+                }
+                assertTrue(work.pulls - scopedPulls in 1 until ids.size)
+                assertEquals(3, work.closes)
+
+                val pending = filter(store, condition).iterator()
+                val changed = ids.first()
+                tx.getEntity(changed).setProperty("scope", 8)
+                assertRoutes(null) {
+                    try {
+                        assertEquals(ids - changed, pending.asSequence().map { it.id }.toSet())
+                    } finally {
+                        pending.dispose()
+                    }
+                }
+                assertEquals(3, work.opens, "Dirty at first pull must decline before opening a native cursor")
+            }
+        }
+    }
+
+    @Test
+    fun nonUniqueCursorClosesOnReadFailureOrTransactionTransition() = withNonUniqueBucket { store, target, ids ->
+        store.computeInTransaction { tx ->
+            val query = nonUniqueQuery(tx, target)
+            withObservedRids(tx, nonUnique.indexName) { work ->
+                val failure = IllegalStateException("native RID cursor failed")
+                work.failAt = 1 to failure
+                val atOpen = filter(store, query).iterator()
+                try {
+                    assertSame(failure, assertFailsWith<IllegalStateException> { atOpen.hasNext() })
+                    assertEquals(1, work.closes)
+                } finally {
+                    atOpen.dispose()
+                }
+
+                work.failAt = 3 to failure
+                assertRoutes(nonUnique.indexName) {
+                    val afterFirst = filter(store, query).iterator()
+                    try {
+                        assertTrue(afterFirst.hasNext())
+                        afterFirst.next()
+                        assertSame(failure, assertFailsWith<IllegalStateException> { afterFirst.hasNext() })
+                        assertFalse(afterFirst.hasNext(), "An opened stream must not restart with Gremlin")
+                    } finally {
+                        afterFirst.dispose()
+                    }
+                }
+                assertEquals(2, work.closes)
+
+                val beforeDirty = filter(store, query).iterator()
+                try {
+                    assertTrue(beforeDirty.hasNext())
+                    val emitted = beforeDirty.next()
+                    emitted.setProperty("scope", 8)
+                    val remaining = beforeDirty.asSequence().map { it.id }.toList()
+                    assertEquals(ids - emitted.id, remaining.toSet())
+                    assertEquals(ids.size - 1, remaining.size)
+                    assertEquals(3, work.closes)
+                    assertEquals(3 + ids.size, work.pulls)
+                } finally {
+                    beforeDirty.dispose()
+                }
+                tx.revert()
+            }
+        }
+
+        for (transition in listOf<(StoreTransaction) -> Unit>(
+            { it.commit() }, { it.abort() }, { it.flush() }, { it.revert() },
+        )) {
+            val tx = store.beginTransaction()
+            try {
+                withObservedRids(tx, nonUnique.indexName) { work ->
+                    val abandoned = filter(store, nonUniqueQuery(tx, target)).iterator()
+                    assertTrue(abandoned.hasNext())
+                    abandoned.next()
+                    transition(tx)
+                    assertEquals(1, work.closes)
+                    assertFalse(abandoned.hasNext())
+                    assertEquals(1, work.pulls)
+                }
+            } finally {
+                if (!tx.isFinished) tx.abort()
+            }
+        }
+    }
+
+    @Test
+    fun nonUniqueCaseInsensitiveLookupFallsBackBeforeEmittingAnything() {
+        val lookup = lookup.copy(indexName = "reviewer_code", fields = listOf(reviewer, code), unique = false)
+        open(params(), create = true, indexes = listOf(lookup)) { store ->
+            val (target, last) = store.computeInTransaction { tx ->
+                val reviewer = tx.newEntity("Reviewer")
+                fun add(spelling: String) = tx.newEntity("Issue").apply {
+                    setLink("reviewer", reviewer)
+                    setProperty("code", spelling)
+                }
+                repeat(5) { add("Alpha") }
+                val last = add("ALPHA")
+                repeat(40) { add("Beta") }
+                reviewer.id to last.id
+            }
+            store.computeInTransaction { tx ->
+                val relation = NodeFactory.hasLinkTo("reviewer", tx.getEntity(target))
+                fun query(spelling: String) = filter(store, NodeFactory.and(relation, NodeFactory.propEqual("code", spelling)))
+                val exactBaseline = query("Alpha").idsWhere { true }
+                val wideBaseline = query("Beta").idsWhere { true }
+                store.admitNativeLinkIndexLookups(listOf(lookup))
+
+                // Force the mismatched spelling to be the last RID without changing the engine bucket.
+                withObservedRids(tx, lookup.indexName, (last as YTDBEntityId).asOId()) { work ->
+                    assertRoutes(null) {
+                        assertEquals(exactBaseline, query("Alpha").idsWhere { true })
+                    }
+                    assertEquals(6, work.pulls)
+                    assertEquals(1, work.closes)
+                }
+
+                withObservedRids(tx, lookup.indexName) { work ->
+                    assertRoutes(null) {
+                        assertEquals(wideBaseline, query("Beta").idsWhere { true })
+                    }
+                    assertTrue(work.pulls in 1 until wideBaseline.size)
+                    assertEquals(1, work.closes)
+                }
+            }
+        }
+    }
+
+    @Test
     fun fullKeysCoverCollectionsAndInheritedUntypedStorageWithoutChangingFilterSemantics() {
         val single = lookup.copy(indexName = "observer_members", fields = listOf(observers), unique = false)
         val mixed = lookup.copy(
@@ -399,6 +566,57 @@ class NativeLinkIndexLookupTest {
                     assertEquals(baselineFalse, filter(store, conjunction(false)).idsWhere { true })
                 }
             }
+        }
+    }
+
+    private val nonUnique = lookup.copy(indexName = "reviewer_scope_nonunique", unique = false)
+
+    private fun withNonUniqueBucket(work: (YTDBPersistentEntityStore, EntityId, Set<EntityId>) -> Unit) =
+        open(params(), create = true, indexes = listOf(nonUnique), inherited = true) { store ->
+            val (target, ids) = store.computeInTransaction { tx ->
+                val reviewer = tx.newEntity("Reviewer")
+                reviewer.id to List(40) { tx.newIssue(reviewer, 7).id }.toSet()
+            }
+            store.admitNativeLinkIndexLookups(listOf(nonUnique))
+            work(store, target, ids)
+        }
+
+    private fun nonUniqueQuery(tx: StoreTransaction, target: EntityId) =
+        NodeFactory.and(NodeFactory.hasLinkTo("reviewer", tx.getEntity(target)), NodeFactory.propEqual("scope", 7))
+
+    private class RidWork {
+        var opens = 0
+        var pulls = 0
+        var closes = 0
+        var failAt: Pair<Int, RuntimeException>? = null
+    }
+
+    private fun withObservedRids(
+        tx: StoreTransaction, name: String, last: RID? = null, block: (RidWork) -> Unit,
+    ) {
+        val transaction = tx as YTDBStoreTransactionImpl
+        val session = transaction.activeYtdbSession()
+        val index = checkNotNull(session.sharedContext.indexManager.getIndex(session, name))
+        val work = RidWork()
+        var traversalStarted = false
+        mockkObject(transaction, index) {
+            every { transaction.g() } answers {
+                traversalStarted = true
+                callOriginal()
+            }
+            every { index.getRids(session, any()) } answers {
+                // Gremlin may use this same index after fallback, but that is not DNQ probe work.
+                val rows = callOriginal()
+                if (traversalStarted) rows else {
+                    work.opens++
+                    val ordered = if (last == null) rows else rows.sorted(compareBy { it == last })
+                    ordered.peek {
+                        work.pulls++
+                        work.failAt?.let { (at, failure) -> if (work.pulls == at) throw failure }
+                    }.onClose { work.closes++ }
+                }
+            }
+            block(work)
         }
     }
 

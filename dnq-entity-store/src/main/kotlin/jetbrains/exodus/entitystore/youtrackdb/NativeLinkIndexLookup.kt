@@ -42,6 +42,7 @@ import jetbrains.exodus.entitystore.youtrackdb.iterate.YTDBEntityIterator
 import org.apache.tinkerpop.gremlin.structure.T
 import java.math.BigDecimal
 import java.util.concurrent.ConcurrentHashMap
+import java.util.stream.Stream
 
 /** An admitted native automatic index. [fields] are in logical declaration order. */
 data class NativeLinkIndexLookup(
@@ -349,37 +350,131 @@ internal class NativeLinkIndexLookups(registrations: List<NativeLinkIndexRegistr
                 }
             }
 
-            if (session.metadata.immutableSchemaSnapshot !== schema || manager.getIndex(lookup.indexName) !== index ||
-                index.indexId != indexId || index.definition !== definition || index.isRebuilding
-            ) return null
+            fun currentIndex() = session.metadata.immutableSchemaSnapshot === schema &&
+                manager.getIndex(lookup.indexName) === index &&
+                index.indexId == indexId && index.definition === definition && !index.isRebuilding
+
+            if (!currentIndex()) return null
             val key = if (values.size == 1) values[0] else CompositeKey(*values)
-            val entities = ArrayList<YTDBVertexEntity>(if (lookup.unique) 1 else 8)
-            index.getRids(session, key).use { rids ->
-                val iterator = rids.iterator()
-                while (iterator.hasNext()) {
-                    val vertex = tx.loadVertexOrNull(iterator.next()) ?: return null
+            val result = if (!lookup.unique && binding.caseInsensitivePositions.isEmpty()) {
+                // The cursor fixes membership on first pull. Updating an emitted entity must not
+                // invalidate the rest of the pass or restart the query against a different view.
+                val operation = active.atomicOperation
+                streamRows(tx, index.getRids(session, key), owner.name, includeSubtypes, ::currentIndex) {
+                    tx.activeYtdbSession() === session && session.activeTransaction === active &&
+                        session.effectiveReadAtomicOperation === operation && session.txSchemaState == null &&
+                        !active.isCallBackProcessingInProgress && session.hooks.isEmpty() &&
+                        session.metadata.immutableSchemaSnapshot === schema && index.indexId == indexId && !index.isRebuilding
+                } ?: return null
+            } else {
+                val entities = ArrayList<YTDBVertexEntity>(if (lookup.unique) 1 else 4)
+                index.getRids(session, key).use { rids ->
+                    val iterator = rids.iterator()
+                    var inspected = 0
+                    while (iterator.hasNext()) {
+                        // CI keys can be a superset of Gremlin equality. Either prove the entire
+                        // bucket before returning any output or fall back without exposing the prefix.
+                        if (inspected++ == MAX_PREFLIGHT_ROWS) return null
+                        val vertex = tx.loadVertexOrNull(iterator.next()) ?: return null
+                        val actual = vertex.requireSchemaClass()
+                        if (!actual.isSubClassOf(owner.name)) return null
+                        if (!includes(actual, includeSubtypes)) continue
+                        if (binding.caseInsensitivePositions.any { i ->
+                                vertex.property<String>(binding.fields[i].name).orElse(null) != values[i]
+                            }
+                        ) return null
+                        entities.add(YTDBVertexEntity(vertex, tx.getStore()))
+                    }
+                }
+                if (!currentIndex()) return null
+                if (entities.isEmpty()) YTDBEntityIterator.EMPTY else YTDBEntityIterator(entities.iterator())
+            }
+            if (GremlinQueryCollector.enabled) GremlinQueryCollector.record("NativeLinkIndex(${lookup.indexName})")
+            return result
+        }
+
+        private fun includes(actual: SchemaClass, includeSubtypes: Boolean) =
+            actual.name == label || includeSubtypes && actual.isSubClassOf(label)
+
+        private fun streamRows(
+            tx: YTDBStoreTransactionImpl,
+            rows: Stream<RID>,
+            owner: String,
+            includeSubtypes: Boolean,
+            currentIndex: () -> Boolean,
+            currentRead: () -> Boolean,
+        ): YTDBEntityIterator? {
+            var retained = false
+            return AutoCloseable { if (!retained) rows.close() }.use {
+                val cursor = Cursor(tx, rows, owner, includeSubtypes, currentRead)
+                // A narrow type scope can reject an unbounded prefix. In that case let Gremlin
+                // choose the plan instead of draining the native bucket on the first pull.
+                if (!cursor.advance(MAX_PREFLIGHT_ROWS) || !currentIndex()) return null
+                if (!cursor.hasBufferedRow) return YTDBEntityIterator.EMPTY
+                val result = YTDBEntityIterator(cursor, disposeResources = cursor::close)
+                tx.retainNativeLinkIndexCursor(cursor)
+                retained = true
+                result
+            }
+        }
+
+        private inner class Cursor(
+            private val tx: YTDBStoreTransactionImpl,
+            private val stream: Stream<RID>,
+            private val owner: String,
+            private val includeSubtypes: Boolean,
+            private val currentRead: () -> Boolean,
+        ) : Iterator<YTDBVertexEntity>, AutoCloseable {
+            private val rids = stream.iterator()
+            private var buffered: YTDBVertexEntity? = null
+            private var closed = false
+
+            val hasBufferedRow: Boolean get() = buffered != null
+
+            /** True means a scoped row (or exhaustion) was proved; false is safe to decline only before emission. */
+            fun advance(limit: Int? = null): Boolean {
+                var inspected = 0
+                while (limit == null || inspected++ < limit) {
+                    if (!rids.hasNext()) return true
+                    val vertex = tx.loadVertexOrNull(rids.next()) ?: return false
                     val actual = vertex.requireSchemaClass()
-                    if (!actual.isSubClassOf(owner.name)) return null
-                    if (actual.name != label && (!includeSubtypes || !actual.isSubClassOf(label))) continue
-                    // Depending on provider lowering, residual Gremlin comparisons may be case-sensitive.
-                    // The CI key is a superset in either case. Accept exact spellings; otherwise let the
-                    // original traversal decide without having emitted a partial result.
-                    if (binding.caseInsensitivePositions.any { i ->
-                            vertex.property<String>(binding.fields[i].name).orElse(null) != values[i]
-                        }
-                    ) return null
-                    entities.add(YTDBVertexEntity(vertex, tx.getStore()))
+                    if (!actual.isSubClassOf(owner)) return false
+                    if (!includes(actual, includeSubtypes)) continue
+                    buffered = YTDBVertexEntity(vertex, tx.getStore())
+                    return true
+                }
+                return false
+            }
+
+            override fun hasNext(): Boolean {
+                if (closed) return false
+                return try {
+                    check(currentRead()) { "Native link index read changed while iterating" }
+                    check(hasBufferedRow || advance()) { "Invalid row in admitted native link index" }
+                    if (!hasBufferedRow) close()
+                    hasBufferedRow
+                } catch (failure: Throwable) {
+                    AutoCloseable(::close).use { throw failure }
                 }
             }
-            if (session.metadata.immutableSchemaSnapshot !== schema || manager.getIndex(lookup.indexName) !== index ||
-                index.indexId != indexId || index.definition !== definition || index.isRebuilding
-            ) return null
-            if (GremlinQueryCollector.enabled) GremlinQueryCollector.record("NativeLinkIndex(${lookup.indexName})")
-            return if (entities.isEmpty()) YTDBEntityIterator.EMPTY else YTDBEntityIterator(entities.iterator())
+
+            override fun next(): YTDBVertexEntity {
+                if (!hasNext()) throw NoSuchElementException()
+                return checkNotNull(buffered).also { buffered = null }
+            }
+
+            override fun close() {
+                if (closed) return
+                closed = true
+                buffered = null
+                tx.releaseNativeLinkIndexCursor(this)
+                stream.close()
+            }
         }
     }
 
     companion object {
+        private const val MAX_PREFLIGHT_ROWS = 16
         private val tokenKeys = T.values().mapTo(HashSet()) { it.accessor }
 
         fun fromLookups(lookups: List<NativeLinkIndexLookup>) = NativeLinkIndexLookups(lookups.map { supplied ->

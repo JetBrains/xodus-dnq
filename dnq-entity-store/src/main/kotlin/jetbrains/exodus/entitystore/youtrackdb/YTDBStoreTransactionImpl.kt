@@ -79,6 +79,7 @@ class YTDBStoreTransactionImpl(
 
     private val userObjects: MutableMap<Any, Any> = HashMapDecorator()
     private var uniqueStringEligibility: UniqueStringEligibility? = null
+    private var nativeLinkIndexCursors: MutableSet<AutoCloseable>? = null
 
     // XD-1281: reused across begins; YTDB clears monitoring state on commit/rollback, so the
     // listener must be re-registered after every open().
@@ -178,6 +179,7 @@ class YTDBStoreTransactionImpl(
         uniqueStringEligibility = null
         try {
             requireActiveTransaction()
+            closeNativeLinkIndexCursors()
             graph.tx().commit()
         } finally {
             cleanUpTxIfNeeded()
@@ -190,6 +192,7 @@ class YTDBStoreTransactionImpl(
         uniqueStringEligibility = null
         try {
             requireActiveTransaction()
+            closeNativeLinkIndexCursors()
             graph.tx().commit()
             graph.tx().open()
             registerQueryMonitoring()
@@ -206,7 +209,11 @@ class YTDBStoreTransactionImpl(
         uniqueStringEligibility = null
         try {
             requireActiveTransaction()
-            graph.tx().rollback()
+            try {
+                closeNativeLinkIndexCursors()
+            } finally {
+                graph.tx().rollback()
+            }
         } finally {
             cleanUpTxIfNeeded()
         }
@@ -216,12 +223,37 @@ class YTDBStoreTransactionImpl(
         uniqueStringEligibility = null
         try {
             requireActiveTransaction()
+            closeNativeLinkIndexCursors()
             graph.tx().rollback()
             graph.tx().open()
             registerQueryMonitoring()
         } finally {
             cleanUpTxIfNeeded()
         }
+    }
+
+    internal fun retainNativeLinkIndexCursor(cursor: AutoCloseable) {
+        val cursors = nativeLinkIndexCursors ?: LinkedHashSet<AutoCloseable>().also { nativeLinkIndexCursors = it }
+        cursors.add(cursor)
+    }
+
+    internal fun releaseNativeLinkIndexCursor(cursor: AutoCloseable) {
+        nativeLinkIndexCursors?.remove(cursor)
+    }
+
+    private fun closeNativeLinkIndexCursors() {
+        val cursors = nativeLinkIndexCursors ?: return
+        nativeLinkIndexCursors = null
+        var failure: Exception? = null
+        for (cursor in cursors) {
+            try {
+                cursor.close()
+            } catch (closeFailure: Exception) {
+                if (failure == null) failure = closeFailure
+                else if (failure !== closeFailure) failure.addSuppressed(closeFailure)
+            }
+        }
+        failure?.let { throw it }
     }
 
     private fun cleanUpTxIfNeeded() {
