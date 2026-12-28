@@ -29,8 +29,8 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBPersistentEntityStore
 import kotlinx.dnq.XdModel
 import kotlinx.dnq.migration.DiskStartupAssurances
 import kotlinx.dnq.migration.DiskStartupMode
+import kotlinx.dnq.migration.Migration
 import kotlinx.dnq.migration.MigrationCleanupPolicy
-import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.migration.ScalarMigrationRunner
 import kotlinx.dnq.migration.ScalarMigrationScripts
 import kotlinx.dnq.migration.withDiskMigrationTarget
@@ -88,6 +88,11 @@ object StaticStoreContainer : StoreContainer {
      * not index removal. Both modes can install a new relationship without pending scripts.
      * Migration authors must backfill untouched rows when tightening requirements.
      * A failed index build does not roll back completed scripts or earlier index builds.
+     *
+     * Supply [scripts] as named [Migration] objects, lambda scripts, or both. Pending scripts
+     * run by ascending [Migration.ordinal] (default 1000), in list order for ties. Only
+     * [Migration.id] determines completion. Fresh stores mark the supplied IDs complete without running them.
+     *
      * Register the complete model first and keep it stable. Entity-type initializers must not
      * publish the store or start services.
      * The launcher must keep [assurances] true
@@ -100,7 +105,7 @@ object StaticStoreContainer : StoreContainer {
         password: String,
         mode: DiskStartupMode,
         assurances: DiskStartupAssurances,
-        scripts: List<MigrationScript> = emptyList(),
+        scripts: List<Migration> = emptyList(),
         cleanup: MigrationCleanupPolicy = MigrationCleanupPolicy(),
         services: (TransientEntityStoreImpl) -> T,
     ): T {

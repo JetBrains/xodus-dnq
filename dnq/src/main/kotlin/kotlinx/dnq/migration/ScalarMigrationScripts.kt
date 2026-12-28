@@ -29,8 +29,14 @@ import kotlinx.dnq.util.RelationshipScope
  * active native transaction and require exclusive access and unfiltered native visibility.
  * The runner owns physical origin checks, finalization and commit or rollback on failure.
  */
-internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
-    private val catalog = scripts.toList()
+internal class ScalarMigrationScripts(scripts: List<Migration>) {
+    // Snapshot application getters once: execution and completion must use exactly the
+    // identity and intermediate declarations validated before the database was opened.
+    private val catalog = scripts.mapTo(ArrayList(scripts.size)) { script ->
+        if (script is MigrationScript) script else with(script) {
+            MigrationScript(id, ordinal, produces, consumes) { migrate() }
+        }
+    }.apply { sortBy { it.ordinal } }
 
     private class Intermediate(val field: MigrationIntermediateScalar<*>, val producer: String) {
         val consumers = mutableListOf<String>()

@@ -156,7 +156,7 @@ internal class HistoricalScriptEngine {
         fun execute(script: MigrationScript) {
             activeScript = script
             try {
-                script.body(this)
+                with(script) { migrate() }
             } finally {
                 activeScript = null
             }

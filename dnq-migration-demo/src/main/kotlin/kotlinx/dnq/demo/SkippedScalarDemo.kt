@@ -23,6 +23,8 @@ import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
+import kotlinx.dnq.migration.Migration
+import kotlinx.dnq.migration.MigrationContext
 import kotlinx.dnq.migration.MigrationIntermediateScalar
 import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.query.toList
@@ -100,19 +102,20 @@ internal fun runSkippedScalarDemo(base: Path, phase: DemoPhase) {
     var producerRuns = 0
     var consumerRuns = 0
     val deliberateFailure = if (phase == DemoPhase.FAIL) IllegalStateException("Demo V3 script failure after writing") else null
-    val scripts = when (target) {
-        Version.V1 -> emptyList()
-        Version.V2 -> listOf(normalizeScript { check(expectsProducer && ++producerRuns == 1) { "Unexpected V2 script execution" } })
-        Version.V3 -> listOf(
-            normalizeScript { check(expectsProducer && ++producerRuns == 1) { "Unexpected V2 script execution" } },
-            MigrationScript(CONSUMER, consumes = normalized) {
+    val scripts = buildList<Migration> {
+        // Register the consumer first. The producer's lower ordinal still places it first on a direct upgrade.
+        if (target == Version.V3) {
+            add(MigrationScript(CONSUMER, consumes = normalized) {
                 check(expectsConsumer && ++consumerRuns == 1) { "Unexpected V3 script execution" }
                 for (person in rows("Person")) {
                     person.writeText("displayName", display(person.requireIntermediate(normalized)))
                 }
                 if (deliberateFailure != null) throw deliberateFailure
-            },
-        )
+            })
+        }
+        if (target != Version.V1) {
+            add(NormalizeName { check(expectsProducer && ++producerRuns == 1) { "Unexpected V2 script execution" } })
+        }
     }
 
     val mode = if (target == Version.V1) CREATE_ONLY else OPEN_EXISTING
@@ -149,11 +152,17 @@ internal fun runSkippedScalarDemo(base: Path, phase: DemoPhase) {
     after.rows.forEach { println("${it.values.firstName.trim()} ${it.values.lastName.trim()}: ${it.values.displayName ?: "no display name"}") }
 }
 
-private fun normalizeScript(entered: () -> Unit): MigrationScript = MigrationScript(PRODUCER, produces = normalized) {
-    entered()
-    for (person in rows("Person")) {
-        val value = normalize(person.requireText("firstName"), person.requireText("lastName"))
-        person.writeIntermediate(normalized, value)
+private class NormalizeName(private val entered: () -> Unit) : Migration {
+    override val id = PRODUCER
+    override val ordinal = 900
+    override val produces = normalized
+
+    override fun MigrationContext.migrate() {
+        entered()
+        for (person in rows("Person")) {
+            val value = normalize(person.requireText("firstName"), person.requireText("lastName"))
+            person.writeIntermediate(normalized, value)
+        }
     }
 }
 

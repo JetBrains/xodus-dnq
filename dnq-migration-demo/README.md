@@ -19,6 +19,30 @@ Use the same dedicated local directory for all three commands. No other tool or 
 
 `v1` refuses an existing target. `v2` and `repeat` refuse missing, unrelated or incomplete demo data before migration.
 
+## Register migrations
+
+Pass named Kotlin objects directly to `withMigratedDiskStore` using `scripts = listOf(...)`.
+This example uses the same history ID as the display-name demo:
+
+```kotlin
+object PopulateDisplayName : Migration {
+    override val id = "populate-person-display-name"
+
+    override fun MigrationContext.migrate() {
+        for (person in rows("Person")) {
+            val first = person.requireText("firstName")
+            val last = person.requireText("lastName")
+            person.writeText("displayName", "$first $last")
+        }
+    }
+}
+```
+
+Without an explicit `id`, DNQ uses the object's simple name. Preserve the old ID when renaming
+a shipped migration or replacing a lambda. Only IDs are stored, not ordinals. Lower `ordinal`
+values run first; equal values keep list order. Both objects and `MigrationScript` lambdas
+default to `1000`. Keep mutable execution state out of singleton objects.
+
 ## Reciprocal Issue → Project move
 
 Use a fresh dedicated directory. This scenario uses an optional `Issue.project` link and the reciprocal `Project.issues` collection; it does not change the relationship declarations.
@@ -253,6 +277,8 @@ V2 moves the Guide from Drafts to Published. The other documents keep their pare
 ## Skip V2: direct versus stepped scalar upgrade
 
 V2 adds and populates an optional `normalizedName`. V3's Kotlin model no longer declares that field, but its script needs it to populate required `displayName`. Both routes keep the intermediate field as historical data; neither erases it.
+
+`SkippedScalarDemo.kt` passes a mixed list to the launcher. It lists the V3 lambda first, but the V2 `NormalizeName` migration has ordinal `900`, so it runs before the lambda (default `1000`). The explicit V2 ID preserves the completion history of the original lambda.
 
 ```sh
 direct=$(mktemp -d)

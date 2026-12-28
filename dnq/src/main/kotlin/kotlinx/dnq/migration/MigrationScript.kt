@@ -17,14 +17,53 @@ package kotlinx.dnq.migration
 
 import kotlin.reflect.KClass
 
-/** A migration with a stable identifier. Never reuse an identifier for a different transformation. */
+private const val DEFAULT_ORDINAL = 1000
+
+/** The row API available to a migration during its execution. */
+typealias MigrationContext = MigrationRows
+
+/**
+ * One application migration, typically a stateless Kotlin object. Keep execution state local
+ * to [migrate]; never retain the context or its rows between attempts.
+ */
+interface Migration {
+    /**
+     * Stable history key. Defaults to the simple class name, without the package.
+     * Preserve the old ID explicitly when renaming a shipped migration.
+     */
+    val id: String
+        get() = requireNotNull(this::class.simpleName) { "Anonymous migrations must declare an explicit ID" }
+
+    /** Lower values run first. Ties keep registration order. This value is not part of the ID. */
+    val ordinal: Int get() = DEFAULT_ORDINAL
+
+    /** Optional typed output for a later migration. */
+    val produces: MigrationIntermediateScalar<*>? get() = null
+
+    /** Optional typed input from an earlier migration in execution order. */
+    val consumes: MigrationIntermediateScalar<*>? get() = null
+
+    fun MigrationContext.migrate()
+}
+
+/** Lambda form of [Migration], with an explicit history key. */
 class MigrationScript(
-    val id: String,
-    internal val produces: MigrationIntermediateScalar<*>? = null,
-    internal val consumes: MigrationIntermediateScalar<*>? = null,
-    internal val body: MigrationRows.() -> Unit,
-) {
-    constructor(id: String, body: MigrationRows.() -> Unit) : this(id, null, null, body)
+    override val id: String,
+    override val ordinal: Int,
+    override val produces: MigrationIntermediateScalar<*>? = null,
+    override val consumes: MigrationIntermediateScalar<*>? = null,
+    private val body: MigrationContext.() -> Unit,
+) : Migration {
+    constructor(
+        id: String,
+        produces: MigrationIntermediateScalar<*>? = null,
+        consumes: MigrationIntermediateScalar<*>? = null,
+        body: MigrationContext.() -> Unit,
+    ) : this(id, DEFAULT_ORDINAL, produces, consumes, body)
+
+    constructor(id: String, body: MigrationContext.() -> Unit) : this(id, DEFAULT_ORDINAL, body = body)
+
+    override fun MigrationContext.migrate() = body()
 }
 
 interface MigrationRows {

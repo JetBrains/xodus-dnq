@@ -46,24 +46,45 @@ class IntermediateScalarScriptsTest {
     @Test
     fun steppedUpgradeKeepsCommittedProducerAfterConsumerFailure() = upgrade(stepped = true)
 
-    private fun upgrade(stepped: Boolean) {
+    @Test
+    fun ordinalsSortBeforeValidationAndPreserveTypedReportingAndRetry() = upgrade(stepped = false, ordered = true)
+
+    private fun upgrade(stepped: Boolean, ordered: Boolean = false) {
         val store = newStore()
         val entered = mutableListOf<String>()
-        val producer = MigrationScript(PRODUCER, produces = normalized) {
+        val reports = mutableListOf<String>()
+
+        fun makeProducer(body: MigrationContext.() -> Unit): Migration =
+            if (ordered) object : Migration {
+                override val id = PRODUCER
+                override val ordinal = Int.MIN_VALUE
+                override val produces = normalized
+
+                override fun MigrationContext.migrate() = body(this)
+            } else MigrationScript(PRODUCER, produces = normalized, body = body)
+
+        fun makeConsumer(body: MigrationContext.() -> Unit): MigrationScript =
+            if (ordered) MigrationScript(CONSUMER, ordinal = Int.MAX_VALUE, consumes = normalized, body = body)
+            else MigrationScript(CONSUMER, consumes = normalized, body = body)
+
+        fun catalog(producer: Migration, consumer: Migration): ScalarMigrationScripts =
+            ScalarMigrationScripts(if (ordered) listOf(consumer, producer) else listOf(producer, consumer))
+
+        val producer = makeProducer {
             entered += PRODUCER
             rows(PERSON).forEach { row ->
                 row.writeIntermediate(normalized, "${row.requireText(FIRST).trim()} ${row.requireText(LAST).trim()}")
             }
         }
         val failure = IllegalStateException("consumer rejected a row")
-        fun consumer(failAfterWrite: Boolean) = MigrationScript(CONSUMER, consumes = normalized) {
+        fun consuming(failAfterWrite: Boolean) = makeConsumer {
             entered += CONSUMER
             rows(PERSON).forEach { row ->
                 row.writeText(DISPLAY, row.requireIntermediate(normalized))
                 if (failAfterWrite) throw failure
             }
         }
-        val scripts = ScalarMigrationScripts(listOf(producer, consumer(false)))
+        val scripts = catalog(producer, consuming(false))
         store.open(create = false) {
             candidateRead { assertState(scripts, listOf(PRODUCER, CONSUMER), IntermediateScalarNeed.PRODUCE) }
             // Supply the compatible optional declaration that the runner's schema phase owns.
@@ -79,10 +100,13 @@ class IntermediateScalarScriptsTest {
         assertSame(failure, assertFailsWith<IllegalStateException> {
             store.open(create = false) {
                 candidateRead { assertState(scripts, pending, need) }
-                candidateWrite { ScalarMigrationScripts(listOf(producer, consumer(true))).runPending(this, writes) }
+                candidateWrite {
+                    catalog(producer, consuming(true)).runPending(this, writes, reportFailure = reports::add)
+                }
             }
         })
         assertEquals(listOf(PRODUCER, CONSUMER), entered)
+        assertEquals(listOf(CONSUMER), reports)
         store.open(create = false) {
             candidateRead {
                 assertState(scripts, pending, need)
@@ -91,16 +115,14 @@ class IntermediateScalarScriptsTest {
             }
             candidateWrite {
                 val tx = activeTransaction
-                scripts.runPending(this, writes)
+                scripts.runPending(this, writes, reportFailure = reports::add)
                 assertSame(tx, activeTransaction)
                 assertState(scripts, emptyList(), IntermediateScalarNeed.RETAIN)
             }
         }
         assertEquals(listOf(PRODUCER, CONSUMER) + pending, entered)
-        val replay = ScalarMigrationScripts(listOf(
-            MigrationScript(PRODUCER, produces = normalized) { fail("producer replayed") },
-            MigrationScript(CONSUMER, consumes = normalized) { fail("consumer replayed") },
-        ))
+        assertEquals(listOf(CONSUMER), reports)
+        val replay = catalog(makeProducer { fail("producer replayed") }, makeConsumer { fail("consumer replayed") })
         store.open(create = false) {
             candidateRead {
                 assertEquals(expected, nameValues(NORMALIZED))
@@ -137,6 +159,14 @@ class IntermediateScalarScriptsTest {
         assertFailsWith<IllegalArgumentException> {
             ScalarMigrationScripts(listOf(producer, MigrationScript(CONSUMER, produces = normalized.copy(owner = PERSON.lowercase())) {}))
         }
+    }
+
+    @Test
+    fun catalogRejectsConsumerOrderedBeforeItsProducerDespiteInputOrder() {
+        val producer = MigrationScript(PRODUCER, ordinal = Int.MAX_VALUE, produces = normalized) { fail("producer entered") }
+        val consumer = MigrationScript(CONSUMER, ordinal = Int.MIN_VALUE, consumes = normalized) { fail("consumer entered") }
+        val failure = assertFailsWith<IllegalArgumentException> { ScalarMigrationScripts(listOf(producer, consumer)) }
+        assertTrue(failure.message.orEmpty().contains("earlier producer"), failure.toString())
     }
 
     @Test

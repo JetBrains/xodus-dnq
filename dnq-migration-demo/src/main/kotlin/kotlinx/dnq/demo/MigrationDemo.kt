@@ -30,6 +30,7 @@ import kotlinx.dnq.migration.DiskStartupAssurances
 import kotlinx.dnq.migration.DiskStartupMode
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
+import kotlinx.dnq.migration.Migration
 import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.store.container.StaticStoreContainer
@@ -309,7 +310,7 @@ internal fun <T> withDemoStore(
     base: Path,
     database: String,
     mode: DiskStartupMode,
-    scripts: List<MigrationScript> = emptyList(),
+    scripts: List<Migration> = emptyList(),
     started: (TransientEntityStoreImpl) -> T,
 ): T = StaticStoreContainer.withMigratedDiskStore(base, database, USER, PASSWORD, mode, assurances, scripts, services = started)
 

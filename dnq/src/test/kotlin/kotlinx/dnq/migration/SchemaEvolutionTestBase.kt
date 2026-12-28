@@ -34,13 +34,13 @@ abstract class SchemaEvolutionTestBase {
 
     protected fun <T> start(
         mode: DiskStartupMode,
-        scripts: List<MigrationScript> = emptyList(),
+        scripts: List<Migration> = emptyList(),
         services: (TransientEntityStoreImpl) -> T,
     ): T = StaticStoreContainer.withMigratedDiskStore(
         folder.root.toPath(), DATABASE, USER, PASSWORD, mode, assurances, scripts, services = services,
     )
 
-    protected fun rejectStart(mode: DiskStartupMode, scripts: List<MigrationScript> = emptyList()): Throwable {
+    protected fun rejectStart(mode: DiskStartupMode, scripts: List<Migration> = emptyList()): Throwable {
         var released = false
         val failure = assertFails { start(mode, scripts) { released = true } }
         assertFalse(released, "Released services on failed startup")
