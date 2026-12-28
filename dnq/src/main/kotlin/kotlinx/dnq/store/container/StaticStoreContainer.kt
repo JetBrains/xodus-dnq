@@ -82,8 +82,8 @@ object StaticStoreContainer : StoreContainer {
      * migration readiness and successful DNQ runtime initialization. The store is closed and
      * unpublished when [services] returns or throws; stop services before leaving the block.
      *
-     * [DiskStartupMode.OPEN_EXISTING] does not change application indexes. Use
-     * [DiskStartupMode.MIGRATE_EXISTING] to remove obsolete application indexes before scripts
+     * [DiskStartupMode.OPEN_EXISTING] does not add entity classes or change application indexes. Use
+     * [DiskStartupMode.MIGRATE_EXISTING] to add new classes, remove obsolete application indexes before scripts
      * and build missing ones after commit. [cleanup] controls obsolete scalar declarations,
      * not index removal. Migration authors must backfill untouched rows when tightening requirements.
      * A failed index build does not roll back completed scripts or earlier index builds.

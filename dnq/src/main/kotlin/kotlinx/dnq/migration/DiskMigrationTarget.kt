@@ -31,7 +31,7 @@ enum class DiskStartupMode {
     CREATE_ONLY,
     /** Allow transactional migrations, but never provision a missing application index. */
     OPEN_EXISTING,
-    /** Authorize application index changes and obsolete scalar declaration cleanup. */
+    /** Authorize new model classes, application index changes and obsolete scalar declaration cleanup. */
     MIGRATE_EXISTING,
 }
 

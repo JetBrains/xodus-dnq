@@ -164,6 +164,30 @@ internal class ScalarSchemaMigration private constructor(
             projectHistorical(projectTarget(target, relationship), historical)
         }
 
+        /**
+         * Reject changes to an existing class before adding vertices. New classes are not
+         * evidence of an existing parent, a scalar declaration or a committed script input.
+         * Full binding follows the commit, when the engine exposes the new hierarchy.
+         */
+        fun checkClassExtension(
+            target: CompleteDeclarationCapture,
+            session: DatabaseSessionEmbedded,
+            relationships: RelationshipFootprint,
+            historical: List<IntermediateScalarPlan>,
+            cleanup: MigrationCleanupPolicy,
+            obsoleteIndexes: Set<String>,
+            additions: Set<String>,
+        ) {
+            val desired = projectHistorical(projectTarget(target, relationships), historical)
+            for ((slot, field) in desired.historical) {
+                check(slot.owner !in additions || field.need != IntermediateScalarNeed.CONSUME) {
+                    "Missing required historical scalar: ${slot.owner}.${slot.name}"
+                }
+            }
+            compare(session, desired.copy(classes = desired.classes - additions), relationships,
+                relationships, cleanup, allowCleanup = true, ignoredIndexes = obsoleteIndexes)
+        }
+
         /** Compare against a clean installed snapshot before schema, scripts or history can write. */
         fun preflight(
             target: CompleteDeclarationCapture,
@@ -339,7 +363,9 @@ internal class ScalarSchemaMigration private constructor(
                 // Kotlin-abstract DNQ types can still have a concrete native vertex class.
                 check(cls.parents == listOf(SchemaClass.VERTEX_CLASS_NAME) + desired.parents &&
                     cls.ancestors.toSet() == desired.ancestors.toSet() + SchemaClass.VERTEX_CLASS_NAME &&
-                    (!cls.abstract || desired.abstract)) { "Unsupported class shape: ${cls.name}" }
+                    (!cls.abstract || desired.abstract)) {
+                    "Unsupported class shape: ${cls.name}, stored parents ${cls.parents}, requested parents ${desired.parents}"
+                }
                 val relationshipFields = storedRelationship?.vertexFields?.get(cls.name).orEmpty()
                 val retainedFields = retained.vertexFields[cls.name].orEmpty()
                 for ((name, lookup) in cls.effective) {
