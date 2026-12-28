@@ -16,12 +16,17 @@
 package kotlinx.dnq.util
 
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+import com.jetbrains.youtrackdb.internal.core.db.record.record.Edge
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINK
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.edgeClassName
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
+import jetbrains.exodus.query.metadata.legacyIndexName
+import kotlinx.dnq.migration.RETIRED_BAG
 import kotlinx.dnq.migration.ScriptRelationship
 import kotlinx.dnq.migration.ScriptRelationshipEnd
 
@@ -32,6 +37,7 @@ internal class RelationshipOperations(
     private val session: DatabaseSessionEmbedded,
     private val schema: OwnedRelationshipSchema,
     private val admittedIndexes: Set<String>,
+    private val createdHistoricalEdges: MutableSet<String>,
 ) {
     private class End(
         val group: RelationshipGroup, val binding: ExpectedRelationshipBinding,
@@ -128,8 +134,12 @@ internal class RelationshipOperations(
                 "Script relationship conflicts with current ownership of ${declared.edgeLabels}"
             }
         }
+        val present = declared.edgeLabels.any { session.schema.getClass(it) != null }
+        require(!present || declared.edgeLabels.all { session.schema.getClass(it) != null }) {
+            "Partially installed historical relationship ${declared.edgeLabels}"
+        }
         val stored = historicalSchema ?: RelationshipSchema(session, admittedIndexes).also { historicalSchema = it }
-        stored.validate(declared)
+        stored.validate(declared, present)
         for (label in declared.edgeLabels) claims[label.lowercase()] = declared
         return declared
     }
@@ -138,7 +148,8 @@ internal class RelationshipOperations(
         require(row.boundedToSession === session && row.identity.isPersistent && tx.loadRecord(row.identity) === row) {
             "Foreign or stale operation-local operand at ${row.identity}"
         }
-        val actual = capture.declarations.types[row.getImmutableSchemaClass(session)?.name]
+        val name = row.getImmutableSchemaClass(session)?.name
+        val actual = capture.declarations.types[name]
         require(actual?.registrationCategory == NATURAL && !actual.isAbstract &&
             (type == actual.name || type in actual.ancestors)) {
             "Wrong-type operation-local operand at ${row.identity}; expected [$type]"
@@ -148,7 +159,15 @@ internal class RelationshipOperations(
     private fun bind(group: RelationshipGroup, create: Boolean): BoundGroup? {
         bindings[group]?.let { return it }
         val declared = original[group]
-        val layout = if (declared != null && !declared.installed) {
+        val historicalAbsent = declared == null && group.edgeLabels.all { session.schema.getClass(it) == null }
+        if (historicalAbsent && !create) return null
+        val layout = if (historicalAbsent) {
+            historicalSchema = null
+            schema.installHistorical(session, group).also {
+                createdHistoricalEdges.addAll(group.edgeLabels)
+                guard()
+            }
+        } else if (declared != null && !declared.installed) {
             if (!create) return null
             historicalSchema = null
             schema.install(session, group).also { guard() }
@@ -161,7 +180,12 @@ internal class RelationshipOperations(
     ): Collection<BoundRelationshipEdge> {
         val end = resolve(link, multiple, definition)
         operand(source, link.owner)
-        return bind(end.group, create = false)?.read(source, end.binding).orEmpty()
+        val bound = bind(end.group, create = false)
+        if (bound == null) {
+            check(!end.cardinality.requiresLink) { "Missing required link [${link.owner}.${link.name}]" }
+            return emptyList()
+        }
+        return bound.read(source, end.binding)
     }
 
     private enum class Edit { SET, ADD, REMOVE }
@@ -177,7 +201,8 @@ internal class RelationshipOperations(
                 "Clearing requires an installed optional singleton [${link.owner}.${link.name}]"
             }
         } else operand(target, link.target)
-        val changes = checkNotNull(bind(end.group, create = target != null)).edit(source, target, end.binding, operation)
+        val bound = bind(end.group, create = target != null && operation != Edit.REMOVE) ?: return
+        val changes = bound.edit(source, target, end.binding, operation)
         if (changedSources.isNotEmpty()) {
             changedSources[end.binding.label]?.add(source)
             for (edge in changes.removals) changedSources[edge.binding.expected.label]?.add(edge.source)

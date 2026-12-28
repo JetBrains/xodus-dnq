@@ -304,7 +304,7 @@ class HistoricalScriptEngineTest {
             assertEquals("last", row.text("wide95"))
         }
         HistoricalScriptEngine().run(
-            session, mapOf(CHILD to fields), listOf(script), emptyList(), null, emptyMap(), ::unexpectedFailure,
+            session, mapOf(CHILD to fields), listOf(script), emptyList(), null, emptyMap(), reportFailure = ::unexpectedFailure,
         )
         assertEquals("first", nativeRow.getProperty<String>("wide0"))
         assertEquals("last", nativeRow.getProperty<String>("wide95"))

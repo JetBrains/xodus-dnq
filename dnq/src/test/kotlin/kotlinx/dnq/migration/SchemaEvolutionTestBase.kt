@@ -35,14 +35,18 @@ abstract class SchemaEvolutionTestBase {
     protected fun <T> start(
         mode: DiskStartupMode,
         scripts: List<Migration> = emptyList(),
+        cleanup: MigrationCleanupPolicy = MigrationCleanupPolicy(),
         services: (TransientEntityStoreImpl) -> T,
     ): T = StaticStoreContainer.withMigratedDiskStore(
-        folder.root.toPath(), DATABASE, USER, PASSWORD, mode, assurances, scripts, services = services,
+        folder.root.toPath(), DATABASE, USER, PASSWORD, mode, assurances, scripts, cleanup, services,
     )
 
-    protected fun rejectStart(mode: DiskStartupMode, scripts: List<Migration> = emptyList()): Throwable {
+    protected fun rejectStart(
+        mode: DiskStartupMode, scripts: List<Migration> = emptyList(),
+        cleanup: MigrationCleanupPolicy = MigrationCleanupPolicy(),
+    ): Throwable {
         var released = false
-        val failure = assertFails { start(mode, scripts) { released = true } }
+        val failure = assertFails { start(mode, scripts, cleanup) { released = true } }
         assertFalse(released, "Released services on failed startup")
         assertNull(StaticStoreContainer.dbProvider)
         assertFailsWith<IllegalStateException> { StaticStoreContainer.store }

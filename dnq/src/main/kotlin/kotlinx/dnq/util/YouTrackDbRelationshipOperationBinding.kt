@@ -21,6 +21,7 @@ import com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.SchemaFacts
+import kotlinx.dnq.migration.RETIRED_BAG
 import kotlinx.dnq.util.LinkStorageRole.*
 import kotlinx.dnq.util.RelationshipBindingFailure.*
 import kotlinx.dnq.util.RelationshipOperationCheck.*
@@ -101,13 +102,17 @@ internal class YouTrackDbRelationshipOperationBinding(
             for ((context, field) in checks) fields.getOrPut(context) { hashSetOf() }.add(field.name)
             reader.readSchemaFields(session, fields, binding.label)
         }
-        checkInstalled(installed, binding, source, targetContext, checks)?.let { return it }
+        val marker = session.schema.getClass(binding.label)?.getCustom(RETIRED_BAG)
+        val width = if (binding.use.end.declaration.cardinality.isMultiple) "many" else "one"
+        if (marker != null && marker != width) return reject(CONFLICT, "Incompatible retired width for [${binding.label}]")
+        checkInstalled(installed, binding, source, targetContext, checks, marker == width)?.let { return it }
         val installedTarget = checkNotNull(installed.classes.getValue(binding.label).declared.getValue("in").linkedClass)
         return Prepared(binding, source, targetContext, outgoing, incoming, installedTarget)
     }
 
     private fun checkInstalled(
-        facts: SchemaFacts, binding: ExpectedRelationshipBinding, source: String, target: String, checks: List<FieldCheck>
+        facts: SchemaFacts, binding: ExpectedRelationshipBinding, source: String, target: String,
+        checks: List<FieldCheck>, retired: Boolean,
     ): Rejected? {
         val slot = binding.use.end.slot
         val classes = facts.classes
@@ -149,11 +154,19 @@ internal class YouTrackDbRelationshipOperationBinding(
             }
             fun reject(failure: RelationshipBindingFailure, reason: String) =
                 Rejected(failure, slot, context, "$reason [${context}.${field.name}]")
-            if (lineage.any { it != field.owner && classes[it]?.declared?.containsKey(field.name) == true }) {
+            if (lineage.any { it != field.owner && classes[it]?.declared?.keys?.any { key ->
+                    key.equals(field.name, ignoreCase = true)
+                } == true }) {
                 return reject(CONFLICT, "Expected sole declaring owner [${field.owner}] for")
             }
             val seen = installedRelationshipField(classes, field, context, lineage)
-            val observed = seen.property ?: return reject(UNVERIFIABLE, "Missing field")
+            val observed = seen.property
+            if (observed == null) {
+                if (retired && field.role in setOf(OUTGOING, INCOMING) &&
+                    lineage.none { name -> classes[name]?.declared?.keys?.any { it.equals(field.name, ignoreCase = true) } == true }
+                ) continue
+                return reject(UNVERIFIABLE, "Missing field")
+            }
             if (seen.ownership == FieldOwnership.UNKNOWN) return reject(UNVERIFIABLE, "Unproved owner of")
             if (observed.owner != field.owner || seen.ownership == FieldOwnership.SHADOWED) {
                 return reject(CONFLICT, "Expected owner [${field.owner}] for")
@@ -164,8 +177,9 @@ internal class YouTrackDbRelationshipOperationBinding(
                     "$finding expected [$needed], found [$found] for")
             }
             val bounds = field.bounds
-            if (bounds != null && (observed.min != bounds.minimumLinks || observed.max != bounds.maximumLinks ||
-                    observed.mandatory != bounds.requiresLink || observed.notNull != bounds.requiresLink)) {
+            if (bounds != null && (observed.max != bounds.maximumLinks ||
+                    !retired && (observed.min != bounds.minimumLinks ||
+                        observed.mandatory != bounds.requiresLink || observed.notNull != bounds.requiresLink))) {
                 return reject(CONFLICT, "Incompatible outgoing bounds for")
             }
         }

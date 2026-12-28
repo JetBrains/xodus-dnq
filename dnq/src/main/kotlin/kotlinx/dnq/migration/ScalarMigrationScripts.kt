@@ -132,13 +132,14 @@ internal class ScalarMigrationScripts(scripts: List<Migration>) {
         reportFailure: (String) -> Unit = {},
         operationLocalLink: RelationshipScope? = null,
         requiredFields: Map<String, Set<String>> = emptyMap(),
+        retirement: MigrationRetirement? = null,
     ) {
         val record = session.readHistory(writable = true)
         val completed = record.completedIds()
         val pending = catalog.filterNot { it.id in completed }
         if (pending.isEmpty() && operationLocalLink?.requiresFinish != true) return
         HistoricalScriptEngine().run(
-            session, writableFields, pending, intermediates.map { it.field }, operationLocalLink, requiredFields,
+            session, writableFields, pending, intermediates.map { it.field }, operationLocalLink, requiredFields, retirement,
         ) {
             reportFailure(pending[it - 1].id)
         }

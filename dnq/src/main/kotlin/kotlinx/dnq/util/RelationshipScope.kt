@@ -17,9 +17,13 @@ package kotlinx.dnq.util
 
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Edge
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINK
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.storage.Storage
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
+import kotlinx.dnq.migration.RETIRED_BAG
+import kotlinx.dnq.migration.markRetiredRelationships
 import jetbrains.exodus.query.metadata.legacyIndexName
 import kotlinx.dnq.util.LinkStorageRole.OUTGOING
 
@@ -46,6 +50,8 @@ internal class RelationshipScope private constructor(
     val installedFootprint = if (!hasAbsent) plan.footprint else
         layouts.filter { it.installed }.map { it.group }.takeIf { it.isNotEmpty() }?.let { RelationshipPlan.footprint(it) }
     private var preparedSchema: OwnedRelationshipSchema? = null
+    private val historicalEdges = linkedSetOf<String>()
+    val createdHistoricalEdges: Set<String> get() = historicalEdges
 
     companion object {
         fun prepare(
@@ -76,9 +82,12 @@ internal class RelationshipScope private constructor(
     }
 
     /** The scalar and relationship changes must belong to this same writer. */
-    fun prepareWriter(session: DatabaseSessionEmbedded, relaxScalars: ((DatabaseSessionEmbedded) -> Unit)? = null) {
+    fun prepareWriter(
+        session: DatabaseSessionEmbedded, retiring: Set<String> = emptySet(),
+        relaxScalars: ((DatabaseSessionEmbedded) -> Unit)? = null,
+    ) {
         check(session.storage === storage && preparedSchema == null) { "Wrong target or already prepared relationship writer" }
-        require(needsRelaxation || relaxScalars != null) { "No schema relaxation requested" }
+        require(needsRelaxation || relaxScalars != null || retiring.isNotEmpty()) { "No schema relaxation requested" }
         requireCommitted(session)
         val owned = OwnedRelationshipSchema(session)
         if (relaxScalars != null) {
@@ -88,6 +97,9 @@ internal class RelationshipScope private constructor(
         for (layout in layouts) if (layout.relaxing.isNotEmpty()) {
             owned.changeBounds(session, layout.group, layout.relaxing, required = false)
         }
+        // Custom edge metadata can stage native record operations. Establish the clean
+        // writer before marking retirements, then keep the same owned schema for scripts.
+        if (retiring.isNotEmpty()) owned.applyKnownChanges { session.markRetiredRelationships(retiring) }
         preparedSchema = owned
     }
 
@@ -98,7 +110,8 @@ internal class RelationshipScope private constructor(
         requireCallerView(session, owned)
         val schema = owned ?: OwnedRelationshipSchema(session)
         schema.work = work
-        return RelationshipOperations(plan, layouts, session, schema, admittedIndexes)
+        historicalEdges.clear()
+        return RelationshipOperations(plan, layouts, session, schema, admittedIndexes, historicalEdges)
     }
 }
 
@@ -161,6 +174,21 @@ internal class RelationshipSchema(
             group.exactStockDirected, group.ownership != null, present)
         if (!present) return
 
+        for (direction in group.directions) {
+            val label = direction.label
+            if (session.schema.getClass(label)?.getCustom(RETIRED_BAG) == null) continue
+            val keys = listOf(Edge.DIRECTION_IN, Edge.DIRECTION_OUT)
+            val indexName = legacyIndexName(label, keys, unique = true)
+            val index = session.sharedContext.indexManager.getIndex(session, indexName)
+            val definition = index?.definition
+            check(index?.name == indexName && index.type == SchemaClass.INDEX_TYPE.UNIQUE.name &&
+                definition?.className == label && definition.properties == keys &&
+                definition.fieldsToIndex == keys && definition.types.size == keys.size &&
+                definition.types.all { it == PropertyTypeInternal.LINK }) {
+                "Missing stock retired relationship index [$indexName]"
+            }
+        }
+
         val binder = YouTrackDbRelationshipOperationBinding(group.capture, group.mapping)
         for ((position, direction) in group.directions.withIndex()) {
             fun bind(source: String, target: String? = null) {
@@ -174,6 +202,12 @@ internal class RelationshipSchema(
         }
         for (field in group.storage) {
             val installed = session.schema.getClass(field.owner).getProperty(field.name)
+            if (installed == null && field.role in setOf(OUTGOING, LinkStorageRole.INCOMING)) {
+                val direction = group.directions.single { it.label == field.referent }
+                val marker = session.schema.getClass(direction.label)?.getCustom(RETIRED_BAG)
+                if (marker == if (direction.use.end.declaration.cardinality.isMultiple) "many" else "one") continue
+            }
+            check(installed != null) { "Missing relationship declaration [${field.owner}.${field.name}]" }
             check(!installed.isReadonly && installed.regexp == null && installed.defaultValue == null &&
                 (field.bounds != null || installed.min == null && installed.max == null &&
                     !installed.isMandatory && !installed.isNotNull)) {
@@ -200,6 +234,26 @@ internal fun OwnedRelationshipSchema.install(session: DatabaseSessionEmbedded, g
         check(ownsTransaction(session)) { "Relationship layout lost the owned writer" }
         session.schema.getClass(label).createIndex(legacyIndexName(label, keys, unique = true),
             SchemaClass.INDEX_TYPE.UNIQUE, Edge.DIRECTION_IN, Edge.DIRECTION_OUT)
+    }
+    return claimNewLayout(group.edgeLabels)
+}
+
+/** Install only native typed edge endpoints; retired vertex bags are intentionally absent. */
+internal fun OwnedRelationshipSchema.installHistorical(
+    session: DatabaseSessionEmbedded, group: RelationshipGroup,
+): OwnedNewRelationshipLayout {
+    applyKnownChanges {
+        for (direction in group.directions) {
+            val label = direction.label
+            val edge = session.schema.createClass(label, session.schema.getClass(direction.edge.base))
+            val source = direction.use.source
+            val target = direction.use.target
+            edge.createProperty(Edge.DIRECTION_OUT, LINK, session.schema.getClass(source))
+            edge.createProperty(Edge.DIRECTION_IN, LINK, session.schema.getClass(target))
+            edge.createIndex(legacyIndexName(label, listOf(Edge.DIRECTION_IN, Edge.DIRECTION_OUT), unique = true),
+                SchemaClass.INDEX_TYPE.UNIQUE, Edge.DIRECTION_IN, Edge.DIRECTION_OUT)
+            edge.setCustom(RETIRED_BAG, if (direction.use.end.declaration.cardinality.isMultiple) "many" else "one")
+        }
     }
     return claimNewLayout(group.edgeLabels)
 }

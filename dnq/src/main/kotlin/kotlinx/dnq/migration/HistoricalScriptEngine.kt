@@ -51,10 +51,11 @@ internal class HistoricalScriptEngine {
         intermediates: List<MigrationIntermediateScalar<*>>,
         operationLocalLink: RelationshipScope?,
         requiredFields: Map<String, Set<String>>,
+        retirement: MigrationRetirement? = null,
         reportFailure: (position: Int) -> Unit,
     ) {
         if (scripts.isEmpty() && operationLocalLink?.requiresFinish != true) return
-        withRun(session, writableFields, intermediates, operationLocalLink, requiredFields) {
+        withRun(session, writableFields, intermediates, operationLocalLink, requiredFields, retirement = retirement) {
             executeScripts(scripts, reportFailure, ::execute)
             complete()
             finishRelationships()
@@ -70,12 +71,13 @@ internal class HistoricalScriptEngine {
         requiredFields: Map<String, Set<String>> = emptyMap(),
         owner: YTDBStoreTransactionImpl? = null,
         afterNativeWrite: (() -> Unit)? = null,
+        retirement: MigrationRetirement? = null,
         body: Run.() -> Unit,
     ) {
         check(executingRun.get() == null) { "Historical script runs cannot overlap on one thread" }
         val run = Run(
             session, owner, writableFields.mapValues { it.value.toSet() }, afterNativeWrite,
-            managedIntermediates(session, intermediates), operationLocalLink, requiredFields,
+            managedIntermediates(session, intermediates), operationLocalLink, requiredFields, retirement,
         )
         executingRun.set(run)
         try {
@@ -123,6 +125,7 @@ internal class HistoricalScriptEngine {
         private val managedFields: Map<String, Map<String, MigrationIntermediateScalar<*>?>>,
         private val operationLocalLink: RelationshipScope?,
         private val requiredFields: Map<String, Set<String>>,
+        private val retirement: MigrationRetirement?,
     ) : MigrationRows {
         private var operations: RelationshipOperations? = null
         private val native = session.activeTransaction
@@ -219,7 +222,7 @@ internal class HistoricalScriptEngine {
                 checkActive()
                 val cls = session.schema.getClass(type)
                 val rows = if (cls == null) emptyList<EntityImpl>().iterator()
-                    else pass(collections(cls, includeDescendants))
+                    else session.migrationRecords(collections(cls, includeDescendants)) { native.loadVertexOrNull(it) as EntityImpl? }
                 object : Iterator<NativeRow> {
                     override fun hasNext() = read { rows.hasNext() }
                     override fun next() = read { NativeRow(rows.next()) }
@@ -235,41 +238,6 @@ internal class HistoricalScriptEngine {
         fun nativeWrite() {
             afterNativeWrite?.invoke()
             checkActive()
-        }
-
-        /**
-         * Iterable has no close contract: first(), break and abandoned iterators must not keep an
-         * engine cursor open. Page only physical positions and resolve each row in the caller's
-         * transaction so interleaved writes remain visible. New RIDs are allocated downwards;
-         * freeze the first pending RID per collection when this pass starts, not on first pull.
-         */
-        private fun pass(ids: IntArray): Iterator<EntityImpl> {
-            val pending = if (native.recordOperationsCount == 0) null else Array(ids.size) { i ->
-                val id = ids[i]
-                if (id == SchemaShared.ABSTRACT_COLLECTION_ID) null
-                else native.getNextRidInCollection(RecordId(id, Long.MIN_VALUE), 0)
-            }
-            return iterator {
-                for ((i, id) in ids.withIndex()) {
-                    if (id == SchemaShared.ABSTRACT_COLLECTION_ID) continue
-                    // Native collection order is ascending RID: pending negative positions first.
-                    var temporary = pending?.get(i)
-                    while (temporary != null) {
-                        yield(native.loadVertex(temporary) as EntityImpl)
-                        temporary = native.getNextRidInCollection(temporary, 0)
-                    }
-                    if (SchemaShared.isProvisionalCollectionId(id)) continue
-                    var page = session.storage.ceilingPhysicalPositions(session, id, PhysicalPosition(0L), SCAN_PAGE_SIZE)
-                    while (page.isNotEmpty()) {
-                        for (position in page) {
-                            val rid = RecordId(id, position.collectionPosition)
-                            val row = native.loadVertexOrNull(rid) ?: continue
-                            yield(row as EntityImpl)
-                        }
-                        page = session.storage.higherPhysicalPositions(session, id, page.last(), SCAN_PAGE_SIZE)
-                    }
-                }
-            }
         }
 
         private fun collections(cls: SchemaClass, includeDescendants: Boolean): IntArray {
@@ -298,6 +266,21 @@ internal class HistoricalScriptEngine {
 
         inner class NativeRow(val row: EntityImpl) : MigrationRow {
             private val run get() = this@Run
+
+            override fun delete() = retire { it.delete(session, vertex()) }
+
+            override fun removeObsoleteValue(name: String) = retire {
+                requireOrdinaryAccess(name)
+                it.removeValue(session, vertex(), name)
+            }
+
+            private inline fun retire(action: (MigrationRetirement) -> Unit) {
+                requireExecuting("Only the executing run can remove historical data")
+                mutate {
+                    action(checkNotNull(retirement) { "Explicit data removal requires MIGRATE_EXISTING" })
+                    nativeWrite()
+                }
+            }
 
             override fun linkedRow(link: MigrationHistoricalDirectedLink): NativeRow? =
                 linkedRowLocal(link.owner, link.name, link.target, null)
@@ -518,7 +501,6 @@ internal class HistoricalScriptEngine {
     companion object {
         private val executingRun = ThreadLocal<Run>()
         const val TEMP = "_dnqTemp_"
-        private const val SCAN_PAGE_SIZE = 64
 
         fun reserved(name: String) =
             name.startsWith(TEMP, true) || name.startsWith("_$TEMP", true)
@@ -579,6 +561,42 @@ internal class HistoricalScriptEngine {
 
         // Unlike getPropertyAndType, this exact lookup leaves linked values as stored RIDs.
         fun EntityImpl.rawValue(name: String): Any? = getPropertyInternal<Any>(name, false)
+    }
+}
+
+private const val SCAN_PAGE_SIZE = 64
+
+/**
+ * Page positions rather than retaining a complete extent or an open cursor across edits.
+ * Freeze the first pending RID per collection when this pass starts. New RIDs are allocated
+ * downwards; subsequent reads see updates and skip records already deleted by the writer.
+ */
+internal fun <T : Any> DatabaseSessionEmbedded.migrationRecords(
+    ids: IntArray, load: (RID) -> T?,
+): Iterator<T> {
+    val session = this
+    val tx = activeTransaction
+    val pending = if (tx.recordOperationsCount == 0) null else Array(ids.size) { i ->
+        val id = ids[i]
+        if (id == SchemaShared.ABSTRACT_COLLECTION_ID) null
+        else tx.getNextRidInCollection(RecordId(id, Long.MIN_VALUE), 0)
+    }
+    return iterator {
+        for ((i, id) in ids.withIndex()) {
+            if (id == SchemaShared.ABSTRACT_COLLECTION_ID) continue
+            var temporary = pending?.get(i)
+            while (temporary != null) {
+                val current = temporary
+                temporary = tx.getNextRidInCollection(current, 0)
+                load(current)?.let { yield(it) }
+            }
+            if (SchemaShared.isProvisionalCollectionId(id)) continue
+            var page = storage.ceilingPhysicalPositions(session, id, PhysicalPosition(0L), SCAN_PAGE_SIZE)
+            while (page.isNotEmpty()) {
+                for (position in page) load(RecordId(id, position.collectionPosition))?.let { yield(it) }
+                page = storage.higherPhysicalPositions(session, id, page.last(), SCAN_PAGE_SIZE)
+            }
+        }
     }
 }
 

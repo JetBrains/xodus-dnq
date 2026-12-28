@@ -84,8 +84,10 @@ object StaticStoreContainer : StoreContainer {
      *
      * [DiskStartupMode.OPEN_EXISTING] does not add entity classes or change application indexes. Use
      * [DiskStartupMode.MIGRATE_EXISTING] to add new classes, remove obsolete application indexes before scripts
-     * and build missing ones after commit. [cleanup] controls obsolete scalar declarations,
-     * not index removal. Both modes can install a new relationship without pending scripts.
+     * and build missing ones after commit. Migration removes unused declarations and empty
+     * classes, not stored values or edges, unless [MigrationCleanupPolicy.purgeObsoleteData]
+     * is explicitly enabled. Protect client-owned fields through [cleanup] on every launch.
+     * Both modes can install a new relationship without pending scripts.
      * Migration authors must backfill untouched rows when tightening requirements.
      * A failed index build does not roll back completed scripts or earlier index builds.
      *

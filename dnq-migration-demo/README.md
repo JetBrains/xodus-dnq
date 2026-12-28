@@ -345,7 +345,26 @@ Removing one end of a pair leaves its old edges on disk. A directed write no lon
 
 `MIGRATE_EXISTING` authorizes removal of obsolete application indexes before scripts and nontransactional index builds after commit. `OPEN_EXISTING` can run transactional migrations but refuses missing or obsolete application indexes. If a launch stops with an unconfirmed build and its index is still registered, resolve the registration before reopening. Committed scripts are not replayed to repair indexes.
 
-By default, `MIGRATE_EXISTING` drops obsolete scalar declarations after scripts commit, without erasing their values. Pass `cleanup = MigrationCleanupPolicy(removeObsoleteScalarDeclarations = false)` to `withMigratedDiskStore` to retain the declarations with their old requirements relaxed. `isClientProperty` exempts client-owned fields by declaring type and stored name. A preserved client index also keeps the declarations it depends on, including inherited ones. Index cleanup is independent of the declaration toggle. Reusing an old field name requires compatible data.
+### Retire schema or purge obsolete data
+
+By default, `MIGRATE_EXISTING` removes unused scalar, set, TEXT/BLOB and relationship BAG declarations after scripts commit. Stored values, payloads and edges survive. Empty obsolete entity and edge classes are dropped. A populated obsolete entity class blocks migration unless scripts empty it or you explicitly request a purge. A script can call `row.removeObsoleteValue("oldCode")` for ordinary retired fields or `row.delete()` for an obsolete entity. Deletion removes incident edges, not neighboring entities. Use the purge option for rows containing payloads.
+
+A fully described historical link can still read or edit retired edges without BAG declarations. An absent optional link reads as empty, and a first assignment can create the typed edge storage. This also applies when skipping the release that introduced the link. Check stored names carefully: a typo can describe a different historical relationship. Returning active relationships get their BAG declarations back before scripts run.
+
+Pass a policy to `withMigratedDiskStore`:
+
+```kotlin
+val cleanup = MigrationCleanupPolicy(
+    removeObsoleteScalarDeclarations = true,
+    purgeObsoleteData = false,
+    isClientProperty = { owner, field -> owner == "Issue" && field.startsWith("custom_") }
+)
+```
+
+- Use the same `isClientProperty` policy on every launch. The predicate receives the declaring type and stored name. Client indexes protect their backing fields, including inherited ones. For a relationship, protecting either endpoint BAG protects the direction.
+- Set `removeObsoleteScalarDeclarations = false` to retain declarations with obsolete requirements relaxed. This does not disable cleanup of obsolete application indexes. Reusing a field name requires compatible data.
+- **Only set `purgeObsoleteData = true` on an intentional `MIGRATE_EXISTING` launch.** It scans application records and deletes obsolete values (including undeclared values retained by earlier migrations), unreferenced obsolete payloads, obsolete relationships and records belonging to removed types. Do not enable it until later releases no longer need those historical inputs. It does not securely erase storage pages.
+- Pending scripts, data removal and completed IDs commit together. Declaration cleanup and index builds happen afterward. If those later steps fail, retry the same migration; committed scripts are not replayed.
 
 ```sh
 scheduled=$(mktemp -d)
@@ -425,4 +444,4 @@ Repeat the `seed`, failed `prepare`, `repair`, `prepare`, and `open` commands ab
 
 The remaining duplicate blocks services, not the already committed link changes. After an ordinary unindexed V2 repair, retry skips both scripts and normal reopen uses the verified index.
 
-These examples do not replace a helper-backed index, erase data, or adopt databases populated before XD-1293.
+These index examples do not replace a helper-backed index, enable data purging or adopt databases populated before XD-1293.

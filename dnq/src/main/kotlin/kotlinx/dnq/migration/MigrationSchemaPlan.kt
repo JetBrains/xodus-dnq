@@ -15,8 +15,13 @@
  */
 package kotlinx.dnq.migration
 
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
+import jetbrains.exodus.query.metadata.DeferredIndex
 import jetbrains.exodus.query.metadata.ExpectedStoredScalarClass
+import jetbrains.exodus.query.metadata.ModelDeclarations
+import jetbrains.exodus.query.metadata.TypeDeclaration
 import kotlinx.dnq.util.CompleteDeclarationCapture
+import kotlinx.dnq.util.DeclarationIndexPlan
 import kotlinx.dnq.util.LinkValidator
 import kotlinx.dnq.util.NativeLinkIndexes
 import kotlinx.dnq.util.RelationshipLabelLayout
@@ -31,16 +36,35 @@ internal class MigrationSchemaPlan(
     capture: CompleteDeclarationCapture,
     historical: List<IntermediateScalarPlan> = emptyList(),
 ) {
-    val indexes: NativeLinkIndexes?
-    val relationships: RelationshipPlan
+    private val declarations = capture.planIndexes(autoIndex = false)
+    private val bindings = Bindings(capture, declarations)
+    val indexes get() = bindings.indexes
+    val relationships get() = bindings.relationships
     val scalars: Map<String, ExpectedStoredScalarClass>
     val requiredFields: Map<String, Set<String>>
+    val setIndexes: Map<String, DeferredIndex>
+
+    internal class Bindings(capture: CompleteDeclarationCapture, declarations: DeclarationIndexPlan) {
+        val indexes: NativeLinkIndexes?
+        val relationships: RelationshipPlan
+
+        init {
+            val projection = capture.expectedRelationshipTarget(RelationshipLabelLayout.DNQ_RUNTIME)
+            indexes = NativeLinkIndexes.select(capture, declarations, projection)
+            relationships = RelationshipPlan.createForMigration(capture, projection, indexes)
+        }
+    }
+
+    /** Removed subclasses still share inherited BAGs and indexes until the last writer commits.
+     * Extend the physical scope only, never the target declarations or runtime bindings. */
+    fun beforeRemoval(obsolete: Map<String, TypeDeclaration>): Bindings {
+        if (obsolete.isEmpty()) return bindings
+        val capture = relationships.capture
+        val stored = capture.copy(declarations = ModelDeclarations(capture.declarations.types + obsolete))
+        return Bindings(stored, declarations)
+    }
 
     init {
-        val declarations = capture.planIndexes(autoIndex = false)
-        val projection = capture.expectedRelationshipTarget(RelationshipLabelLayout.DNQ_RUNTIME)
-        indexes = NativeLinkIndexes.select(capture, declarations, projection)
-        relationships = RelationshipPlan.createForMigration(capture, projection, indexes)
         if (capture.links.isNotEmpty()) {
             val validator = LinkValidator()
             for (type in capture.declarations.types.values) {
@@ -51,6 +75,16 @@ internal class MigrationSchemaPlan(
         val ownership = capture.expectedScalarOwnership()
         scalars = ownership.toStoredScalarTarget(declarations.requiredScalarKeys)
         ScalarSchemaMigration.validateTarget(scalars, historical)
+        // Embedded sets use the ordinary per-element backing, not the scalar index planner.
+        setIndexes = buildMap {
+            for ((owner, cls) in scalars) for ((field, lookup) in cls.lookups) {
+                if (lookup.type != PropertyType.EMBEDDEDSET) continue
+                val request = DeferredIndex(owner, setOf(field), unique = false)
+                check(request.indexName !in indexes?.names.orEmpty() && put(request.indexName, request) == null) {
+                    "Conflicting set index name ${request.indexName}"
+                }
+            }
+        }
         requiredFields = buildMap<String, MutableSet<String>> {
             for ((context, cls) in ownership) for ((name, field) in cls.lookups) {
                 if (field.requirements.mandatory) getOrPut(context) { linkedSetOf() }.add(name)

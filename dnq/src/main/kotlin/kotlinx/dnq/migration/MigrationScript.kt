@@ -82,6 +82,12 @@ interface MigrationRow {
     fun <T : Any> value(name: String, type: KClass<T>): T?
     fun writeValue(name: String, type: KClass<*>, value: Any?)
 
+    /** Remove an obsolete ordinary field after reading it. Never removes a current or client-owned field. */
+    fun removeObsoleteValue(name: String)
+
+    /** Delete this obsolete entity and its incident links, without cascading to other entities. */
+    fun delete()
+
     /** Read this script's declared input; missing or null input fails the attempt. */
     fun <T : Any> requireIntermediate(field: MigrationIntermediateScalar<T>): T
 

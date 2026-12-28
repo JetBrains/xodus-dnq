@@ -18,7 +18,6 @@ package kotlinx.dnq.migration
 import com.jetbrains.youtrackdb.internal.core.collate.DefaultCollate
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Edge
-import com.jetbrains.youtrackdb.internal.core.index.IndexDefinitionFactory
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
@@ -33,11 +32,12 @@ import kotlinx.dnq.util.RelationshipFootprint
 internal class RetainedRelationshipSchema private constructor(
     val edges: Set<String>,
     val vertexFields: Map<String, Set<String>>,
+    val protectedEdges: Set<String>,
 ) {
     companion object {
         private val edgeSuffix = edgeClassName("")
         private val endpoints = listOf(Edge.DIRECTION_IN, Edge.DIRECTION_OUT)
-        private val empty = RetainedRelationshipSchema(emptySet(), emptyMap())
+        private val empty = RetainedRelationshipSchema(emptySet(), emptyMap(), emptySet())
 
         private data class Bag(val owner: String, val name: String, val label: String, val outgoing: Boolean)
 
@@ -49,6 +49,7 @@ internal class RetainedRelationshipSchema private constructor(
             target: RelationshipFootprint?,
             active: RelationshipFootprint?,
             obsoleteIndexes: Set<String> = emptySet(),
+            cleanup: MigrationCleanupPolicy = MigrationCleanupPolicy(),
         ): RetainedRelationshipSchema {
             val schema = session.schema
             val reservedEdges = hashSetOf<String>()
@@ -67,6 +68,7 @@ internal class RetainedRelationshipSchema private constructor(
             val bags = linkedMapOf<String, Bag>()
             val indexes = linkedMapOf<String, String>()
             val edgeNames = linkedSetOf<String>()
+            val protectedEdges = linkedSetOf<String>()
             for (edge in candidates) {
                 val label = edge.name
                 val stem = label.removeSuffix(edgeSuffix)
@@ -87,7 +89,12 @@ internal class RetainedRelationshipSchema private constructor(
                 }
                 val source = endpoint(Edge.DIRECTION_OUT)
                 val destination = endpoint(Edge.DIRECTION_IN)
+                val retirement = edge.getCustom(RETIRED_BAG)
+                check(retirement == null || retirement == "one" || retirement == "many") {
+                    "Unsupported retained relationship marker [$label]"
+                }
                 for (bag in listOf(Bag(source, "out_$label", label, true), Bag(destination, "in_$label", label, false))) {
+                    if (cleanup.isClientProperty(bag.owner, bag.name)) protectedEdges.add(label)
                     val key = bag.name.lowercase()
                     check(key !in reservedFields && bags.putIfAbsent(key, bag) == null) {
                         "Competing retained relationship BAG [${bag.owner}.${bag.name}]"
@@ -107,25 +114,36 @@ internal class RetainedRelationshipSchema private constructor(
                     if (bag == null && field.linkedClass?.name?.lowercase() !in labels) continue
                     check(bag != null && cls.name == bag.owner && field.ownerClass.name == bag.owner &&
                         field.name == bag.name && field.type == PropertyType.LINKBAG && field.linkedClass?.name == bag.label &&
-                        field.plain() && (if (bag.outgoing) (field.min == null || field.min == "0") &&
-                            (field.max == null || field.max == "1") else field.min == null && field.max == null) &&
-                        observed.add(bag)
+                        field.plainBag(bag.outgoing) && observed.add(bag)
                     ) { "Incompatible or competing retained relationship field [${cls.name}.${field.name}]" }
                 }
             }
-            check(observed.size == bags.size) { "Missing retained relationship BAGs: ${bags.values - observed}" }
+            val missing = bags.values.filter { it !in observed }
+            check(missing.all { schema.getClass(it.label).getCustom(RETIRED_BAG) != null }) {
+                "Missing retained relationship BAGs: $missing"
+            }
 
             val seenIndexes = hashSetOf<String>()
             for (index in session.sharedContext.indexManager.getIndexes(session)) {
                 if (index.name in obsoleteIndexes) continue
                 val definition = index.definition
                 val label = indexes[index.name.lowercase()]
-                if (label == null && definition?.className?.lowercase() !in labels &&
-                    definition?.fieldsToIndex.orEmpty().none {
-                        IndexDefinitionFactory.extractFieldName(it).lowercase() in bags
-                    }
-                ) continue
-                check(label != null && index.name == legacyIndexName(label, endpoints, unique = true) &&
+                if (label == null) {
+                    val owner = definition?.className ?: continue
+                    if (owner in protectedEdges) continue
+                    check(owner.lowercase() !in labels) { "Incompatible or interfering retained relationship index [${index.name}]" }
+                    val fields = definition.properties
+                    val dependencies = fields.mapNotNull { bags[it.lowercase()] }
+                    if (dependencies.isEmpty()) continue
+                    val cls = schema.getClass(owner)
+                    check(dependencies.all { it.label in protectedEdges } || fields.any { name ->
+                        cls?.getProperty(name)?.let { cleanup.isClientProperty(it.ownerClass.name, it.name) } == true
+                    }) { "Incompatible or interfering retained relationship index [${index.name}]" }
+                    // A client composite can depend on otherwise obsolete application directions.
+                    for (bag in dependencies) protectedEdges.add(bag.label)
+                    continue
+                }
+                check(index.name == legacyIndexName(label, endpoints, unique = true) &&
                     index.type == SchemaClass.INDEX_TYPE.UNIQUE.name && definition?.className == label &&
                     definition.properties == endpoints && definition.fieldsToIndex == endpoints &&
                     definition.types.size == endpoints.size &&
@@ -150,10 +168,22 @@ internal class RetainedRelationshipSchema private constructor(
                     if (fields.isNotEmpty()) put(cls.name, fields)
                 }
             }
-            return RetainedRelationshipSchema(edgeNames, effective)
+            return RetainedRelationshipSchema(edgeNames, effective, protectedEdges)
         }
 
         private fun SchemaProperty.plain() = linkedType == null && !isReadonly && !isMandatory && !isNotNull &&
             regexp == null && defaultValue == null && collate.javaClass == DefaultCollate::class.java
+
+        private fun SchemaProperty.plainBag(outgoing: Boolean): Boolean {
+            if (linkedType != null || isReadonly || regexp != null || defaultValue != null ||
+                collate.javaClass != DefaultCollate::class.java) return false
+            if (!outgoing) return !isMandatory && !isNotNull && min == null && max == null
+            if (max != null && max != "1") return false
+            return when (min) {
+                "1" -> isMandatory && isNotNull
+                null, "0" -> !isMandatory && !isNotNull
+                else -> false
+            }
+        }
     }
 }
