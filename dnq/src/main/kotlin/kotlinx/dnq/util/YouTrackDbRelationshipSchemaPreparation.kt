@@ -95,12 +95,7 @@ internal class YouTrackDbRelationshipSchemaPreparation(
         }
     }
 
-    /** Read-only. The caller provides a fresh active transaction over the committed schema. */
-    fun verifyInstalled(session: DatabaseSessionEmbedded) {
-        preflight(YouTrackDbRelationshipEvidenceReader().readSchema(session), false)
-    }
-
-    private fun preflight(facts: SchemaFacts, allowCreate: Boolean): Pair<List<String>, List<ExpectedLinkStorage>> {
+    internal fun preflight(facts: SchemaFacts, allowCreate: Boolean): Pair<List<String>, List<ExpectedLinkStorage>> {
         val (stored, abstractClasses) = facts
         for ((name, vertex) in vertices) {
             val parent = vertex.parent

@@ -17,12 +17,6 @@ package kotlinx.dnq.util
 
 import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
-import java.lang.reflect.Method
-import java.lang.reflect.Modifier
-import kotlin.jvm.internal.CallableReference
-import kotlin.jvm.internal.MutablePropertyReference1Impl
-import kotlin.jvm.internal.PropertyReference1Impl
-import kotlin.reflect.KClass
 import kotlin.reflect.KProperty1
 import kotlin.reflect.jvm.javaGetter
 
@@ -72,25 +66,6 @@ internal class RelationshipMemberSelection private constructor(
                 }
             }
             return RelationshipMemberSelection(capture, bindings)
-        }
-
-        internal fun memberGetter(reference: KProperty1<*, *>, source: Class<*>): Method {
-            // Reject opaque implementations before inspecting their virtual metadata. Only ordinary
-            // compiler-generated unbound property references are operands of this entry point.
-            val type = reference.javaClass
-            require(reference is CallableReference &&
-                (type.superclass === PropertyReference1Impl::class.java ||
-                    type.superclass === MutablePropertyReference1Impl::class.java) &&
-                type.getDeclaredAnnotation(Metadata::class.java)?.kind == 3 &&
-                reference.boundReceiver === CallableReference.NO_RECEIVER) { "Expected an unbound member reference" }
-            val receiver = requireNotNull(reference.owner as? KClass<*>) { "Expected a member, not an extension" }.java
-            require(receiver.isAssignableFrom(source)) { "Incompatible query receiver for ${source.name}" }
-            val method = requireNotNull(reference.javaGetter) { "Missing JVM member getter" }
-            require(method.declaringClass.isAssignableFrom(receiver) && method.parameterCount == 0 &&
-                !Modifier.isStatic(method.modifiers) && !method.isBridge && !method.isSynthetic) {
-                "Unproved member getter $method"
-            }
-            return method
         }
     }
 }

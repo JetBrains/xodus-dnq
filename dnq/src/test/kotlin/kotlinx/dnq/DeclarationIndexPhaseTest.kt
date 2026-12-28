@@ -66,16 +66,13 @@ class DeclarationIndexPhaseTest {
     private val covered = setOf("Sub", "Leaf", "Empty")
     private val capture = declarations()
     private val proof = FixtureEvidence()
-    private val phase = DeclarationIndexPhases(capture, false, { snapshot ->
-        assertSame(capture, snapshot)
-        NativeLinkIndexAdapter { requested ->
-            assertEquals(slots, requested)
-            NativeLinkIndexResult.Complete(slots.mapValues { (_, slot) ->
-                if (slot == local) ExpectedNativeLinkField("S", "out_Rel", "Rel", "Target")
-                else ExpectedNativeLinkField("S", "out_Remote", "Remote", "Target")
-            })
-        }
-    }, { snapshot -> assertSame(capture, snapshot); proof }, setOf("KeepHelper"))
+    private val phase = DeclarationIndexPhases(capture.planIndexes(false), NativeLinkIndexAdapter { requested ->
+        assertEquals(slots, requested)
+        NativeLinkIndexResult.Complete(slots.mapValues { (_, slot) ->
+            if (slot == local) ExpectedNativeLinkField("S", "out_Rel", "Rel", "Target")
+            else ExpectedNativeLinkField("S", "out_Remote", "Remote", "Target")
+        })
+    }, proof, setOf("KeepHelper"))
 
     @Test
     fun buildsSelectedPopulatedIndexesWithoutAuditingMembershipOnBuildOrReopen() {

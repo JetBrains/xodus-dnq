@@ -28,6 +28,7 @@ class MigrationLink<K : MigrationLink.Kind> internal constructor(
 ) {
     val owner: String get() = end.owner
     val name: String get() = end.name
+    internal val cardinality get() = end.cardinality
 
     sealed interface Kind {
         sealed interface One : Kind

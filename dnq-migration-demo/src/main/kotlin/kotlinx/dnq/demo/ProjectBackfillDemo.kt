@@ -27,8 +27,9 @@ import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
-import kotlinx.dnq.migration.MigrationHistoricalDirectedLink
 import kotlinx.dnq.migration.MigrationScript
+import kotlinx.dnq.migration.directed
+import kotlinx.dnq.migration.optionalOne
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink0_1
 import kotlinx.dnq.xdLink1
@@ -41,6 +42,8 @@ private const val FIRST_USE = "set-project-link-at-first-use"
 private const val OBSERVE_FIRST_USE = "check-project-first-use"
 private const val UNMATCHED = "ISSUE-00"
 private const val RESOLVED_PROJECT = "web"
+// V2 introduces the optional end; V3 later requires a project.
+private val backfillProjectLink = directed(optionalOne("Issue", "project"), "Project")
 private val completedScripts = setOf(BACKFILL_ID, OBSERVE)
 private val completedFirstUse = setOf(FIRST_USE, OBSERVE_FIRST_USE)
 private val projectCodes = setOf("core", RESOLVED_PROJECT)
@@ -130,18 +133,16 @@ private fun projectBackfillScripts(
 ): List<MigrationScript> = listOf(
     MigrationScript(fixture.assignId) {
         onBackfill()
-        val project = MigrationHistoricalDirectedLink("Issue", "project", "Project")
         val byCode = rows("Project").groupBy { it.requireText("code") }
         for (issue in rows("Issue")) {
             val code = issue.requireText("projectCode")
             val candidates = byCode[code].orEmpty()
             check(candidates.size <= 1) { "Ambiguous project code [$code] on ${issue.requireText("name")}" }
-            candidates.singleOrNull()?.let { issue.setLink(project, it) }
+            candidates.singleOrNull()?.let { issue.setLink(backfillProjectLink, it) }
         }
     },
     MigrationScript(fixture.observeId) {
-        val project = MigrationHistoricalDirectedLink("Issue", "project", "Project")
-        val actual = rows("Issue").associate { it.requireText("name") to it.linkedRow(project)?.requireText("code") }
+        val actual = rows("Issue").associate { it.requireText("name") to it.linkedRow(backfillProjectLink)?.requireText("code") }
         check(actual == fixture.backfilled) { "Unexpected assignments inside the migration: $actual" }
         onReadback()
     },

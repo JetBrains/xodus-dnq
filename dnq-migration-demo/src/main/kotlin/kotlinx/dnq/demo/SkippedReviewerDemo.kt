@@ -24,9 +24,10 @@ import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
-import kotlinx.dnq.migration.MigrationHistoricalDirectedLink
 import kotlinx.dnq.migration.MigrationIntermediateScalar
 import kotlinx.dnq.migration.MigrationScript
+import kotlinx.dnq.migration.directed
+import kotlinx.dnq.migration.optionalOne
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink0_1
 import kotlinx.dnq.xdRequiredStringProp
@@ -37,6 +38,8 @@ import java.util.Locale
 private const val ISSUE = "ISSUE-42"
 private const val KAI = "Kai"
 private const val SAM = "Sam"
+// Scripts consume the V1/V2 reviewer relationship even when the V3 model has retired it.
+private val historicalReviewerLink = directed(optionalOne("Issue", "reviewer"), "Reviewer")
 private val normalizedQueue = MigrationIntermediateScalar("Issue", "normalizedQueue", String::class)
 private val original = sortedMapOf("ISSUE-17" to KAI, ISSUE to KAI, "ISSUE-99" to SAM)
 private val reassigned = original + (ISSUE to SAM)
@@ -142,20 +145,18 @@ internal fun runSkippedReviewerDemo(base: Path, phase: DemoPhase, demo: Reviewer
     var copies = 0
     val deliberateFailure = if (phase == DemoPhase.FAIL) IllegalStateException("Demo V3 failure after writing ${demo.output}") else null
     val reassign = MigrationScript(demo.producer, produces = demo.intermediate) {
-        val reviewerLink = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
         check(++moves == expectedMoves) { "Unexpected V2 execution" }
         val issue = rows("Issue").single { it.requireText("name") == ISSUE }
-        check(issue.linkedRow(reviewerLink)?.requireText("name") == KAI)
-        issue.setLink(reviewerLink, rows("Reviewer").single { it.requireText("name") == SAM })
+        check(issue.linkedRow(historicalReviewerLink)?.requireText("name") == KAI)
+        issue.setLink(historicalReviewerLink, rows("Reviewer").single { it.requireText("name") == SAM })
         demo.intermediate?.let { field ->
             for (row in rows("Issue")) row.writeIntermediate(field, normalize(row.requireText("queue")))
         }
     }
     val copy = MigrationScript(demo.consumer, consumes = demo.intermediate) {
-        val reviewerLink = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
         check(++copies == expectedCopies) { "Unexpected V3 execution" }
         for (issue in rows("Issue")) {
-            val reviewer = checkNotNull(issue.linkedRow(reviewerLink)) { "Missing reviewer on ${issue.requireText("name")}" }
+            val reviewer = checkNotNull(issue.linkedRow(historicalReviewerLink)) { "Missing reviewer on ${issue.requireText("name")}" }
                 .requireText("name")
             val value = demo.intermediate?.let { routingLabel(issue.requireIntermediate(it), reviewer) } ?: reviewer
             issue.writeText(demo.output, value)

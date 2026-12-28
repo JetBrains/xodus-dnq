@@ -43,15 +43,12 @@ import java.util.IdentityHashMap
 internal class NativeLinkIndexes private constructor(
     private val entries: List<Entry>,
     val linkAddresses: Set<IndexFieldAddress>,
-    private val phases: DeclarationIndexPhases,
+    internal val phases: DeclarationIndexPhases,
     private val evidence: YouTrackDbIndexEvidence,
     private val verifyCatalog: (PhysicalIndexView, Set<String>) -> Unit,
 ) {
     val lookups: List<NativeLinkIndexLookup> = entries.mapNotNull(Entry::lookup)
     val names: Set<String> = entries.mapTo(linkedSetOf(), Entry::name)
-
-    /** The runner owns exclusive custody of a newly created store and has committed its typed schema. */
-    fun buildNew(session: DatabaseSessionEmbedded) = phases.build(session, names, emptySet())
 
     /** Outside a transaction; verify surviving definitions and build only missing ones in declaration order. */
     fun buildPopulated(
@@ -59,9 +56,6 @@ internal class NativeLinkIndexes private constructor(
         ignoredIndexes: Set<String> = emptySet(),
         beforeCreate: (String) -> Unit = {},
     ) = phases.build(session, names, emptySet(), ignoredIndexes = ignoredIndexes, beforeCreate = beforeCreate)
-
-    /** Explicit diagnostic; normal startup and build do not audit physical entries. */
-    fun verifyEntries(session: DatabaseSessionEmbedded) = phases.verifyEntries(session, names)
 
     /** Metadata only. Independent schema preflight must authorize preparation of any absent or weaker input. */
     fun inspect(

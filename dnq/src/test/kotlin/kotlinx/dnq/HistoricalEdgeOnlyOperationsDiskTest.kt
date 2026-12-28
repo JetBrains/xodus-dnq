@@ -24,14 +24,13 @@ import com.jetbrains.youtrackdb.internal.core.id.RecordId
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINK
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
-import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
-import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_n
-import jetbrains.exodus.query.metadata.AssociationEndCardinality._1
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
 import jetbrains.exodus.query.metadata.TypeDeclaration
 import kotlinx.dnq.migration.RETIRED_BAG
-import kotlinx.dnq.migration.ScriptRelationship
-import kotlinx.dnq.migration.ScriptRelationshipEnd
+import kotlinx.dnq.migration.directed
+import kotlinx.dnq.migration.optionalOne
+import kotlinx.dnq.migration.requiredOne
+import kotlinx.dnq.migration.zeroOrMany
 import kotlinx.dnq.migration.historicalDisk
 import kotlinx.dnq.util.RelationshipPlan
 import kotlinx.dnq.util.bag
@@ -45,7 +44,7 @@ class HistoricalEdgeOnlyOperationsDiskTest {
         TypeDeclaration("Issue", false, emptyList(), NATURAL),
         TypeDeclaration("Owner", false, emptyList(), NATURAL),
     ))
-    private val descriptor = ScriptRelationship(ScriptRelationshipEnd("Issue", "reviewer", _0_1), "Owner")
+    private val reviewer = directed(optionalOne("Issue", "reviewer"), "Owner")
     private val label = "reviewer_link"
 
     @Test fun absentTypedDirectionIsLazyAndRollbackCanRetry() {
@@ -68,13 +67,13 @@ class HistoricalEdgeOnlyOperationsDiskTest {
                 val tx = begin()
                 val source = load(ids[0]); val target = load(ids[1])
                 val operations = scope.open(this)
-                assertNull(operations.linkedRow("Issue", "reviewer", "Owner", source, descriptor))
-                operations.setLink("Issue", "reviewer", "Owner", source, null, descriptor)
+                assertNull(operations.linkedRow(reviewer, source))
+                operations.setLink(reviewer, source, null)
                 assertNull(schema.getClass(label))
                 assertTrue(scope.createdHistoricalEdges.isEmpty())
-                operations.setLink("Issue", "reviewer", "Owner", source, target, descriptor)
+                operations.setLink(reviewer, source, target)
                 assertEquals(setOf(label), scope.createdHistoricalEdges)
-                assertSame(target, operations.linkedRow("Issue", "reviewer", "Owner", source, descriptor))
+                assertSame(target, operations.linkedRow(reviewer, source))
                 assertNull(schema.getClass("Issue").getProperty("out_$label"))
                 assertNull(schema.getClass("Owner").getProperty("in_$label"))
                 assertEquals("one", schema.getClass(label).getCustom(RETIRED_BAG))
@@ -87,7 +86,7 @@ class HistoricalEdgeOnlyOperationsDiskTest {
                 val scope = RelationshipPlan.create(capture).acquireOriginal(this)
                 val operations = scope.open(this)
                 val source = load(ids[0]); val target = load(ids[1])
-                assertSame(target, operations.linkedRow("Issue", "reviewer", "Owner", source, descriptor))
+                assertSame(target, operations.linkedRow(reviewer, source))
                 assertNotNull(source.bag("out_$label"))
                 assertNull(schema.getClass("Issue").getProperty("out_$label"))
             }
@@ -107,19 +106,19 @@ class HistoricalEdgeOnlyOperationsDiskTest {
                 tx.commit()
                 rows.map { it.identity.key() }
             }
-            val many = ScriptRelationship(ScriptRelationshipEnd("Issue", "watchers", _0_n), "Owner")
+            val many = directed(zeroOrMany("Issue", "watchers"), "Owner")
             val scope = committed { RelationshipPlan.create(capture).acquireOriginal(this) }
             begin().let { tx ->
                 val source = load(ids[0]); val target = load(ids[1])
                 val operations = scope.open(this)
-                assertEquals(emptyList(), operations.linkedRows("Issue", "watchers", "Owner", source, many))
-                operations.removeLink("Issue", "watchers", "Owner", source, target, many)
+                assertEquals(emptyList(), operations.linkedRows(many, source))
+                operations.removeLink(many, source, target)
                 assertNull(schema.getClass("watchers_link"))
-                operations.addLink("Issue", "watchers", "Owner", source, target, many)
-                assertEquals(listOf(target), operations.linkedRows("Issue", "watchers", "Owner", source, many))
+                operations.addLink(many, source, target)
+                assertEquals(listOf(target), operations.linkedRows(many, source))
                 assertEquals("many", schema.getClass("watchers_link").getCustom(RETIRED_BAG))
-                operations.removeLink("Issue", "watchers", "Owner", source, target, many)
-                assertEquals(emptyList(), operations.linkedRows("Issue", "watchers", "Owner", source, many))
+                operations.removeLink(many, source, target)
+                assertEquals(emptyList(), operations.linkedRows(many, source))
                 operations.finish()
                 tx.commit()
             }
@@ -142,9 +141,9 @@ class HistoricalEdgeOnlyOperationsDiskTest {
             val scope = committed { RelationshipPlan.create(capture).acquireOriginal(this) }
             begin().let { tx ->
                 val operations = scope.open(this)
-                val required = descriptor.copy(forward = descriptor.forward.copy(cardinality = _1))
+                val required = directed(requiredOne("Issue", "reviewer"), "Owner")
                 assertFailsWith<IllegalStateException> {
-                    operations.linkedRow("Issue", "reviewer", "Owner", load(id), required)
+                    operations.linkedRow(required, load(id))
                 }
                 assertNull(schema.getClass(label))
                 tx.rollback()
@@ -181,16 +180,16 @@ class HistoricalEdgeOnlyOperationsDiskTest {
             begin().let { tx ->
                 val operations = scope.open(this)
                 val source = load(ids[0]); val old = load(ids[1]); val replacement = load(ids[2])
-                assertSame(old, operations.linkedRow("Issue", "reviewer", "Owner", source, descriptor))
-                operations.setLink("Issue", "reviewer", "Owner", source, replacement, descriptor)
-                assertSame(replacement, operations.linkedRow("Issue", "reviewer", "Owner", source, descriptor))
+                assertSame(old, operations.linkedRow(reviewer, source))
+                operations.setLink(reviewer, source, replacement)
+                assertSame(replacement, operations.linkedRow(reviewer, source))
                 assertTrue(scope.createdHistoricalEdges.isEmpty())
                 operations.finish()
                 tx.commit()
             }
             committed {
                 val operations = RelationshipPlan.create(capture).acquireOriginal(this).open(this)
-                assertSame(load(ids[2]), operations.linkedRow("Issue", "reviewer", "Owner", load(ids[0]), descriptor))
+                assertSame(load(ids[2]), operations.linkedRow(reviewer, load(ids[0])))
             }
             begin().let { tx ->
                 val bag = schema.getClass("Issue").createProperty("out_$label",
@@ -202,7 +201,7 @@ class HistoricalEdgeOnlyOperationsDiskTest {
             }
             committed {
                 val operations = RelationshipPlan.create(capture).acquireOriginal(this).open(this)
-                assertSame(load(ids[2]), operations.linkedRow("Issue", "reviewer", "Owner", load(ids[0]), descriptor))
+                assertSame(load(ids[2]), operations.linkedRow(reviewer, load(ids[0])))
                 assertNull(schema.getClass("Owner").getProperty("in_$label"))
             }
             begin().let { tx ->
@@ -212,7 +211,7 @@ class HistoricalEdgeOnlyOperationsDiskTest {
             committed {
                 val operations = RelationshipPlan.create(capture).acquireOriginal(this).open(this)
                 assertFailsWith<IllegalStateException> {
-                    operations.linkedRow("Issue", "reviewer", "Owner", load(ids[0]), descriptor)
+                    operations.linkedRow(reviewer, load(ids[0]))
                 }
             }
         }
@@ -239,7 +238,7 @@ class HistoricalEdgeOnlyOperationsDiskTest {
                 val scope = committed { RelationshipPlan.create(capture).acquireOriginal(this) }
                 begin().let { tx ->
                     val operations = scope.open(this)
-                    assertFails { operations.linkedRow("Issue", "reviewer", "Owner", load(id), descriptor) }
+                    assertFails { operations.linkedRow(reviewer, load(id)) }
                     assertTrue(scope.createdHistoricalEdges.isEmpty())
                     tx.rollback()
                 }
@@ -269,7 +268,7 @@ class HistoricalEdgeOnlyOperationsDiskTest {
             val scope = committed { RelationshipPlan.create(capture).acquireOriginal(this) }
             begin().let { tx ->
                 val operations = scope.open(this)
-                assertFails { operations.linkedRow("Issue", "reviewer", "Owner", load(id), descriptor) }
+                assertFails { operations.linkedRow(reviewer, load(id)) }
                 tx.rollback()
             }
         }

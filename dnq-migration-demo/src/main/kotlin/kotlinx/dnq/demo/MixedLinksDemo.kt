@@ -24,9 +24,10 @@ import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
-import kotlinx.dnq.migration.MigrationHistoricalDirectedLink
-import kotlinx.dnq.migration.MigrationLinkCollection
 import kotlinx.dnq.migration.MigrationScript
+import kotlinx.dnq.migration.directed
+import kotlinx.dnq.migration.optionalOne
+import kotlinx.dnq.migration.zeroOrMany
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink0_1
 import kotlinx.dnq.xdLink0_N
@@ -37,6 +38,9 @@ private const val DATABASE = "mixed-links"
 private const val MARKER = "xd-1293-mixed-links"
 private const val ASSIGN = "assign-project-and-review-team"
 private const val SUMMARIZE = "summarize-review-team"
+private val reviewerLink = directed(optionalOne("Issue", "reviewer"), "Reviewer")
+private val projectLink = directed(optionalOne("Issue", "project"), "Project")
+private val watchersLink = directed(zeroOrMany("Issue", "watchers"), "Watcher")
 private val completed = setOf(ASSIGN, SUMMARIZE)
 private val before = mapOf("ISSUE-42" to "Kai / - / Ada, Bea", "ISSUE-17" to "Sam / - / Bea, Cam")
 private val after = before + ("ISSUE-42" to "Sam / Core / Ada, Cam")
@@ -65,24 +69,18 @@ internal fun runMixedLinksDemo(base: Path, phase: DemoPhase) {
         if (create) return@buildList
         add(MigrationScript(ASSIGN) {
             ran += ASSIGN
-            val reviewer = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
-            val project = MigrationHistoricalDirectedLink("Issue", "project", "Project")
-            val watchers = MigrationLinkCollection("Issue", "watchers", "Watcher")
             val issue = rows("Issue").single { it.requireText("name") == "ISSUE-42" }
-            issue.setLink(reviewer, rows("Reviewer").single { it.requireText("name") == "Sam" })
-            issue.setLink(project, rows("Project").single())
+            issue.setLink(reviewerLink, rows("Reviewer").single { it.requireText("name") == "Sam" })
+            issue.setLink(projectLink, rows("Project").single())
             val members = rows("Watcher").associateBy { it.requireText("name") }
-            issue.addLink(watchers, members.getValue("Cam"))
-            issue.removeLink(watchers, members.getValue("Bea"))
+            issue.addLink(watchersLink, members.getValue("Cam"))
+            issue.removeLink(watchersLink, members.getValue("Bea"))
         })
         if (!v2) add(MigrationScript(SUMMARIZE) {
             ran += SUMMARIZE
-            val reviewer = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
-            val project = MigrationHistoricalDirectedLink("Issue", "project", "Project")
-            val watchers = MigrationLinkCollection("Issue", "watchers", "Watcher")
             for (issue in rows("Issue")) {
-                val text = summary(issue.linkedRow(reviewer)?.requireText("name"), issue.linkedRow(project)?.requireText("name"),
-                    issue.linkedRows(watchers).map { it.requireText("name") })
+                val text = summary(issue.linkedRow(reviewerLink)?.requireText("name"), issue.linkedRow(projectLink)?.requireText("name"),
+                    issue.linkedRows(watchersLink).map { it.requireText("name") })
                 check(text == after.getValue(issue.requireText("name"))) { "Unexpected pending assignments: $text" }
                 issue.writeText("summary", text)
             }

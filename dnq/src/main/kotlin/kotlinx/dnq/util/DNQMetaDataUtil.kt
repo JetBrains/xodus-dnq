@@ -574,7 +574,7 @@ internal fun XdHierarchyNode.exactCompositeMembers(
         val extensionGetter = if (installedExtensions.isNotEmpty() && reference is CallableReference) {
             reference.javaGetter?.takeIf { Modifier.isStatic(it.modifiers) }
         } else null
-        val getter = extensionGetter ?: RelationshipMemberSelection.memberGetter(reference, source)
+        val getter = extensionGetter ?: memberGetter(reference, source)
         val key = reference.name
         val host = requireNotNull(generateSequence(this) { it.parentNode }
             .firstOrNull { key in it.simpleProperties || key in it.linkProperties }) {

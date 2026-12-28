@@ -114,7 +114,7 @@ internal fun <Result> DatabaseSessionEmbedded.inPhysicalIndexView(
 }
 
 internal class PhysicalIndexView(
-    private val session: DatabaseSessionEmbedded,
+    internal val session: DatabaseSessionEmbedded,
     private val reads: PhysicalIndexReads,
     private val allowScalarPredecessor: Boolean,
 ) {
@@ -134,7 +134,7 @@ internal class PhysicalIndexView(
     private fun collectionNames(owner: SchemaClass): Set<String?>? = lookups.coverage(session, owner)
         .takeIf { it.isNotEmpty() && null !in it && it.size == lookups.collectionIds(owner).size }
 
-    private inline fun <Result> compareCatalog(
+    internal fun <Result> compareCatalog(
         name: String,
         rejected: (IndexDefinitionCheck) -> Result,
         compare: (Index?) -> Result
@@ -173,12 +173,6 @@ internal class PhysicalIndexView(
         }
         if (failure != null) throw failure.rejection(name)
     }
-
-    /** Only after compatible comparison in this view. Recheck that the same roster handle is still installed. */
-    fun compareEntries(name: String, remaining: MutableSet<NativeIndexEntry>): NativeIndexEntryCheck =
-        compareCatalog(name, NativeIndexEntryCheck::DefinitionRejected) { index ->
-            session.compareEntries(checkNotNull(index), remaining)
-        }
 
     fun compareScalar(planned: PhysicalIndexDefinition): IndexDefinitionCheck = compareScalar(planned, exactVertexScope = false)
 

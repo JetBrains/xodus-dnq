@@ -1968,7 +1968,7 @@ class ScalarMigrationStartupTest {
 
     @Test
     fun buildsNativeIndexAfterOperationLocalLinksAndRecoversWithoutReplay() = isolated(directIndex = true) {
-        val link = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
+        val link = directed(optionalOne("Issue", "reviewer"), "Reviewer")
         val nativeName = "Issue_out_reviewer_link_scope_unique"
         val retry = "local-retry"
         val cold = "local-cold"
@@ -2097,7 +2097,7 @@ class ScalarMigrationStartupTest {
 
     @Test
     fun backfillsReviewersBeforeBuildingNativeIndexAndRecoversWithoutReplay() = isolated(directIndex = true) {
-        val link = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
+        val link = directed(optionalOne("Issue", "reviewer"), "Reviewer")
         val nativeName = "Issue_out_reviewer_link_scope_unique"
         val retry = "retry"
         val cold = "cold"
@@ -2226,7 +2226,7 @@ class ScalarMigrationStartupTest {
         install(NativeIndexedIssue, Reviewer)
         val scripts = listOf(MigrationScript("fix-both-components") {
             val issue = rows("Issue").maxBy { it.localId }
-            val reviewer = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
+            val reviewer = directed(optionalOne("Issue", "reviewer"), "Reviewer")
             assertEquals("Kai", issue.linkedRow(reviewer)?.requireText("name"))
             issue.writeValue("scope", Int::class, 2)
             issue.setLink(reviewer, rows("Reviewer").single { it.requireText("name") == "Sam" })
@@ -2328,7 +2328,7 @@ class ScalarMigrationStartupTest {
 
     @Test
     fun buildsTwoNativeIndexesAfterRequiredDataAndResumesAfterTheSecondFails() = isolated(directIndex = true) {
-        val projectLink = MigrationHistoricalDirectedLink("Issue", "project", "Project")
+        val projectLink = directed(requiredOne("Issue", "project"), "Project")
         val reviewerIndex = "Issue_out_reviewer_link_scope_unique"
         val projectIndex = "Issue_out_project_link_scope_unique"
         install(ScheduledIndexIssueV1, Reviewer, IssueProject)
@@ -2482,7 +2482,7 @@ class ScalarMigrationStartupTest {
 
     @Test
     fun retainsInstalledIndexAcrossRequirednessChangesAndTracksBothEdits() = isolated(directIndex = true) {
-        val link = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
+        val link = directed(optionalOne("Issue", "reviewer"), "Reviewer")
         val indexName = "Issue_out_reviewer_link_scope_unique"
         fun physicalId() = readDisk { session ->
             assertNotNull(session.sharedContext.indexManager.getIndex(session, indexName)).indexId
@@ -3490,7 +3490,7 @@ class ScalarMigrationStartupTest {
 
     @Test
     fun combinesHistoricalReviewerAndQueueAcrossSkippedVersion() = isolated {
-        val link = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
+        val link = directed(optionalOne("Issue", "reviewer"), "Reviewer")
         val queue = MigrationIntermediateScalar("Issue", "normalizedQueue", String::class)
         val before = mapOf("moving" to "left", "stay-left" to "left", "stay-right" to "right")
         val after = before + ("moving" to "right")
@@ -3618,19 +3618,21 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
-    fun refusesPendingHistoricalReviewerWhenItsLayoutWasNeverInstalled() = isolated {
+    fun installsHistoricalReviewerOnFirstUseAndRollsBackWhenItsConsumerFails() = isolated {
         install(IssueWithoutReviewer, Reviewer)
-        start(CREATE_ONLY) { store ->
+        val (issueId, reviewerId) = start(CREATE_ONLY) { store ->
             store.transactional {
-                IssueWithoutReviewer.new { name = "moving" }
-                Reviewer.new { name = "right" }
+                val issue = IssueWithoutReviewer.new { name = "moving" }
+                val reviewer = Reviewer.new { name = "right" }
+                issue.xdId to reviewer.xdId
             }
         }
+        assertNoHistoricalReviewerLayout()
         install(HistoricalIssueV3, Reviewer)
         val catalog = HistoricalReviewerCatalog()
-        val refused = rejectStart(OPEN_EXISTING, catalog.scripts)
-        assertTrue(refused.message.orEmpty().contains("reviewer", ignoreCase = true), "$refused")
-        assertEquals(listOf("move-reviewer"), catalog.executions)
+        val failure = rejectStart(OPEN_EXISTING, catalog.scripts)
+        assertTrue(generateSequence(failure) { it.cause }.any { it === catalog.injected }, "$failure")
+        assertEquals(listOf("move-reviewer", "record-reviewer"), catalog.executions)
         assertNoHistoricalReviewerLayout()
         readDisk { session ->
             session.schema.getClass("Issue").getProperty("reviewerName")?.let { assertFalse(it.isMandatory || it.isNotNull) }
@@ -3638,9 +3640,34 @@ class ScalarMigrationStartupTest {
                 val issue = rows.entityStream().iterator().asSequence().single() as EntityImpl
                 assertNull(issue.getProperty<String>("reviewerName"))
             }
-            val state = ScalarMigrationScripts(catalog.scripts).readState(session)
-            assertEquals(listOf("move-reviewer", "record-reviewer"), state.pendingIds)
+            assertEquals(listOf("move-reviewer", "record-reviewer"), ScalarMigrationScripts(catalog.scripts).pendingIds(session))
         }
+
+        catalog.failConsumer = false
+        fun assertReopened() = start(OPEN_EXISTING, catalog.scripts) { store ->
+            assertNull(assertNotNull(store.modelMetaData).getEntityMetaData("Issue")?.getAssociationEndMetaData("reviewer"))
+            store.transactional {
+                assertEquals(issueId, HistoricalIssueV3.all().toList().single().xdId)
+                assertEquals("right", HistoricalIssueV3.all().toList().single().reviewerName)
+                assertEquals(reviewerId, Reviewer.all().toList().single().xdId)
+            }
+        }
+        assertReopened()
+        assertEquals(listOf("move-reviewer", "record-reviewer", "move-reviewer", "record-reviewer"), catalog.executions)
+        assertHistoricalReviewers(NAME, mapOf("moving" to "right"))
+        readDisk { session ->
+            val edge = assertNotNull(session.schema.getClass("reviewer_link"))
+            assertEquals("one", edge.getCustom(RETIRED_BAG))
+            assertEquals("Issue", edge.getProperty("out").linkedClass.name)
+            assertEquals("Reviewer", edge.getProperty("in").linkedClass.name)
+            assertTrue(session.schema.indexExists("reviewer_link_in_out_unique"))
+            assertNull(session.schema.getClass("Issue").getProperty("out_reviewer_link"))
+            assertNull(session.schema.getClass("Reviewer").getProperty("in_reviewer_link"))
+            assertTrue(ScalarMigrationScripts(catalog.scripts).pendingIds(session).isEmpty())
+        }
+        assertReopened()
+        assertEquals(listOf("move-reviewer", "record-reviewer", "move-reviewer", "record-reviewer"), catalog.executions)
+        assertHistoricalReviewers(NAME, mapOf("moving" to "right"))
     }
 
     private fun assertHistoricalReviewers(database: String, expected: Map<String, String?>) = readDisk(database) { session ->
@@ -3673,7 +3700,7 @@ class ScalarMigrationStartupTest {
         var failConsumer = true
         val move = MigrationScript("move-reviewer") {
             executions += "move-reviewer"
-            val link = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
+            val link = directed(optionalOne("Issue", "reviewer"), "Reviewer")
             val issue = rows("Issue").single { it.requireText("name") == "moving" }
             val right = rows("Reviewer").single { it.requireText("name") == "right" }
             issue.setLink(link, right)
@@ -3692,32 +3719,35 @@ class ScalarMigrationStartupTest {
 
     @Test
     fun directlyBackfillsRequiredProjectsAndRecoversCommittedReadinessWithoutReplay() = isolated {
-        val link = MigrationHistoricalDirectedLink("Issue", "project", "Project")
         val expected = mapOf("alpha" to "a", "beta" to "b", "gamma" to "a")
         val backfillId = "direct-backfill-project"
         val observerId = "direct-observe-project"
         val attempt = listOf(backfillId, observerId)
         val abort = IllegalStateException("after required-project assignments")
-        fun catalog(executions: MutableList<String>, fail: () -> Boolean = { false }) = listOf(
-            MigrationScript(backfillId) {
-                executions += backfillId
-                val projects = rows("Project").groupBy { it.requireText("code") }
-                val assignments = rows("Issue").mapNotNull { issue ->
-                    val code = issue.requireText("projectCode")
-                    val matches = projects[code].orEmpty()
-                    check(matches.size <= 1) { "Ambiguous project code: $code" }
-                    matches.singleOrNull()?.let { issue to it }
-                }
-                for ((issue, target) in assignments) issue.setLink(link, target)
-            },
-            MigrationScript(observerId) {
-                executions += observerId
-                assertEquals(expected, rows("Issue").associate {
-                    it.requireText("name") to it.linkedRow(link)?.requireText("code")
-                })
-                if (fail()) throw abort
-            },
-        )
+        fun catalog(executions: MutableList<String>, required: Boolean = false, fail: () -> Boolean = { false }): List<MigrationScript> {
+            val link = if (required) directed(requiredOne("Issue", "project"), "Project")
+                else directed(optionalOne("Issue", "project"), "Project")
+            return listOf(
+                MigrationScript(backfillId) {
+                    executions += backfillId
+                    val projects = rows("Project").groupBy { it.requireText("code") }
+                    val assignments = rows("Issue").mapNotNull { issue ->
+                        val code = issue.requireText("projectCode")
+                        val matches = projects[code].orEmpty()
+                        check(matches.size <= 1) { "Ambiguous project code: $code" }
+                        matches.singleOrNull()?.let { issue to it }
+                    }
+                    for ((issue, target) in assignments) issue.setLink(link, target)
+                },
+                MigrationScript(observerId) {
+                    executions += observerId
+                    assertEquals(expected, rows("Issue").associate {
+                        it.requireText("name") to it.linkedRow(link)?.requireText("code")
+                    })
+                    if (fail()) throw abort
+                },
+            )
+        }
 
         val direct = "direct"
         val stepped = "stepped"
@@ -3758,7 +3788,7 @@ class ScalarMigrationStartupTest {
 
         val directRuns = mutableListOf<String>()
         var fail = true
-        val directCatalog = catalog(directRuns) { fail }
+        val directCatalog = catalog(directRuns, required = true) { fail }
         install(ProjectCodeIssueV3, CodedProject)
         assertSame(abort, rejectStart(OPEN_EXISTING, directCatalog, direct))
         assertEquals(attempt, directRuns)
@@ -3773,7 +3803,7 @@ class ScalarMigrationStartupTest {
         fail = false
 
         val interruptedRuns = mutableListOf<String>()
-        val interruptedCatalog = catalog(interruptedRuns)
+        val interruptedCatalog = catalog(interruptedRuns, required = true)
         val scripts = ScalarMigrationScripts(interruptedCatalog)
         val runner = ScalarMigrationRunner(XdModel.captureMigrationDeclarations(), scripts, OPEN_EXISTING)
         // Commit using the production write path, deliberately omit readiness.
@@ -3826,7 +3856,7 @@ class ScalarMigrationStartupTest {
 
     @Test
     fun fillsMissingProjectInPendingScriptBeforeMakingLinkRequired() = isolated {
-        val link = MigrationHistoricalDirectedLink("Issue", "project", "Project")
+        val link = directed(optionalOne("Issue", "project"), "Project")
         val backfilled = mapOf("alpha" to "a", "beta" to "b", "unmatched" to null)
         val required = backfilled + ("unmatched" to "repair")
         val executions = mutableListOf<String>()
@@ -3921,7 +3951,7 @@ class ScalarMigrationStartupTest {
             }
         }
         install(RelaxedProjectIssue, CodedProject)
-        val link = MigrationHistoricalDirectedLink("Issue", "project", "Project")
+        val link = directed(optionalOne("Issue", "project"), "Project")
         var runs = 0
         var fail = true
         val abort = IllegalStateException("abort after releasing project and code")
@@ -3990,7 +4020,7 @@ class ScalarMigrationStartupTest {
         val catalog = listOf(MigrationScript("set-project") {
             runs++
             for (issue in rows("Issue")) {
-                issue.setLink(MigrationHistoricalDirectedLink("Issue", "project", "Project"), rows("Project").single())
+                issue.setLink(directed(requiredOne("Issue", "project"), "Project"), rows("Project").single())
             }
         })
         start(OPEN_EXISTING, catalog) { store ->
@@ -4023,8 +4053,8 @@ class ScalarMigrationStartupTest {
             }
         }
         install(RequiredRoutingIssue, Reviewer, IssueProject, DirectedWatcher)
-        val link = MigrationHistoricalDirectedLink("Issue", "project", "Project")
-        val watchers = MigrationLinkCollection("Issue", "watchers", "Watcher")
+        val link = directed(requiredOne("Issue", "project"), "Project")
+        val watchers = directed(zeroOrMany("Issue", "watchers"), "Watcher")
         val assign = MigrationScript("assign-first") {
             val issue = rows("Issue").single { it.requireText("name") == "first" }
             issue.addLink(watchers, rows("Watcher").single())
@@ -4073,9 +4103,9 @@ class ScalarMigrationStartupTest {
         data class Links(val reviewer: String?, val project: String?, val watchers: Set<String>) {
             fun summary() = "${reviewer ?: "-"}|${project ?: "-"}|${watchers.sorted().joinToString(",")}"
         }
-        val reviewer = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
-        val project = MigrationHistoricalDirectedLink("Issue", "project", "Project")
-        val watchers = MigrationLinkCollection("Issue", "watchers", "Watcher")
+        val reviewer = directed(optionalOne("Issue", "reviewer"), "Reviewer")
+        val project = directed(optionalOne("Issue", "project"), "Project")
+        val watchers = directed(zeroOrMany("Issue", "watchers"), "Watcher")
         val original = mapOf(
             "moving" to Links("left", null, setOf("keep")),
             "untouched" to Links("right", null, setOf("add", "stay")),
@@ -4282,7 +4312,7 @@ class ScalarMigrationStartupTest {
 
     @Test
     fun createsOperationLocalProjectLayoutWithOrWithoutAssignmentsAndRollsBackOnFailure() = isolated {
-        val link = MigrationHistoricalDirectedLink("Issue", "project", "Project")
+        val link = directed(optionalOne("Issue", "project"), "Project")
         val expected = mapOf("alpha" to "a", "beta" to "b", "unmatched" to null)
         val trial = "first-use"
         val unassigned = "unassigned"
@@ -4423,7 +4453,7 @@ class ScalarMigrationStartupTest {
 
     @Test
     fun addsAProjectLinkWithAtomicRetryAndNoReplay() = isolated {
-        val link = MigrationHistoricalDirectedLink("Issue", "project", "Project")
+        val link = directed(optionalOne("Issue", "project"), "Project")
         val preparedEdge = "project_link"
         val retry = "retry"
         val ambiguous = "ambiguous"
@@ -4448,7 +4478,7 @@ class ScalarMigrationStartupTest {
         val wrongDescriptor = MigrationScript("wrong-project-description") {
             wrongDescriptorRan = true
             val issue = rows("Issue").single { it.requireText("name") == "alpha" }
-            issue.setLink(MigrationHistoricalDirectedLink("Issue", "otherProject", "Project"), rows("Project").first())
+            issue.setLink(directed(requiredOne("Issue", "project"), "Project"), rows("Project").first())
         }
         rejectStart(OPEN_EXISTING, listOf(wrongDescriptor), retry)
         assertTrue(wrongDescriptorRan)
@@ -4528,7 +4558,7 @@ class ScalarMigrationStartupTest {
         install(ReviewIssue, Reviewer)
         val observations = mutableListOf<String>()
         val v2 = MigrationScript("read-reviewer") {
-            val reviewer = MigrationHistoricalDirectedLink("ReviewIssue", "reviewer", "Reviewer")
+            val reviewer = directed(optionalOne("ReviewIssue", "reviewer"), "Reviewer")
             observations += "V2:" + assertNotNull(rows(reviewer.owner).single().linkedRow(reviewer)).requireText("name")
         }
         val v3 = MigrationScript("check-reviewer") {
@@ -4559,8 +4589,8 @@ class ScalarMigrationStartupTest {
 
     @Test
     fun commitsInstalledLinkEditsAndHistoryBeforeRuntimeOpens() = isolated {
-        val reviewer = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
-        val project = MigrationHistoricalDirectedLink("Issue", "project", "Project")
+        val reviewer = directed(optionalOne("Issue", "reviewer"), "Reviewer")
+        val project = directed(optionalOne("Issue", "project"), "Project")
         val before = mapOf("moving" to ("left" to "current"), "untouched" to ("right" to "other"))
         val after = before + ("moving" to ("right" to "other"))
         val trial = "pair"
@@ -4672,8 +4702,8 @@ class ScalarMigrationStartupTest {
         install(DualLinkIssue, Reviewer, IssueProject)
         val changes = listOf(
             MigrationScript("move-author-and-reviewers") {
-                val author = MigrationHistoricalDirectedLink("Issue", "author", "Reviewer")
-                val reviewer = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
+                val author = directed(optionalOne("Issue", "author"), "Reviewer")
+                val reviewer = directed(optionalOne("Issue", "reviewer"), "Reviewer")
                 val sam = rows("Reviewer").single { it.requireText("name") == "Sam" }
                 for (issue in rows("Issue")) {
                     if (issue.requireText("name") == "second") issue.setLink(author, sam)
@@ -4681,7 +4711,7 @@ class ScalarMigrationStartupTest {
                 }
             },
             MigrationScript("resolve-reviewer-conflict") {
-                val reviewer = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
+                val reviewer = directed(optionalOne("Issue", "reviewer"), "Reviewer")
                 val first = rows("Issue").single { it.requireText("name") == "first" }
                 assertEquals("Sam", first.linkedRow(reviewer)?.requireText("name"))
                 first.setLink(reviewer, rows("Reviewer").single { it.requireText("name") == "Kai" })
@@ -4738,8 +4768,8 @@ class ScalarMigrationStartupTest {
         }
         start(OPEN_EXISTING) { assertOrdinary(it, moved = false) }
 
-        val reviewer = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
-        val wrongProject = MigrationHistoricalDirectedLink("Issue", "otherProject", "Project")
+        val reviewer = directed(optionalOne("Issue", "reviewer"), "Reviewer")
+        val wrongProject = directed(requiredOne("Issue", "project"), "Project")
         val executions = mutableListOf<String>()
         val attempt = listOf("move-reviewer-only", "observe-and-check-description")
         var attemptWrongProject = true
@@ -4761,7 +4791,7 @@ class ScalarMigrationStartupTest {
         }
         val catalog = listOf(move, observe)
         val failed = rejectStart(OPEN_EXISTING, catalog)
-        assertTrue(failed.message.orEmpty().contains("otherProject"), "The post-move wrong descriptor must be refused: $failed")
+        assertTrue(failed.message.orEmpty().contains("project"), "The post-move wrong-width descriptor must be refused: $failed")
         assertEquals(attempt, executions)
         readDisk { session ->
             val state = ScalarMigrationScripts(catalog).readState(session)

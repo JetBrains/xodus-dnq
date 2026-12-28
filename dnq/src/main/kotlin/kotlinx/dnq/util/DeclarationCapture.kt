@@ -56,6 +56,10 @@ import java.lang.reflect.ParameterizedType
 import java.util.Arrays
 import java.util.Collections
 import java.util.IdentityHashMap
+import kotlin.jvm.internal.CallableReference
+import kotlin.jvm.internal.MutablePropertyReference1Impl
+import kotlin.jvm.internal.PropertyReference1Impl
+import kotlin.reflect.KClass
 import kotlin.reflect.KProperty1
 import kotlin.reflect.full.declaredMemberProperties
 import kotlin.reflect.jvm.javaGetter
@@ -781,7 +785,7 @@ private class TypeCapture(
                 ?: return null
             return identities.trustedLinks[slot.property]
         }
-        val getter = RelationshipMemberSelection.memberGetter(reference, entityClass)
+        val getter = memberGetter(reference, entityClass)
         if (getter.declaringClass !== entityClass) return null
         val slot = linkProperties.entries.singleOrNull { (key, slot) ->
             hasRegisteredPropertyOrigin(key, slot) && slot.property.javaGetter == getter
@@ -970,6 +974,25 @@ private class TypeCapture(
         }
         return descriptors to membership
     }
+}
+
+internal fun memberGetter(reference: KProperty1<*, *>, source: Class<*>): Method {
+    // Reject opaque implementations before inspecting their virtual metadata. Only ordinary
+    // compiler-generated unbound property references are operands of this entry point.
+    val type = reference.javaClass
+    require(reference is CallableReference &&
+        (type.superclass === PropertyReference1Impl::class.java ||
+            type.superclass === MutablePropertyReference1Impl::class.java) &&
+        type.getDeclaredAnnotation(Metadata::class.java)?.kind == 3 &&
+        reference.boundReceiver === CallableReference.NO_RECEIVER) { "Expected an unbound member reference" }
+    val receiver = requireNotNull(reference.owner as? KClass<*>) { "Expected a member, not an extension" }.java
+    require(receiver.isAssignableFrom(source)) { "Incompatible query receiver for ${source.name}" }
+    val method = requireNotNull(reference.javaGetter) { "Missing JVM member getter" }
+    require(method.declaringClass.isAssignableFrom(receiver) && method.parameterCount == 0 &&
+        !Modifier.isStatic(method.modifiers) && !method.isBridge && !method.isSynthetic) {
+        "Unproved member getter $method"
+    }
+    return method
 }
 
 private fun reflectedLogicalType(property: KProperty1<*, *>): LogicalScalarType? {

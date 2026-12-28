@@ -66,7 +66,7 @@ class AbsentRelationshipScalingTest {
                         query("select from $ISSUE order by localEntityId").use { rows ->
                             rows.vertexStream().iterator().forEachRemaining {
                                 val issue = it as VertexEntityImpl
-                                assertNull(ops.linkedRow(ISSUE, NAME, PROJECT, issue, projectLink.definition))
+                                assertNull(ops.linkedRow(projectLink, issue))
                                 reads++
                                 last = issue
                             }
@@ -77,8 +77,7 @@ class AbsentRelationshipScalingTest {
                         assertAbsent()
                         val source = assertNotNull(last)
                         if (lastMatch) {
-                            ops.setLink(ISSUE, NAME, PROJECT, source, candidateRow(PROJECT, "p$size"),
-                                projectLink.definition)
+                            ops.setLink(projectLink, source, candidateRow(PROJECT, "p$size"))
                         }
                         ops.finish()
                         assertEquals(if (lastMatch) 1L else 0L, work.operations)

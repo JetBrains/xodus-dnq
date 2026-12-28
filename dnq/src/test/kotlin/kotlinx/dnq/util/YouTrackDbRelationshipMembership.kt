@@ -17,6 +17,7 @@ package kotlinx.dnq.util
 
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
+import jetbrains.exodus.query.metadata.readMembers
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.*
 import kotlinx.dnq.util.LinkStorageRole.*

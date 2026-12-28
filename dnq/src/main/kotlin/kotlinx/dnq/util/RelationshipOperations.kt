@@ -16,19 +16,14 @@
 package kotlinx.dnq.util
 
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
-import com.jetbrains.youtrackdb.internal.core.db.record.record.Edge
-import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINK
-import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.edgeClassName
-import jetbrains.exodus.query.metadata.AssociationEndCardinality
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
-import jetbrains.exodus.query.metadata.legacyIndexName
-import kotlinx.dnq.migration.RETIRED_BAG
+import kotlinx.dnq.migration.MigrationLink
+import kotlinx.dnq.migration.MigrationLink.Kind.Many
+import kotlinx.dnq.migration.MigrationLink.Kind.One
 import kotlinx.dnq.migration.ScriptRelationship
-import kotlinx.dnq.migration.ScriptRelationshipEnd
 
 /** One transaction, with a logical view for each script definition over shared physical edits. */
 internal class RelationshipOperations(
@@ -39,25 +34,15 @@ internal class RelationshipOperations(
     private val admittedIndexes: Set<String>,
     private val createdHistoricalEdges: MutableSet<String>,
 ) {
-    private class End(
-        val group: RelationshipGroup, val binding: ExpectedRelationshipBinding,
-        val cardinality: AssociationEndCardinality = binding.use.end.declaration.cardinality,
-    )
-
     private val tx = session.activeTransaction
     private val capture = plan.capture
-    private val mapping = plan.mapping
     private val original = layouts.associateBy { it.group }
     private val current = buildMap {
         for (layout in layouts) for (binding in layout.group.directions) {
-            val end = End(layout.group, binding)
-            for (owner in binding.use.effectiveSources) {
-                val key = StoredLink(owner, binding.use.end.declaration.databaseName, binding.use.target)
-                check(put(key, end) == null) { "Ambiguous current relationship [$owner.${key.name}]" }
-            }
+            val key = binding.storedLink()
+            check(put(key, layout.group) == null) { "Ambiguous current relationship [$key]" }
         }
     }
-    private val historical = mutableMapOf<StoredLink, End>()
     private val projection by lazy(LazyThreadSafetyMode.NONE) { ScriptRelationshipProjection(capture) }
     private val scriptGroups = mutableMapOf<ScriptRelationship, RelationshipGroup>()
     private val bindings = mutableMapOf<RelationshipGroup, BoundGroup>()
@@ -83,45 +68,21 @@ internal class RelationshipOperations(
         }
     }
 
-    private fun resolve(link: StoredLink, multiple: Boolean, definition: ScriptRelationship?): End {
+    private fun resolve(link: MigrationLink<*>, multiple: Boolean): RelationshipGroup {
         guard()
-        val resolved = if (definition != null) resolveScript(link, definition)
-        else current[link] ?: historical.getOrPut(link) {
-            val (owner, name, target) = link
-            val visible = capture.declarations.types[owner]?.let { it.ancestors + owner }.orEmpty()
-            require(!multiple && name.isNotBlank() && visible.none { type ->
-                capture.declarations.types.getValue(type).endpoints.any {
-                    it.databaseName.equals(name, ignoreCase = true) || it.property.kotlinName.equals(name, ignoreCase = true)
-                }
-            }) { "No exact declared relationship [$owner.$name]" }
-            val label = edgeClassName(name)
-            require(mapping.hasNoClaimOn(label)) { "Historical link conflicts with the current model [$owner.$name]" }
-            require(session.schema.getClass(label) != null) { "No installed historical link [$owner.$name]" }
-            for (endpoint in listOf(owner, target)) {
-                val types = capture.declarations.types
-                val type = requireNotNull(types[endpoint]) { "Missing modeled relationship endpoint [$endpoint]" }
-                require(type.registrationCategory == NATURAL && !type.isAbstract && type.ancestors.isEmpty() &&
-                    types.values.none { endpoint in it.ancestors }) { "Unsupported existing relationship endpoint [$endpoint]" }
-            }
-            resolveScript(link, ScriptRelationship(ScriptRelationshipEnd(owner, name, _0_1), target))
-        }
-        require(resolved.cardinality.isMultiple == multiple) {
+        require(link.cardinality.isMultiple == multiple) {
             "Wrong cardinality for typed relationship [${link.owner}.${link.name}]"
         }
-        return resolved
+        return scriptGroups.getOrPut(link.definition) { selectScript(link.definition) }
     }
 
-    private fun resolveScript(link: StoredLink, definition: ScriptRelationship): End {
-        val group = scriptGroups.getOrPut(definition) { selectScript(definition) }
-        val binding = group.directions.single { it.storedLink() == link }
-        val selected = definition.forward.takeIf { it.owner == link.owner && it.name == link.name }
-            ?: checkNotNull(definition.reverse)
-        return End(group, binding, selected.cardinality)
+    private fun RelationshipGroup.binding(link: MigrationLink<*>) = directions.single {
+        it.use.source == link.owner && it.use.end.declaration.databaseName == link.name && it.use.target == link.target
     }
 
     private fun selectScript(definition: ScriptRelationship): RelationshipGroup {
         val (owner, name) = definition.forward
-        val candidate = current[StoredLink(owner, name, definition.target)]?.group
+        val candidate = current[StoredLink(owner, name, definition.target)]
         if (candidate != null && (candidate.matches(definition) ||
                 original.getValue(candidate).finalGroup.matches(definition))) return candidate
 
@@ -176,63 +137,54 @@ internal class RelationshipOperations(
     }
 
     private fun read(
-        link: StoredLink, source: VertexEntityImpl, multiple: Boolean, definition: ScriptRelationship?,
+        link: MigrationLink<*>, source: VertexEntityImpl, multiple: Boolean,
     ): Collection<BoundRelationshipEdge> {
-        val end = resolve(link, multiple, definition)
+        val group = resolve(link, multiple)
         operand(source, link.owner)
-        val bound = bind(end.group, create = false)
+        val bound = bind(group, create = false)
         if (bound == null) {
-            check(!end.cardinality.requiresLink) { "Missing required link [${link.owner}.${link.name}]" }
+            check(!link.cardinality.requiresLink) { "Missing required link [${link.owner}.${link.name}]" }
             return emptyList()
         }
-        return bound.read(source, end.binding)
+        return bound.read(source, group.binding(link))
     }
 
     private enum class Edit { SET, ADD, REMOVE }
 
     private fun edit(
-        link: StoredLink, source: VertexEntityImpl, target: VertexEntityImpl?, operation: Edit,
-        definition: ScriptRelationship?,
+        link: MigrationLink<*>, source: VertexEntityImpl, target: VertexEntityImpl?, operation: Edit,
     ) {
-        val end = resolve(link, multiple = operation != Edit.SET, definition)
+        val group = resolve(link, multiple = operation != Edit.SET)
         operand(source, link.owner)
         if (target == null) {
-            require(operation == Edit.SET && end.cardinality == _0_1 && original[end.group]?.installed != false) {
+            require(operation == Edit.SET && link.cardinality == _0_1 && original[group]?.installed != false) {
                 "Clearing requires an installed optional singleton [${link.owner}.${link.name}]"
             }
         } else operand(target, link.target)
-        val bound = bind(end.group, create = target != null && operation != Edit.REMOVE) ?: return
-        val changes = bound.edit(source, target, end.binding, operation)
+        val bound = bind(group, create = target != null && operation != Edit.REMOVE) ?: return
+        val binding = group.binding(link)
+        val changes = bound.edit(source, target, binding, operation)
         if (changedSources.isNotEmpty()) {
-            changedSources[end.binding.label]?.add(source)
+            changedSources[binding.label]?.add(source)
             for (edge in changes.removals) changedSources[edge.binding.expected.label]?.add(edge.source)
             for (edge in changes.additions) changedSources[edge.binding.expected.label]?.add(edge.source)
         }
     }
 
-    fun linkedRow(
-        owner: String, name: String, targetType: String, source: VertexEntityImpl, definition: ScriptRelationship? = null,
-    ): VertexEntityImpl? = read(StoredLink(owner, name, targetType), source, multiple = false, definition)
-        .singleOrNull()?.target
+    fun linkedRow(link: MigrationLink<One>, source: VertexEntityImpl): VertexEntityImpl? =
+        read(link, source, multiple = false).singleOrNull()?.target
 
-    fun linkedRows(
-        owner: String, name: String, targetType: String, source: VertexEntityImpl, definition: ScriptRelationship? = null,
-    ): List<VertexEntityImpl> = read(StoredLink(owner, name, targetType), source, multiple = true, definition).map { it.target }
+    fun linkedRows(link: MigrationLink<Many>, source: VertexEntityImpl): List<VertexEntityImpl> =
+        read(link, source, multiple = true).map { it.target }
 
-    fun setLink(
-        owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl?,
-        definition: ScriptRelationship? = null,
-    ) = edit(StoredLink(owner, name, targetType), source, target, Edit.SET, definition)
+    fun setLink(link: MigrationLink<One>, source: VertexEntityImpl, target: VertexEntityImpl?) =
+        edit(link, source, target, Edit.SET)
 
-    fun addLink(
-        owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl,
-        definition: ScriptRelationship? = null,
-    ) = edit(StoredLink(owner, name, targetType), source, target, Edit.ADD, definition)
+    fun addLink(link: MigrationLink<Many>, source: VertexEntityImpl, target: VertexEntityImpl) =
+        edit(link, source, target, Edit.ADD)
 
-    fun removeLink(
-        owner: String, name: String, targetType: String, source: VertexEntityImpl, target: VertexEntityImpl,
-        definition: ScriptRelationship? = null,
-    ) = edit(StoredLink(owner, name, targetType), source, target, Edit.REMOVE, definition)
+    fun removeLink(link: MigrationLink<Many>, source: VertexEntityImpl, target: VertexEntityImpl) =
+        edit(link, source, target, Edit.REMOVE)
 
     fun finish() {
         guard()

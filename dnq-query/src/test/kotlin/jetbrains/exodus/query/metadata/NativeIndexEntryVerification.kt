@@ -93,6 +93,12 @@ internal fun DatabaseSessionEmbedded.verifyNativeIndexEntries(
     }.also { origin.requireCurrent(this) }
 }
 
+/** Only after compatible comparison in this view. Recheck that the same roster handle is still installed. */
+internal fun PhysicalIndexView.compareEntries(name: String, remaining: MutableSet<NativeIndexEntry>): NativeIndexEntryCheck =
+    compareCatalog(name, NativeIndexEntryCheck::DefinitionRejected) { index ->
+        session.compareEntries(checkNotNull(index), remaining)
+    }
+
 /** Consume the diagnostic's private expectation set without copying its source inventory. */
 internal fun DatabaseSessionEmbedded.compareEntries(
     index: Index, remaining: MutableSet<NativeIndexEntry>

@@ -40,7 +40,15 @@ import jetbrains.exodus.query.metadata.AssociationEndType.UndirectedAssociationE
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.CLEAR
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.FAIL
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
+import kotlinx.dnq.migration.MigrationLink
+import kotlinx.dnq.migration.aggregation
+import kotlinx.dnq.migration.bidirectional
+import kotlinx.dnq.migration.directed
 import kotlinx.dnq.migration.historicalDisk
+import kotlinx.dnq.migration.oneOrMany
+import kotlinx.dnq.migration.optionalOne
+import kotlinx.dnq.migration.requiredOne
+import kotlinx.dnq.migration.zeroOrMany
 import kotlinx.dnq.query.XdMutableQuery
 import kotlinx.dnq.util.CHILD_TO_PARENT_FIELD
 import kotlinx.dnq.util.CompleteDeclarationCapture
@@ -73,6 +81,7 @@ class ExistingRelationshipMoveDiskTest {
     private val capture = capture()
     private val forward = "project_link"
     private val back = "issues_link"
+    private val projectLinks = bidirectional(optionalOne("Issue", "project"), zeroOrMany("Project", "issues"))
 
     @Test
     fun runtimeSelectionRejectsCaseSanitizerAndEntityClassCollisions() {
@@ -116,15 +125,15 @@ class ExistingRelationshipMoveDiskTest {
                 val (issue, oldMember, newMember, _, oldProject) = ids.map { load(it) }
                 val newProject = load(ids[5])
                 val operations = scope.open(this)
-                assertSame(oldProject, operations.linkedRow("Issue", "project", "Project", issue))
-                operations.setLink("Issue", "project", "Project", issue, oldProject)
+                assertSame(oldProject, operations.linkedRow(projectLinks.forward, issue))
+                operations.setLink(projectLinks.forward, issue, oldProject)
                 assertEquals(original, snapshot())
 
-                operations.setLink("Issue", "project", "Project", issue, newProject)
+                operations.setLink(projectLinks.forward, issue, newProject)
                 assertSame(tx, activeTransaction)
-                assertSame(newProject, operations.linkedRow("Issue", "project", "Project", issue))
-                assertEquals(listOf(oldMember), operations.linkedRows("Project", "issues", "Issue", oldProject))
-                assertEquals(setOf(newMember, issue), operations.linkedRows("Project", "issues", "Issue", newProject).toSet())
+                assertSame(newProject, operations.linkedRow(projectLinks.forward, issue))
+                assertEquals(listOf(oldMember), operations.linkedRows(projectLinks.reverse, oldProject))
+                assertEquals(setOf(newMember, issue), operations.linkedRows(projectLinks.reverse, newProject).toSet())
                 assertPreserved(ids, original, snapshot())
                 operations.finish()
                 if (commit) tx.commit() else {
@@ -155,6 +164,7 @@ class ExistingRelationshipMoveDiskTest {
         name: String, targetType: String, cardinality: AssociationEndCardinality, useHistoricalIntent: Boolean = false,
     ) {
         val required = cardinality == _1
+        val link = directed(if (required) requiredOne("Issue", name) else optionalOne("Issue", name), targetType)
         val property = DeclarationPropertyId("Issue", name)
         fun capture(bounds: AssociationEndCardinality) = candidateCapture(listOf(
             TypeDeclaration("Issue", false, emptyList(), NATURAL, endpoints = listOf(
@@ -200,7 +210,7 @@ class ExistingRelationshipMoveDiskTest {
                 val operations = groups.acquireOriginal(this).open(this)
                 val issue = load(ids[0])
                 assertContains(assertFailsWith<IllegalStateException> {
-                    operations.linkedRow("Issue", name, targetType, issue)
+                    operations.linkedRow(link, issue)
                 }.message.orEmpty(), "${edgeLabel}_in_out_unique")
             }
             // The edge class is populated: use the same nontransactional build as migration.
@@ -229,19 +239,22 @@ class ExistingRelationshipMoveDiskTest {
                 val oldTarget = load(ids[3])
                 val newTarget = load(ids[4])
                 if (useHistoricalIntent) {
-                    assertFails { scope.open(this).linkedRow("Issue", name.uppercase(), targetType, issue) }
+                    assertFails { scope.open(this).linkedRow(
+                        directed(optionalOne("Issue", name.uppercase()), targetType), issue) }
                 }
                 val operations = scope.open(this)
-                assertSame(oldTarget, operations.linkedRow("Issue", name, targetType, issue))
-                assertFailsWith<IllegalArgumentException> { operations.linkedRow("Issue", name, targetType, oldTarget) }
-                assertFailsWith<IllegalArgumentException> { operations.linkedRows("Issue", name, targetType, issue) }
-                if (required) assertFailsWith<IllegalArgumentException> { operations.setLink("Issue", name, targetType, issue, null) }
+                assertSame(oldTarget, operations.linkedRow(link, issue))
+                assertFailsWith<IllegalArgumentException> { operations.linkedRow(link, oldTarget) }
+                assertFailsWith<IllegalArgumentException> {
+                    operations.linkedRows(directed(zeroOrMany("Issue", name), targetType), issue)
+                }
+                if (required) assertFailsWith<IllegalArgumentException> { operations.setLink(link, issue, null) }
                 assertEquals(0, tx.recordOperationsCount)
 
-                operations.setLink("Issue", name, targetType, issue, newTarget)
+                operations.setLink(link, issue, newTarget)
                 assertSame(tx, activeTransaction)
                 assertBounds()
-                assertSame(newTarget, operations.linkedRow("Issue", name, targetType, issue))
+                assertSame(newTarget, operations.linkedRow(link, issue))
                 assertMoved(before, snapshotDirected())
                 operations.finish()
                 if (commit) tx.commit() else tx.rollback()
@@ -266,7 +279,7 @@ class ExistingRelationshipMoveDiskTest {
                     val operations = groups.acquireOriginal(this).open(this)
                     val issue = load(ids[0])
                     assertContains(assertFailsWith<IllegalStateException> {
-                        operations.linkedRow("Issue", name, targetType, issue)
+                        operations.linkedRow(link, issue)
                     }.message.orEmpty(), "competingReviewerOut")
                 }
             }
@@ -279,8 +292,9 @@ class ExistingRelationshipMoveDiskTest {
     ))
 
     @Test
-    fun absentHistoricalReviewerGrantsNoAccessAndRefusesAPartialFootprint() {
+    fun absentHistoricalReviewerReadsEmptyAndRefusesAPartialFootprint() {
         val plan = RelationshipPlan.create(captureWithoutReviewer())
+        val reviewer = directed(optionalOne("Issue", "reviewer"), "Reviewer")
         val params = params()
         val issueId = open(params, create = true) {
             val init = begin()
@@ -293,9 +307,12 @@ class ExistingRelationshipMoveDiskTest {
         fun DatabaseSessionEmbedded.assertRefused() {
             val issue = load(issueId)
             val operations = plan.acquireOriginal(this).open(this)
-            assertContains(assertFails {
-                operations.linkedRow("Issue", "reviewer", "Reviewer", issue)
-            }.message.orEmpty(), "reviewer", ignoreCase = true)
+            if (schema.getClass("Reviewer").getProperty("in_reviewer_link") == null)
+                assertNull(operations.linkedRow(reviewer, issue))
+            else
+                assertContains(assertFails {
+                    operations.linkedRow(reviewer, issue)
+                }.message.orEmpty(), "reviewer", ignoreCase = true)
             assertNull(schema.getClass("reviewer_link"))
             assertNull(schema.getClass("Issue").getProperty("out_reviewer_link"))
         }
@@ -331,6 +348,8 @@ class ExistingRelationshipMoveDiskTest {
     fun independentStockBindingsRejectWrongTargetsAndPreserveUneditedLinks() = withPreparationHierarchy {
         XdModel.registerNodes(Issue, Reviewer, Project)
         val modeled = RelationshipPlan.create(XdModel.captureMigrationDeclarations())
+        val reviewer = directed(optionalOne("Issue", "reviewer"), "Reviewer")
+        val wrongReviewer = directed(optionalOne("Issue", "reviewer"), "Project")
         val footprint = RelationshipFootprint(setOf("reviewer_link", "project_link"), mapOf(
             "Issue" to setOf("out_reviewer_link", "out_project_link"),
             "Reviewer" to setOf("in_reviewer_link"),
@@ -374,13 +393,13 @@ class ExistingRelationshipMoveDiskTest {
             val original = projectMembers()
             val operations = installed.open(this)
             val issue = load(ids[0])
-            assertSame(load(ids[2]), operations.linkedRow("Issue", "reviewer", "Reviewer", issue))
+            assertSame(load(ids[2]), operations.linkedRow(reviewer, issue))
             assertFailsWith<IllegalArgumentException> {
-                operations.setLink("Issue", "reviewer", "Project", issue, load(ids[4]))
+                operations.setLink(wrongReviewer, issue, load(ids[4]))
             }
             assertEquals(0, tx.recordOperationsCount)
-            operations.setLink("Issue", "reviewer", "Reviewer", issue, load(ids[3]))
-            assertSame(load(ids[3]), operations.linkedRow("Issue", "reviewer", "Reviewer", issue))
+            operations.setLink(reviewer, issue, load(ids[3]))
+            assertSame(load(ids[3]), operations.linkedRow(reviewer, issue))
             assertEquals(original, projectMembers())
             operations.finish()
             tx.commit()
@@ -414,6 +433,7 @@ class ExistingRelationshipMoveDiskTest {
             TypeDeclaration("Watcher", false, emptyList(), NATURAL),
         ))
         val directed = RelationshipPlan.create(declared)
+        val link = kotlinx.dnq.migration.directed(zeroOrMany("Issue", "watchers"), "Watcher")
         val label = "watchers_link"
         assertEquals(setOf(label), directed.footprint.edgeLabels)
         val params = params()
@@ -444,7 +464,7 @@ class ExistingRelationshipMoveDiskTest {
             val target = load(ids[4])
             issue.addEdge(target, label)
             val operations = scope.open(this)
-            assertFailsWith<IllegalStateException> { operations.addLink("Issue", "watchers", "Watcher", issue, target) }
+            assertFailsWith<IllegalStateException> { operations.addLink(link, issue, target) }
             tx.rollback()
             original
         }
@@ -476,16 +496,16 @@ class ExistingRelationshipMoveDiskTest {
                     val issue = load(sourceId)
                     val target = load(targetId)
                     val operations = scope.open(this)
-                    operations.addLink("Issue", "watchers", "Watcher", issue, load(ids[4]))
-                    operations.removeLink("Issue", "watchers", "Watcher", load(ids[1]), load(ids[4]))
-                    assertFailsWith<IllegalArgumentException> { operations.linkedRows("Issue", "watchers", "Watcher", target) }
+                    operations.addLink(link, issue, load(ids[4]))
+                    operations.removeLink(link, load(ids[1]), load(ids[4]))
+                    assertFailsWith<IllegalArgumentException> { operations.linkedRows(link, target) }
                     assertEquals(before, snapshotDirected(ids, label))
 
-                    if (added) operations.addLink("Issue", "watchers", "Watcher", issue, target)
-                    else operations.removeLink("Issue", "watchers", "Watcher", issue, target)
+                    if (added) operations.addLink(link, issue, target)
+                    else operations.removeLink(link, issue, target)
                     assertSame(tx, activeTransaction)
                     val expected = if (added) before[0].keys + targetId else before[0].keys - targetId
-                    assertEquals(expected, operations.linkedRows("Issue", "watchers", "Watcher", issue)
+                    assertEquals(expected, operations.linkedRows(link, issue)
                         .map { it.identity.key() }.toSet())
                     assertEdited(snapshotDirected(ids, label))
                     operations.finish()
@@ -515,6 +535,7 @@ class ExistingRelationshipMoveDiskTest {
         )
         val declared = candidateCapture(types)
         val removal = RelationshipPlan.create(declared)
+        val links = bidirectional(zeroOrMany("Issue", "watchers"), zeroOrMany("Watcher", "watchedIssues"))
         val forwardLabel = "watchers_link"
         val backLabel = "watchedIssues_link"
         assertEquals(setOf(forwardLabel, backLabel), removal.footprint.edgeLabels)
@@ -558,16 +579,18 @@ class ExistingRelationshipMoveDiskTest {
                 val tx = begin()
                 val (issue, otherIssue, watcher, otherWatcher) = ids.map { load(it) }
                 val operations = scope.open(this)
-                assertEquals(setOf(watcher, otherWatcher), operations.linkedRows("Issue", "watchers", "Watcher", issue).toSet())
-                assertEquals(setOf(issue, otherIssue), operations.linkedRows("Watcher", "watchedIssues", "Issue", watcher).toSet())
-                assertFailsWith<IllegalArgumentException> { operations.setLink("Issue", "watchers", "Watcher", issue, otherWatcher) }
+                assertEquals(setOf(watcher, otherWatcher), operations.linkedRows(links.forward, issue).toSet())
+                assertEquals(setOf(issue, otherIssue), operations.linkedRows(links.reverse, watcher).toSet())
+                assertFailsWith<IllegalArgumentException> {
+                    operations.setLink(directed(optionalOne("Issue", "watchers"), "Watcher"), issue, otherWatcher)
+                }
                 assertEquals(original, memberships())
 
-                if (commit) operations.removeLink("Watcher", "watchedIssues", "Issue", watcher, issue)
-                else operations.removeLink("Issue", "watchers", "Watcher", issue, watcher)
+                if (commit) operations.removeLink(links.reverse, watcher, issue)
+                else operations.removeLink(links.forward, issue, watcher)
                 assertSame(tx, activeTransaction)
-                assertEquals(listOf(otherWatcher), operations.linkedRows("Issue", "watchers", "Watcher", issue))
-                assertEquals(listOf(otherIssue), operations.linkedRows("Watcher", "watchedIssues", "Issue", watcher))
+                assertEquals(listOf(otherWatcher), operations.linkedRows(links.forward, issue))
+                assertEquals(listOf(otherIssue), operations.linkedRows(links.reverse, watcher))
                 assertEquals(after, memberships())
                 operations.finish()
                 if (commit) tx.commit() else {
@@ -601,7 +624,7 @@ class ExistingRelationshipMoveDiskTest {
             val reverse = expected[2].outgoing.getValue(ids[1])
             fault.loadEdge(RecordId(reverse.collection, reverse.position)).delete()
             assertFailsWith<IllegalArgumentException> {
-                scope.open(this).addLink("Issue", "watchers", "Watcher", load(ids[1]), load(ids[2]))
+                scope.open(this).addLink(links.forward, load(ids[1]), load(ids[2]))
             }
             fault.rollback()
 
@@ -609,18 +632,18 @@ class ExistingRelationshipMoveDiskTest {
                 val tx = begin()
                 val (issue, otherIssue, watcher, otherWatcher) = ids.map { load(it) }
                 val operations = scope.open(this)
-                operations.addLink("Issue", "watchers", "Watcher", otherIssue, watcher)
-                assertFailsWith<IllegalArgumentException> { operations.addLink("Issue", "watchers", "Watcher", issue, otherIssue) }
+                operations.addLink(links.forward, otherIssue, watcher)
+                assertFailsWith<IllegalArgumentException> { operations.addLink(links.forward, issue, otherIssue) }
                 assertEquals(expected, memberships())
 
-                if (commit) operations.addLink("Watcher", "watchedIssues", "Issue", otherWatcher, otherIssue)
-                else operations.addLink("Issue", "watchers", "Watcher", otherIssue, otherWatcher)
+                if (commit) operations.addLink(links.reverse, otherWatcher, otherIssue)
+                else operations.addLink(links.forward, otherIssue, otherWatcher)
                 assertSame(tx, activeTransaction)
-                assertEquals(setOf(watcher, otherWatcher), operations.linkedRows("Issue", "watchers", "Watcher", otherIssue).toSet())
-                assertEquals(setOf(issue, otherIssue), operations.linkedRows("Watcher", "watchedIssues", "Issue", otherWatcher).toSet())
+                assertEquals(setOf(watcher, otherWatcher), operations.linkedRows(links.forward, otherIssue).toSet())
+                assertEquals(setOf(issue, otherIssue), operations.linkedRows(links.reverse, otherWatcher).toSet())
                 val after = memberships()
                 assertAdded(after)
-                operations.addLink("Issue", "watchers", "Watcher", otherIssue, otherWatcher)
+                operations.addLink(links.forward, otherIssue, otherWatcher)
                 assertEquals(after, memberships())
                 operations.finish()
                 if (commit) tx.commit() else {
@@ -647,6 +670,7 @@ class ExistingRelationshipMoveDiskTest {
                     UndirectedAssociationEnd, CLEAR, FAIL, NATURAL))),
         )
         val selected = RelationshipPlan.create(candidateCapture(types))
+        val links = bidirectional(optionalOne("Issue", "approver"), optionalOne("Approver", "issue"))
         val forwardLabel = "approver_link"
         val backLabel = "issue_link"
         assertEquals(setOf(forwardLabel, backLabel), selected.footprint.edgeLabels)
@@ -698,18 +722,18 @@ class ExistingRelationshipMoveDiskTest {
                 val old = load(ids[4])
                 val destination = load(ids[5])
                 val displaced = load(ids[1])
-                assertSame(old, operations.linkedRow("Issue", "approver", "Approver", moving))
-                assertSame(displaced, operations.linkedRow("Approver", "issue", "Issue", destination))
-                operations.setLink("Issue", "approver", "Approver", moving, old)
+                assertSame(old, operations.linkedRow(links.forward, moving))
+                assertSame(displaced, operations.linkedRow(links.reverse, destination))
+                operations.setLink(links.forward, moving, old)
                 assertEquals(before, memberships())
 
-                if (commit) operations.setLink("Approver", "issue", "Issue", destination, moving)
-                else operations.setLink("Issue", "approver", "Approver", moving, destination)
+                if (commit) operations.setLink(links.reverse, destination, moving)
+                else operations.setLink(links.forward, moving, destination)
                 assertSame(tx, activeTransaction)
-                assertSame(destination, operations.linkedRow("Issue", "approver", "Approver", moving))
-                assertSame(moving, operations.linkedRow("Approver", "issue", "Issue", destination))
-                assertNull(operations.linkedRow("Issue", "approver", "Approver", displaced))
-                assertNull(operations.linkedRow("Approver", "issue", "Issue", old))
+                assertSame(destination, operations.linkedRow(links.forward, moving))
+                assertSame(moving, operations.linkedRow(links.reverse, destination))
+                assertNull(operations.linkedRow(links.forward, displaced))
+                assertNull(operations.linkedRow(links.reverse, old))
                 assertReplaced(before, memberships())
                 operations.finish()
                 if (commit) tx.commit() else {
@@ -745,6 +769,7 @@ class ExistingRelationshipMoveDiskTest {
         XdModel.registerNode(Folder)
         val capture = XdModel.captureMigrationDeclarations()
         val local = RelationshipPlan.create(capture)
+        val links = aggregation(requiredOne("Document", "folder"), zeroOrMany("Folder", "documents"))
         val forwardLabel = "folder_link"
         val backLabel = "documents_link"
         assertEquals(setOf(forwardLabel, backLabel), local.footprint.edgeLabels)
@@ -811,23 +836,23 @@ class ExistingRelationshipMoveDiskTest {
             val oldFolder = load(ids[3])
             val newFolder = load(ids[4])
             val edits = scope.open(this)
-            edits.setLink("Document", "folder", "Folder", document, newFolder)
+            edits.setLink(links.forward, document, newFolder)
             assertMoved(before, memberships())
-            assertSame(newFolder, edits.linkedRow("Document", "folder", "Folder", document))
-            edits.addLink("Folder", "documents", "Document", oldFolder, document)
-            assertEquals(setOf(document, load(ids[1])), edits.linkedRows("Folder", "documents", "Document", oldFolder).toSet())
-            assertSame(oldFolder, edits.linkedRow("Document", "folder", "Folder", document))
+            assertSame(newFolder, edits.linkedRow(links.forward, document))
+            edits.addLink(links.reverse, oldFolder, document)
+            assertEquals(setOf(document, load(ids[1])), edits.linkedRows(links.reverse, oldFolder).toSet())
+            assertSame(oldFolder, edits.linkedRow(links.forward, document))
             edits.finish()
             typed.rollback()
 
             val fault = begin()
             load(ids[0]).setProperty(PARENT_TO_CHILD_FIELD, "anotherRole")
             assertContains(assertFailsWith<IllegalStateException> {
-                scope.open(this).linkedRow("Document", "folder", "Folder", load(ids[0]))
+                scope.open(this).linkedRow(links.forward, load(ids[0]))
             }.message.orEmpty(), PARENT_TO_CHILD_FIELD)
             val records = fault.recordOperationsCount
             val refused = assertFailsWith<IllegalArgumentException> {
-                scope.open(this).setLink("Document", "folder", "Folder", load(ids[0]), load(ids[4]))
+                scope.open(this).setLink(links.forward, load(ids[0]), load(ids[4]))
             }
             assertContains(refused.message.orEmpty(), "Containment hints disagree")
             assertEquals(records, fault.recordOperationsCount)
@@ -837,12 +862,12 @@ class ExistingRelationshipMoveDiskTest {
             val tx = begin()
             val operations = scope.open(this)
             val child = load(ids[0])
-            assertSame(load(ids[3]), operations.linkedRow("Document", "folder", "Folder", child))
-            assertFailsWith<IllegalArgumentException> { operations.setLink("Document", "folder", "Folder", child, null) }
-            operations.setLink("Document", "folder", "Folder", child, load(ids[4]))
+            assertSame(load(ids[3]), operations.linkedRow(links.forward, child))
+            assertFailsWith<IllegalArgumentException> { operations.setLink(links.forward, child, null) }
+            operations.setLink(links.forward, child, load(ids[4]))
             assertSame(tx, activeTransaction)
-            assertEquals(listOf(load(ids[1])), operations.linkedRows("Folder", "documents", "Document", load(ids[3])))
-            assertEquals(setOf(child, load(ids[2])), operations.linkedRows("Folder", "documents", "Document", load(ids[4])).toSet())
+            assertEquals(listOf(load(ids[1])), operations.linkedRows(links.reverse, load(ids[3])))
+            assertEquals(setOf(child, load(ids[2])), operations.linkedRows(links.reverse, load(ids[4])).toSet())
             assertMoved(before, memberships())
             operations.finish()
             tx.commit()
@@ -869,6 +894,7 @@ class ExistingRelationshipMoveDiskTest {
         XdModel.hierarchy.remove("Issue")
         XdModel.registerNode(RequiredProjectIssue)
         val required = RelationshipPlan.create(XdModel.captureMigrationDeclarations())
+        val projectLink = directed(requiredOne("Issue", "project"), "Project")
         val params = params()
         val ids = open(params, create = true) {
             val init = begin()
@@ -904,8 +930,8 @@ class ExistingRelationshipMoveDiskTest {
 
             val attempt = begin()
             val operations = scope.open(this)
-            assertNull(operations.linkedRow("Issue", "project", "Project", load(ids[2])))
-            operations.setLink("Issue", "project", "Project", load(ids[2]), load(ids[4]))
+            assertNull(operations.linkedRow(projectLink, load(ids[2])))
+            operations.setLink(projectLink, load(ids[2]), load(ids[4]))
             operations.finish()
             assertEquals(listOf("1", "1", true, true), projectBounds())
             attempt.rollback()
@@ -949,6 +975,9 @@ class ExistingRelationshipMoveDiskTest {
         val desired = RelationshipPlan.create(capture(
             "reviewer" to _0_1, "project" to _1, "alternate" to _1,
         ))
+        val projectLink = directed(requiredOne("Issue", "project"), "Project")
+        val alternateLink = directed(requiredOne("Issue", "alternate"), "Project")
+        val reviewerLink = directed(optionalOne("Issue", "reviewer"), "Project")
         val params = params()
         val ids = open(params, create = true) {
             val init = begin()
@@ -975,18 +1004,19 @@ class ExistingRelationshipMoveDiskTest {
             assertEquals(before.footprint, scope.installedFootprint)
             val tx = begin()
             val op = scope.open(this)
-            assertNull(op.linkedRow("Issue", "project", "Project", load(ids[0])))
+            val optionalProject = directed(optionalOne("Issue", "project"), "Project")
+            assertNull(op.linkedRow(optionalProject, load(ids[0])))
             assertNull(schema.getClass("project_link"))
-            op.setLink("Issue", "project", "Project", load(ids[0]), load(ids[4]))
-            op.setLink("Issue", "reviewer", "Project", load(ids[0]), load(ids[4]))
+            op.setLink(projectLink, load(ids[0]), load(ids[4]))
+            op.setLink(reviewerLink, load(ids[0]), load(ids[4]))
             for ((source, target) in projectTargets.withIndex()) {
-                op.setLink("Issue", "project", "Project", load(ids[source]), load(ids[target]))
+                op.setLink(projectLink, load(ids[source]), load(ids[target]))
             }
             for ((source, target) in alternateTargets.withIndex()) {
-                if (commit || source == 0) op.setLink("Issue", "alternate", "Project", load(ids[source]), load(ids[target]))
+                if (commit || source == 0) op.setLink(alternateLink, load(ids[source]), load(ids[target]))
             }
             assertEquals(listOf("0", "1", false, false), projectBounds())
-            assertSame(load(ids[3]), op.linkedRow("Issue", "project", "Project", load(ids[0])))
+            assertSame(load(ids[3]), op.linkedRow(projectLink, load(ids[0])))
             op.finish()
             assertEquals(listOf("1", "1", true, true), projectBounds())
             assertEquals(listOf("1", "1", true, true), projectBounds("alternate"))
@@ -1073,6 +1103,8 @@ class ExistingRelationshipMoveDiskTest {
         ))
         val before = RelationshipPlan.create(capture(_1))
         val desired = RelationshipPlan.create(capture(_0_1))
+        val projectLink = directed(optionalOne("Issue", "project"), "Project")
+        val lockedLink = directed(requiredOne("Issue", "locked"), "Project")
         val params = params()
         val ids = open(params, create = true) {
             val init = begin()
@@ -1130,13 +1162,13 @@ class ExistingRelationshipMoveDiskTest {
             assertEquals(required, projectBounds("locked"))
             assertFailsWith<IllegalStateException> { scope.prepareWriter(this) }
             val operations = scope.open(this)
-            assertSame(target, operations.linkedRow("Issue", "project", "Project", source))
-            assertFailsWith<IllegalArgumentException> { operations.setLink("Issue", "locked", "Project", source, null) }
+            assertSame(target, operations.linkedRow(projectLink, source))
+            assertFailsWith<IllegalArgumentException> { operations.setLink(lockedLink, source, null) }
 
             source.removeProperty<Int>("scope")
-            operations.setLink("Issue", "project", "Project", source, null)
-            assertNull(operations.linkedRow("Issue", "project", "Project", source))
-            assertSame(target, operations.linkedRow("Issue", "locked", "Project", source))
+            operations.setLink(projectLink, source, null)
+            assertNull(operations.linkedRow(projectLink, source))
+            assertSame(target, operations.linkedRow(lockedLink, source))
             operations.finish()
             assertSame(tx, activeTransaction)
             if (commit) tx.commit() else tx.rollback()
@@ -1181,6 +1213,7 @@ class ExistingRelationshipMoveDiskTest {
         val plain = RelationshipPlan.create(capture)
         val name = "Issue_projectScope"
         val admitted = RelationshipPlan.create(capture, setOf(name))
+        val projectLink = directed(optionalOne("Issue", "project"), "Project")
         val requiredCapture = capture.copy(declarations = ModelDeclarations(capture.declarations.types.mapValues { (_, type) ->
             type.copy(endpoints = type.endpoints.map { it.copy(cardinality = _1) })
         }))
@@ -1236,7 +1269,7 @@ class ExistingRelationshipMoveDiskTest {
             val source = load(ids[0])
             val op = scope.open(this)
             source.setProperty("scope", 2)
-            op.setLink("Issue", "project", "Project", source, load(ids[2]))
+            op.setLink(projectLink, source, load(ids[2]))
             op.finish()
             tx.commit()
         }
@@ -1261,7 +1294,7 @@ class ExistingRelationshipMoveDiskTest {
             val tx = begin()
             transition.prepareWriter(this)
             val operation = transition.open(this)
-            operation.setLink("Issue", "project", "Project", load(ids[0]), null)
+            operation.setLink(projectLink, load(ids[0]), null)
             operation.finish()
             tx.commit()
         }
@@ -1397,6 +1430,10 @@ class ExistingRelationshipMoveDiskTest {
         val composite = "native_scope_observed_picked"
         val unique = "native_picked"
         val admitted = RelationshipPlan.create(capture, setOf(composite, unique))
+        val observedLink = bidirectional(
+            zeroOrMany(issueOwner, "observed"), zeroOrMany(targetType, "subscribed"))
+        val pickedLink = directed(optionalOne(issueOwner, "picked"), targetType)
+        val childPickLink = directed(optionalOne(child, "child_pick"), targetType)
         val params = params()
         val ids = open(params, create = true) {
             val init = begin()
@@ -1447,21 +1484,25 @@ class ExistingRelationshipMoveDiskTest {
             val tx = begin()
             val (source, other, old, destination) = ids.map { load(it) }
             val operations = scope.open(this)
-            assertFailsWith<IllegalArgumentException> { operations.linkedRows(child, "watchers", targetType, source) }
-            assertFailsWith<IllegalArgumentException> { operations.linkedRows(child, "observed", targetType, other) }
-            assertFailsWith<IllegalArgumentException> { operations.setLink(child, "picked", targetType, source, other) }
+            assertFailsWith<IllegalArgumentException> { operations.linkedRows(observedLink.forward, old) }
+            assertFailsWith<IllegalArgumentException> {
+                operations.linkedRows(bidirectional(
+                    zeroOrMany(child, "observed"), zeroOrMany(targetType, "subscribed")).forward, source)
+            }
+            assertEquals(listOf(old), operations.linkedRows(observedLink.forward, other))
+            assertFailsWith<IllegalArgumentException> { operations.setLink(pickedLink, source, other) }
             source.setProperty("OBSERVED_targetEntityId", "application value")
-            assertEquals(listOf(old), operations.linkedRows(child, "observed", targetType, source))
-            assertEquals(setOf(source, other), operations.linkedRows(leaf, "subscribed", issueOwner, old).toSet())
-            operations.addLink(child, "observed", targetType, source, destination)
-            operations.removeLink(leaf, "subscribed", issueOwner, old, source)
-            operations.setLink(issueOwner, "picked", targetType, source, destination)
-            operations.setLink(child, "child_pick", targetType, source, old)
-            assertSame(old, operations.linkedRow(child, "child_pick", targetType, source))
-            assertEquals(listOf(destination), operations.linkedRows(child, "observed", targetType, source))
-            assertEquals(listOf(other), operations.linkedRows(leaf, "subscribed", issueOwner, old))
-            assertEquals(listOf(source), operations.linkedRows(leaf, "subscribed", issueOwner, destination))
-            assertSame(destination, operations.linkedRow(child, "picked", targetType, source))
+            assertEquals(listOf(old), operations.linkedRows(observedLink.forward, source))
+            assertEquals(setOf(source, other), operations.linkedRows(observedLink.reverse, old).toSet())
+            operations.addLink(observedLink.forward, source, destination)
+            operations.removeLink(observedLink.reverse, old, source)
+            operations.setLink(pickedLink, source, destination)
+            operations.setLink(childPickLink, source, old)
+            assertSame(old, operations.linkedRow(childPickLink, source))
+            assertEquals(listOf(destination), operations.linkedRows(observedLink.forward, source))
+            assertEquals(listOf(other), operations.linkedRows(observedLink.reverse, old))
+            assertEquals(listOf(source), operations.linkedRows(observedLink.reverse, destination))
+            assertSame(destination, operations.linkedRow(pickedLink, source))
             operations.finish()
             tx.commit()
         }
@@ -1500,6 +1541,7 @@ class ExistingRelationshipMoveDiskTest {
             )),
         ))
         val groups = RelationshipPlan.create(capture)
+        val links = bidirectional(oneOrMany("Issue", "peers"), zeroOrMany("Project", "issues"))
         val params = params()
         val ids = open(params, create = true) {
             val graph = begin()
@@ -1516,15 +1558,15 @@ class ExistingRelationshipMoveDiskTest {
             val tx = begin()
             val (issue, former, project) = ids.map { load(it) }
             val operations = scope.open(this)
-            assertEquals(emptyList(), operations.linkedRows("Project", "issues", "Issue", project))
+            assertEquals(emptyList(), operations.linkedRows(links.reverse, project))
             assertNull(schema.getClass("issues_link"))
             assertNull(schema.getClass("peers_link"))
-            operations.addLink("Issue", "peers", "Project", issue, former)
-            assertFailsWith<IllegalArgumentException> { operations.removeLink("Issue", "peers", "Project", issue, former) }
-            operations.addLink("Project", "issues", "Issue", project, issue)
-            operations.removeLink("Issue", "peers", "Project", issue, former)
-            assertEquals(listOf(project), operations.linkedRows("Issue", "peers", "Project", issue))
-            assertEquals(listOf(issue), operations.linkedRows("Project", "issues", "Issue", project))
+            operations.addLink(links.forward, issue, former)
+            assertFailsWith<IllegalArgumentException> { operations.removeLink(links.forward, issue, former) }
+            operations.addLink(links.reverse, project, issue)
+            operations.removeLink(links.forward, issue, former)
+            assertEquals(listOf(project), operations.linkedRows(links.forward, issue))
+            assertEquals(listOf(issue), operations.linkedRows(links.reverse, project))
             operations.finish()
             if (commit) tx.commit() else tx.rollback()
         }
@@ -1558,6 +1600,8 @@ class ExistingRelationshipMoveDiskTest {
     fun operationLocalFirstSetCreatesAndPopulatesOnlyItsOwnedDiskLayout() = withPreparationHierarchy {
         XdModel.registerNodes(BackfillIssue, Project)
         val selected = RelationshipPlan.create(XdModel.captureMigrationDeclarations())
+        val projectLink = directed(optionalOne("Issue", "project"), "Project")
+        val wrongAlias = directed(optionalOne("Issue", "Project"), "Project")
         val params = params()
         val ids = open(params, create = true) {
             val init = begin()
@@ -1584,13 +1628,13 @@ class ExistingRelationshipMoveDiskTest {
             val original = read { selected.acquireOriginal(this).also { assertTrue(it.hasAbsent) } }
             val tx = begin()
             val operations = original.open(this)
-            assertNull(operations.linkedRow("Issue", "project", "Project", load(ids[0])))
-            assertFailsWith<IllegalArgumentException> { operations.setLink("Issue", "project", "Project", load(ids[0]), null) }
+            assertNull(operations.linkedRow(projectLink, load(ids[0])))
+            assertFailsWith<IllegalArgumentException> { operations.setLink(projectLink, load(ids[0]), null) }
             assertFailsWith<IllegalArgumentException> {
-                operations.setLink("Issue", "Project", "Project", load(ids[0]), load(ids[3]))
+                operations.setLink(wrongAlias, load(ids[0]), load(ids[3]))
             }
             assertFailsWith<IllegalArgumentException> {
-                operations.setLink("Issue", "project", "Project", load(ids[0]), load(ids[1]))
+                operations.setLink(projectLink, load(ids[0]), load(ids[1]))
             }
             assertLayoutAbsent()
             tx.rollback()
@@ -1607,14 +1651,14 @@ class ExistingRelationshipMoveDiskTest {
             val first = load(ids[0])
             val second = load(ids[1])
             val project = load(ids[3])
-            assertNull(operations.linkedRow("Issue", "project", "Project", first))
-            operations.setLink("Issue", "project", "Project", first, project)
-            operations.setLink("Issue", "project", "Project", second, project)
-            assertFailsWith<IllegalArgumentException> { operations.setLink("Issue", "project", "Project", first, null) }
+            assertNull(operations.linkedRow(projectLink, first))
+            operations.setLink(projectLink, first, project)
+            operations.setLink(projectLink, second, project)
+            assertFailsWith<IllegalArgumentException> { operations.setLink(projectLink, first, null) }
             assertSame(tx, activeTransaction)
-            assertSame(project, operations.linkedRow("Issue", "project", "Project", first))
-            assertSame(project, operations.linkedRow("Issue", "project", "Project", second))
-            assertNull(operations.linkedRow("Issue", "project", "Project", load(ids[2])))
+            assertSame(project, operations.linkedRow(projectLink, first))
+            assertSame(project, operations.linkedRow(projectLink, second))
+            assertNull(operations.linkedRow(projectLink, load(ids[2])))
             operations.finish()
             if (commit) tx.commit() else tx.rollback()
         }
@@ -1642,6 +1686,9 @@ class ExistingRelationshipMoveDiskTest {
     @Test
     fun installedLocalUsesOnlyRequestedLinksAcrossRowsAndVersionsOnDisk() {
         val names = listOf("primaryProject", "backupProject", "unusedProject", "formerProject")
+        val links = names.associateWith { directed(optionalOne("Issue", it), "Project") }
+        val wrongTarget = directed(optionalOne("Issue", "primaryProject"), "Issue")
+        val missingAlias = directed(optionalOne("Issue", "PrimaryProject"), "Project")
         fun capture(count: Int) = candidateCapture(listOf(
             TypeDeclaration("Issue", false, emptyList(), NATURAL, endpoints = names.take(count).map { name ->
                 EndpointDeclaration(DeclarationPropertyId("Issue", name), name, null,
@@ -1687,15 +1734,15 @@ class ExistingRelationshipMoveDiskTest {
             val intermediate = load(ids[3])
             val destination = load(ids[4])
             first.setProperty("scalarMarker", "edited before the first local lookup")
-            fun linked(name: String, row: VertexEntityImpl) = op.linkedRow("Issue", name, "Project", row)
+            fun linked(name: String, row: VertexEntityImpl) = op.linkedRow(links.getValue(name), row)
             fun set(name: String, row: VertexEntityImpl, target: VertexEntityImpl) =
-                op.setLink("Issue", name, "Project", row, target)
+                op.setLink(links.getValue(name), row, target)
 
             assertSame(initial, linked("formerProject", first))
             assertNull(linked("primaryProject", second))
-            assertFailsWith<IllegalArgumentException> { op.setLink("Issue", "primaryProject", "Issue", first, second) }
-            assertFailsWith<IllegalArgumentException> { set("missingProject", first, intermediate) }
-            assertNull(schema.getClass("missingProject_link"))
+            assertFailsWith<IllegalArgumentException> { op.setLink(wrongTarget, first, second) }
+            assertFailsWith<IllegalArgumentException> { op.setLink(missingAlias, first, intermediate) }
+            assertEquals(baseline.getValue("primaryProject"), members("primaryProject"))
             set("primaryProject", first, intermediate)
             set("primaryProject", second, intermediate)
             assertSame(intermediate, linked("primaryProject", second))
@@ -1743,8 +1790,8 @@ class ExistingRelationshipMoveDiskTest {
             }
             val tx = begin()
             val op = noCurrent.open(this)
-            assertSame(load(ids[4]), op.linkedRow("Issue", "formerProject", "Project", load(ids[0])))
-            op.setLink("Issue", "formerProject", "Project", load(ids[0]), load(ids[3]))
+            assertSame(load(ids[4]), op.linkedRow(links.getValue("formerProject"), load(ids[0])))
+            op.setLink(links.getValue("formerProject"), load(ids[0]), load(ids[3]))
             op.finish()
             tx.rollback()
         }
@@ -1778,6 +1825,11 @@ class ExistingRelationshipMoveDiskTest {
 
         val before = RelationshipPlan.create(capture(upgrade = false))
         val desired = RelationshipPlan.create(capture(upgrade = true))
+        val singles = listOf("reviewer", "project", "alternate")
+            .associateWith { directed(optionalOne(issue, it), targetType) }
+        val watchersLink = directed(zeroOrMany(issue, "watchers"), targetType)
+        val subscribersLink = bidirectional(
+            zeroOrMany(issue, "subscribers"), zeroOrMany(targetType, "subscriptions"))
         val params = params()
         val ids = open(params, create = true) {
             val init = begin()
@@ -1806,9 +1858,9 @@ class ExistingRelationshipMoveDiskTest {
             val tx = begin()
             val op = scope.open(this)
             val (source, old, destination) = ids.map { load(it) }
-            fun set(name: String, target: VertexEntityImpl) = op.setLink(issue, name, targetType, source, target)
-            fun row(name: String) = op.linkedRow(issue, name, targetType, source)
-            fun rows(name: String) = op.linkedRows(issue, name, targetType, source).toSet()
+            fun set(name: String, target: VertexEntityImpl) = op.setLink(singles.getValue(name), source, target)
+            fun row(name: String) = op.linkedRow(singles.getValue(name), source)
+            fun rows(link: MigrationLink<MigrationLink.Kind.Many>) = op.linkedRows(link, source).toSet()
             fun createNew() {
                 set("project", old)
                 set("alternate", destination)
@@ -1817,28 +1869,32 @@ class ExistingRelationshipMoveDiskTest {
 
             assertNull(row("project"))
             assertNull(schema.getClass("project_link"))
-            assertFailsWith<IllegalArgumentException> { row("watchers") }
-            assertFailsWith<IllegalArgumentException> { op.addLink(issue, "project", targetType, source, old) }
+            assertFailsWith<IllegalArgumentException> {
+                op.linkedRow(directed(optionalOne(issue, "watchers"), targetType), source)
+            }
+            assertFailsWith<IllegalArgumentException> {
+                op.addLink(directed(zeroOrMany(issue, "project"), targetType), source, old)
+            }
             if (createFirst) createNew()
             set("reviewer", destination)
-            assertEquals(setOf(old), rows("watchers"))
-            op.addLink(issue, "watchers", targetType, source, destination)
+            assertEquals(setOf(old), rows(watchersLink))
+            op.addLink(watchersLink, source, destination)
             if (!createFirst) createNew()
-            op.removeLink(issue, "watchers", targetType, source, old)
-            op.removeLink(issue, "watchers", targetType, source, destination)
-            op.addLink(issue, "watchers", targetType, source, destination)
+            op.removeLink(watchersLink, source, old)
+            op.removeLink(watchersLink, source, destination)
+            op.addLink(watchersLink, source, destination)
 
             // Exercise writing through the inverse after creating the new directed layout.
-            assertEquals(listOf(source), op.linkedRows(targetType, "subscriptions", issue, old))
-            op.removeLink(targetType, "subscriptions", issue, old, source)
-            op.addLink(issue, "subscribers", targetType, source, destination)
-            assertEquals(emptyList(), op.linkedRows(targetType, "subscriptions", issue, old))
-            assertEquals(listOf(source), op.linkedRows(targetType, "subscriptions", issue, destination))
+            assertEquals(listOf(source), op.linkedRows(subscribersLink.reverse, old))
+            op.removeLink(subscribersLink.reverse, old, source)
+            op.addLink(subscribersLink.forward, source, destination)
+            assertEquals(emptyList(), op.linkedRows(subscribersLink.reverse, old))
+            assertEquals(listOf(source), op.linkedRows(subscribersLink.reverse, destination))
             assertSame(destination, row("reviewer"))
             assertSame(destination, row("project"))
             assertSame(destination, row("alternate"))
-            assertEquals(setOf(destination), rows("watchers"))
-            assertEquals(setOf(destination), rows("subscribers"))
+            assertEquals(setOf(destination), rows(watchersLink))
+            assertEquals(setOf(destination), rows(subscribersLink.forward))
             op.finish()
             assertSame(tx, activeTransaction)
             if (commit) tx.commit() else tx.rollback()

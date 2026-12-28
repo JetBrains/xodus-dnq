@@ -282,64 +282,24 @@ internal class HistoricalScriptEngine {
                 }
             }
 
-            override fun linkedRow(link: MigrationHistoricalDirectedLink): NativeRow? =
-                linkedRowLocal(link.owner, link.name, link.target, null)
-
-            override fun linkedRow(link: MigrationLink<MigrationLink.Kind.One>): NativeRow? =
-                linkedRowLocal(link.owner, link.name, link.target, link.definition)
-
-            private fun linkedRowLocal(owner: String, name: String, targetType: String, definition: ScriptRelationship?): NativeRow? =
-                withRelationship {
-                    val source = vertex()
-                    operationLocalOperations().linkedRow(owner, name, targetType, source, definition)?.let(::NativeRow)
-                }
-
-            override fun setLink(link: MigrationHistoricalDirectedLink, target: MigrationRow?) =
-                setLinkLocal(link.owner, link.name, link.target, target, null)
-
-            override fun setLink(link: MigrationLink<MigrationLink.Kind.One>, target: MigrationRow?) =
-                setLinkLocal(link.owner, link.name, link.target, target, link.definition)
-
-            private fun setLinkLocal(
-                owner: String, name: String, targetType: String, target: MigrationRow?, definition: ScriptRelationship?,
-            ) = withRelationship {
-                val source = vertex()
-                val destination = target?.let { relationshipVertex(it) }
-                operationLocalOperations().setLink(owner, name, targetType, source, destination, definition)
+            override fun linkedRow(link: MigrationLink<MigrationLink.Kind.One>): NativeRow? = withRelationship {
+                operationLocalOperations().linkedRow(link, vertex())?.let(::NativeRow)
             }
 
-            override fun linkedRows(link: MigrationLinkCollection): List<NativeRow> =
-                linkedRowsLocal(link.owner, link.name, link.target, null)
+            override fun setLink(link: MigrationLink<MigrationLink.Kind.One>, target: MigrationRow?) = withRelationship {
+                operationLocalOperations().setLink(link, vertex(), target?.let { relationshipVertex(it) })
+            }
 
-            override fun linkedRows(link: MigrationLink<MigrationLink.Kind.Many>): List<NativeRow> =
-                linkedRowsLocal(link.owner, link.name, link.target, link.definition)
+            override fun linkedRows(link: MigrationLink<MigrationLink.Kind.Many>): List<NativeRow> = withRelationship {
+                operationLocalOperations().linkedRows(link, vertex()).map(::NativeRow)
+            }
 
-            private fun linkedRowsLocal(owner: String, name: String, targetType: String, definition: ScriptRelationship?): List<NativeRow> =
-                withRelationship {
-                    val source = vertex()
-                    operationLocalOperations().linkedRows(owner, name, targetType, source, definition).map(::NativeRow)
-                }
+            override fun addLink(link: MigrationLink<MigrationLink.Kind.Many>, target: MigrationRow) = withRelationship {
+                operationLocalOperations().addLink(link, vertex(), relationshipVertex(target))
+            }
 
-            override fun addLink(link: MigrationLinkCollection, target: MigrationRow) =
-                changeCollectionLocal(link.owner, link.name, link.target, target, null, add = true)
-
-            override fun addLink(link: MigrationLink<MigrationLink.Kind.Many>, target: MigrationRow) =
-                changeCollectionLocal(link.owner, link.name, link.target, target, link.definition, add = true)
-
-            override fun removeLink(link: MigrationLinkCollection, target: MigrationRow) =
-                changeCollectionLocal(link.owner, link.name, link.target, target, null, add = false)
-
-            override fun removeLink(link: MigrationLink<MigrationLink.Kind.Many>, target: MigrationRow) =
-                changeCollectionLocal(link.owner, link.name, link.target, target, link.definition, add = false)
-
-            private fun changeCollectionLocal(
-                owner: String, name: String, targetType: String, target: MigrationRow, definition: ScriptRelationship?, add: Boolean,
-            ) = withRelationship {
-                val source = vertex()
-                val destination = relationshipVertex(target)
-                val operations = operationLocalOperations()
-                if (add) operations.addLink(owner, name, targetType, source, destination, definition)
-                else operations.removeLink(owner, name, targetType, source, destination, definition)
+            override fun removeLink(link: MigrationLink<MigrationLink.Kind.Many>, target: MigrationRow) = withRelationship {
+                operationLocalOperations().removeLink(link, vertex(), relationshipVertex(target))
             }
 
             fun vertexFor(attempt: Run): VertexEntityImpl {

@@ -37,23 +37,6 @@ internal class VerifiedIndexBag(val state: State, val targetsByEdge: Map<RID, RI
     }
 }
 
-/** Capture before reading evidence. Pending schema DDL need not stage a record or index write. */
-internal class CommittedIndexView(session: DatabaseSessionEmbedded) {
-    private val tx = session.activeTransaction
-    private val version = tx.mutationVersion
-
-    init {
-        requireCurrent(session)
-    }
-
-    fun requireCurrent(session: DatabaseSessionEmbedded) {
-        check(session.activeTransactionOrNull === tx && tx.mutationVersion == version &&
-            session.txSchemaState == null && tx.recordOperationsCount == 0 && tx.indexOperations.isEmpty() &&
-            session.hooks.isEmpty() && session.effectiveReadAtomicOperation === tx.atomicOperation
-        ) { "Index evidence requires the same unmodified committed view without hooks" }
-    }
-}
-
 /** Contains every requested class/field, even on empty classes, and every source, even without edges. */
 internal class VerifiedIndexMembership(
     private val origin: CommittedIndexView,

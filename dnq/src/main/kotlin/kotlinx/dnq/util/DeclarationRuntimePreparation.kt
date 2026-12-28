@@ -16,53 +16,6 @@
 package kotlinx.dnq.util
 
 import jetbrains.exodus.query.metadata.*
-import jetbrains.exodus.query.metadata.AssociationEndType.*
-import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.CASCADE
-import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.CLEAR
-
-/** Prepares a fresh detached graph from completed, current declaration capture. */
-internal fun CompleteDeclarationCapture.prepareRuntimeModel(): ModelMetaDataImpl {
-    val contexts = schemaContexts
-    contexts.requireClosedClasses()
-    val validator = LinkValidator()
-    // Pair all visits, including visits that selection omits or sees more than once.
-    for ((slot, end) in contexts.visits) validator.oneMore(slot.host, end)
-    validator.validate()
-
-    // The plain graph has no schema callbacks, including on later prepare and removal.
-    return ModelMetaDataImpl().apply {
-        buildModel {
-            for ((name, context) in contexts.classes) {
-                addEntityMetaData(EntityMetaDataImpl().apply {
-                    type = name
-                    superType = context.type.ancestors.lastOrNull()
-                    isAbstract = context.type.isAbstract
-                    propertiesMetaData = context.effectiveScalars.values.map { it.declaration.toSimplePropertyMetaData() }
-                    requiredProperties = LinkedHashSet(context.required)
-                    setRequiredIfProperties(LinkedHashSet(context.conditionalRequiredCandidates))
-                    inheritedScalarIndexes = this@prepareRuntimeModel.runtimeInheritedIndexes(name)
-                    ownIndexes = context.ownIndexes.mapTo(LinkedHashSet(), IndexDeclaration::toRuntimeIndex)
-                })
-            }
-            for ((_, first, second, selectingKind) in contexts.associations) {
-                val source = first.declaration
-                val target = second?.declaration
-                addAssociation(
-                    first.slot.host, second?.slot?.host ?: source.oppositeType,
-                    when (selectingKind) {
-                        DirectedAssociationEnd -> AssociationType.Directed
-                        UndirectedAssociationEnd -> AssociationType.Undirected
-                        ParentEnd, ChildEnd -> AssociationType.Aggregation
-                    },
-                    source.databaseName, source.cardinality, source.onDelete == CASCADE, source.onDelete == CLEAR,
-                    source.onTargetDelete == CASCADE, source.onTargetDelete == CLEAR,
-                    target?.databaseName, target?.cardinality, target?.onDelete == CASCADE, target?.onDelete == CLEAR,
-                    target?.onTargetDelete == CASCADE, target?.onTargetDelete == CLEAR
-                )
-            }
-        }
-    }
-}
 
 /** Bootstrap only the validated physical scalar target. Indexes and relationships have their own phases. */
 internal fun Map<String, ExpectedStoredScalarClass>.prepareMigrationBootstrap(): ModelMetaDataImpl =

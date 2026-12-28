@@ -46,7 +46,7 @@ import kotlin.test.assertSame
 class OperationLocalLinkScriptsTest {
     @Rule @JvmField val disk = historicalDisk()
 
-    private val project = MigrationHistoricalDirectedLink("Issue", "project", "Project")
+    private val project = directed(optionalOne("Issue", "project"), "Project")
     private val capture = candidateCapture(listOf(
         TypeDeclaration(project.owner, false, emptyList(), NATURAL, endpoints = listOf(
             EndpointDeclaration(DeclarationPropertyId(project.owner, project.name), project.name, null, project.target,
@@ -93,7 +93,7 @@ class OperationLocalLinkScriptsTest {
         var caught: Throwable? = null
         val badObserver = MigrationScript("observe-projects") {
             assertAssignments()
-            caught = assertFailsWith<IllegalArgumentException> { issue("a").linkedRow(project.copy(name = "different")) }
+            caught = assertFailsWith<IllegalArgumentException> { issue("a").linkedRow(directed(requiredOne(project.owner, project.name), project.target)) }
         }
         val invalid = ScalarMigrationScripts(listOf(set, badObserver))
         val rejected = assertFailsWith<IllegalArgumentException> {

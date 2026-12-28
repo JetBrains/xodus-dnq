@@ -29,8 +29,9 @@ import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.DiskStartupMode.MIGRATE_EXISTING
-import kotlinx.dnq.migration.MigrationHistoricalDirectedLink
 import kotlinx.dnq.migration.MigrationScript
+import kotlinx.dnq.migration.directed
+import kotlinx.dnq.migration.optionalOne
 import kotlinx.dnq.query.and
 import kotlinx.dnq.query.eq
 import kotlinx.dnq.query.filter
@@ -51,6 +52,7 @@ private const val OBSERVE_BACKFILL = "verify-native-reviewer-population"
 private const val LOCAL_BACKFILL = "set-native-reviewer-links"
 private const val OBSERVE_LOCAL_BACKFILL = "check-local-native-reviewer-links"
 private const val OUTGOING = "out_reviewer_link"
+private val reviewerLink = directed(optionalOne("Issue", "reviewer"), "Reviewer")
 private const val ISSUE = "ISSUE-42"
 private const val CLEANUP_ISSUE = "ISSUE-17"
 private const val REMAINING_DUPLICATE = "ISSUE-77"
@@ -175,17 +177,15 @@ internal fun runByValueBackfillDemo(base: Path, phase: IndexRecoveryPhase, opera
     val scripts = if (phase == IndexRecoveryPhase.SEED) emptyList() else listOf(
         MigrationScript(assignId) {
             check(++runs == expectedRuns) { "Unexpected relationship backfill execution" }
-            val link = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
             val reviewers = rows("Reviewer").associateBy { it.requireText("name") }
             for (issue in rows("Issue")) {
                 val name = indexedBackfill.getValue(issue.requireText("name")).reviewer ?: continue
-                issue.setLink(link, reviewers.getValue(name))
+                issue.setLink(reviewerLink, reviewers.getValue(name))
             }
         },
         MigrationScript(observeId) {
             check(++observations == expectedRuns) { "Unexpected backfill observer execution" }
-            val link = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
-            val reviewers = rows("Issue").associate { it.requireText("name") to it.linkedRow(link)?.requireText("name") }
+            val reviewers = rows("Issue").associate { it.requireText("name") to it.linkedRow(reviewerLink)?.requireText("name") }
             check(reviewers == indexedBackfill.mapValues { it.value.reviewer }) { "Unexpected pending reviewer links" }
             println("Backfill observer saw the new reviewer assignments")
         },

@@ -99,8 +99,7 @@ class RelationshipBackfillScalingTest {
                 val started = System.nanoTime()
                 val operations = scope.open(this, work)
                 for ((i, source) in sources.withIndex()) {
-                    operations.setLink(parent.owner, parent.name, parent.target, source,
-                        targets[if (shape.shared) 0 else i], parent.definition)
+                    operations.setLink(parent, source, targets[if (shape.shared) 0 else i])
                 }
                 operations.finish()
                 val elapsedMs = (System.nanoTime() - started) / 1_000_000
@@ -150,7 +149,7 @@ class RelationshipBackfillScalingTest {
                     repeat(size) { candidateVertex("Source", 3L * size + 2 + it).setProperty("ordinary", it) }
                     val work = RelationshipWork()
                     val op = scope.open(this, work)
-                    op.setLink(parent.owner, parent.name, parent.target, source, target, parent.definition)
+                    op.setLink(parent, source, target)
                     op.finish()
                     assertEquals(4L, work.operations, "One removal and addition in each direction")
                     assertTrue(work.bagPairs in 1L..16L, "Move consumed ${work.bagPairs} BAG pairs at fanout $size")
@@ -245,8 +244,7 @@ class RelationshipBackfillScalingTest {
             candidateWrite(commit = false) {
                 val work = RelationshipWork()
                 val operations = plan.acquireOriginal(this).open(this, work)
-                val result = operations.linkedRows(children.owner, children.name, children.target,
-                    candidateRow("Target", "parent"), children.definition)
+                val result = operations.linkedRows(children, candidateRow("Target", "parent"))
                 assertEquals((1L..size.toLong()).toList(),
                     result.map { requireNotNull(it.getProperty<Long>("localEntityId")) }.sorted())
                 assertEquals(size.toLong(), work.bagPairs)

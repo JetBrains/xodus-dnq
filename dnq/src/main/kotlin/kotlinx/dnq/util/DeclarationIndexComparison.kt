@@ -18,27 +18,21 @@ package kotlinx.dnq.util
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import jetbrains.exodus.database.exceptions.UniqueIndexViolationException
 import jetbrains.exodus.entitystore.youtrackdb.scalarFirstNativeIndexKeys
-import jetbrains.exodus.entitystore.youtrackdb.withTx
 import jetbrains.exodus.query.metadata.BoundPhaseIndex
-import jetbrains.exodus.query.metadata.CommittedIndexView
 import jetbrains.exodus.query.metadata.IndexDefinitionCheck
-import jetbrains.exodus.query.metadata.IndexEntrySource
 import jetbrains.exodus.query.metadata.ModelIndexDefinition
 import jetbrains.exodus.query.metadata.NativeIndexComponent
 import jetbrains.exodus.query.metadata.NativeIndexDefinition
-import jetbrains.exodus.query.metadata.NativeIndexEntryCheck
 import jetbrains.exodus.query.metadata.NativeIndexScopeCheck
 import jetbrains.exodus.query.metadata.PhysicalIndexDefinition
 import jetbrains.exodus.query.metadata.PhysicalIndexStatus.COMPATIBLE
 import jetbrains.exodus.query.metadata.PhysicalIndexStatus.INCOMPATIBLE
 import jetbrains.exodus.query.metadata.PhysicalIndexStatus.UNVERIFIABLE
 import jetbrains.exodus.query.metadata.PhysicalIndexView
-import jetbrains.exodus.query.metadata.VerifiedIndexMembership
 import jetbrains.exodus.query.metadata.buildVerifiedIndexPhase
 import jetbrains.exodus.query.metadata.inPhysicalIndexView
 import jetbrains.exodus.query.metadata.legacyIndexName
 import jetbrains.exodus.query.metadata.lowerIndexDefinitionsForComparison
-import jetbrains.exodus.query.metadata.readIndexSources
 import jetbrains.exodus.query.metadata.rejection
 import java.util.Collections
 import java.util.concurrent.CancellationException
@@ -84,41 +78,17 @@ internal fun interface NativeLinkBindingReader {
 }
 
 /**
- * Provides metadata binding for builds, and independent membership only for explicit diagnostics.
- * Diagnostic evidence includes every requested source, even when its bag is absent.
- */
-internal interface NativeIndexPhaseEvidence : NativeLinkBindingReader {
-    fun readMembership(
-        session: DatabaseSessionEmbedded,
-        requests: Map<IndexFieldAddress, VerifiedNativeLinkBinding>,
-    ): CheckedIndexMembership
-}
-
-internal class CheckedIndexMembership(
-    val checked: Map<IndexFieldAddress, VerifiedNativeLinkBinding>,
-    val membership: VerifiedIndexMembership
-)
-
-/**
  * Inactive. The caller owns exclusive access, selection and cumulative phase requirements.
  * Both providers must be bound to the same detached capture. There is no default provider.
  */
 internal class DeclarationIndexPhases(
-    private val plan: DeclarationIndexPlan,
-    private val expected: NativeLinkIndexAdapter,
-    private val reader: NativeIndexPhaseEvidence,
-    private val separatelyManagedNames: Set<String>,
-    private val inspectCatalog: ((DatabaseSessionEmbedded, PhysicalIndexView, Set<String>) -> Unit)? = null,
+    internal val plan: DeclarationIndexPlan,
+    internal val expected: NativeLinkIndexAdapter,
+    internal val reader: NativeLinkBindingReader,
+    internal val separatelyManagedNames: Set<String>,
+    internal val inspectCatalog: ((DatabaseSessionEmbedded, PhysicalIndexView, Set<String>) -> Unit)? = null,
 ) {
-    constructor(
-        capture: CompleteDeclarationCapture,
-        autoIndex: Boolean,
-        expectedLinks: (CompleteDeclarationCapture) -> NativeLinkIndexAdapter,
-        evidence: (CompleteDeclarationCapture) -> NativeIndexPhaseEvidence,
-        separatelyManagedNames: Set<String>
-    ) : this(capture.planIndexes(autoIndex), expectedLinks(capture), evidence(capture), separatelyManagedNames)
-
-    private val modeled = lowerIndexDefinitionsForComparison(plan.model)
+    internal val modeled = lowerIndexDefinitionsForComparison(plan.model)
 
     /** Compare only ready declarations inside an existing catalog view. The others have no definition evidence. */
     fun compareReadyNative(
@@ -155,22 +125,6 @@ internal class DeclarationIndexPhases(
     }
 
     fun verify(session: DatabaseSessionEmbedded, due: Set<String>) = build(session, emptySet(), due)
-
-    /** Explicit integrity diagnostic. Never use as a readiness or build prerequisite. */
-    fun verifyEntries(session: DatabaseSessionEmbedded, due: Set<String>) {
-        check(!session.isTxActive) { "Index entry verification requires a fresh committed view" }
-        if (due.isEmpty()) return
-        session.withTx {
-            session.inPhysicalIndexView({ throw it.rejection("catalog") }) { view ->
-                inspectCatalog?.invoke(session, view, emptySet())
-                val comparison = DeclarationIndexComparison(session, view, modeled)
-                val indexes = comparison.phase(plan, expected, reader, separatelyManagedNames)
-                    .filter { it.name in due }
-                require(indexes.size == due.size) { "Unknown entry verification names: ${due - indexes.map { it.name }.toSet()}" }
-                comparison.verifyEntries(indexes, reader)
-            }
-        }
-    }
 }
 
 /** Definition evidence only, not a phase build plan or proof of its entries. */
@@ -223,7 +177,7 @@ private data class RequiredBinding(
     val expected: ExpectedNativeLinkField
 )
 
-private class DeclarationIndexComparison(
+internal class DeclarationIndexComparison(
     private val session: DatabaseSessionEmbedded,
     private val view: PhysicalIndexView,
     modeled: List<PhysicalIndexDefinition>
@@ -231,7 +185,8 @@ private class DeclarationIndexComparison(
     private val candidates = modeled.map(::Candidate)
     private val tx = session.activeTransaction
     private val mutationVersion = tx.mutationVersion
-    private var bindings: Map<IndexFieldAddress, VerifiedNativeLinkBinding> = emptyMap()
+    internal var bindings: Map<IndexFieldAddress, VerifiedNativeLinkBinding> = emptyMap()
+        private set
 
     fun phase(
         plan: DeclarationIndexPlan,
@@ -244,47 +199,6 @@ private class DeclarationIndexComparison(
             candidate.failure?.let { throw it.rejection(candidate.name ?: candidate.modeled.backing.owner) }
             BoundPhaseIndex(candidate.modeled, candidate.native)
         }
-    }
-
-    fun verifyEntries(indexes: List<BoundPhaseIndex>, reader: NativeIndexPhaseEvidence) {
-        val origin = CommittedIndexView(session)
-        val sources = indexes.map { index ->
-            val result = index.compare(view)
-            if (result.status != COMPATIBLE) throw result.rejection(index.name)
-            val backing = index.modeled.backing
-            val classes = when (val scope = view.nativeSourceScope(backing.owner, emptySet())) {
-                is NativeIndexScopeCheck.Resolved -> scope.sourceClasses
-                is NativeIndexScopeCheck.Rejected -> throw scope.check.rejection(index.name)
-            }
-            val fields = index.native?.components ?: backing.fields.map { NativeIndexComponent.Scalar(it) }
-            IndexEntrySource(index.name, classes, fields, backing.includesNulls)
-        }
-        val requests = buildMap {
-            for (index in indexes) {
-                if (index.native == null) continue
-                for (request in index.modeled.coverage) for ((position, field) in request.request.fields.withIndex()) {
-                    if (field.field.isProperty) continue
-                    val address = request.linkAddress(position)
-                    put(address, bindings.getValue(address))
-                }
-            }
-        }
-        val membership = if (requests.isEmpty()) VerifiedIndexMembership(origin, emptyMap())
-        else {
-            val proof = reader.readMembership(session, requests)
-            check(proof.checked == requests) { "Incomplete or different membership coverage for ${requests.keys}" }
-            proof.membership
-        }
-        origin.requireCurrent(session)
-        for ((name, entries) in session.readIndexSources(sources, membership)) {
-            when (val check = view.compareEntries(name, entries)) {
-                NativeIndexEntryCheck.Verified -> Unit
-                is NativeIndexEntryCheck.DefinitionRejected -> throw check.check.rejection(name)
-                is NativeIndexEntryCheck.Unreadable -> throw IllegalStateException("Cannot verify '$name'", check.cause)
-                is NativeIndexEntryCheck.Different -> error("Incomplete or unexpected index entries for '$name': $check")
-            }
-        }
-        origin.requireCurrent(session)
     }
 
     fun compare(

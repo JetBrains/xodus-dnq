@@ -148,7 +148,7 @@ class FreshNativeLinkIndexDiskTest {
         val store = RelationshipCandidateStore(folder.newFolder(), DISK)
         val identities = store.open {
             setup(model)
-            session { plan.buildNew(this) }
+            session { plan.buildPopulated(this) }
             candidateWrite {
                 val reviewer = candidateVertex(target, 1, "reviewer")
                 candidateVertex(source, 1, "linked").apply {
@@ -427,7 +427,7 @@ class FreshNativeLinkIndexDiskTest {
         val plan = assertNotNull(NativeLinkIndexes.select(capture(extraLinks = true)))
         RelationshipCandidateStore(folder.newFolder(), DISK).open {
             setup(first, links = setOf("reviewer", "observer"))
-            session { assertNotNull(NativeLinkIndexes.select(first)).buildNew(this) }
+            session { assertNotNull(NativeLinkIndexes.select(first)).buildPopulated(this) }
             candidateRead { assertEquals(setOf(appIndex), plan.inspect(this, allowMissing = true)) }
         }
     }

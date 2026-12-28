@@ -94,32 +94,17 @@ interface MigrationRow {
     /** Write this script's declared output to the approved stored scalar. */
     fun <T : Any> writeIntermediate(field: MigrationIntermediateScalar<T>, value: T)
 
-    /** Reads an exact to-one end; an operation-local read never creates storage. */
-    fun linkedRow(link: MigrationHistoricalDirectedLink): MigrationRow?
-
-    /** Reads the selected to-one end using its complete relationship description. */
+    /** Reads the selected to-one end without creating storage. */
     fun linkedRow(link: MigrationLink<MigrationLink.Kind.One>): MigrationRow?
-
-    /** Set a to-one end and maintain its modeled inverse. Null clears an installed optional end. */
-    fun setLink(link: MigrationHistoricalDirectedLink, target: MigrationRow?)
 
     /** Sets the selected to-one end and maintains its described inverse. Null clears an installed optional end. */
     fun setLink(link: MigrationLink<MigrationLink.Kind.One>, target: MigrationRow?)
 
-    /** Reads an exact installed collection declared in the current model; order is unspecified. */
-    fun linkedRows(link: MigrationLinkCollection): List<MigrationRow>
-
-    /** Reads the selected collection using its complete relationship description. */
+    /** Reads the selected collection without creating storage. Order is unspecified. */
     fun linkedRows(link: MigrationLink<MigrationLink.Kind.Many>): List<MigrationRow>
-
-    /** Adds a member to the exact current collection through operation-local access. */
-    fun addLink(link: MigrationLinkCollection, target: MigrationRow)
 
     /** Adds a member to the selected collection and maintains its described inverse, if present. */
     fun addLink(link: MigrationLink<MigrationLink.Kind.Many>, target: MigrationRow)
-
-    /** Removes a member from the exact current collection through operation-local access. */
-    fun removeLink(link: MigrationLinkCollection, target: MigrationRow)
 
     /** Removes a member from the selected collection and maintains its described inverse, if present. */
     fun removeLink(link: MigrationLink<MigrationLink.Kind.Many>, target: MigrationRow)
