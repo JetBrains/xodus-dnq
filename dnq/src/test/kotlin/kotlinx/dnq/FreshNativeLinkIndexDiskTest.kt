@@ -514,7 +514,13 @@ class FreshNativeLinkIndexDiskTest {
             }
         }
         store.open(create = false) {
-            session { plan.buildPopulated(this) }
+            session {
+                plan.createMissing(this, setOf(tuple))
+                withTx {
+                    assertEquals(setOf(tuple), plan.inspect(this, allowMissing = true))
+                }
+                plan.createMissing(this, plan.names - tuple)
+            }
             candidateRead {
                 assertEquals(listOf(tuple, byWatcher, byCaption), plan.inspect(this, allowMissing = false).toList())
                 val first = candidateRow(task, "first").identity

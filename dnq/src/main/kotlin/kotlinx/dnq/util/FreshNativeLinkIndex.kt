@@ -24,9 +24,11 @@ import jetbrains.exodus.entitystore.youtrackdb.NativeIndexKey
 import jetbrains.exodus.entitystore.youtrackdb.NativeLinkIndexLookup
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
+import jetbrains.exodus.query.metadata.BoundPhaseIndex
 import jetbrains.exodus.query.metadata.CommittedIndexView
 import jetbrains.exodus.query.metadata.ModelIndexCoverage
 import jetbrains.exodus.query.metadata.ModelIndexDefinition
+import jetbrains.exodus.query.metadata.NativeIndexDefinition
 import jetbrains.exodus.query.metadata.NativeIndexScopeCheck
 import jetbrains.exodus.query.metadata.PhysicalIndexStatus.COMPATIBLE
 import jetbrains.exodus.query.metadata.PhysicalIndexStatus.CONFIRMED_MISSING
@@ -35,6 +37,7 @@ import jetbrains.exodus.query.metadata.inPhysicalIndexView
 import jetbrains.exodus.query.metadata.isBareIndexKey
 import jetbrains.exodus.query.metadata.isPlainScalar
 import jetbrains.exodus.query.metadata.legacyIndexName
+import jetbrains.exodus.query.metadata.lowerIndexDefinitionsForComparison
 import jetbrains.exodus.query.metadata.matchesScalar
 import jetbrains.exodus.query.metadata.rejection
 import java.util.IdentityHashMap
@@ -56,6 +59,17 @@ internal class NativeLinkIndexes private constructor(
         ignoredIndexes: Set<String> = emptySet(),
         beforeCreate: (String) -> Unit = {},
     ) = phases.build(session, names, emptySet(), ignoredIndexes = ignoredIndexes, beforeCreate = beforeCreate)
+
+    /**
+     * Create exactly the planned names previously proved absent by the readiness inspection.
+     * Neither selection nor DDL opens a transaction; the caller must inspect the committed
+     * catalog once afterward, even if a duplicate fill fails.
+     */
+    internal fun createMissing(session: DatabaseSessionEmbedded, missing: Set<String>) {
+        check(!session.isTxActive) { "Non-transactional index creation requires no active transaction" }
+        require(names.containsAll(missing)) { "Unknown native index names: ${missing - names}" }
+        phases.createMissing(session, entries.filter { it.name in missing }.map(Entry::definition))
+    }
 
     /** Metadata only. Independent schema preflight must authorize preparation of any absent or weaker input. */
     fun inspect(
@@ -124,6 +138,7 @@ internal class NativeLinkIndexes private constructor(
     private class Entry(
         val backing: ModelIndexDefinition,
         val name: String,
+        val definition: BoundPhaseIndex,
         val lookup: NativeLinkIndexLookup?,
         val links: Map<IndexFieldAddress, LinkInput>,
         val requestOwners: Set<String>,
@@ -206,17 +221,22 @@ internal class NativeLinkIndexes private constructor(
             for (request in plan.model.coverage) coverage.getOrPut(request.backing) { arrayListOf() }.add(request)
             val addresses = linkedSetOf<IndexFieldAddress>()
             val inputs = HashMap<LinkSlotId, LinkInput>()
+            val modeled = IdentityHashMap<ModelIndexDefinition, jetbrains.exodus.query.metadata.PhysicalIndexDefinition>()
+            for (definition in lowerIndexDefinitionsForComparison(plan.model)) modeled[definition.backing] = definition
             val entries = plan.planExpectedNativeIndexes(adapter).map { (backing, expected) ->
                 val requests = coverage.getValue(backing)
                 val links = linkedMapOf<IndexFieldAddress, LinkInput>()
-                val keys = ArrayList<String>(expected.size)
-                val logical = if (expected.any { it is ExpectedNativeIndexField.Link }) ArrayList<NativeIndexKey>(expected.size) else null
+                val native: NativeIndexDefinition? = if (expected.any { it is ExpectedNativeIndexField.Link })
+                    lowerExpectedNativeIndex(backing, expected) else null
+                val keys = native?.components?.map { it.property } ?: expected.map {
+                    (it as ExpectedNativeIndexField.Scalar).field.field.databaseName
+                }
+                val logical = if (native != null) ArrayList<NativeIndexKey>(expected.size) else null
                 for ((position, field) in expected.withIndex()) {
                     when (field) {
                         is ExpectedNativeIndexField.Scalar -> with(field.field) {
                             val key = this.field.databaseName
                             require(isPlainScalar(key)) { "Unresolved native index scalar ${backing.owner}.$key" }
-                            keys.add(key)
                             logical?.add(NativeIndexKey.Scalar(key, keyType, comparison == CaseInsensitiveCollate::class.java.name))
                         }
                         is ExpectedNativeIndexField.Link -> with(field.binding) {
@@ -240,7 +260,6 @@ internal class NativeLinkIndexes private constructor(
                                 require(input.field == field.binding && addresses.add(address)) { "Ambiguous native index field at $address" }
                                 links[address] = input
                             }
-                            keys.add(propertyName)
                             checkNotNull(logical).add(NativeIndexKey.Link(backing.fields[position].field.databaseName,
                                 propertyName, edgeClass, targetVertexClass))
                         }
@@ -252,7 +271,7 @@ internal class NativeLinkIndexes private constructor(
                 val name = legacyIndexName(backing.owner, keys, backing.unique)
                 val lookup = logical?.let { NativeLinkIndexLookup(name, backing.owner, it, backing.unique) }
                 val requestOwners = if (links.isEmpty()) emptySet() else requests.mapTo(linkedSetOf()) { it.request.owner }
-                Entry(backing, name, lookup, links, requestOwners)
+                Entry(backing, name, BoundPhaseIndex(modeled.getValue(backing), native), lookup, links, requestOwners)
             }
             require(addresses == capture.indexLinkSlots.keys) { "Incomplete native index link selection" }
             val reserved = types.keys.mapTo(hashSetOf()) {

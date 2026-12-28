@@ -69,18 +69,10 @@ internal fun DatabaseSessionEmbedded.buildVerifiedIndexPhase(
             missing
         }
     }
-    for (index in missing) {
-        beforeCreate(index.name)
-        check(!isTxActive) { "Non-transactional index creation requires no active transaction" }
-        try {
-            createVerifiedIndex(index)
-        } catch (failure: RecordDuplicatedException) {
-            if (failure.indexName != index.name || !index.modeled.backing.unique) throw failure
-            throw duplicate(index.modeled.backing, failure)
-        }
-        // Verify this DDL before the caller advances its durable obligation to another name.
-        withTx {
-            inPhysicalIndexView({ throw it.rejection(index.name) }) { view ->
+    createKnownMissingIndexes(missing, beforeCreate, confirmFailedFill = true, duplicate = duplicate)
+    if (missing.isNotEmpty()) withTx {
+        inPhysicalIndexView({ throw it.rejection("built indexes") }) { view ->
+            for (index in missing) {
                 val result = index.compare(view)
                 if (result.status != COMPATIBLE) throw result.rejection(index.name)
             }
@@ -88,10 +80,33 @@ internal fun DatabaseSessionEmbedded.buildVerifiedIndexPhase(
     }
 }
 
+/**
+ * Apply already selected, known-absent definitions outside a transaction. The caller must
+ * reconcile the committed catalog after this returns, including after an attributed duplicate.
+ */
+internal fun DatabaseSessionEmbedded.createKnownMissingIndexes(
+    indexes: List<BoundPhaseIndex>,
+    beforeCreate: (String) -> Unit = {},
+    confirmFailedFill: Boolean = false,
+    duplicate: (ModelIndexDefinition, RecordDuplicatedException) -> Throwable,
+) {
+    check(!isTxActive) { "Non-transactional index creation requires no active transaction" }
+    for (index in indexes) {
+        beforeCreate(index.name)
+        check(!isTxActive) { "Non-transactional index creation requires no active transaction" }
+        try {
+            createVerifiedIndex(index, confirmFailedFill)
+        } catch (failure: RecordDuplicatedException) {
+            if (failure.indexName != index.name || !index.modeled.backing.unique) throw failure
+            throw duplicate(index.modeled.backing, failure)
+        }
+    }
+}
+
 internal fun IndexDefinitionCheck.rejection(name: String) =
     IllegalStateException("Index '$name': $status. $detail", cause)
 
-private fun DatabaseSessionEmbedded.createVerifiedIndex(index: BoundPhaseIndex) {
+private fun DatabaseSessionEmbedded.createVerifiedIndex(index: BoundPhaseIndex, confirmFailedFill: Boolean) {
     val definition = index.modeled
     val native = index.native
     val name = index.name
@@ -110,7 +125,7 @@ private fun DatabaseSessionEmbedded.createVerifiedIndex(index: BoundPhaseIndex) 
                 // Preflight proved this exact name absent. Exclusive access means any
                 // registration left by this create belongs to this attempt.
                 if (schema.indexExists(name)) sharedContext.indexManager.dropIndex(this, name)
-                withTx {
+                if (confirmFailedFill) withTx {
                     val result = it.inPhysicalIndexView({ failure -> failure }) { view ->
                         if (native == null) view.compareScalar(definition) else view.compareNative(native)
                     }

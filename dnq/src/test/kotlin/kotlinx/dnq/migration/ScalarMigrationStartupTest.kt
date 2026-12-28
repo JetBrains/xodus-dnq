@@ -2033,13 +2033,13 @@ class ScalarMigrationStartupTest {
         }
         rejectStart(OPEN_EXISTING, coldCatalog, cold)
         occupyIndex(true)
-        rejectStart(MIGRATE_EXISTING, coldCatalog, cold)
+        val unconfirmed = rejectStart(MIGRATE_EXISTING, coldCatalog, cold)
+        assertTrue(unconfirmed.message.orEmpty().contains(nativeName), "$unconfirmed")
+        occupyIndex(false)
         readDisk(cold) { session ->
-            val state = coldScripts.readState(session)
-            assertTrue(state.pendingIds.isEmpty())
+            assertTrue(coldScripts.readState(session).pendingIds.isEmpty())
             assertTrue(session.schema.indexExists("Issue__reviewer_link_in_out_unique"))
         }
-        occupyIndex(false)
 
         val retryRuns = mutableListOf<String>()
         val retryCatalog = catalog(retryRuns)
@@ -3640,7 +3640,7 @@ class ScalarMigrationStartupTest {
         assertEquals(listOf("move-reviewer", "record-reviewer"), catalog.executions)
         assertNoHistoricalReviewerLayout()
         readDisk { session ->
-            session.schema.getClass("Issue").getProperty("reviewerName")?.let { assertFalse(it.isMandatory || it.isNotNull) }
+            assertNull(session.schema.getClass("Issue").getProperty("reviewerName"))
             session.activeTransaction.query("select from Issue").use { rows ->
                 val issue = rows.entityStream().iterator().asSequence().single() as EntityImpl
                 assertNull(issue.getProperty<String>("reviewerName"))
@@ -3983,8 +3983,9 @@ class ScalarMigrationStartupTest {
                 assertEquals(required, field.isNotNull)
             }
             assertTrue(issue.getProperty("name").isMandatory && issue.getProperty("name").isNotNull)
-            assertEquals(!required, issue.getProperty("routingLabel").isMandatory)
-            assertEquals(!required, issue.getProperty("routingLabel").isNotNull)
+            val label = issue.getProperty("routingLabel")
+            if (required) assertNull(label)
+            else assertTrue(assertNotNull(label).isMandatory && label.isNotNull)
         }
         assertSame(abort, rejectStart(OPEN_EXISTING, listOf(release)))
         checkConstraints(required = true)
@@ -4912,8 +4913,7 @@ class ScalarMigrationStartupTest {
     }
 
     private fun verifyRolledBack(catalog: List<MigrationScript>) = readDisk { session ->
-        val display = session.schema.getClass("Person").getProperty("displayName")
-        assertFalse(display.isMandatory || display.isNotNull)
+        assertNull(session.schema.getClass("Person").getProperty("displayName"))
         assertEquals(listOf("display"), ScalarMigrationScripts(catalog).pendingIds(session))
         session.activeTransaction.query("select firstName, displayName from Person order by firstName").use { rows ->
             assertEquals(listOf("Dana" to null, "Morgan" to null), rows.toList().map {

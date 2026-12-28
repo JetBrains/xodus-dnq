@@ -21,6 +21,7 @@ import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
+import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
 import org.junit.Rule
 import org.junit.Test
@@ -164,26 +165,63 @@ class ScalarMigrationScriptsTest {
     }
 
     @Test
-    fun interruptedBuildBlocksARegisteredIndexButDoesNotReplayScriptsWhenAbsent() {
+    fun interruptedBatchBlocksAnyRegisteredMemberButDoesNotReplayScriptsWhenAbsent() {
         val db = Database()
         val scripts = ScalarMigrationScripts(listOf(neverRun("committed")))
-        val index = "HistoryPerson_firstName"
+        val earlier = "HistoryPerson_firstName"
+        val later = "HistoryPerson_lastName"
         db.create {
-            schema.createVertexClass(PERSON).createProperty(FIRST, PropertyType.STRING)
+            schema.createVertexClass(PERSON).apply {
+                createProperty(FIRST, PropertyType.STRING)
+                createProperty(LAST, PropertyType.STRING)
+            }
             scripts.initializeNewDatabase(this)
-            scripts.markIndexBuild(this, index)
-        }
-        db.read { assertEquals(emptyList(), scripts.pendingIds(this)) }
-        db.write {
-            schema.getClass(PERSON).createIndex(index, SchemaClass.INDEX_TYPE.NOTUNIQUE, FIRST)
+            scripts.markIndexBuild(this, setOf(earlier, later))
         }
         db.read {
-            val failure = assertFailsWith<IllegalStateException> { scripts.pendingIds(this) }
-            assertTrue(index in failure.message.orEmpty())
+            val state = scripts.readState(this)
+            assertEquals(emptyList(), state.pendingIds)
+            assertTrue(state.abandonedBuild)
+            assertEquals(emptyList(), scripts.pendingIds(this))
         }
-        db.write { scripts.markIndexBuild(this, null) }
-        db.read { assertEquals(emptyList(), scripts.pendingIds(this)) }
+        db.write { scripts.runPending(this, emptyMap()) }
+        db.write { schema.getClass(PERSON).createIndex(later, SchemaClass.INDEX_TYPE.NOTUNIQUE, LAST) }
+        db.read {
+            val failure = assertFailsWith<IllegalStateException> { scripts.readState(this) }
+            assertTrue(later in failure.message.orEmpty())
+        }
+        db.write { scripts.markIndexBuild(this, emptySet()) }
+        db.read {
+            val state = scripts.readState(this)
+            assertEquals(emptyList(), state.pendingIds)
+            assertTrue(!state.abandonedBuild)
+        }
     }
+
+    @Test
+    fun unsupportedAndMalformedBuildMarkersFailClosed() {
+        val db = Database()
+        val scripts = ScalarMigrationScripts(emptyList())
+        db.create { scripts.initializeNewDatabase(this) }
+        db.write { historyRow().setProperty("buildingIndex", "oldSingleName") }
+        db.read {
+            val failure = assertFailsWith<IllegalStateException> { scripts.readState(this) }
+            assertTrue("Invalid index build marker" in failure.message.orEmpty())
+        }
+        db.write {
+            historyRow().removeProperty<Any>("buildingIndex")
+            historyRow().newEmbeddedSet<String>("buildingIndex", PropertyType.STRING).add(" ")
+        }
+        db.read {
+            val failure = assertFailsWith<IllegalStateException> { scripts.readState(this) }
+            assertTrue("Invalid index build marker" in failure.message.orEmpty())
+        }
+    }
+
+    private fun DatabaseSessionEmbedded.historyRow(): EntityImpl =
+        activeTransaction.query("select from ${ScalarMigrationScripts.HISTORY_CLASS}").use {
+            it.entityStream().iterator().asSequence().single() as EntityImpl
+        }
 
     @Test
     fun catalogRejectsDuplicateAndBlankIdsBeforeOpening() {

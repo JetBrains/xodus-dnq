@@ -120,9 +120,15 @@ class ScalarRequirementEvolutionTest : SchemaEvolutionTestBase() {
     private fun assertPromotionState(
         catalog: PromotionCatalog, required: Boolean, pending: List<String>, code: String?, summary: String?,
     ) = readDisk { session ->
-        val property = assertNotNull(session.schema.getClass(RECORD).getProperty("code"))
-        assertEquals(STRING, property.type)
-        assertEquals(required to required, property.isMandatory to property.isNotNull)
+        val record = session.schema.getClass(RECORD)
+        if (code == null) {
+            assertNull(record.getProperty("code"))
+            assertNull(record.getProperty("summary"))
+        } else {
+            val property = assertNotNull(record.getProperty("code"))
+            assertEquals(STRING, property.type)
+            assertEquals(required to required, property.isMandatory to property.isNotNull)
+        }
         assertEquals(pending, ScalarMigrationScripts(catalog.scripts).pendingIds(session))
         session.activeTransaction.query("select from $RECORD").use { rows ->
             val row = rows.toList().single()

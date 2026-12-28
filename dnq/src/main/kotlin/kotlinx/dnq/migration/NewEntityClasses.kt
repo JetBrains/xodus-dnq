@@ -42,9 +42,12 @@ internal fun DatabaseSessionEmbedded.checkNewEntityClasses(classes: List<TypeDec
 }
 
 /** Only identity schema is created here. Normal scalar, index and relationship phases run afterward. */
-internal fun DatabaseSessionEmbedded.prepareNewEntityClasses(classes: List<TypeDeclaration>) {
-    // These are the only sequences that may be created; the established global allocator already exists.
-    createSequencesIfAbsent(classes.map { localEntityIdSequenceName(it.name) })
+internal fun DatabaseSessionEmbedded.prepareNewEntityClasses(classes: Collection<TypeDeclaration>) {
+    // Existing stores already proved the global counter; a fresh store needs it even with no types.
+    createSequencesIfAbsent(buildList(classes.size + 1) {
+        add(GLOBAL_ID_SEQUENCE)
+        for (type in classes) add(localEntityIdSequenceName(type.name))
+    })
     val reservation = ClassIdReservation(classes.size)
     for (type in classes.sortedBy { it.ancestors.size }) {
         // DNQ bootstraps native vertices over V, including Kotlin-abstract entity types.

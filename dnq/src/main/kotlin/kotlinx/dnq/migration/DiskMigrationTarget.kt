@@ -79,7 +79,7 @@ internal class DiskMigrationTarget internal constructor(
 
     /** A private, named native session, not a provider, pooled session or inherited transaction. */
     fun <T> withSession(block: (DatabaseSessionEmbedded) -> T): T =
-        manager.open(params.databaseName, params.appUser.name, params.appUser.password).use { session ->
+        manager.open(params.databaseName, params.appUser.name, params.appUser.password, params.youTrackDBConfig).use { session ->
             check(session.activeTransactionOrNull == null) {
                 "$description: inherited transaction"
             }

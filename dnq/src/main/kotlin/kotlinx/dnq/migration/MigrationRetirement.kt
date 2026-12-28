@@ -57,7 +57,7 @@ internal class MigrationRetirement(
         val edges = labels(links)
         if (edges.isEmpty() && obsoleteTypes.isEmpty()) return
         if (edges.isNotEmpty()) target.withSession { it.dropRetiredBags(edges) }
-        target.inTransaction(writable = true) { session ->
+        target.inTransaction { session ->
             if (edges.isNotEmpty()) session.dropEmptyRetiredEdges(edges)
             if (obsoleteTypes.isNotEmpty()) session.dropEmptyEntityClasses(obsoleteTypes)
         }

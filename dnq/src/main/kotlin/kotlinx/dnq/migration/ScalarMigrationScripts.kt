@@ -72,13 +72,14 @@ internal class ScalarMigrationScripts(scripts: List<Migration>) {
         intermediates.map { IntermediateScalarPlan(it.field, IntermediateScalarNeed.RETAIN) }
 
     /**
-     * Nontransactional creation can leave a registered but incomplete index. Track only the
-     * current build, never script effects. The next build supersedes a successful predecessor.
+     * Nontransactional creation can leave registered but incomplete indexes. Persist the
+     * entire planned batch with the scripts so a retry never forgets an earlier build.
      */
-    fun markIndexBuild(session: DatabaseSessionEmbedded, name: String?) {
+    fun markIndexBuild(session: DatabaseSessionEmbedded, names: Set<String>) {
+        require(names.all(String::isNotBlank)) { "Invalid index build name" }
         val record = session.readHistory(writable = true)
-        if (name == null) record.removeProperty<String>(BUILDING_INDEX)
-        else record.setProperty(BUILDING_INDEX, name)
+        record.removeProperty<Any>(BUILDING_INDEX)
+        if (names.isNotEmpty()) record.newEmbeddedSet<String>(BUILDING_INDEX, PropertyType.STRING).addAll(names)
     }
 
     /** Call only with proof that the runner exclusively created this exact database. */
@@ -97,17 +98,23 @@ internal class ScalarMigrationScripts(scripts: List<Migration>) {
     data class HistoryState(
         val pendingIds: List<String>,
         val intermediates: List<IntermediateScalarPlan>,
+        val abandonedBuild: Boolean = false,
     )
 
     fun readState(session: DatabaseSessionEmbedded): HistoryState {
         val record = session.readHistory()
         val build = record.rawEntries.firstOrNull { it.key == BUILDING_INDEX && it.value.exists() }
         if (build != null) {
-            val name = build.value.value
-            check(name is String && name.isNotBlank()) { "Invalid index build marker" }
-            // No registration: the build never started or its failed registration was removed.
-            check(!session.schema.indexExists(name) && session.sharedContext.indexManager.getIndex(session, name) == null) {
-                "Unconfirmed index build '$name': resolve the registration before opening the database"
+            val names = build.value.value
+            check(build.value.type?.publicPropertyType == PropertyType.EMBEDDEDSET &&
+                names is EmbeddedSet<*> && names.isNotEmpty() &&
+                names.all { it is String && it.isNotBlank() }) { "Invalid index build marker" }
+            for (member in names) {
+                val name = member as String
+                // No registration: the build never started or its failed registration was removed.
+                check(!session.schema.indexExists(name) && session.sharedContext.indexManager.getIndex(session, name) == null) {
+                    "Unconfirmed index build '$name': resolve the registration before opening the database"
+                }
             }
         }
         val completed = record.completedIds()
@@ -120,7 +127,7 @@ internal class ScalarMigrationScripts(scripts: List<Migration>) {
             IntermediateScalarPlan(it.field, need)
         }
         val pendingIds = catalog.mapNotNull { script -> script.id.takeUnless { it in completed } }
-        return HistoryState(pendingIds, plan)
+        return HistoryState(pendingIds, plan, abandonedBuild = build != null)
     }
 
     fun pendingIds(session: DatabaseSessionEmbedded): List<String> = readState(session).pendingIds

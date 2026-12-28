@@ -27,7 +27,7 @@ internal data class RelationshipSchemaSelection(
     val slot: LinkSlotId
 )
 
-/** An inactive setup and readback boundary. Neither method certifies writer selection or stored members. */
+/** Prepare typed edge classes and BAGs; this does not inspect stored assignments. */
 internal class YouTrackDbRelationshipSchemaPreparation(
     capture: CompleteDeclarationCapture,
     selections: List<RelationshipSchemaSelection>,

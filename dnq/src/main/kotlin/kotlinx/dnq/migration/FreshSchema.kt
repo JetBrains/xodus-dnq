@@ -18,17 +18,12 @@ package kotlinx.dnq.migration
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Edge
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_SEQUENCE_NAME
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.localEntityIdSequenceName
-import jetbrains.exodus.entitystore.youtrackdb.createSequencesIfAbsent
 import jetbrains.exodus.query.metadata.TypeDeclaration
 import jetbrains.exodus.query.metadata.legacyIndexName
 
 /** Install only physical DNQ schema in the startup writer; application indexes and history follow separately. */
 internal fun DatabaseSessionEmbedded.createFreshSchema(plan: MigrationSchemaPlan, types: Collection<TypeDeclaration>) {
-    // OSequence must exist before the first schema DDL, even if the modeled hierarchy is empty.
-    createSequencesIfAbsent(listOf(CLASS_ID_SEQUENCE_NAME) + types.map { localEntityIdSequenceName(it.name) })
-    prepareNewEntityClasses(types.toList())
+    prepareNewEntityClasses(types)
     ScalarSchemaMigration.prepareFresh(this, plan.scalars)
 
     for (request in plan.setIndexes.values) {

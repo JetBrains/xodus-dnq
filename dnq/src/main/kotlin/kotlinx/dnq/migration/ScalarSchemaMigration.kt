@@ -82,7 +82,7 @@ internal class ScalarSchemaMigration private constructor(
     val needsFinalization: Boolean get() = tightening.isNotEmpty()
     val needsCleanup: Boolean get() = original.obsolete.isNotEmpty()
 
-    /** May commit independently. New fields start optional, including fields required by the target. */
+    /** Create new fields as optional before scripts, then tighten them in the same transaction. */
     fun prepare(session: DatabaseSessionEmbedded) {
         if (!needsPreparation) return
         session.checkMigrationView()
@@ -151,7 +151,6 @@ internal class ScalarSchemaMigration private constructor(
          * Create each physical owner slot exactly once, including its final requirement flags.
          */
         fun prepareFresh(session: DatabaseSessionEmbedded, classes: Map<String, ExpectedStoredScalarClass>) {
-            validateTarget(classes, emptyList())
             session.checkMigrationView()
             val slots = linkedSetOf<MigrationSlot>()
             for ((context, cls) in classes) for ((name, lookup) in cls.lookups) {

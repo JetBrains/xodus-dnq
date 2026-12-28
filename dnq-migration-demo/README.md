@@ -360,7 +360,9 @@ Modeled links use the declaring type and stored name for their physical edge cla
 
 Removing one end of a pair leaves its old edges on disk. A directed write no longer maintains that inverse. To keep the pair restorable, use a bidirectional descriptor for changes in intermediate scripts. When reactivating a pair, DNQ checks the two existing edge classes for matching assignments **before** running scripts. If the check fails, reconcile the assignments in a release that still uses the directed model. Unchanged pairs do not trigger this scan.
 
-`MIGRATE_EXISTING` drops obsolete application indexes at the start of the script transaction. A script failure restores the indexes and their uniqueness constraints along with the data. New application indexes are built nontransactionally after commit. `OPEN_EXISTING` can run transactional migrations but refuses missing or obsolete application indexes. If a launch stops with an unconfirmed build and its index is still registered, resolve the registration before reopening. Committed scripts are not replayed to repair indexes.
+`MIGRATE_EXISTING` creates missing scalar fields and drops obsolete application indexes inside the script transaction. A script failure rolls back those field additions, index drops and data changes together. Class preparation, sequence reservations and restoration of retired BAG declarations can already have committed. `OPEN_EXISTING` can run transactional migrations but refuses missing or obsolete application indexes.
+
+New application indexes are built outside a transaction after the script batch commits. DNQ records the missing names with the scripts and checks the resulting definitions in one final transaction. A confirmed duplicate-key failure preserves earlier successful indexes; repair the data and retry. After an interruption, a batch with no registered indexes can be retried. Any surviving unconfirmed registration blocks startup until it is resolved. Committed scripts are never replayed to repair indexes.
 
 ### Retire schema or purge obsolete data
 
@@ -413,7 +415,7 @@ reviews=$(mktemp -d)
 
 ## Prepare BY VALUE on a populated store
 
-Use a separate fresh directory. `seed` creates the same optional reviewer link and integer scope, but no application index or complementary helper. `prepare` explicitly builds the unique native index over those committed keys outside a transaction, verifies its contents, and starts the app only after verification.
+Use a separate fresh directory. `seed` creates the same optional reviewer link and integer scope, but no application index or complementary helper. `prepare` builds the unique native index over those committed keys outside a transaction and checks its definition before releasing the application.
 
 ```sh
 populated=$(mktemp -d)

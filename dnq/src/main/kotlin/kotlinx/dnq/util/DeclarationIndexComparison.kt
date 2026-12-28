@@ -30,6 +30,7 @@ import jetbrains.exodus.query.metadata.PhysicalIndexStatus.INCOMPATIBLE
 import jetbrains.exodus.query.metadata.PhysicalIndexStatus.UNVERIFIABLE
 import jetbrains.exodus.query.metadata.PhysicalIndexView
 import jetbrains.exodus.query.metadata.buildVerifiedIndexPhase
+import jetbrains.exodus.query.metadata.createKnownMissingIndexes
 import jetbrains.exodus.query.metadata.inPhysicalIndexView
 import jetbrains.exodus.query.metadata.legacyIndexName
 import jetbrains.exodus.query.metadata.lowerIndexDefinitionsForComparison
@@ -117,11 +118,18 @@ internal class DeclarationIndexPhases(
         session.buildVerifiedIndexPhase(selected, requiredInstalled, { view ->
             inspectCatalog?.invoke(session, view, ignoredIndexes)
             DeclarationIndexComparison(session, view, modeled).phase(plan, expected, reader, separatelyManagedNames)
-        }, beforeCreate) { declaration, failure ->
-            val fields = declaration.fields.map { it.field.databaseName }
-            UniqueIndexViolationException(declaration.owner, fields.first(),
-                "Duplicate key for ${declaration.owner} $fields: ${failure.key}").apply { initCause(failure) }
-        }
+        }, beforeCreate, ::duplicate)
+    }
+
+    /** DDL for the names already selected and proved absent by the readiness inspection. */
+    fun createMissing(session: DatabaseSessionEmbedded, indexes: List<BoundPhaseIndex>) {
+        session.createKnownMissingIndexes(indexes, duplicate = ::duplicate)
+    }
+
+    private fun duplicate(declaration: ModelIndexDefinition, failure: com.jetbrains.youtrackdb.api.exception.RecordDuplicatedException): Throwable {
+        val fields = declaration.fields.map { it.field.databaseName }
+        return UniqueIndexViolationException(declaration.owner, fields.first(),
+            "Duplicate key for ${declaration.owner} $fields: ${failure.key}").apply { initCause(failure) }
     }
 
     fun verify(session: DatabaseSessionEmbedded, due: Set<String>) = build(session, emptySet(), due)
@@ -346,23 +354,13 @@ internal class DeclarationIndexComparison(
     }
 
     private fun lowerNative(index: Candidate, fields: List<ExpectedNativeIndexField>) {
-        // Only physical lowering reorders fields; binding and duplicate attribution use declaration order.
-        val components = fields.scalarFirstNativeIndexKeys { it is ExpectedNativeIndexField.Scalar }.map {
-            when (it) {
-                is ExpectedNativeIndexField.Scalar -> NativeIndexComponent.Scalar(it.field)
-                is ExpectedNativeIndexField.Link -> with(it.binding) {
-                    NativeIndexComponent.LinkBagByValue(declaringClass, propertyName, edgeClass)
-                }
-            }
-        }
-        val keys = components.map(NativeIndexComponent::property)
         val backing = index.modeled.backing
-        if (keys.toSet().size != keys.size) {
-            index.failure = incompatible("Repeated physical index fields on ${backing.owner}: $keys")
+        index.native = try {
+            lowerExpectedNativeIndex(backing, fields)
+        } catch (e: IllegalArgumentException) {
+            index.failure = incompatible(checkNotNull(e.message))
             return
         }
-        index.native = NativeIndexDefinition(legacyIndexName(backing.owner, keys, backing.unique), backing.owner,
-            components, backing.unique, backing.includesNulls)
     }
 
     private fun blockNative(failure: IndexDefinitionCheck) {
@@ -383,6 +381,25 @@ internal class DeclarationIndexComparison(
             }
         }
     }
+}
+
+/** Shared physical ordering and lowering for prepared builds and installed comparisons. */
+internal fun lowerExpectedNativeIndex(
+    backing: ModelIndexDefinition,
+    fields: List<ExpectedNativeIndexField>,
+): NativeIndexDefinition {
+    val components = fields.scalarFirstNativeIndexKeys { it is ExpectedNativeIndexField.Scalar }.map {
+        when (it) {
+            is ExpectedNativeIndexField.Scalar -> NativeIndexComponent.Scalar(it.field)
+            is ExpectedNativeIndexField.Link -> with(it.binding) {
+                NativeIndexComponent.LinkBagByValue(declaringClass, propertyName, edgeClass)
+            }
+        }
+    }
+    val keys = components.map(NativeIndexComponent::property)
+    require(keys.toSet().size == keys.size) { "Repeated physical index fields on ${backing.owner}: $keys" }
+    return NativeIndexDefinition(legacyIndexName(backing.owner, keys, backing.unique), backing.owner,
+        components, backing.unique, backing.includesNulls)
 }
 
 private fun unverifiable(detail: String, cause: RuntimeException? = null) = IndexDefinitionCheck(UNVERIFIABLE, detail, cause)
