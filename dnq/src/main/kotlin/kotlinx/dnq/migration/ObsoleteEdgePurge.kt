@@ -21,7 +21,7 @@ import com.jetbrains.youtrackdb.internal.core.db.record.record.Direction
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.record.impl.EdgeEntityImpl
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.edgeClassName
+import jetbrains.exodus.entitystore.youtrackdb.declaredEdgeClassName
 import kotlinx.dnq.util.CHILD_TO_PARENT_FIELD
 import kotlinx.dnq.util.PARENT_TO_CHILD_FIELD
 import kotlinx.dnq.util.RelationshipPlan
@@ -110,7 +110,8 @@ private fun DatabaseSessionEmbedded.removeObsoleteEdge(edge: EdgeEntityImpl, act
     for (vertex in if (source.identity == target.identity) listOf(source) else listOf(source, target)) {
         val forward = vertex.getProperty<String>(CHILD_TO_PARENT_FIELD) ?: continue
         val reverse = vertex.getProperty<String>(PARENT_TO_CHILD_FIELD) ?: continue
-        if (edgeClassName(forward) != label && edgeClassName(reverse) != label) continue
+        val owner = schema.getClass(label).getProperty("out").linkedClass.name
+        if (declaredEdgeClassName(owner, forward) != label && declaredEdgeClassName(owner, reverse) != label) continue
         if (active.groups.any { it.ownership?.childToParent == forward && it.ownership.parentToChild == reverse &&
                 vertex.schemaClassName in it.primary.use.effectiveSources }) continue
         vertex.removeProperty<String>(CHILD_TO_PARENT_FIELD)

@@ -61,7 +61,7 @@ class ClassPreparationGuardTest : SchemaEvolutionTestBase() {
         }
         install(SingletonLedger, Account, Journal)
         val failure = rejectMigrationUnchanged()
-        assertTrue("out_accounts_link" in failure, failure)
+        assertTrue("out_GuardLedger__accounts_link" in failure, failure)
 
         install(CollectionLedger, Account)
         start(OPEN_EXISTING) { store ->

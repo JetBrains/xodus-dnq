@@ -16,6 +16,7 @@
 package kotlinx.dnq.migration
 
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
+import jetbrains.exodus.entitystore.youtrackdb.DeclaredLinkLabels
 import jetbrains.exodus.query.metadata.DeferredIndex
 import jetbrains.exodus.query.metadata.ExpectedStoredScalarClass
 import jetbrains.exodus.query.metadata.ModelDeclarations
@@ -29,17 +30,20 @@ import kotlinx.dnq.util.RelationshipPlan
 import kotlinx.dnq.util.expectedRelationshipTarget
 import kotlinx.dnq.util.expectedScalarOwnership
 import kotlinx.dnq.util.planIndexes
+import kotlinx.dnq.util.runtimeLabels
 import kotlinx.dnq.util.toStoredScalarTarget
 
 /** The captured declarations stay intact. Only the storage projection uses owner-wide flags. */
 internal class MigrationSchemaPlan(
     capture: CompleteDeclarationCapture,
     historical: List<IntermediateScalarPlan> = emptyList(),
+    autoIndex: Boolean = false,
 ) {
-    private val declarations = capture.planIndexes(autoIndex = false)
+    private val declarations = capture.planIndexes(autoIndex = autoIndex)
     private val bindings = Bindings(capture, declarations)
     val indexes get() = bindings.indexes
     val relationships get() = bindings.relationships
+    val linkLabels get() = bindings.linkLabels
     val scalars: Map<String, ExpectedStoredScalarClass>
     val requiredFields: Map<String, Set<String>>
     val setIndexes: Map<String, DeferredIndex>
@@ -47,11 +51,13 @@ internal class MigrationSchemaPlan(
     internal class Bindings(capture: CompleteDeclarationCapture, declarations: DeclarationIndexPlan) {
         val indexes: NativeLinkIndexes?
         val relationships: RelationshipPlan
+        val linkLabels: DeclaredLinkLabels
 
         init {
             val projection = capture.expectedRelationshipTarget(RelationshipLabelLayout.DNQ_RUNTIME)
             indexes = NativeLinkIndexes.select(capture, declarations, projection)
             relationships = RelationshipPlan.createForMigration(capture, projection, indexes)
+            linkLabels = projection.runtimeLabels()
         }
     }
 

@@ -169,6 +169,6 @@ class OperationLocalLinkScriptsTest {
     private fun RID.key() = collectionId to collectionPosition
 
     private companion object {
-        const val LABEL = "project_link"
+        const val LABEL = "Issue__project_link"
     }
 }

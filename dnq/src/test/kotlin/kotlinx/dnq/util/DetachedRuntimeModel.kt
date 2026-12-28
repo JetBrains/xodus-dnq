@@ -20,6 +20,13 @@ import jetbrains.exodus.query.metadata.AssociationEndType.*
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.CASCADE
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.CLEAR
 
+/** A detached test graph needs independent mutable property metadata per scalar visit. */
+internal fun ScalarDeclaration.toSimplePropertyMetaData(): SimplePropertyMetaDataImpl =
+    SimplePropertyMetaDataImpl(databaseName, primitiveTypeName, parameters?.let { ArrayList(it) }).also {
+        it.type = kind
+        it.indexingIntent = indexingIntent
+    }
+
 /** Prepares a fresh detached graph from completed, current declaration capture. */
 internal fun CompleteDeclarationCapture.prepareRuntimeModel(): ModelMetaDataImpl {
     val contexts = schemaContexts

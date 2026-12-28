@@ -38,7 +38,8 @@ abstract class SchemaEvolutionTestBase {
         cleanup: MigrationCleanupPolicy = MigrationCleanupPolicy(),
         services: (TransientEntityStoreImpl) -> T,
     ): T = StaticStoreContainer.withMigratedDiskStore(
-        folder.root.toPath(), DATABASE, USER, PASSWORD, mode, assurances, scripts, cleanup, services,
+        folder.root.toPath(), DATABASE, USER, PASSWORD, mode, assurances, scripts, cleanup,
+        autoIndexSimpleProperties = false, services = services,
     )
 
     protected fun rejectStart(

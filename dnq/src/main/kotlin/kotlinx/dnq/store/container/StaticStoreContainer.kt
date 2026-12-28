@@ -24,9 +24,10 @@ import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
 import jetbrains.exodus.database.TransientEntityStore
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProvider
-import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProviderImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBPersistentEntityStore
+import jetbrains.exodus.query.metadata.YTDBModelMetaData
 import kotlinx.dnq.XdModel
+import kotlinx.dnq.migration.DiskMigrationTarget
 import kotlinx.dnq.migration.DiskStartupAssurances
 import kotlinx.dnq.migration.DiskStartupMode
 import kotlinx.dnq.migration.Migration
@@ -34,8 +35,11 @@ import kotlinx.dnq.migration.MigrationCleanupPolicy
 import kotlinx.dnq.migration.ScalarMigrationRunner
 import kotlinx.dnq.migration.ScalarMigrationScripts
 import kotlinx.dnq.migration.withDiskMigrationTarget
+import kotlinx.dnq.util.RelationshipLabelLayout
 import kotlinx.dnq.util.captureMigrationDeclarations
-import kotlinx.dnq.util.initMigratedMetaData
+import kotlinx.dnq.util.expectedRelationshipTarget
+import kotlinx.dnq.util.initMetaData
+import kotlinx.dnq.util.runtimeLabels
 import java.io.Closeable
 import java.io.File
 import java.nio.file.Path
@@ -55,6 +59,12 @@ object StaticStoreContainer : StoreContainer {
             this._store = value
         }
 
+    /**
+     * Register the complete model before opening the store. Call [kotlinx.dnq.util.initMetaData]
+     * with that same hierarchy before use. This launcher creates missing schema, but never
+     * authorizes removal of obsolete indexes or classes. Use [withMigratedDiskStore] for upgrades
+     * that require scripts or retirement. The caller owns the returned store and its provider.
+     */
     fun init(
         dbFolder: File,
         entityStoreName: String,
@@ -67,14 +77,43 @@ object StaticStoreContainer : StoreContainer {
             .withDatabasePath(dbFolder.absolutePath)
             .withDatabaseName("memory")
             .withConfigBuilder(configure)
+            .withSkipSchemaApplication(true)
             .build()
-        //TODO use dbFolder
-        db = YouTrackDBFactory.createEmbedded(params)
-
-        dbProvider = YTDBDatabaseProviderImpl(params, db!! as YouTrackDBImpl)
-        val store = createTransientEntityStore(dbProvider!!, entityStoreName)
-        this.store = store
-        return store
+        val skip = java.lang.Boolean.getBoolean("dnq.skipSchemaApplication")
+        val capture = XdModel.captureMigrationDeclarations()
+        val runner = if (skip) null else ScalarMigrationRunner(
+            capture, ScalarMigrationScripts(emptyList()), DiskStartupMode.CREATE_OR_MIGRATE,
+            autoIndex = params.autoIndexSimpleProperties, allowRetirement = false,
+        )
+        val manager = YouTrackDBFactory.createEmbedded(params) as YouTrackDBImpl
+        try {
+            val name = params.databaseName
+            val mode = if (manager.exists(name)) DiskStartupMode.MIGRATE_EXISTING else {
+                check(!skip) { "Cannot skip schema application on a new database" }
+                manager.create(name, databaseType, params.youTrackDBConfig, params.appUser.name, params.appUser.password, "admin")
+                DiskStartupMode.CREATE_ONLY
+            }
+            val target = DiskMigrationTarget(manager, params, mode)
+            runner?.prepareForRuntime(target)
+            val provider = target.openVerifiedRuntimeProvider()
+            val labels = runner?.linkLabels ?: capture.expectedRelationshipTarget(RelationshipLabelLayout.DNQ_RUNTIME).runtimeLabels()
+            val runtime = PreparedEntityStore(capture).attachStore(provider, entityStoreName, labels)
+            if (runner != null) {
+                (runtime.modelMetaData as YTDBModelMetaData).allowDynamicAssociations = true
+                runner.admitNativeLookup(runtime.persistentStore as YTDBPersistentEntityStore)
+            }
+            db = manager
+            dbProvider = provider
+            store = runtime
+            return runtime
+        } catch (failure: Throwable) {
+            try {
+                manager.close()
+            } catch (closeFailure: Throwable) {
+                failure.addSuppressed(closeFailure)
+            }
+            throw failure
+        }
     }
 
     /**
@@ -82,6 +121,8 @@ object StaticStoreContainer : StoreContainer {
      * migration readiness and successful DNQ runtime initialization. The store is closed and
      * unpublished when [services] returns or throws; stop services before leaving the block.
      *
+     * [DiskStartupMode.CREATE_OR_MIGRATE] creates a baseline only if the database is absent;
+     * existing targets require initialized history and follow [DiskStartupMode.MIGRATE_EXISTING].
      * [DiskStartupMode.OPEN_EXISTING] does not add entity classes or change application indexes. Use
      * [DiskStartupMode.MIGRATE_EXISTING] to add new classes, remove obsolete application indexes before scripts
      * and build missing ones after commit. Migration removes unused declarations and empty
@@ -109,6 +150,7 @@ object StaticStoreContainer : StoreContainer {
         assurances: DiskStartupAssurances,
         scripts: List<Migration> = emptyList(),
         cleanup: MigrationCleanupPolicy = MigrationCleanupPolicy(),
+        autoIndexSimpleProperties: Boolean = YTDBDatabaseParams.defaultAutoIndexSimpleProperties,
         services: (TransientEntityStoreImpl) -> T,
     ): T {
         check(_store == null && dbProvider == null && db == null && initializingMigratedStore.get() == null) {
@@ -116,18 +158,18 @@ object StaticStoreContainer : StoreContainer {
         }
         val catalog = ScalarMigrationScripts(scripts)
         val capture = XdModel.captureMigrationDeclarations()
-        val runner = ScalarMigrationRunner(capture, catalog, mode, cleanup)
+        val runner = ScalarMigrationRunner(capture, catalog, mode, cleanup, autoIndex = autoIndexSimpleProperties)
         return withDiskMigrationTarget(baseDirectory, databaseName, user, password, mode, assurances) { target ->
             runner.prepareForRuntime(target)
             val provider = target.openVerifiedRuntimeProvider()
             Closeable(provider::close).use {
-                val runtime = createTransientEntityStore(provider, databaseName)
+                val runtime = PreparedEntityStore(capture).attachStore(provider, databaseName, runner.linkLabels)
                 Closeable(runtime::close).use {
                     runner.admitNativeLookup(runtime.persistentStore as YTDBPersistentEntityStore)
                     // Entity-type initialization can use the normal store on this thread only.
                     initializingMigratedStore.set(runtime)
                     try {
-                        initMigratedMetaData(XdModel.hierarchy, runtime, capture)
+                        initMetaData(XdModel.hierarchy, runtime)
                     } finally {
                         initializingMigratedStore.remove()
                     }

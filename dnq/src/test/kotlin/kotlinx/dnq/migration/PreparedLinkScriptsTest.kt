@@ -160,6 +160,6 @@ class PreparedLinkScriptsTest {
     private companion object {
         const val ASSIGN = "prepare-project"
         const val OBSERVE = "observe-project"
-        const val LABEL = "project_link"
+        const val LABEL = "Issue__project_link"
     }
 }

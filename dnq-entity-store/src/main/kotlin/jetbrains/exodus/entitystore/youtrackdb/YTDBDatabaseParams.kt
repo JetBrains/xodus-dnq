@@ -72,8 +72,7 @@ class YTDBDatabaseParams private constructor(
      * Defaults from the `dnq.autoIndexSimpleProperties` system property so a test harness can flip
      * it without rewiring the params; pass it explicitly to be independent of the JVM environment.
      */
-    val autoIndexSimpleProperties: Boolean =
-        java.lang.Boolean.parseBoolean(System.getProperty("dnq.autoIndexSimpleProperties", "true")),
+    val autoIndexSimpleProperties: Boolean = defaultAutoIndexSimpleProperties,
     /**
      * Skip schema application in `prepare()` altogether (JT-95771 / XD-1283, EXPERIMENTAL).
      *
@@ -113,6 +112,8 @@ class YTDBDatabaseParams private constructor(
 ) {
 
     companion object {
+        val defaultAutoIndexSimpleProperties: Boolean
+            get() = System.getProperty("dnq.autoIndexSimpleProperties", "true").toBoolean()
 
         init {
             // Experiment-only: the core reads the JVM-global flag, not the database option.
@@ -153,8 +154,7 @@ class YTDBDatabaseParams private constructor(
         private var configBuilder: YouTrackDBConfigBuilder.() -> Unit = {}
         private var allowNonTransactionalIndexFallback: Boolean = true
         private var useBatchedSequenceAcquisition: Boolean = true
-        private var autoIndexSimpleProperties: Boolean =
-            java.lang.Boolean.parseBoolean(System.getProperty("dnq.autoIndexSimpleProperties", "true"))
+        private var autoIndexSimpleProperties: Boolean = defaultAutoIndexSimpleProperties
         private var skipSchemaApplication: Boolean =
             java.lang.Boolean.parseBoolean(System.getProperty("dnq.skipSchemaApplication", "false"))
         private var callFsync: Boolean? = null

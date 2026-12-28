@@ -149,7 +149,7 @@ class HistoricalMembershipRemovalScriptTest {
     }
 
     private companion object {
-        const val FORWARD = "tags_link"
-        const val REVERSE = "articles_link"
+        const val FORWARD = "Article__tags_link"
+        const val REVERSE = "Tag__articles_link"
     }
 }

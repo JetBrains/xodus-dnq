@@ -15,6 +15,7 @@
  */
 package kotlinx.dnq.migration
 
+import com.jetbrains.youtrackdb.api.DatabaseType
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.index.CompositeKey
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
@@ -22,6 +23,7 @@ import jetbrains.exodus.database.exceptions.ConstraintsValidationException
 import jetbrains.exodus.database.exceptions.NullPropertyException
 import jetbrains.exodus.entitystore.Entity
 import kotlinx.dnq.XdEntity
+import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
@@ -30,6 +32,7 @@ import kotlinx.dnq.query.eq
 import kotlinx.dnq.query.filter
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.store.container.StaticStoreContainer
+import kotlinx.dnq.util.initMetaData
 import kotlinx.dnq.xdLink1
 import kotlinx.dnq.xdStringProp
 import org.junit.Test
@@ -42,6 +45,43 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class SingleCaptureMigrationTest : SchemaEvolutionTestBase() {
+    @Test
+    fun ordinaryStartupUsesTypedStorageAndHistoryOnMemoryAndDisk() = isolated {
+        install(Issue, Reviewer)
+        for (databaseType in listOf(DatabaseType.MEMORY, DatabaseType.DISK)) {
+            val home = folder.newFolder(databaseType.name)
+            val before = Issue.indexReads
+            var original: Map<String, IndexEvidence>? = null
+            repeat(if (databaseType == DatabaseType.DISK) 2 else 1) { launch ->
+                val store = StaticStoreContainer.init(home, "issues", databaseType)
+                val provider = assertNotNull(StaticStoreContainer.dbProvider)
+                try {
+                    initMetaData(XdModel.hierarchy, store)
+                    assertEquals(before + launch + 1, Issue.indexReads)
+                    val current = schemaAtReadiness()
+                    if (launch == 0) original = current else assertEquals(original, current)
+                    provider.withSession { session ->
+                        session.beginReadOnly()
+                        try {
+                            assertTrue(ScalarMigrationScripts(emptyList()).pendingIds(session).isEmpty())
+                        } finally {
+                            session.activeTransaction.rollback()
+                        }
+                    }
+                    store.transactional {
+                        if (launch == 0) {
+                            val person = Reviewer.new()
+                            Issue.new { bucket = "one"; scope = "alpha"; reviewer = person }
+                        }
+                        assertEquals(Reviewer.all().toList().single(), Issue.all().toList().single().reviewer)
+                    }
+                } finally {
+                    try { store.close() } finally { provider.close() }
+                }
+            }
+        }
+    }
+
     @Test
     fun keepsScalarAndTypedCompositeBackingsAndRequirementsAcrossColdOpen() = isolated {
         install(Issue, Reviewer)
@@ -118,15 +158,15 @@ class SingleCaptureMigrationTest : SchemaEvolutionTestBase() {
         assertFalse(bucket.isMandatory || bucket.isNotNull)
         assertEquals(PropertyType.STRING, scope.type)
         assertTrue(scope.isMandatory && scope.isNotNull)
-        val outgoing = assertNotNull(issue.getProperty("out_reviewer_link"))
-        val incoming = assertNotNull(schema.getClass("CaptureReviewer").getProperty("in_reviewer_link"))
+        val outgoing = assertNotNull(issue.getProperty("out_CaptureIssue__reviewer_link"))
+        val incoming = assertNotNull(schema.getClass("CaptureReviewer").getProperty("in_CaptureIssue__reviewer_link"))
         assertTrue(outgoing.isMandatory && outgoing.isNotNull)
         assertEquals("1", outgoing.min)
         for (bag in listOf(outgoing, incoming)) {
             assertEquals(PropertyType.LINKBAG, bag.type)
-            assertEquals("reviewer_link", bag.linkedClass?.name)
+            assertEquals("CaptureIssue__reviewer_link", bag.linkedClass?.name)
         }
-        val edge = schema.getClass("reviewer_link")
+        val edge = schema.getClass("CaptureIssue__reviewer_link")
         assertEquals("CaptureIssue", edge.getProperty("out").linkedClass?.name)
         assertEquals("CaptureReviewer", edge.getProperty("in").linkedClass?.name)
 
@@ -138,8 +178,8 @@ class SingleCaptureMigrationTest : SchemaEvolutionTestBase() {
         assertEquals(listOf("bucket"), bucketIndex.definition.properties)
         val composite = indexes.getValue(COMPOSITE_INDEX)
         assertTrue(composite.isUnique)
-        assertEquals(listOf("scope", "out_reviewer_link"), composite.definition.properties)
-        assertEquals("out_reviewer_link by value", composite.definition.fieldsToIndex.last())
+        assertEquals(listOf("scope", "out_CaptureIssue__reviewer_link"), composite.definition.properties)
+        assertEquals("out_CaptureIssue__reviewer_link by value", composite.definition.fieldsToIndex.last())
         return indexes.mapValues { (_, index) ->
             IndexEvidence(index.indexId, index.type, index.definition.fieldsToIndex.toList(), index.definition.isNullValuesIgnored)
         }
@@ -188,6 +228,6 @@ class SingleCaptureMigrationTest : SchemaEvolutionTestBase() {
 
     private companion object {
         const val BUCKET_INDEX = "CaptureIssue_bucket"
-        const val COMPOSITE_INDEX = "CaptureIssue_out_reviewer_link_scope_unique"
+        const val COMPOSITE_INDEX = "CaptureIssue_out_CaptureIssue__reviewer_link_scope_unique"
     }
 }

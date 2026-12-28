@@ -15,6 +15,7 @@
  */
 package kotlinx.dnq
 
+import jetbrains.exodus.entitystore.youtrackdb.declaredEdgeClassName
 import jetbrains.exodus.query.metadata.*
 import jetbrains.exodus.query.metadata.AssociationEndCardinality.*
 import jetbrains.exodus.query.metadata.AssociationEndType.*
@@ -64,14 +65,22 @@ class ExpectedRelationshipMappingTest {
         val source = vertex("Source")
         val target = vertex("Target")
         val descriptor = ScriptRelationship(ScriptRelationshipEnd("Source", "old/name", _0_1), "Target")
-        val unrelatedOwner = vertex("Other").copy(scalars = listOf(
-            ScalarDeclaration(DeclarationPropertyId("Other", "legacy"), "IN_OLD_NAME_LINK", PropertyType.PRIMITIVE,
+        val label = declaredEdgeClassName("Source", "old/name")
+        val competingScalar = vertex("Other").copy(scalars = listOf(
+            ScalarDeclaration(DeclarationPropertyId("Other", "legacy"), "IN_$label", PropertyType.PRIMITIVE,
                 "String", null, IndexingIntent.FORCE_OFF, DeclarationRequirement.OPTIONAL),
         ))
-        for (unrelated in listOf(vertex("OLD/NAME_LINK"), unrelatedOwner, vertex("source"))) {
+        for (unrelated in listOf(vertex(label.uppercase()), competingScalar, vertex("source"))) {
             assertFailsWith<IllegalArgumentException> {
                 ScriptRelationshipProjection(capture(source, target, unrelated)).forScriptRelationship(descriptor)
             }
+        }
+        val rawNameScalar = competingScalar.copy(scalars = competingScalar.scalars.map {
+            it.copy(databaseName = "IN_OLD_NAME_LINK")
+        })
+        for (unrelated in listOf(vertex("OLD/NAME_LINK"), rawNameScalar)) {
+            val projection = ScriptRelationshipProjection(capture(source, target, unrelated)).forScriptRelationship(descriptor)
+            assertEquals(setOf("Source", "Target"), projection.declarations.types.keys)
         }
     }
 
@@ -82,7 +91,8 @@ class ExpectedRelationshipMappingTest {
                 if (overridden) it.copy(endpoints = listOf(endpoint("Child", "link", raw = "db_link"))) else it
             }
             val mapping = ExpectedRelationshipMapping(capture(
-                vertex("Base", endpoint("Base", "link", raw = "db_link")), child, vertex("Target")))
+                vertex("Base", endpoint("Base", "link", raw = "db_link")), child, vertex("Target")),
+                RelationshipLabelLayout.DNQ_RUNTIME)
             val base = mapping.select(DeclarationPropertyId("Base", "link"), LinkSlotId("Base", "link"))
             assertEquals("Base__db_link_link", base.label)
             assertEquals(DeclarationPropertyId("Base", "link"), base.use.end.declaration.property)
@@ -101,6 +111,20 @@ class ExpectedRelationshipMappingTest {
                     "Child__db_link_link", _0_1), local.edge.storage[2])
             }
         }
+    }
+
+    @Test
+    fun runtimeLabelsAllowTheSameStoredNameOnUnrelatedTypes() {
+        val mapping = ExpectedRelationshipMapping(capture(
+            vertex("Issue", endpoint("Issue", "project", raw = "shared")),
+            vertex("Task", endpoint("Task", "project", raw = "shared")),
+            vertex("Target")), RelationshipLabelLayout.DNQ_RUNTIME)
+        val issue = mapping.select(DeclarationPropertyId("Issue", "project"), LinkSlotId("Issue", "project"))
+        val task = mapping.select(DeclarationPropertyId("Task", "project"), LinkSlotId("Task", "project"))
+        assertEquals("Issue__shared_link", issue.label)
+        assertEquals("Task__shared_link", task.label)
+        assertEquals("out_Issue__shared_link", issue.edge.storage[2].name)
+        assertEquals("out_Task__shared_link", task.edge.storage[2].name)
     }
 
     @Test
@@ -146,6 +170,18 @@ class ExpectedRelationshipMappingTest {
         }
         assertEquals("base__Db_Link_link",
             mapping.select(DeclarationPropertyId("base", "upper"), LinkSlotId("base", "upper")).label)
+    }
+
+    @Test
+    fun runtimeLabelsEncodeSlashNamesWithoutCollidingWithUnderscores() {
+        val mapping = ExpectedRelationshipMapping(capture(
+            vertex("Source", endpoint("Source", "slash", raw = "old/name"),
+                endpoint("Source", "underscore", raw = "old_name")), vertex("Target")),
+            RelationshipLabelLayout.DNQ_RUNTIME)
+        assertEquals("Source__0x6f6c642f6e616d65_link",
+            mapping.select(DeclarationPropertyId("Source", "slash"), LinkSlotId("Source", "slash")).label)
+        assertEquals("Source__old_name_link",
+            mapping.select(DeclarationPropertyId("Source", "underscore"), LinkSlotId("Source", "underscore")).label)
     }
 
     @Test

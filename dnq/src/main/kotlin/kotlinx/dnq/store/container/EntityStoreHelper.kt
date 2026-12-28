@@ -18,6 +18,7 @@ package kotlinx.dnq.store.container
 import com.jetbrains.teamsys.dnq.database.TransientEntityStoreImpl
 import com.jetbrains.teamsys.dnq.database.TransientSortEngineImpl
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
+import jetbrains.exodus.entitystore.youtrackdb.DeclaredLinkLabels
 import jetbrains.exodus.entitystore.youtrackdb.NativeIndexKey
 import jetbrains.exodus.entitystore.youtrackdb.NativeLinkIndexAttribution
 import jetbrains.exodus.entitystore.youtrackdb.NativeLinkIndexLookup
@@ -25,30 +26,45 @@ import jetbrains.exodus.entitystore.youtrackdb.NativeLinkIndexRegistration
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProvider
 import jetbrains.exodus.entitystore.youtrackdb.YTDBPersistentEntityStore
 import jetbrains.exodus.entitystore.youtrackdb.YTDBSchemaBuddyImpl
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.edgeClassName
 import jetbrains.exodus.query.metadata.EntityMetaData
 import jetbrains.exodus.query.metadata.YTDBModelMetaData
 import jetbrains.exodus.query.metadata.legacyIndexName
 import jetbrains.exodus.query.metadata.nativeIndexPropertyName
 import jetbrains.exodus.query.metadata.toYouTrackDbProperty
 import kotlinx.dnq.store.XdQueryEngine
+import kotlinx.dnq.util.CompleteDeclarationCapture
+
+/** Carries the snapshot across the public init / initMetaData boundary, not for the store lifetime. */
+internal class PreparedEntityStore(capture: CompleteDeclarationCapture) : TransientEntityStoreImpl() {
+    private var declarations: CompleteDeclarationCapture? = capture
+
+    fun takeDeclarations(): CompleteDeclarationCapture =
+        checkNotNull(declarations) { "DNQ metadata already initialized" }.also { declarations = null }
+}
 
 fun createTransientEntityStore(
     databaseProvider: YTDBDatabaseProvider,
-    databaseName:String
+    databaseName: String,
+): TransientEntityStoreImpl = TransientEntityStoreImpl().attachStore(databaseProvider, databaseName)
+
+internal fun TransientEntityStoreImpl.attachStore(
+    databaseProvider: YTDBDatabaseProvider,
+    databaseName: String,
+    labels: DeclaredLinkLabels = DeclaredLinkLabels.EMPTY,
 ): TransientEntityStoreImpl {
     val schemaBuddy = YTDBSchemaBuddyImpl(databaseProvider, false)
-    return TransientEntityStoreImpl().apply {
+    return apply {
         val store = this
         val oStore = YTDBPersistentEntityStore(
             databaseProvider,
             databaseName,
-            schemaBuddy = schemaBuddy
+            schemaBuddy = schemaBuddy,
+            linkLabels = labels,
         )
         this.persistentStore = oStore
         this.modelMetaData = YTDBModelMetaData(databaseProvider, schemaBuddy).apply {
             nativeIndexesChanged = { entities ->
-                oStore.replaceNativeLinkIndexRegistrations(entities.nativeLinkIndexRegistrations())
+                oStore.replaceNativeLinkIndexRegistrations(entities.nativeLinkIndexRegistrations(labels))
             }
         }
         this.queryEngine = XdQueryEngine(store).apply {
@@ -58,7 +74,9 @@ fun createTransientEntityStore(
 }
 
 /** Only publish complete indexes: dynamic association installation can visit the ends separately. */
-private fun Collection<EntityMetaData>.nativeLinkIndexRegistrations(): List<NativeLinkIndexRegistration> = buildList {
+private fun Collection<EntityMetaData>.nativeLinkIndexRegistrations(
+    labels: DeclaredLinkLabels,
+): List<NativeLinkIndexRegistration> = buildList {
     for (entity in this@nativeLinkIndexRegistrations) {
         for (index in entity.ownIndexes) {
             val fields = index.fields
@@ -68,7 +86,7 @@ private fun Collection<EntityMetaData>.nativeLinkIndexRegistrations(): List<Nati
                 }
             ) continue
             val unique = index.isUnique
-            val properties = fields.map { it.nativeIndexPropertyName() }
+            val properties = fields.map { if (it.isProperty) it.name else it.nativeIndexPropertyName(labels.label(entity.type, it.name)) }
             val name = legacyIndexName(entity.type, properties, unique)
             val attribution = NativeLinkIndexAttribution(name, entity.type, fields.first().name)
             add(NativeLinkIndexRegistration(attribution) describe@{
@@ -79,7 +97,7 @@ private fun Collection<EntityMetaData>.nativeLinkIndexRegistrations(): List<Nati
                         NativeIndexKey.Scalar(logical, type, type == PropertyType.STRING)
                     } else {
                         val end = entity.getAssociationEndMetaData(logical) ?: return@describe null
-                        NativeIndexKey.Link(logical, properties[i], edgeClassName(logical), end.oppositeEntityMetaData.type)
+                        NativeIndexKey.Link(logical, properties[i], labels.label(entity.type, logical), end.oppositeEntityMetaData.type)
                     }
                 }
                 NativeLinkIndexLookup(name, attribution.sourceClass, keys, unique)

@@ -134,8 +134,8 @@ class RelationshipBackfillScalingTest {
                     val destination = candidateVertex("Target", 2, "destination")
                     val unrelated = candidateVertex("Target", 3, "unrelated")
                     fun connect(source: VertexEntityImpl, target: VertexEntityImpl) {
-                        source.addEdge(target, "parent_link")
-                        target.addEdge(source, "children_link")
+                        source.addEdge(target, "Source__parent_link")
+                        target.addEdge(source, "Target__children_link")
                     }
                     connect(candidateVertex("Source", 1, "moving"), former)
                     for ((i, target) in listOf(former, destination, unrelated).withIndex()) {
@@ -158,13 +158,13 @@ class RelationshipBackfillScalingTest {
                 candidateRead {
                     val moving = candidateRow("Source", "moving")
                     val destination = candidateRow("Target", "destination")
-                    val forward = moving.bag("out_parent_link")!!.iterator().asSequence().single()
-                    val reverse = moving.bag("in_children_link")!!.iterator().asSequence().single()
+                    val forward = moving.bag("out_Source__parent_link")!!.iterator().asSequence().single()
+                    val reverse = moving.bag("in_Target__children_link")!!.iterator().asSequence().single()
                     assertEquals(destination.identity, forward.secondaryRid())
                     assertEquals(destination.identity, reverse.secondaryRid())
                     for ((marker, expectedSize) in listOf("former" to size, "destination" to size + 1, "unrelated" to size)) {
                         val target = candidateRow("Target", marker)
-                        for ((field, edge) in listOf("in_parent_link" to forward, "out_children_link" to reverse)) {
+                        for ((field, edge) in listOf("in_Source__parent_link" to forward, "out_Target__children_link" to reverse)) {
                             val members = target.bag(field)!!.iterator().asSequence().toList()
                             assertEquals(expectedSize, members.size)
                             assertEquals(if (marker == "destination") listOf(edge.primaryRid()) else emptyList(),
@@ -236,8 +236,8 @@ class RelationshipBackfillScalingTest {
                 for ((i, target) in listOf(parent, other).withIndex()) {
                     repeat(size) { offset ->
                         val source = candidateVertex("Source", 1L + i * size + offset)
-                        source.addEdge(target, "parent_link")
-                        target.addEdge(source, "children_link")
+                        source.addEdge(target, "Source__parent_link")
+                        target.addEdge(source, "Target__children_link")
                     }
                 }
             }
@@ -269,11 +269,11 @@ class RelationshipBackfillScalingTest {
         for ((i, source) in sources.withIndex()) {
             assertEquals(sourceIds[i], source.identity)
             val target = if (shape.shared) 0 else i
-            val (edge, peer) = source.members("out_parent_link").single()
+            val (edge, peer) = source.members("out_Source__parent_link").single()
             assertEquals(targetIds[target], peer)
             incoming[target].add(edge to sourceIds[i])
             if (shape.reciprocal) {
-                val (backEdge, backPeer) = source.members("in_children_link").single()
+                val (backEdge, backPeer) = source.members("in_Target__children_link").single()
                 assertEquals(targetIds[target], backPeer)
                 reciprocal[target].add(backEdge to sourceIds[i])
             }
@@ -284,8 +284,8 @@ class RelationshipBackfillScalingTest {
         }
         for ((i, target) in targets.withIndex()) {
             assertEquals(targetIds[i], target.identity)
-            assertMembers(incoming[i], target.members("in_parent_link"))
-            if (shape.reciprocal) assertMembers(reciprocal[i], target.members("out_children_link"))
+            assertMembers(incoming[i], target.members("in_Source__parent_link"))
+            if (shape.reciprocal) assertMembers(reciprocal[i], target.members("out_Target__children_link"))
         }
     }
 

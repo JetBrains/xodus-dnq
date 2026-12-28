@@ -147,8 +147,8 @@ class OperationLocalCollectionScriptsTest {
     }
 
     private companion object {
-        const val WATCHERS = "watchers_link"
-        const val PROJECT = "project_link"
+        const val WATCHERS = "Issue__watchers_link"
+        const val PROJECT = "Issue__project_link"
         const val ADD = "add-watcher"
         const val REMOVE = "remove-watcher"
     }

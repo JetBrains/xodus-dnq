@@ -19,6 +19,21 @@ Use the same dedicated local directory for all three commands. No other tool or 
 
 `v1` refuses an existing target. `v2` and `repeat` refuse missing, unrelated or incomplete demo data before migration.
 
+For a single launch command on first and subsequent starts, pass `mode = DiskStartupMode.CREATE_OR_MIGRATE`
+to `withMigratedDiskStore`. DNQ builds a new database at the current model and records all supplied
+script IDs without running them. An existing database must have initialized DNQ history; it follows
+`MIGRATE_EXISTING`, including obsolete schema cleanup. Missing history never means a fresh database.
+Use `MIGRATE_EXISTING` instead when a missing database should stop deployment.
+
+Both launchers follow `dnq.autoIndexSimpleProperties` (default `true`). The demo passes
+`autoIndexSimpleProperties = false` to isolate the indexes its models request explicitly.
+Keep the same setting across starts unless changing automatic index coverage is intentional.
+
+A declared link uses its declaring type in the edge name. For example, `Issue.reviewer` uses
+`Issue__reviewer_link` and `out_Issue__reviewer_link`; a subtype inheriting the link uses the
+same edge class. Distinct owners can reuse a link name. Recreate development stores created
+before this naming change; startup does not guess how to split earlier unqualified edges.
+
 ## Register migrations
 
 Pass named Kotlin objects directly to `withMigratedDiskStore` using `scripts = listOf(...)`.
@@ -340,6 +355,8 @@ V2 moves `ISSUE-42` to Sam and writes the optional `normalizedQueue` for every i
 Use `MIGRATE_EXISTING` to add new model classes, including empty subclasses of populated types. DNQ creates parents before their children and assigns identities before running scripts. A script failure can leave prepared, empty classes in place; retry reuses their identities. You can also attach, detach or change the parent of an existing class if the entire old subtree is modeled and empty. `OPEN_EXISTING` refuses class additions and parent changes.
 
 Both modes install new optional and required relationships, even with no pending scripts. Ordinary reciprocal ends can switch between optional and required without changing their maximum cardinality. A relationship may point to its own type; a reciprocal pair needs two distinct stored names. Partial or incompatible storage still blocks startup. Making a relationship required does not assign existing rows: provide a backfill if they need values. Use `MIGRATE_EXISTING` when the change also adds an entity class or an application index.
+
+Modeled links use the declaring type and stored name for their physical edge classes: `Issue.project` is `Issue__project_link`, with `out_Issue__project_link` on Issue. An inherited link keeps its declaring type's name; an explicitly overridden link gets its own. Logical link names in migration descriptors and DNQ queries remain `project`. Native index names include these physical BAG names, for example `Issue_out_Issue__project_link_scope_unique` for `(scope, project BY VALUE)`.
 
 Removing one end of a pair leaves its old edges on disk. A directed write no longer maintains that inverse. To keep the pair restorable, use a bidirectional descriptor for changes in intermediate scripts. When reactivating a pair, DNQ checks the two existing edge classes for matching assignments **before** running scripts. If the check fails, reconcile the assignments in a release that still uses the directed model. Unchanged pairs do not trigger this scan.
 

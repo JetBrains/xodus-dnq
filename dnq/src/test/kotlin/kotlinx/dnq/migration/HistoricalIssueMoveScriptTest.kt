@@ -185,8 +185,8 @@ class HistoricalIssueMoveScriptTest {
     private companion object {
         const val PROJECT = "project"
         const val ISSUES = "issues"
-        const val FORWARD = "project_link"
-        const val BACK = "issues_link"
+        const val FORWARD = "Issue__project_link"
+        const val BACK = "Project__issues_link"
         const val MOVE = "move-issue"
         const val OBSERVE = "observe-moved-issue"
     }

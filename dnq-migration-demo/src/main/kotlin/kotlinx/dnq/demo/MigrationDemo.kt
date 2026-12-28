@@ -312,7 +312,9 @@ internal fun <T> withDemoStore(
     mode: DiskStartupMode,
     scripts: List<Migration> = emptyList(),
     started: (TransientEntityStoreImpl) -> T,
-): T = StaticStoreContainer.withMigratedDiskStore(base, database, USER, PASSWORD, mode, assurances, scripts, services = started)
+): T = StaticStoreContainer.withMigratedDiskStore(
+    base, database, USER, PASSWORD, mode, assurances, scripts, autoIndexSimpleProperties = false, services = started,
+)
 
 internal inline fun <T> withDemoNativeLinkReads(action: () -> T): T {
     val property = "dnq.query.directLinkIndex.enabled"

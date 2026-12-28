@@ -74,6 +74,8 @@ class GremlinQueryCoverageTest : DBTest() {
     private val queryTranslator = GroovyTranslator.of("g")
     private val gs = EmptyGraph.instance().traversal()
 
+    // EmptyGraph has no DNQ declaration catalog: these string assertions intentionally retain raw
+    // ad-hoc labels. Store-backed executions below resolve modeled links to owner-qualified labels.
     private fun GremlinQuery.toGremlin(): String =
         queryTranslator.translate(start(gs).asAdmin().bytecode).script
 

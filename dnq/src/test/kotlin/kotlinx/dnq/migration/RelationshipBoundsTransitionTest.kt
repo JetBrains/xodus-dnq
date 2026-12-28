@@ -47,7 +47,7 @@ class RelationshipBoundsTransitionTest : SchemaEvolutionTestBase() {
                 OptionalIssue.new { code = "waiting" }
             }
         }
-        val indexName = "BoundsProject_out_issues_link"
+        val indexName = "BoundsProject_out_BoundsProject__issues_link"
         fun readState(pending: List<String>, scripts: List<MigrationScript>, required: Boolean,
                       issues: Map<String, List<String>>, projects: Map<String, List<String>>) = readDisk { session ->
             assertEquals(pending, ScalarMigrationScripts(scripts).pendingIds(session))
@@ -204,8 +204,8 @@ class RelationshipBoundsTransitionTest : SchemaEvolutionTestBase() {
         val failure = rejectStart(OPEN_EXISTING, listOf(attempt))
         assertTrue(installed && failure.hasCauseMessage("conflicts with current ownership"))
         readDisk { session ->
-            assertNull(session.schema.getClass("desk_link"))
-            assertNull(session.schema.getClass("ticket_link"))
+            assertNull(session.schema.getClass("BoundsTicket__desk_link"))
+            assertNull(session.schema.getClass("BoundsDesk__ticket_link"))
             assertEquals(listOf(attempt.id), ScalarMigrationScripts(listOf(attempt)).pendingIds(session))
         }
     }
@@ -219,13 +219,13 @@ class RelationshipBoundsTransitionTest : SchemaEvolutionTestBase() {
     private fun DatabaseSessionEmbedded.memberships(type: String, link: String): Map<String, List<String>> =
         activeTransaction.query("select from $type").use { rows ->
             rows.vertexStream().iterator().asSequence().associate { source ->
-                assertNotNull(source.getProperty<String>("code")) to source.getVertices(Direction.OUT, "${link}_link")
+                assertNotNull(source.getProperty<String>("code")) to source.getVertices(Direction.OUT, "${type}__${link}_link")
                     .map { assertNotNull(it.getProperty<String>("code")) }.sorted()
             }
         }
 
     private fun DatabaseSessionEmbedded.assertBounds(owner: String, link: String, required: Boolean, max: String?) {
-        val property = assertNotNull(schema.getClass(owner).getProperty("out_${link}_link"))
+        val property = assertNotNull(schema.getClass(owner).getProperty("out_${owner}__${link}_link"))
         assertEquals(if (required) "1" else "0", property.min)
         assertEquals(max, property.max)
         assertEquals(required, property.isMandatory)

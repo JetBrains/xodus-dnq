@@ -17,28 +17,6 @@ package kotlinx.dnq.util
 
 import jetbrains.exodus.query.metadata.*
 
-/** Bootstrap only the validated physical scalar target. Indexes and relationships have their own phases. */
-internal fun Map<String, ExpectedStoredScalarClass>.prepareMigrationBootstrap(): ModelMetaDataImpl =
-    ModelMetaDataImpl().apply {
-        buildModel {
-            for ((name, cls) in this@prepareMigrationBootstrap) {
-                addEntityMetaData(EntityMetaDataImpl().apply {
-                    type = name
-                    superType = cls.ancestors.lastOrNull()
-                    isAbstract = cls.abstract
-                    val required = linkedSetOf<String>()
-                    propertiesMetaData = cls.lookups.map { (key, lookup) ->
-                        if (lookup.mandatory == true) required.add(key)
-                        checkNotNull(lookup.selected).limits.declaration.toSimplePropertyMetaData().apply {
-                            indexingIntent = IndexingIntent.FORCE_OFF
-                        }
-                    }
-                    requiredProperties = required
-                })
-            }
-        }
-    }
-
 internal fun CompleteDeclarationCapture.runtimeInheritedIndexes(type: String): List<InheritedScalarDeclaration> {
     val pins = inheritedScalarIndexes.getValue(type)
     if (pins.isEmpty()) return emptyList()
@@ -56,21 +34,3 @@ internal fun IndexDeclaration.toRuntimeIndex(): IndexImpl = IndexImpl().also { i
     }
 }
 
-/**
- * Creates fresh mutable scalar metadata with the stored name, kind, primitive type and automatic indexing flag.
- * Each call copies non-null parameters to a fresh mutable list. Null and empty remain distinct.
- * It does not convert requirements, constraints or custom bindings, or register anything.
- * For an existing declaration `scalar`, output mutations do not affect it or another output:
- * ```
- * val first = scalar.toSimplePropertyMetaData()
- * val second = scalar.toSimplePropertyMetaData()
- * first.name = "changed"
- * first.typeParameterNames?.add("extra")
- * // scalar and second retain their original names and parameters, including null parameters.
- * ```
- */
-internal fun ScalarDeclaration.toSimplePropertyMetaData(): SimplePropertyMetaDataImpl =
-    SimplePropertyMetaDataImpl(databaseName, primitiveTypeName, parameters?.let { ArrayList(it) }).also {
-        it.type = kind
-        it.indexingIntent = indexingIntent
-    }

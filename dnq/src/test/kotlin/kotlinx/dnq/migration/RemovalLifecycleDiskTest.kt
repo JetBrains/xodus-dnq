@@ -81,11 +81,11 @@ class RemovalLifecycleDiskTest : SchemaEvolutionTestBase() {
             start(MIGRATE_EXISTING, listOf(publish), normal) {}
             readDisk { db ->
                 assertNull(db.schema.getClass("LegacyNote"))
-                assertNull(db.schema.getClass("articleRef_link"))
-                assertNull(db.schema.getClass("Article").getProperty("out_editor_link"))
+                assertNull(db.schema.getClass("LegacyNote__articleRef_link"))
+                assertNull(db.schema.getClass("Article").getProperty("out_Article__editor_link"))
                 assertNull(db.schema.getClass("Article").getProperty("old"))
-                assertEquals(1L, db.countClass("editor_link", false))
-                assertEquals(1L, db.countClass("author_link", false))
+                assertEquals(1L, db.countClass("Article__editor_link", false))
+                assertEquals(1L, db.countClass("Article__author_link", false))
                 assertFalse(db.schema.indexExists("Article_old"))
             }
         }
@@ -97,9 +97,9 @@ class RemovalLifecycleDiskTest : SchemaEvolutionTestBase() {
                 ScalarMigrationScripts(scripts).pendingIds(db))
             if (!stepped) {
                 assertEquals(1L, db.countClass("LegacyNote", false))
-                assertEquals(1L, db.countClass("articleRef_link", false))
-                assertNull(db.schema.getClass("author_link"))
-                assertNull(db.schema.getClass("editor_link").getCustom(RETIRED_BAG))
+                assertEquals(1L, db.countClass("LegacyNote__articleRef_link", false))
+                assertNull(db.schema.getClass("Article__author_link"))
+                assertNull(db.schema.getClass("Article__editor_link").getCustom(RETIRED_BAG))
             }
         }
         abort = false
@@ -116,7 +116,7 @@ class RemovalLifecycleDiskTest : SchemaEvolutionTestBase() {
         assertEquals(if (stepped) listOf("publish", "summarize", "summarize")
             else listOf("publish", "summarize", "publish", "summarize"), entered)
         readDisk { db ->
-            for (type in listOf("LegacyNote", "articleRef_link", "editor_link", "author_link", "works_link")) {
+            for (type in listOf("LegacyNote", "LegacyNote__articleRef_link", "Article__editor_link", "Article__author_link", "Author__works_link")) {
                 assertNull(db.schema.getClass(type), type)
             }
             assertEquals(emptyList(), ScalarMigrationScripts(scripts).pendingIds(db))
@@ -183,10 +183,10 @@ class RemovalLifecycleDiskTest : SchemaEvolutionTestBase() {
         }
         readDisk { db ->
             assertNull(db.schema.getClass("Draft"))
-            assertEquals(1L, db.countClass("editor_link", false))
+            assertEquals(1L, db.countClass("Manuscript__editor_link", false))
             val editor = db.activeTransaction.query("select from Author").use { it.vertexStream().iterator().asSequence().single().identity }
             val survivor = db.activeTransaction.query("select from Published").use { it.vertexStream().iterator().asSequence().single().identity }
-            val index = assertNotNull(db.sharedContext.indexManager.getIndex(db, "Manuscript_out_editor_link"))
+            val index = assertNotNull(db.sharedContext.indexManager.getIndex(db, "Manuscript_out_Manuscript__editor_link"))
             assertEquals(listOf(survivor), index.getRids(db, editor).use { it.toList() })
         }
     }
@@ -208,7 +208,7 @@ class RemovalLifecycleDiskTest : SchemaEvolutionTestBase() {
         readDisk { db ->
             assertEquals(listOf(script.id), ScalarMigrationScripts(listOf(script)).pendingIds(db))
             assertEquals(2L, db.countClass("LegacyNote", false))
-            assertEquals(2L, db.countClass("articleRef_link", false))
+            assertEquals(2L, db.countClass("LegacyNote__articleRef_link", false))
             db.activeTransaction.query("select from Article").use {
                 assertEquals("history", it.toList().single().getProperty<String>("old"))
             }

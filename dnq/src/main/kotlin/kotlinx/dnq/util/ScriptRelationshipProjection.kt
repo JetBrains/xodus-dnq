@@ -15,7 +15,7 @@
  */
 package kotlinx.dnq.util
 
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.edgeClassName
+import jetbrains.exodus.entitystore.youtrackdb.declaredEdgeClassName
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.CLEAR
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.FAIL
 import jetbrains.exodus.query.metadata.DeclarationPropertyId
@@ -65,8 +65,8 @@ internal class ScriptRelationshipProjection(capture: CompleteDeclarationCapture)
             types[target]?.registrationCategory == NATURAL) {
             "Expected modeled natural endpoint classes for ${forward.owner}.${forward.name} -> $target"
         }
-        val forwardLabel = edgeClassName(forward.name)
-        val reverseLabel = reverse?.let { edgeClassName(it.name) }
+        val forwardLabel = declaredEdgeClassName(forward.owner, forward.name)
+        val reverseLabel = reverse?.let { declaredEdgeClassName(it.owner, it.name) }
         require(reverseLabel == null || !forwardLabel.equals(reverseLabel, ignoreCase = true)) {
             "Competing script relationship labels [$forwardLabel] and [$reverseLabel]"
         }

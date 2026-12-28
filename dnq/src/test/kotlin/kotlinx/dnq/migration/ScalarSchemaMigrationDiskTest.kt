@@ -522,24 +522,24 @@ class ScalarSchemaMigrationDiskTest {
         XdModel.registerNode(Observer)
         val target = MigrationSchemaPlan(capture().onlyLabel())
         val params = databaseParams()
-        val project = RelationshipFootprint(setOf("project_link"),
-            mapOf("ChildLedger" to setOf("out_project_link"), "Observer" to setOf("in_project_link")))
+        val project = RelationshipFootprint(setOf("ChildLedger__project_link"),
+            mapOf("ChildLedger" to setOf("out_ChildLedger__project_link"), "Observer" to setOf("in_ChildLedger__project_link")))
         val original = open(params, create = true) { session ->
             session.seed()
             session.withTx {
                 session.schema.createVertexClass("Observer")
-                session.prepareTypedLane("reviewer_link", "Ledger")
+                session.prepareTypedLane("Ledger__reviewer_link", "Ledger")
                 // Optional to-many shares the same safe physical layout with no outgoing max.
-                session.prepareTypedLane("project_link", "ChildLedger", maximum = null)
+                session.prepareTypedLane("ChildLedger__project_link", "ChildLedger", maximum = null)
             }
             session.withTx {
-                for (label in listOf("reviewer_link", "project_link")) session.stockEdgeIndex(label)
+                for (label in listOf("Ledger__reviewer_link", "ChildLedger__project_link")) session.stockEdgeIndex(label)
                 val receiver = session.newVertex("Observer") as VertexEntityImpl
                 val child = session.rows().single { it.label() == "child" } as VertexEntityImpl
-                child.addEdge(receiver, "reviewer_link")
-                child.addEdge(receiver, "project_link")
+                child.addEdge(receiver, "Ledger__reviewer_link")
+                child.addEdge(receiver, "ChildLedger__project_link")
             }
-            session.read { listOf(session.edgeRows("reviewer_link"), session.edgeRows("project_link")) }
+            session.read { listOf(session.edgeRows("Ledger__reviewer_link"), session.edgeRows("ChildLedger__project_link")) }
         }
         open(params) { session ->
             session.read {
@@ -555,7 +555,7 @@ class ScalarSchemaMigrationDiskTest {
                     ScalarSchemaMigration.preflight(target, session, relationship = project, storedRelationship = null)
                 }
                 assertTrue(failure.message.orEmpty().contains("Unsupported class roster"), failure.toString())
-                assertEquals(original, listOf(session.edgeRows("reviewer_link"), session.edgeRows("project_link")))
+                assertEquals(original, listOf(session.edgeRows("Ledger__reviewer_link"), session.edgeRows("ChildLedger__project_link")))
             }
             session.withTx { session.schema.getClass("Observer").createProperty("out_unexplained_link", STRING) }
             session.assertRefusal(target, "Unsupported stored fields on Observer")
@@ -571,22 +571,22 @@ class ScalarSchemaMigrationDiskTest {
             session.seed()
             session.withTx {
                 session.schema.createVertexClass("Observer")
-                session.prepareTypedLane("reviewer_link", "Ledger", incoming = false)
+                session.prepareTypedLane("Ledger__reviewer_link", "Ledger", incoming = false)
             }
             session.assertRefusal(desired, "Missing retained relationship BAGs")
             session.withTx {
-                session.schema.getClass("Observer").createProperty("in_reviewer_link", LINKBAG,
-                    session.schema.getClass("reviewer_link"))
+                session.schema.getClass("Observer").createProperty("in_Ledger__reviewer_link", LINKBAG,
+                    session.schema.getClass("Ledger__reviewer_link"))
             }
             session.assertRefusal(desired, "Missing retained relationship index")
             session.withTx {
-                session.stockEdgeIndex("reviewer_link")
+                session.stockEdgeIndex("Ledger__reviewer_link")
                 // Index setup is transactional only while the edge extent is empty.
-                session.schema.getClass("reviewer_link").createIndex("another_edge_index", INDEX_TYPE.NOTUNIQUE, "out")
+                session.schema.getClass("Ledger__reviewer_link").createIndex("another_edge_index", INDEX_TYPE.NOTUNIQUE, "out")
             }
             session.assertRefusal(desired, "interfering retained relationship index")
             session.withTx {
-                session.schema.getClass("Ledger").getProperty("out_reviewer_link").setMandatory(true).setNotNull(true)
+                session.schema.getClass("Ledger").getProperty("out_Ledger__reviewer_link").setMandatory(true).setNotNull(true)
             }
             session.assertRefusal(desired, "Incompatible or competing retained relationship field")
             session.read { assertNull(session.schema.getClass("Ledger").getProperty("reference")) }

@@ -28,6 +28,7 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBEntity
 import jetbrains.exodus.entitystore.youtrackdb.YTDBPersistentEntityStore
 import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransaction
 import jetbrains.exodus.env.ReadonlyTransactionException
+import jetbrains.exodus.entitystore.youtrackdb.DeclaredLinkLabels
 import jetbrains.exodus.query.metadata.declaredUniqueIndexAttribution
 import mu.KLogging
 import java.util.*
@@ -373,13 +374,14 @@ class TransientSessionImpl(
     }
 
     private fun uniqueIndexAttribution(indexName: String): Pair<String, String> {
-        val native = (persistentStore as? YTDBPersistentEntityStore)?.admittedNativeLinkIndex(indexName)
+        val persistent = persistentStore as? YTDBPersistentEntityStore
+        val native = persistent?.admittedNativeLinkIndex(indexName)
         if (native != null) return native.sourceClass to native.firstDeclaredField
 
         // Model metadata is assembled even if opening a matching schema skips application
         // (and therefore never publishes native lookup registrations).
         val model = store.modelMetaData
-        model?.declaredUniqueIndexAttribution(indexName)?.let { return it }
+        model?.declaredUniqueIndexAttribution(indexName, persistent?.linkLabels ?: DeclaredLinkLabels.EMPTY)?.let { return it }
 
         // Keep best-effort reporting for unmanaged engine indexes.
         val type = indexName.substringBefore('_')

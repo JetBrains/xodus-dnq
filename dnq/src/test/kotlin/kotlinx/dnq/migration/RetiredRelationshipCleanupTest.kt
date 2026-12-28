@@ -43,7 +43,7 @@ class RetiredRelationshipCleanupTest : SchemaEvolutionTestBase() {
         install(SourceV2, Destination)
         start(MIGRATE_EXISTING) { }
         readDisk { session ->
-            for ((label, width) in listOf("single_link" to "one", "multiple_link" to "many")) {
+            for ((label, width) in listOf("Source__single_link" to "one", "Source__multiple_link" to "many")) {
                 val edge = assertNotNull(session.schema.getClass(label))
                 assertEquals(width, edge.getCustom(RETIRED_BAG))
                 assertNull(session.schema.getClass("Source").getProperty("out_$label"))
@@ -59,8 +59,8 @@ class RetiredRelationshipCleanupTest : SchemaEvolutionTestBase() {
             }
         }
         readDisk { session ->
-            assertEquals("one", session.schema.getClass("single_link").getCustom(RETIRED_BAG))
-            assertEquals("many", session.schema.getClass("multiple_link").getCustom(RETIRED_BAG))
+            assertEquals("one", session.schema.getClass("Source__single_link").getCustom(RETIRED_BAG))
+            assertEquals("many", session.schema.getClass("Source__multiple_link").getCustom(RETIRED_BAG))
         }
     }
 
@@ -75,7 +75,7 @@ class RetiredRelationshipCleanupTest : SchemaEvolutionTestBase() {
         }
         disk { session ->
             val tx = session.begin()
-            val bag = session.schema.getClass("Source").getProperty("out_single_link")
+            val bag = session.schema.getClass("Source").getProperty("out_Source__single_link")
             bag.setMin("1")
             bag.setMandatory(true)
             bag.setNotNull(true)
@@ -84,9 +84,9 @@ class RetiredRelationshipCleanupTest : SchemaEvolutionTestBase() {
         install(SourceV2, Destination)
         start(MIGRATE_EXISTING) { }
         readDisk { session ->
-            assertEquals("one", session.schema.getClass("single_link").getCustom(RETIRED_BAG))
-            assertNull(session.schema.getClass("Source").getProperty("out_single_link"))
-            assertEquals(1L, session.countClass("single_link", false))
+            assertEquals("one", session.schema.getClass("Source__single_link").getCustom(RETIRED_BAG))
+            assertNull(session.schema.getClass("Source").getProperty("out_Source__single_link"))
+            assertEquals(1L, session.countClass("Source__single_link", false))
         }
     }
 
@@ -102,7 +102,7 @@ class RetiredRelationshipCleanupTest : SchemaEvolutionTestBase() {
         install(SourceV2, Destination)
         start(MIGRATE_EXISTING) { }
         readDisk { session ->
-            for (label in listOf("single_link", "multiple_link")) {
+            for (label in listOf("Source__single_link", "Source__multiple_link")) {
                 assertNull(session.schema.getClass(label))
                 assertNull(session.schema.getClass("Source").getProperty("out_$label"))
                 assertNull(session.schema.getClass("Destination").getProperty("in_$label"))
@@ -127,15 +127,15 @@ class RetiredRelationshipCleanupTest : SchemaEvolutionTestBase() {
         }
         install(SourceV2, Destination)
         val policy = MigrationCleanupPolicy(isClientProperty = { owner, name ->
-            owner == "Destination" && name == "in_single_link"
+            owner == "Destination" && name == "in_Source__single_link"
         })
         start(MIGRATE_EXISTING, cleanup = policy) { }
         readDisk { session ->
-            val edge = assertNotNull(session.schema.getClass("single_link"))
+            val edge = assertNotNull(session.schema.getClass("Source__single_link"))
             assertNull(edge.getCustom(RETIRED_BAG))
-            assertNotNull(session.schema.getClass("Source").getProperty("out_single_link"))
-            assertNotNull(session.schema.getClass("Destination").getProperty("in_single_link"))
-            assertEquals(1L, session.countClass("single_link", false))
+            assertNotNull(session.schema.getClass("Source").getProperty("out_Source__single_link"))
+            assertNotNull(session.schema.getClass("Destination").getProperty("in_Source__single_link"))
+            assertEquals(1L, session.countClass("Source__single_link", false))
         }
         start(OPEN_EXISTING, cleanup = policy) { }
     }
@@ -149,7 +149,7 @@ class RetiredRelationshipCleanupTest : SchemaEvolutionTestBase() {
                 IndexedSource.new { name = "source"; tenant = "client"; single = destination }
             }
         }
-        val indexName = "Source_out_single_link_tenant"
+        val indexName = "Source_out_Source__single_link_tenant"
         val original = readDisk { db -> assertNotNull(db.sharedContext.indexManager.getIndex(db, indexName)).indexId }
         install(SourceV2, Destination)
         val client: (String, String) -> Boolean = { owner, name -> owner == "Source" && name == "tenant" }
@@ -160,10 +160,10 @@ class RetiredRelationshipCleanupTest : SchemaEvolutionTestBase() {
                 it.vertexStream().iterator().asSequence().single()
             }
             assertEquals("client", source.getProperty<String>("tenant"))
-            assertNotNull(db.schema.getClass("Source").getProperty("out_single_link"))
-            assertNotNull(db.schema.getClass("Destination").getProperty("in_single_link"))
+            assertNotNull(db.schema.getClass("Source").getProperty("out_Source__single_link"))
+            assertNotNull(db.schema.getClass("Destination").getProperty("in_Source__single_link"))
             val target = source.getVertices(com.jetbrains.youtrackdb.internal.core.db.record.record.Direction.OUT,
-                "single_link").single()
+                "Source__single_link").single()
             val index = assertNotNull(db.sharedContext.indexManager.getIndex(db, indexName))
             assertEquals(original, index.indexId)
             val key = com.jetbrains.youtrackdb.internal.core.index.CompositeKey("client", target.identity)
@@ -191,25 +191,25 @@ class RetiredRelationshipCleanupTest : SchemaEvolutionTestBase() {
         }
         disk { session ->
             session.begin().let { tx ->
-                session.markRetiredRelationships(setOf("single_link"))
+                session.markRetiredRelationships(setOf("Source__single_link"))
                 tx.commit()
             }
-            session.schema.getClass("Source").dropProperty("out_single_link")
+            session.schema.getClass("Source").dropProperty("out_Source__single_link")
         }
         install(SourceV2, Destination)
         start(OPEN_EXISTING) { }
         readDisk { session ->
-            assertNull(session.schema.getClass("Source").getProperty("out_single_link"))
-            assertNotNull(session.schema.getClass("Destination").getProperty("in_single_link"))
-            assertEquals("one", session.schema.getClass("single_link").getCustom(RETIRED_BAG))
-            assertEquals(1L, session.countClass("single_link", false))
+            assertNull(session.schema.getClass("Source").getProperty("out_Source__single_link"))
+            assertNotNull(session.schema.getClass("Destination").getProperty("in_Source__single_link"))
+            assertEquals("one", session.schema.getClass("Source__single_link").getCustom(RETIRED_BAG))
+            assertEquals(1L, session.countClass("Source__single_link", false))
         }
         start(MIGRATE_EXISTING) { }
         readDisk { session ->
-            assertNotNull(session.schema.getClass("single_link"))
-            assertNull(session.schema.getClass("Destination").getProperty("in_single_link"))
-            assertEquals("one", session.schema.getClass("single_link").getCustom(RETIRED_BAG))
-            assertEquals(1L, session.countClass("single_link", false))
+            assertNotNull(session.schema.getClass("Source__single_link"))
+            assertNull(session.schema.getClass("Destination").getProperty("in_Source__single_link"))
+            assertEquals("one", session.schema.getClass("Source__single_link").getCustom(RETIRED_BAG))
+            assertEquals(1L, session.countClass("Source__single_link", false))
         }
     }
 

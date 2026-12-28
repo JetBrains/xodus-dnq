@@ -21,7 +21,7 @@ import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import jetbrains.exodus.entitystore.Entity
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.edgeClassName
+import jetbrains.exodus.entitystore.youtrackdb.declaredEdgeClassName
 import kotlinx.dnq.XdEntity
 import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
@@ -275,7 +275,7 @@ private fun readProjectBackfillState(base: Path, fixture: ProjectFixture): Backf
     }
     val issues = identities("Issue", "name")
     val projectIds = identities("Project", "code")
-    val edgeLabel = edgeClassName("project")
+    val edgeLabel = declaredEdgeClassName("Issue", "project")
     val outgoing = session.schema.getClass("Issue").getProperty(Vertex.getEdgeLinkFieldName(Direction.OUT, edgeLabel))
     val bounds = if (session.schema.getClass(edgeLabel) == null) {
         check(outgoing == null) { "Project BAG exists without its edge class" }

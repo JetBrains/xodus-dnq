@@ -18,7 +18,7 @@ package kotlinx.dnq.demo
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import jetbrains.exodus.entitystore.Entity
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.edgeClassName
+import jetbrains.exodus.entitystore.youtrackdb.declaredEdgeClassName
 import kotlinx.dnq.XdEntity
 import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
@@ -257,7 +257,7 @@ private fun readReviewState(base: Path, demo: ReviewerLeapCase): ReviewState = r
             row.identity.toString() to checkNotNull(row.getProperty<String>("name"))
         }
     }
-    val links = tx.query("select from ${edgeClassName("reviewer")}").use { rows ->
+    val links = tx.query("select from ${declaredEdgeClassName("Issue", "reviewer")}").use { rows ->
         buildMap {
             for (entity in rows.entityStream().iterator()) {
                 val edge = entity as EntityImpl

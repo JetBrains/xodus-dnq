@@ -131,7 +131,7 @@ private fun readMixedState(base: Path) = readSeededDemo(base, DATABASE, MARKER) 
     val ids = session.completedDemoScripts()
     val assigned = ASSIGN in ids
     val finalized = SUMMARIZE in ids
-    check((session.schema.getClass("project_link") != null) == assigned)
+    check((session.schema.getClass("Issue__project_link") != null) == assigned)
     val property = session.schema.getClass("Issue").getProperty("summary")
     check((property?.isMandatory == true) == finalized && (property?.isNotNull == true) == finalized)
     fun rows(type: String) = session.activeTransaction.query("select from $type").use { results ->
@@ -142,7 +142,7 @@ private fun readMixedState(base: Path) = readSeededDemo(base, DATABASE, MARKER) 
     }
     val values = rows("Issue").associate { issue ->
         fun targets(field: String): List<String> {
-            val bag = issue.rawEntries.singleOrNull { it.key == "out_${field}_link" && it.value.exists() }?.value?.value as? LinkBag
+            val bag = issue.rawEntries.singleOrNull { it.key == "out_Issue__${field}_link" && it.value.exists() }?.value?.value as? LinkBag
             return bag?.iterator()?.asSequence()?.map { names.getValue(it.secondaryRid()) }?.toList().orEmpty()
         }
         val result = summary(targets("reviewer").single(), targets("project").singleOrNull(), targets("watchers"))

@@ -222,7 +222,8 @@ internal class NativeLinkIndexLookups(registrations: List<NativeLinkIndexRegistr
                     is NativeIndexKey.Link -> {
                         if (declared.type != PropertyType.LINKBAG || component !is PropertyLinkBagSecondaryIndexDefinition ||
                             types[i] != PropertyTypeInternal.LINK || declared.linkedClass?.name?.let { it != field.edgeClass } == true ||
-                            field.edgeClass != YTDBVertexEntity.edgeClassName(field.name) ||
+                            field.edgeClass != declaredEdgeClassName(declared.ownerClass.name, field.name) &&
+                                field.edgeClass != YTDBVertexEntity.edgeClassName(field.name) ||
                             field.outgoingBag != VertexEntityImpl.getEdgeLinkFieldName(Direction.OUT, field.edgeClass, true)
                         ) return null
                         val edge = schema.getClassInternal(field.edgeClass) ?: return null

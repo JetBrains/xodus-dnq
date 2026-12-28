@@ -29,16 +29,12 @@ import jetbrains.exodus.entitystore.youtrackdb.requireClassId
 import jetbrains.exodus.query.metadata.DeferredIndex
 import jetbrains.exodus.query.metadata.MigrationSlot
 import jetbrains.exodus.query.metadata.TypeDeclaration
-import jetbrains.exodus.query.metadata.applyIndices
-import jetbrains.exodus.query.metadata.applyIndicesNonTx
-import jetbrains.exodus.query.metadata.applySchema
 import jetbrains.exodus.query.metadata.legacyIndexName
 import jetbrains.exodus.query.metadata.withTx
 import kotlinx.dnq.util.CompleteDeclarationCapture
 import kotlinx.dnq.util.NativeLinkIndexes
 import kotlinx.dnq.util.RelationshipScope
 import kotlinx.dnq.util.RelationshipSchema
-import kotlinx.dnq.util.prepareMigrationBootstrap
 
 /** Owns all migration transactions. The target and launcher custody outlive this runner. */
 internal class ScalarMigrationRunner(
@@ -46,22 +42,22 @@ internal class ScalarMigrationRunner(
     private val scripts: ScalarMigrationScripts,
     mode: DiskStartupMode,
     private val cleanup: MigrationCleanupPolicy = MigrationCleanupPolicy(),
+    autoIndex: Boolean = false,
+    private val allowRetirement: Boolean = mode.canMigrate,
 ) {
     init {
-        require(!cleanup.purgeObsoleteData || mode == DiskStartupMode.MIGRATE_EXISTING) {
-            "purgeObsoleteData requires MIGRATE_EXISTING"
+        require(!cleanup.purgeObsoleteData || allowRetirement && mode.canMigrate) {
+            "purgeObsoleteData requires MIGRATE_EXISTING or CREATE_OR_MIGRATE"
         }
     }
 
-    private val schema = MigrationSchemaPlan(capture, scripts.retainedIntermediates())
+    private val schema = MigrationSchemaPlan(capture, scripts.retainedIntermediates(), autoIndex)
     private val indexes get() = schema.indexes
     private val relationships get() = schema.relationships
+    val linkLabels get() = schema.linkLabels
     private val types = capture.declarations.types
     private val entityNames = types.keys
-    private val mayBuild = mode == DiskStartupMode.MIGRATE_EXISTING
-    private val bootstrap = if (mode == DiskStartupMode.CREATE_ONLY) {
-        schema.scalars.prepareMigrationBootstrap()
-    } else null
+    private val mayBuild = mode.canMigrate
 
     private sealed interface Preparation
 
@@ -107,7 +103,9 @@ internal class ScalarMigrationRunner(
                 }
                 for (request in missingSets) {
                     session.withTx { scripts.markIndexBuild(it, request.indexName) }
-                    session.applyIndicesNonTx(mapOf(request.ownerVertexName to setOf(request)))
+                    check(!session.isTxActive)
+                    val owner = checkNotNull(session.schema.getClass(request.ownerVertexName))
+                    owner.createIndex(request.indexName, SchemaClass.INDEX_TYPE.NOTUNIQUE, request.properties.single())
                 }
                 session.withTx { scripts.markIndexBuild(it, null) }
             }
@@ -135,10 +133,11 @@ internal class ScalarMigrationRunner(
         val phase = target.inTransaction(writable = false) { session ->
             val history = readHistory(target, session)
             val obsolete = if (mayBuild) session.obsoleteEntityTypes(entityNames, cleanup) else emptyMap()
+            check(allowRetirement || obsolete.isEmpty()) { "Removing classes ${obsolete.keys} requires explicit migration" }
             if (!cleanup.purgeObsoleteData && history.pendingIds.isEmpty()) session.requireEmptyObsoleteTypes(obsolete.keys)
             val reparents = mutableListOf<EmptyClassReparent>()
             val additions = inspectEntityClasses(session, reparents, obsolete.keys)
-            check(mayBuild || reparents.isEmpty()) { "Changing class parents requires MIGRATE_EXISTING" }
+            check(allowRetirement || reparents.isEmpty()) { "Changing class parents requires MIGRATE_EXISTING" }
             val extra = extraIndexes(session, obsolete)
             val restores = extra.bindings.relationships.retiredBagsToRestore(session)
             if (additions.isEmpty() && reparents.isEmpty() && restores.isEmpty()) {
@@ -198,17 +197,17 @@ internal class ScalarMigrationRunner(
         for (edge in links.installedFootprint?.edgeLabels.orEmpty()) verifyEdgeIndex(session, edge)
         val scalars = ScalarSchemaMigration.preflight(
             schema, session, state.intermediates, storedRelationship = links.installedFootprint,
-            cleanup = cleanup, allowCleanup = mayBuild, ignoredIndexes = changes.obsolete,
+            cleanup = cleanup, allowCleanup = allowRetirement, ignoredIndexes = changes.obsolete,
             obsoleteTypes = extra.obsoleteTypes.keys,
         )
         val retiring = scalars.retiringEdges
-        if (!mayBuild) for (label in retiring) {
+        if (!allowRetirement) for (label in retiring) {
             val source = session.schema.getClass(label).getProperty("out").linkedClass
             check(source.getProperty("out_$label")?.isMandatory != true) {
                 "Retiring required relationship $label requires MIGRATE_EXISTING"
             }
         }
-        val retirement = if (mayBuild) MigrationRetirement(schema, cleanup, extra.obsoleteTypes,
+        val retirement = if (allowRetirement) MigrationRetirement(schema, cleanup, extra.obsoleteTypes,
             extra.protectedSlots, retiring) else null
         return Preflight(pending, scalars, links, changes,
             pairing ?: relationships.pairingChanges(session, scalars.retainedEdges), retirement)
@@ -272,7 +271,7 @@ internal class ScalarMigrationRunner(
             ) { "Unexpected application index '${index.name}' on [$owner]" }
             obsolete.add(index.name)
         }
-        check(mayBuild || obsolete.isEmpty()) { "Obsolete application indexes $obsolete require MIGRATE_EXISTING" }
+        check(allowRetirement || obsolete.isEmpty()) { "Obsolete application indexes $obsolete require MIGRATE_EXISTING" }
         return ExtraIndexes(obsolete, clients, protectedSlots, obsoleteTypes, schema.beforeRemoval(obsoleteTypes))
     }
 
@@ -330,33 +329,14 @@ internal class ScalarMigrationRunner(
         }
 
     private fun initialize(target: DiskMigrationTarget) {
-        val model = checkNotNull(bootstrap) { "XD-1293: missing plan for exclusively created database" }
-        val indices = target.inTransaction(writable = true) { session ->
-            val result = session.applySchema(model, indexForEverySimpleProperty = false, useBatchedSequenceAcquisition = true)
-            check(result.indices.values.all { requests ->
-                requests.all { !it.unique && it.properties.size == 1 &&
-                    (LOCAL_ID in it.properties || schema.setIndexes[it.indexName] == it) }
-            }) {
-                "XD-1293: unsupported application index requested during bootstrap"
-            }
-            // Normal DNQ's untyped link setup does not establish exact endpoint referents.
-            val pairing = relationships.pairingChanges(session)
-            relationships.prepareNewStore(session)
-            session.applyPairingChanges(pairing)
-            result.indices
-        }
         target.inTransaction(writable = true) { session ->
-            session.applyIndices(indices + edgeIndices(relationships.footprint.edgeLabels))
+            session.createFreshSchema(schema, types.values)
         }
         indexes?.let { indexes ->
             target.withSession { indexes.buildPopulated(it, schema.setIndexes.keys) }
         }
         // A failed initialization must not leave a database marked as ready.
         target.inTransaction(writable = true, operation = scripts::initializeNewDatabase)
-    }
-
-    private fun edgeIndices(labels: Set<String>) = labels.associateWith { label ->
-        setOf(DeferredIndex(label, EDGE_KEYS, unique = true))
     }
 
     private fun inspectEntityClasses(

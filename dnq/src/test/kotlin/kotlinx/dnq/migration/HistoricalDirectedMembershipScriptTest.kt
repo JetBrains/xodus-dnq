@@ -169,6 +169,6 @@ class HistoricalDirectedMembershipScriptTest {
         const val ISSUE = "Issue"
         const val WATCHER = "Watcher"
         const val WATCHERS = "watchers"
-        const val LABEL = "watchers_link"
+        const val LABEL = "Issue__watchers_link"
     }
 }

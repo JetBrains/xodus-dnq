@@ -45,7 +45,7 @@ class ScriptFreeRelationshipTest : SchemaEvolutionTestBase() {
                 listOf("assigned", "untouched").associateWith { key -> IssueV1.new { name = key }.xdId } to label.xdId
             }
         }
-        readDisk { session -> assertNull(session.schema.getClass("Issue").getProperty("out_label_link")) }
+        readDisk { session -> assertNull(session.schema.getClass("Issue").getProperty("out_Issue__label_link")) }
 
         install(IssueV2, Label)
         start(OPEN_EXISTING) { store ->
@@ -67,8 +67,8 @@ class ScriptFreeRelationshipTest : SchemaEvolutionTestBase() {
             }
         }
         readDisk { session ->
-            val bag = assertNotNull(session.schema.getClass("Issue").getProperty("out_label_link"))
-            assertEquals("label_link", bag.linkedClass?.name)
+            val bag = assertNotNull(session.schema.getClass("Issue").getProperty("out_Issue__label_link"))
+            assertEquals("Issue__label_link", bag.linkedClass?.name)
             assertFalse(bag.isMandatory || bag.isNotNull)
             session.assertEmptyHistory()
         }
@@ -80,17 +80,17 @@ class ScriptFreeRelationshipTest : SchemaEvolutionTestBase() {
         start(CREATE_ONLY) { }
         disk { session ->
             val tx = session.begin()
-            session.schema.createEdgeClass("label_link")
+            session.schema.createEdgeClass("Issue__label_link")
             tx.commit()
         }
         install(IssueV2, Label)
         for (mode in listOf(OPEN_EXISTING, MIGRATE_EXISTING)) {
             val failure = rejectStart(mode)
-            assertTrue(generateSequence(failure) { it.cause }.any { "label_link" in it.message.orEmpty() }, "$failure")
+            assertTrue(generateSequence(failure) { it.cause }.any { "Issue__label_link" in it.message.orEmpty() }, "$failure")
         }
         readDisk { session ->
-            assertNull(session.schema.getClass("Issue").getProperty("out_label_link"))
-            assertNull(session.schema.getClass("Label").getProperty("in_label_link"))
+            assertNull(session.schema.getClass("Issue").getProperty("out_Issue__label_link"))
+            assertNull(session.schema.getClass("Label").getProperty("in_Issue__label_link"))
             session.assertEmptyHistory()
         }
     }
@@ -101,7 +101,7 @@ class ScriptFreeRelationshipTest : SchemaEvolutionTestBase() {
         val boardIds = start(CREATE_ONLY) { store ->
             store.transactional { listOf("left", "right").associateWith { key -> BoardV1.new { name = key }.xdId } }
         }
-        val indexName = "Board_out_cards_link"
+        val indexName = "Board_out_Board__cards_link"
         install(BoardV2, Card)
         val cardIds = start(MIGRATE_EXISTING) { store ->
             store.transactional {
@@ -144,7 +144,7 @@ class ScriptFreeRelationshipTest : SchemaEvolutionTestBase() {
             val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, indexName))
             assertEquals("NOTUNIQUE", index.type)
             assertEquals("Board", index.definition.className)
-            assertEquals(listOf("out_cards_link by value"), index.definition.fieldsToIndex)
+            assertEquals(listOf("out_Board__cards_link by value"), index.definition.fieldsToIndex)
             val right = session.namedRow("Board", "right")
             index.getRids(session, session.namedRow("Card", "first").identity).use { assertEquals(listOf(right.identity), it.toList()) }
             index.getRids(session, session.namedRow("Card", "second").identity).use { assertFalse(it.iterator().hasNext()) }

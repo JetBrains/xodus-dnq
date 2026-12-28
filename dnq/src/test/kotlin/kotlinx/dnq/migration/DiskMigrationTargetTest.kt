@@ -20,6 +20,8 @@ import com.jetbrains.youtrackdb.api.DatabaseType
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
+import kotlinx.dnq.migration.DiskStartupMode.CREATE_OR_MIGRATE
+import kotlinx.dnq.migration.DiskStartupMode.MIGRATE_EXISTING
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import org.junit.Rule
 import org.junit.Test
@@ -86,6 +88,55 @@ class DiskMigrationTargetTest {
             }
         }
         assertEquals("Dana", name)
+    }
+
+    @Test
+    fun combinedModeReportsTheEffectiveCreationOrMigrationMode() {
+        val base = folder.root.toPath()
+        fun <T> start(mode: DiskStartupMode, action: (DiskMigrationTarget) -> T) =
+            withDiskMigrationTarget(base, "people", "admin", "password", mode, validAssurances, action)
+
+        start(CREATE_OR_MIGRATE) { target ->
+            assertEquals(CREATE_ONLY, target.mode)
+            assertTrue(target.exclusivelyCreated)
+        }
+        start(CREATE_OR_MIGRATE) { target ->
+            assertEquals(MIGRATE_EXISTING, target.mode)
+            assertFalse(target.exclusivelyCreated)
+        }
+    }
+
+    @Test
+    fun combinedModeRejectsAliasesAndOccupiedInvalidTargets() {
+        val base = folder.root.toPath()
+        Files.createDirectory(base.resolve("real"))
+        Files.createSymbolicLink(base.resolve("alias"), base.resolve("real"))
+        Files.createSymbolicLink(base.resolve("dangling"), base.resolve("missing"))
+        Files.createDirectory(base.resolve("directory"))
+        Files.writeString(base.resolve("file"), "not a database")
+        for (name in listOf("alias", "dangling", "directory", "file")) {
+            var released = false
+            assertFailsWith<IllegalStateException> {
+                withDiskMigrationTarget(base, name, "admin", "password", CREATE_OR_MIGRATE, validAssurances) {
+                    released = true
+                }
+            }
+            assertFalse(released, "Released an invalid target: $name")
+        }
+        assertFalse(Files.exists(base.resolve("missing")))
+    }
+
+    @Test
+    fun combinedModeDoesNotCreateAnAbsentTargetWithoutAssurances() {
+        val base = folder.root.toPath()
+        val failure = assertFailsWith<IllegalStateException> {
+            withDiskMigrationTarget(
+                base, "people", "admin", "password", CREATE_OR_MIGRATE,
+                validAssurances.copy(exclusiveTarget = false),
+            ) { error("Released target without exclusivity") }
+        }
+        assertTrue(failure.message!!.contains("requires launcher exclusivity"))
+        assertFalse(Files.exists(base.resolve("people")))
     }
 
     @Test

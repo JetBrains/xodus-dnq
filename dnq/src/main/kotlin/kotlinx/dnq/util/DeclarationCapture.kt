@@ -349,7 +349,7 @@ private fun XdModel.migrationIndexFacts(
         ) {
             if (type.usesGetter(getter, List::class.java, XdNaturalEntityType::class.java)) return
             val fields = read().map { index ->
-                node.exactCompositeMembers(index, unique, localScalarOnly = true, installedExtensions = installedExtensions)
+                node.exactCompositeMembers(index, unique, installedExtensions)
                     .map { it.property.name }.toTypedArray()
             }.toTypedArray()
             add(kind.at(node, ExplicitIndexFacts(*fields)))
@@ -502,13 +502,16 @@ private class TypeCapture(
             }
         }
         val identities = ModelIdentityChecks()
+        fun registeredLink(node: XdHierarchyNode, key: String, slot: XdHierarchyNode.LinkProperty) =
+            if (bindRegisteredOpposites && node.isRegisteredOpposite(key, slot)) slot.property
+            else capturedProperty(node, key, slot)
         // Exact local proof establishes non-extension status before any host resolves installers.
         for ((name, node) in model.hierarchy) {
             for ((key, slot) in node.simpleProperties) {
                 trustedProperty(node, key, slot)?.let { identities.ordinaryMembers.add(it) }
             }
             for ((key, slot) in node.linkProperties) {
-                capturedProperty(node, key, slot)?.let {
+                registeredLink(node, key, slot)?.let {
                     if (slot !in installed) identities.ordinaryMembers.add(it)
                     val id = DeclarationPropertyId(name, it.name)
                     identities.property(it, id, "$name::$key")
@@ -525,7 +528,7 @@ private class TypeCapture(
             val endpoints = node.linkProperties.map { (key, slot) ->
                 if (node.entityType !is XdNaturalEntityType<*>) candidates.add(PluginLinkCandidate(node, key, slot))
                 val target = slot.delegate.oppositeEntityType
-                val member = capturedProperty(node, key, slot)
+                val member = registeredLink(node, key, slot)
                 val extension = installed[slot]
                 val knownOrigins = when {
                     extension != null -> InstalledLinkOrigins(extension.ordinal)
@@ -781,8 +784,9 @@ private class TypeCapture(
         val entityClass = entityType.javaClass.enclosingClass
         val method = reference.javaGetter
         if (method != null && Modifier.isStatic(method.modifiers)) {
-            val slot = linkProperties.values.singleOrNull { it in installed && it.property.javaGetter == method }
-                ?: return null
+            val slot = linkProperties.entries.singleOrNull { (key, slot) ->
+                (slot in installed || isRegisteredOpposite(key, slot)) && slot.property.javaGetter == method
+            }?.value ?: return null
             return identities.trustedLinks[slot.property]
         }
         val getter = memberGetter(reference, entityClass)

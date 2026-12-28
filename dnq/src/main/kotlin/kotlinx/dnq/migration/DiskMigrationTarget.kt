@@ -33,12 +33,16 @@ enum class DiskStartupMode {
     OPEN_EXISTING,
     /** Authorize class and index changes, declaration cleanup and explicitly requested erasure. */
     MIGRATE_EXISTING,
+    /** Create a fresh baseline only on proven absence; otherwise require initialized history. */
+    CREATE_OR_MIGRATE;
+
+    internal val canMigrate get() = this == MIGRATE_EXISTING || this == CREATE_OR_MIGRATE
 }
 
 /**
  * Normal migration preserves stored values and edges and refuses to discard populated types.
  * [purgeObsoleteData] explicitly authorizes deleting obsolete values, relationships and records
- * after pending scripts on [DiskStartupMode.MIGRATE_EXISTING]. This includes undeclared data
+ * after pending scripts on an authorized migration of an existing database. This includes undeclared data
  * retained by earlier migrations. It does not securely erase storage pages.
  *
  * [isClientProperty] protects extensions by declaring class and stored field name. Supply the
@@ -107,12 +111,12 @@ internal fun <T> withDiskMigrationTarget(
     val base = baseDirectory.toRealPath()
     require(Files.isDirectory(base)) { "$request requires an existing base directory" }
     val path = base.resolve(name)
-    when (mode) {
-        DiskStartupMode.CREATE_ONLY -> check(path.attributesOrNull() == null) { "$request: target already exists" }
-        DiskStartupMode.OPEN_EXISTING, DiskStartupMode.MIGRATE_EXISTING -> {
-            check(path.attributesOrNull()?.isDirectory == true && path.toRealPath() == path) {
-                "$request: exact DISK target is absent or not a real directory"
-            }
+    val attributes = path.attributesOrNull()
+    val create = attributes == null && (mode == DiskStartupMode.CREATE_ONLY || mode == DiskStartupMode.CREATE_OR_MIGRATE)
+    if (!create) {
+        check(mode != DiskStartupMode.CREATE_ONLY) { "$request: target already exists" }
+        check(attributes?.isDirectory == true && path.toRealPath() == path) {
+            "$request: exact DISK target is absent or not a real directory"
         }
     }
 
@@ -121,7 +125,6 @@ internal fun <T> withDiskMigrationTarget(
         .withAutoIndexSimpleProperties(false).withSkipSchemaApplication(true).withCloseDatabaseInDbProvider(false)
         .build()
     return (YouTrackDBFactory.createEmbedded(params) as YouTrackDBImpl).use { manager ->
-        val create = mode == DiskStartupMode.CREATE_ONLY
         if (create) {
             check(!manager.exists(name)) { "$request: database name is already bound" }
             // A successful explicit create plus the newly materialized exact directory under
@@ -130,8 +133,15 @@ internal fun <T> withDiskMigrationTarget(
             check(path.attributesOrNull()?.isDirectory == true && path.toRealPath() == path) {
                 "$request: engine did not create the exact DISK directory"
             }
+        } else {
+            check(manager.exists(name)) { "$request: existing directory is not a database" }
         }
-        block(DiskMigrationTarget(manager, params, mode))
+        val effectiveMode = when {
+            create -> DiskStartupMode.CREATE_ONLY
+            mode == DiskStartupMode.CREATE_OR_MIGRATE -> DiskStartupMode.MIGRATE_EXISTING
+            else -> mode
+        }
+        block(DiskMigrationTarget(manager, params, effectiveMode))
     }
 }
 

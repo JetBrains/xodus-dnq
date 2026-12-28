@@ -32,6 +32,7 @@ import kotlinx.dnq.simple.XdWrappedProperty
 import kotlinx.dnq.simple.custom.type.XdCustomTypeProperty
 import kotlinx.dnq.singleton.XdSingletonEntityType
 import kotlinx.dnq.store.EntityLifecycleImpl
+import kotlinx.dnq.store.container.PreparedEntityStore
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.lang.reflect.ParameterizedType
@@ -43,11 +44,8 @@ import kotlin.reflect.jvm.javaGetter
 import kotlin.reflect.jvm.javaType
 
 fun initMetaData(hierarchy: Map<String, XdHierarchyNode>, entityStore: TransientEntityStoreImpl) =
-    initMetaData(hierarchy, entityStore, firstUseBeforeIndices = null)
-
-internal fun initMigratedMetaData(
-    hierarchy: Map<String, XdHierarchyNode>, entityStore: TransientEntityStoreImpl, capture: CompleteDeclarationCapture,
-) = initMetaData(hierarchy, entityStore, firstUseBeforeIndices = null, migrationCapture = capture)
+    initMetaData(hierarchy, entityStore, firstUseBeforeIndices = null,
+        migrationCapture = (entityStore as? PreparedEntityStore)?.takeDeclarations())
 
 private fun initMetaData(
     hierarchy: Map<String, XdHierarchyNode>,
@@ -557,7 +555,7 @@ private fun XdHierarchyNode.getCompositeIndices(): Sequence<IndexImpl> {
                 }
             } else emptyList()
             val members = if (unique && legacy.none { it is XdHierarchyNode.LinkProperty }) legacy
-                else exactCompositeMembers(index, unique, localScalarOnly = false)
+                else exactCompositeMembers(index, unique)
             val fields = members.map { IndexFieldDeclaration(it.dbPropertyName, it is XdHierarchyNode.SimpleProperty) }
             validateLinkComposite(type.entityType, fields, unique)
             IndexDeclaration(type.entityType, fields, unique).toRuntimeIndex()
@@ -566,7 +564,7 @@ private fun XdHierarchyNode.getCompositeIndices(): Sequence<IndexImpl> {
 
 /** Resolve references without invoking entity getters or interpreting a bare name as an origin. */
 internal fun XdHierarchyNode.exactCompositeMembers(
-    references: List<KProperty1<*, *>>, unique: Boolean, localScalarOnly: Boolean,
+    references: List<KProperty1<*, *>>, unique: Boolean,
     installedExtensions: Set<XdHierarchyNode.MetaProperty> = emptySet(),
 ): List<XdHierarchyNode.MetaProperty> {
     val source: Class<*> = entityType.enclosingEntityClass
@@ -604,9 +602,6 @@ internal fun XdHierarchyNode.exactCompositeMembers(
     }
     if (members.none { it is XdHierarchyNode.LinkProperty }) {
         require(unique) { "Non-unique composite index on ${source.name} must contain a relationship" }
-        require(!localScalarOnly || members.all { simpleProperties[it.property.name] === it }) {
-            "Scalar-only composite index on ${source.name} requires local declarations"
-        }
     }
     return members
 }

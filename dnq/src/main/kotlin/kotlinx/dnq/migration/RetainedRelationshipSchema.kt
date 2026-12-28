@@ -22,7 +22,8 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeIntern
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.edgeClassName
+import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.EDGE_CLASS_SUFFIX
+import jetbrains.exodus.entitystore.youtrackdb.isDeclaredEdgeClass
 import jetbrains.exodus.query.metadata.YouTrackDbStoredScalarSchema
 import jetbrains.exodus.query.metadata.YouTrackDbStoredScalarSchema.Lookup
 import jetbrains.exodus.query.metadata.legacyIndexName
@@ -35,7 +36,6 @@ internal class RetainedRelationshipSchema private constructor(
     val protectedEdges: Set<String>,
 ) {
     companion object {
-        private val edgeSuffix = edgeClassName("")
         private val endpoints = listOf(Edge.DIRECTION_IN, Edge.DIRECTION_OUT)
         private val empty = RetainedRelationshipSchema(emptySet(), emptyMap(), emptySet())
 
@@ -59,7 +59,7 @@ internal class RetainedRelationshipSchema private constructor(
                 for (fields in footprint.vertexFields.values) fields.mapTo(reservedFields) { it.lowercase() }
             }
             val candidates = schema.classes.filter {
-                it.name !in modeled && it.isEdgeType && it.name.endsWith(edgeSuffix, ignoreCase = true) &&
+                it.name !in modeled && it.isEdgeType && it.name.endsWith(EDGE_CLASS_SUFFIX, ignoreCase = true) &&
                     it.name.lowercase() !in reservedEdges
             }
             if (candidates.isEmpty()) return empty
@@ -71,8 +71,7 @@ internal class RetainedRelationshipSchema private constructor(
             val protectedEdges = linkedSetOf<String>()
             for (edge in candidates) {
                 val label = edge.name
-                val stem = label.removeSuffix(edgeSuffix)
-                check(stem.isNotBlank() && edgeClassName(stem) == label && labels.add(label.lowercase()) &&
+                check(labels.add(label.lowercase()) &&
                     edge.superClassesNames == listOf("E") && !edge.isAbstract &&
                     edge.allSubclasses.isEmpty() && edge.declaredProperties.size == endpoints.size &&
                     edge.propertiesMap.keys == endpoints.toSet() && edge.collectionIds.isNotEmpty() &&
@@ -89,6 +88,7 @@ internal class RetainedRelationshipSchema private constructor(
                 }
                 val source = endpoint(Edge.DIRECTION_OUT)
                 val destination = endpoint(Edge.DIRECTION_IN)
+                check(isDeclaredEdgeClass(source, label)) { "Unowned retained relationship edge [$label] on $source" }
                 val retirement = edge.getCustom(RETIRED_BAG)
                 check(retirement == null || retirement == "one" || retirement == "many") {
                     "Unsupported retained relationship marker [$label]"

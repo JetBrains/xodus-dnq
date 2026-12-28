@@ -19,7 +19,7 @@ import com.jetbrains.youtrackdb.internal.core.db.record.record.Direction
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import jetbrains.exodus.entitystore.Entity
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.edgeClassName
+import jetbrains.exodus.entitystore.youtrackdb.declaredEdgeClassName
 import kotlinx.dnq.XdEntity
 import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
@@ -102,7 +102,7 @@ private fun MigrationRows.checkOwnerLinks(expected: Map<String, String>) {
 
 private fun readRequiredOwnerHistory(base: Path): Set<String> = readSeededDemo(base, DATABASE, SEED_MARKER) { session ->
     val issue = checkNotNull(session.schema.getClass("Issue")) { "Missing required-owner demo Issue class" }
-    val property = issue.getProperty(Vertex.getEdgeLinkFieldName(Direction.OUT, edgeClassName("owner")))
+    val property = issue.getProperty(Vertex.getEdgeLinkFieldName(Direction.OUT, declaredEdgeClassName("Issue", "owner")))
     check(property != null && property.type == PropertyType.LINKBAG && property.isMandatory && property.isNotNull &&
         property.min == "1" && property.max == "1") { "Stored Issue.owner is not required exactly once" }
     val tx = session.activeTransaction

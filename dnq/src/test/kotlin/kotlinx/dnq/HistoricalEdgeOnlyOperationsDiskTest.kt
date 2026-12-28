@@ -45,7 +45,7 @@ class HistoricalEdgeOnlyOperationsDiskTest {
         TypeDeclaration("Owner", false, emptyList(), NATURAL),
     ))
     private val reviewer = directed(optionalOne("Issue", "reviewer"), "Owner")
-    private val label = "reviewer_link"
+    private val label = "Issue__reviewer_link"
 
     @Test fun absentTypedDirectionIsLazyAndRollbackCanRetry() {
         val params = params()
@@ -113,10 +113,10 @@ class HistoricalEdgeOnlyOperationsDiskTest {
                 val operations = scope.open(this)
                 assertEquals(emptyList(), operations.linkedRows(many, source))
                 operations.removeLink(many, source, target)
-                assertNull(schema.getClass("watchers_link"))
+                assertNull(schema.getClass("Issue__watchers_link"))
                 operations.addLink(many, source, target)
                 assertEquals(listOf(target), operations.linkedRows(many, source))
-                assertEquals("many", schema.getClass("watchers_link").getCustom(RETIRED_BAG))
+                assertEquals("many", schema.getClass("Issue__watchers_link").getCustom(RETIRED_BAG))
                 operations.removeLink(many, source, target)
                 assertEquals(emptyList(), operations.linkedRows(many, source))
                 operations.finish()
@@ -227,7 +227,7 @@ class HistoricalEdgeOnlyOperationsDiskTest {
                     if (partial) schema.getClass("Issue").createProperty("out_$label",
                         com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINKBAG,
                         schema.getClass(label) ?: schema.getClass("Owner"))
-                    else schema.createClass("Reviewer_link", schema.getClass("E"))
+                    else schema.createClass("Issue__Reviewer_link", schema.getClass("E"))
                     tx.commit()
                 }
                 val id = begin().let { tx ->

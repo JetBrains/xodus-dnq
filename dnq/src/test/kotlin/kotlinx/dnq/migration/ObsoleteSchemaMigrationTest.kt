@@ -171,8 +171,8 @@ class ObsoleteSchemaMigrationTest {
         }
         val retainedId = readDisk { session ->
             assertTrue(session.installed("Entry_name_unique").isUnique)
-            assertFalse(session.installed("Entry_out_reviewer_link_retired").isUnique)
-            session.installed("Entry_out_reviewer_link_rank").indexId
+            assertFalse(session.installed("Entry_out_Entry__reviewer_link_retired").isUnique)
+            session.installed("Entry_out_Entry__reviewer_link_rank").indexId
         }
 
         install(IndexedEntryV2, Reviewer)
@@ -186,11 +186,11 @@ class ObsoleteSchemaMigrationTest {
             beta.writeText("name", "alpha")
         })
         val rejection = rejectStart(OPEN_EXISTING, catalog, keep)
-        assertTrue(rejection.mentions("Entry_name_unique") || rejection.mentions("Entry_out_reviewer_link_retired"), "$rejection")
+        assertTrue(rejection.mentions("Entry_name_unique") || rejection.mentions("Entry_out_Entry__reviewer_link_retired"), "$rejection")
         assertEquals(0, runs)
         readDisk { session ->
             assertTrue(session.schema.indexExists("Entry_name_unique"))
-            assertTrue(session.schema.indexExists("Entry_out_reviewer_link_retired"))
+            assertTrue(session.schema.indexExists("Entry_out_Entry__reviewer_link_retired"))
             val retired = session.schema.getClass("Entry").getProperty("retired")
             assertTrue(retired.isMandatory && retired.isNotNull)
         }
@@ -210,8 +210,8 @@ class ObsoleteSchemaMigrationTest {
             assertEquals(PropertyType.STRING, retired.type)
             assertFalse(retired.isMandatory || retired.isNotNull)
             assertFalse(session.schema.indexExists("Entry_name_unique"))
-            assertFalse(session.schema.indexExists("Entry_out_reviewer_link_retired"))
-            assertEquals(retainedId, session.installed("Entry_out_reviewer_link_rank").indexId)
+            assertFalse(session.schema.indexExists("Entry_out_Entry__reviewer_link_retired"))
+            assertEquals(retainedId, session.installed("Entry_out_Entry__reviewer_link_rank").indexId)
             session.activeTransaction.query("select rank, retired from Entry order by rank").use { rows ->
                 assertEquals(listOf(1 to "retain-me", 2 to "legacy", 3 to null), rows.toList().map {
                     it.getProperty<Int>("rank") to it.getProperty<String>("retired")
@@ -247,7 +247,7 @@ class ObsoleteSchemaMigrationTest {
             assertFalse(session.schema.indexExists(TICKET_NAME_UNIQUE))
             assertFalse(session.schema.indexExists(TICKET_REVIEWER_SCOPE_UNIQUE))
             assertTrue(session.schema.indexExists("Ticket_localEntityId"))
-            assertTrue(session.schema.indexExists("reviewer_link_in_out_unique"))
+            assertTrue(session.schema.indexExists("Ticket__reviewer_link_in_out_unique"))
         }
     }
 
@@ -310,7 +310,7 @@ class ObsoleteSchemaMigrationTest {
         services: (TransientEntityStoreImpl) -> T,
     ): T = StaticStoreContainer.withMigratedDiskStore(
         folder.root.toPath(), DATABASE, USER, PASSWORD, mode, assurances,
-        scripts = scripts, cleanup = cleanup, services = services,
+        scripts = scripts, cleanup = cleanup, autoIndexSimpleProperties = false, services = services,
     )
 
     private fun rejectStart(
@@ -454,6 +454,6 @@ class ObsoleteSchemaMigrationTest {
         const val USER = "admin"
         const val PASSWORD = "password"
         const val TICKET_NAME_UNIQUE = "Ticket_name_unique"
-        const val TICKET_REVIEWER_SCOPE_UNIQUE = "Ticket_out_reviewer_link_scope_unique"
+        const val TICKET_REVIEWER_SCOPE_UNIQUE = "Ticket_out_Ticket__reviewer_link_scope_unique"
     }
 }

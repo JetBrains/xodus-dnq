@@ -158,7 +158,7 @@ class CompositeIndexTest : DBTest() {
                     assertThat(results).containsExactlyElementsIn(if (owner == expected) listOf(role) else emptyList())
                 }
                 assertThat(GremlinQueryCollector.countSince(before) {
-                    it == "NativeLinkIndex(DefaultRole_key_out_service_link_unique)"
+                    it == "NativeLinkIndex(DefaultRole_key_out_DefaultRole__service_link_unique)"
                 }).isEqualTo(if (nativeReads) 2 else 0)
             }
         }

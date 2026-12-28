@@ -81,7 +81,7 @@ class CompositeIndexAttributionTest : DBTest() {
     @Test
     fun linkFirstDuplicateUsesDeclaredFieldWithoutSchemaApplicationOrLookupAdmission() {
         transactional { LinkEntry.new { target = Owner.new { code = "owner" }; key = "existing" } }
-        val indexName = "LinkEntry_key_out_target_link_unique"
+        val indexName = "LinkEntry_key_out_LinkEntry__target_link_unique"
         assertNotNull((store.persistentStore as YTDBPersistentEntityStore).admittedNativeLinkIndex(indexName))
         closeStore()
         withSystemProperty("dnq.skipSchemaApplication", "true") {

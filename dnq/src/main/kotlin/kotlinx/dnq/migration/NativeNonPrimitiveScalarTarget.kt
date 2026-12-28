@@ -34,8 +34,10 @@ internal object NativeNonPrimitiveScalarTarget {
     fun from(declaration: ScalarDeclaration): Layout? {
         val kind = declaration.kind
         if (kind == ModelPropertyType.PRIMITIVE && !declaration.primitiveTypeName.equals("set", true)) return null
-        check(declaration.customType == null && declaration.constraints.isEmpty()) {
-            "Unsupported nonprimitive scalar declaration: ${declaration.databaseName}"
+        // Kotlin validates constraints on writes; native declarations have no corresponding bounds.
+        // A custom binding for an opaque payload does not prove its physical storage layout.
+        check(declaration.customType == null) {
+            "Unsupported nonprimitive scalar binding: ${declaration.databaseName}"
         }
         return when (kind) {
             ModelPropertyType.PRIMITIVE -> {

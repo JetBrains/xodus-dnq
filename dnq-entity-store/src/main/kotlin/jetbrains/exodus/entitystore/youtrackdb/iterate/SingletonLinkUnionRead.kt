@@ -27,6 +27,7 @@ import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransactionImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity
+import jetbrains.exodus.entitystore.youtrackdb.declaredLinks
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinBlock
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinQuery
 import org.apache.tinkerpop.gremlin.process.traversal.P
@@ -74,7 +75,7 @@ internal class SingletonLinkUnionRead private constructor(
         if (!YTDBLabelMatcher.matchesAny(parent, listOf(P.eq(sourceType)), polymorphic) ||
             !YTDBLabelMatcher.matchesAny(extra, listOf(P.eq(singletonType)), polymorphic)) return null
 
-        val label = YTDBVertexEntity.edgeClassName(linkName)
+        val label = tx.getStore().declaredLinks.label(parent.label(), linkName)
         val edge = schema.getClassInternal(label) ?: return null
         if (!edge.isEdgeType || edge.name == "E" || edge.subclasses.isNotEmpty()) return null
         val field = VertexEntityImpl.getEdgeLinkFieldName(Direction.OUT, edge.name, true)

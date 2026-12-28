@@ -171,7 +171,7 @@ class InstalledOperationLocalScriptsTest {
     }
 
     private companion object {
-        const val LABEL = "project_link"
+        const val LABEL = "Issue__project_link"
         const val TOKEN = "projectToken"
         const val DISPLAY = "projectDisplay"
         const val PRODUCE = "produce-project-token"

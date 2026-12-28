@@ -317,7 +317,7 @@ open class YTDBVertexEntity(
         val outClassName = safeVertex { label() }
         val inClassName = target.label()
         val edgeClass = getOrCreateEdgeClass(linkName, outClassName, inClassName)
-        val edgeClassName = edgeClassName(linkName)
+        val edgeClassName = store.declaredLinks.label(outClassName, linkName)
 
         /*
         We check for duplicates only if there is an appropriate index for it.
@@ -366,7 +366,7 @@ open class YTDBVertexEntity(
 
     override fun deleteLinks(linkName: String) {
         requireActiveWritableTransaction()
-        val edgeClassName = edgeClassName(linkName)
+        val edgeClassName = storedEdgeClassName(linkName)
         safeVertex { edges(Direction.OUT, edgeClassName) }.forEach { it.remove() }
     }
 
@@ -389,7 +389,7 @@ open class YTDBVertexEntity(
     fun deleteLinksToAll(linkName: String, targets: List<Entity>, onRemoved: (index: Int) -> Unit): Boolean {
         requireActiveWritableTransaction()
         val targetIds = targets.map { (it as YTDBVertexEntity).oEntityId.asOId() }
-        val edges = safeVertex { edges(Direction.OUT, edgeClassName(linkName)) }
+        val edges = safeVertex { edges(Direction.OUT, storedEdgeClassName(linkName)) }
         val edgeByTarget = HashMap<RID, YTDBEdge>(targetIds.size * 2)
         while (edges.hasNext()) {
             val edge = edges.next() as YTDBEdge
@@ -408,7 +408,7 @@ open class YTDBVertexEntity(
     }
 
     private fun YTDBStoreTransaction.deleteLinkImpl(linkName: String, targetId: RID): Boolean {
-        val edgeClassName = edgeClassName(linkName)
+        val edgeClassName = storedEdgeClassName(linkName)
 
         val edge = findEdge(edgeClassName, ytdbVertex.id(), targetId)
         if (edge != null) {
@@ -461,7 +461,7 @@ open class YTDBVertexEntity(
     }
 
     private fun getLinkImpl(linkName: String): YTDBVertex? {
-        val edgeClassName = edgeClassName(linkName)
+        val edgeClassName = storedEdgeClassName(linkName)
         return safeVertex { vertices(Direction.OUT, edgeClassName) }.asSequence().firstOrNull() as? YTDBVertex
     }
 
@@ -479,7 +479,7 @@ open class YTDBVertexEntity(
      */
     override fun getLinks(linkName: String): EntityIterable {
         val txn = requireActiveTx()
-        val edgeClassName = edgeClassName(linkName)
+        val edgeClassName = storedEdgeClassName(linkName)
         val links = safeVertex { vertices(Direction.OUT, edgeClassName) }
             .asSequence()
             .map { it as YTDBVertex }
@@ -502,7 +502,7 @@ open class YTDBVertexEntity(
     fun countLinksUpTo(linkName: String, limit: Int): Int {
         require(limit >= 0) { "limit must not be negative, but was $limit" }
         requireActiveTx()
-        val targets = safeVertex { vertices(Direction.OUT, edgeClassName(linkName)) }
+        val targets = safeVertex { vertices(Direction.OUT, storedEdgeClassName(linkName)) }
         var count = 0
         while (count < limit && targets.hasNext()) {
             targets.next()
@@ -533,13 +533,25 @@ open class YTDBVertexEntity(
 
     override fun getLinkNames(): List<String> {
         requireActiveTx()
-        // how to get all edge names from a vertex using tinkerpop api?
-        return ArrayList(
-            safeVertex { raw() }
-                .getEdgeNames(com.jetbrains.youtrackdb.internal.core.db.record.record.Direction.OUT)
-                .filter { it.endsWith(EDGE_CLASS_SUFFIX) }
-                .map { it.substringAfter(Vertex.DIRECTION_OUT_PREFIX).substringBefore(EDGE_CLASS_SUFFIX) })
+        val declared = store.declaredLinks
+        return safeVertex { raw() }
+            .getEdgeNames(com.jetbrains.youtrackdb.internal.core.db.record.record.Direction.OUT)
+            .asSequence()
+            .map { it.substringAfter(Vertex.DIRECTION_OUT_PREFIX) }
+            .filter { it.endsWith(EDGE_CLASS_SUFFIX) }
+            .mapNotNull { label ->
+                declared.logicalName(label)
+                    ?: if (declared !== DeclaredLinkLabels.EMPTY &&
+                        label.substringBefore("__").isNotEmpty() && "__" in label
+                    ) null
+                    else label.removeSuffix(EDGE_CLASS_SUFFIX)
+            }
+            .distinct()
+            .toList()
     }
+
+    private fun storedEdgeClassName(linkName: String): String =
+        store.declaredLinks.label(safeVertex { label() }, linkName)
 
     override fun compareTo(other: Entity) = id.compareTo(other.id)
 

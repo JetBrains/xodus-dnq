@@ -35,6 +35,7 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBPersistentEntityStore
 import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransaction
 import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransactionImpl
 import jetbrains.exodus.entitystore.youtrackdb.resolveTypeName
+import jetbrains.exodus.entitystore.youtrackdb.declaredLinks
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.FullScanDetection
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinBlock
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinQuery
@@ -226,7 +227,8 @@ class YTDBEntityIterableImpl private constructor(
         return query.start(
             gs,
             { rid -> linkTargets[rid]?.takeIf { it.asOId() == rid }?.resolveTypeName(oStore) },
-            terminalResultLimit
+            terminalResultLimit,
+            oStore.declaredLinks,
         )
     }
 

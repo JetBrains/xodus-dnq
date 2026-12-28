@@ -65,20 +65,20 @@ class ObsoleteEdgePurgeDiskTest : SchemaEvolutionTestBase() {
             val tx = session.begin()
             val first = session.row("PurgeNode", "first")
             val second = session.row("PurgeNode", "second")
-            second.addEdge(first, "friends_link")
-            session.purgeRetiredEdges(setOf("friends_link", "previous_link", "cards_link"), active)
+            second.addEdge(first, "PurgeNode__friends_link")
+            session.purgeRetiredEdges(setOf("PurgeNode__friends_link", "PurgeNode__previous_link", "PurgeBoard__cards_link"), active)
             assertEquals(mapOf("first" to emptyList(), "second" to emptyList()),
-                session.outgoing("PurgeNode", "friends_link"))
-            assertEquals(mapOf("board" to emptyList()), session.outgoing("PurgeBoard", "cards_link"))
+                session.outgoing("PurgeNode", "PurgeNode__friends_link"))
+            assertEquals(mapOf("board" to emptyList()), session.outgoing("PurgeBoard", "PurgeBoard__cards_link"))
             session.deleteObsoleteVertex(session.row("PurgeBoard", "board"), active)
-            assertEquals(mapOf("card" to emptyList()), session.outgoing("PurgeCard", "board_link"))
+            assertEquals(mapOf("card" to emptyList()), session.outgoing("PurgeCard", "PurgeCard__board_link"))
             assertEquals("card", session.row("PurgeCard", "card").getProperty<String>("code"))
             tx.rollback()
         }
         readDisk { session ->
             assertEquals(mapOf("first" to listOf("second"), "second" to emptyList()),
-                session.outgoing("PurgeNode", "friends_link"))
-            assertEquals(mapOf("board" to listOf("card")), session.outgoing("PurgeBoard", "cards_link"))
+                session.outgoing("PurgeNode", "PurgeNode__friends_link"))
+            assertEquals(mapOf("board" to listOf("card")), session.outgoing("PurgeBoard", "PurgeBoard__cards_link"))
         }
         val cleanup = MigrationCleanupPolicy(purgeObsoleteData = true)
         start(MIGRATE_EXISTING, cleanup = cleanup) { store ->
@@ -91,11 +91,11 @@ class ObsoleteEdgePurgeDiskTest : SchemaEvolutionTestBase() {
         }
         readDisk { session ->
             assertEquals(mapOf("first" to emptyList(), "second" to emptyList()),
-                session.outgoing("PurgeNode", "previous_link"))
+                session.outgoing("PurgeNode", "PurgeNode__previous_link"))
             assertEquals(mapOf("first" to emptyList(), "second" to emptyList()),
-                session.outgoing("PurgeNode", "friends_link"))
-            assertEquals(mapOf("card" to listOf("board")), session.outgoing("PurgeCard", "board_link"))
-            assertEquals(mapOf("board" to emptyList()), session.outgoing("PurgeBoard", "cards_link"))
+                session.outgoing("PurgeNode", "PurgeNode__friends_link"))
+            assertEquals(mapOf("card" to listOf("board")), session.outgoing("PurgeCard", "PurgeCard__board_link"))
+            assertEquals(mapOf("board" to emptyList()), session.outgoing("PurgeBoard", "PurgeBoard__cards_link"))
         }
         start(OPEN_EXISTING) { store ->
             store.transactional {
@@ -109,10 +109,10 @@ class ObsoleteEdgePurgeDiskTest : SchemaEvolutionTestBase() {
         }
         readDisk { session ->
             assertEquals(mapOf("card" to listOf("board"), "reused" to listOf("board")),
-                session.outgoing("PurgeCard", "board_link"))
-            assertEquals(mapOf("board" to emptyList()), session.outgoing("PurgeBoard", "cards_link"))
+                session.outgoing("PurgeCard", "PurgeCard__board_link"))
+            assertEquals(mapOf("board" to emptyList()), session.outgoing("PurgeBoard", "PurgeBoard__cards_link"))
             val index = session.sharedContext.indexManager.getIndex(session,
-                legacyIndexName("board_link", listOf("in", "out"), unique = true))
+                legacyIndexName("PurgeCard__board_link", listOf("in", "out"), unique = true))
             assertEquals("UNIQUE", index?.type)
         }
     }
@@ -134,16 +134,16 @@ class ObsoleteEdgePurgeDiskTest : SchemaEvolutionTestBase() {
         val failure = rejectStart(MIGRATE_EXISTING, listOf(interrupted), cleanup)
         assertTrue(generateSequence(failure) { it.cause }.any { "abort before obsolete edge purge" in it.message.orEmpty() })
         readDisk { session ->
-            assertEquals(mapOf("folder" to listOf("document")), session.outgoing("PurgeFolder", "documents_link"))
-            assertEquals(mapOf("document" to listOf("folder")), session.outgoing("PurgeDocument", "folder_link"))
+            assertEquals(mapOf("folder" to listOf("document")), session.outgoing("PurgeFolder", "PurgeFolder__documents_link"))
+            assertEquals(mapOf("document" to listOf("folder")), session.outgoing("PurgeDocument", "PurgeDocument__folder_link"))
             val document = session.row("PurgeDocument", "document")
             assertEquals("folder", document.getProperty<String>(CHILD_TO_PARENT_FIELD))
             assertEquals("documents", document.getProperty<String>(PARENT_TO_CHILD_FIELD))
         }
         start(MIGRATE_EXISTING, listOf(MigrationScript(interrupted.id) {}), cleanup) {}
         readDisk { session ->
-            assertEquals(mapOf("folder" to emptyList()), session.outgoing("PurgeFolder", "documents_link"))
-            assertEquals(mapOf("document" to emptyList()), session.outgoing("PurgeDocument", "folder_link"))
+            assertEquals(mapOf("folder" to emptyList()), session.outgoing("PurgeFolder", "PurgeFolder__documents_link"))
+            assertEquals(mapOf("document" to emptyList()), session.outgoing("PurgeDocument", "PurgeDocument__folder_link"))
             val document = session.row("PurgeDocument", "document")
             assertNull(document.getProperty<String>(CHILD_TO_PARENT_FIELD))
             assertNull(document.getProperty<String>(PARENT_TO_CHILD_FIELD))
@@ -164,15 +164,15 @@ class ObsoleteEdgePurgeDiskTest : SchemaEvolutionTestBase() {
         val active = RelationshipPlan.create(XdModel.captureMigrationDeclarations())
         disk { session ->
             val tx = session.begin()
-            session.purgeRetiredEdges(setOf("previous_link"), active)
+            session.purgeRetiredEdges(setOf("PurgeDocument__previous_link"), active)
             val document = session.row("PurgeDocument", "document")
             assertEquals("folder", document.getProperty<String>(CHILD_TO_PARENT_FIELD))
             assertEquals("documents", document.getProperty<String>(PARENT_TO_CHILD_FIELD))
             tx.commit()
         }
         readDisk { session ->
-            assertEquals(mapOf("document" to emptyList()), session.outgoing("PurgeDocument", "previous_link"))
-            assertEquals(mapOf("document" to listOf("folder")), session.outgoing("PurgeDocument", "folder_link"))
+            assertEquals(mapOf("document" to emptyList()), session.outgoing("PurgeDocument", "PurgeDocument__previous_link"))
+            assertEquals(mapOf("document" to listOf("folder")), session.outgoing("PurgeDocument", "PurgeDocument__folder_link"))
             val document = session.row("PurgeDocument", "document")
             assertEquals("folder", document.getProperty<String>(CHILD_TO_PARENT_FIELD))
             assertEquals("documents", document.getProperty<String>(PARENT_TO_CHILD_FIELD))
@@ -198,7 +198,7 @@ class ObsoleteEdgePurgeDiskTest : SchemaEvolutionTestBase() {
         }
         readDisk { session ->
             assertEquals(mapOf("owner" to listOf("target"), "other" to listOf("target")),
-                session.outgoing("PurgeOwner", "target_link"))
+                session.outgoing("PurgeOwner", "PurgeOwner__target_link"))
         }
         // Explicit deletion of an owner has no application cascades; the other owner and target survive.
         disk { session ->
@@ -207,8 +207,8 @@ class ObsoleteEdgePurgeDiskTest : SchemaEvolutionTestBase() {
             tx.commit()
         }
         readDisk { session ->
-            assertEquals(mapOf("other" to listOf("target")), session.outgoing("PurgeOwner", "target_link"))
-            assertEquals(mapOf("target" to emptyList()), session.outgoing("PurgeTarget", "target_link"))
+            assertEquals(mapOf("other" to listOf("target")), session.outgoing("PurgeOwner", "PurgeOwner__target_link"))
+            assertEquals(mapOf("target" to emptyList()), session.outgoing("PurgeTarget", "PurgeOwner__target_link"))
         }
     }
 
@@ -228,13 +228,13 @@ class ObsoleteEdgePurgeDiskTest : SchemaEvolutionTestBase() {
         disk { session ->
             val tx = session.begin()
             session.deleteObsoleteRows(setOf("PurgeOwner"), active)
-            assertEquals(emptyMap(), session.outgoing("PurgeOwner", "target_link"))
+            assertEquals(emptyMap(), session.outgoing("PurgeOwner", "PurgeOwner__target_link"))
             assertEquals("target", session.row("PurgeTarget", "target").getProperty<String>("code"))
             tx.commit()
         }
         readDisk { session ->
-            assertEquals(emptyMap(), session.outgoing("PurgeOwner", "target_link"))
-            assertEquals(mapOf("target" to emptyList()), session.outgoing("PurgeTarget", "target_link"))
+            assertEquals(emptyMap(), session.outgoing("PurgeOwner", "PurgeOwner__target_link"))
+            assertEquals(mapOf("target" to emptyList()), session.outgoing("PurgeTarget", "PurgeOwner__target_link"))
         }
     }
 

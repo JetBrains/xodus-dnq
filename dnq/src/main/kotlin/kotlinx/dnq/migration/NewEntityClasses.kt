@@ -26,9 +26,7 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.localEntityIdSequenceName
 import jetbrains.exodus.entitystore.youtrackdb.createSequencesIfAbsent
 import jetbrains.exodus.entitystore.youtrackdb.setClassIdIfAbsent
-import jetbrains.exodus.query.metadata.DeferredIndex
 import jetbrains.exodus.query.metadata.TypeDeclaration
-import jetbrains.exodus.query.metadata.applyIndices
 import jetbrains.exodus.query.metadata.legacyIndexName
 
 /** Check reserved names and committed counters before the exclusive runner makes any changes. */
@@ -48,22 +46,20 @@ internal fun DatabaseSessionEmbedded.prepareNewEntityClasses(classes: List<TypeD
     // These are the only sequences that may be created; the established global allocator already exists.
     createSequencesIfAbsent(classes.map { localEntityIdSequenceName(it.name) })
     val reservation = ClassIdReservation(classes.size)
-    val indices = buildMap {
-        for (type in classes.sortedBy { it.ancestors.size }) {
-            // DNQ bootstraps native vertices over V, including Kotlin-abstract entity types.
-            val cls = schema.createVertexClass(type.name)
-            type.ancestors.lastOrNull()?.let { parent -> cls.addSuperClass(checkNotNull(schema.getClass(parent))) }
-            setClassIdIfAbsent(cls, reservation)
-            val inherited = cls.getProperty(LOCAL_ID)
-            if (inherited == null) {
-                cls.createProperty(LOCAL_ID, PropertyType.LONG).setMandatory(true).setNotNull(true)
-            } else {
-                check(inherited.isRequiredLocalId()) { "Incompatible DNQ local ID inherited by ${type.name}" }
-            }
-            put(type.name, setOf(DeferredIndex(type.name, setOf(LOCAL_ID), unique = false)))
+    for (type in classes.sortedBy { it.ancestors.size }) {
+        // DNQ bootstraps native vertices over V, including Kotlin-abstract entity types.
+        val cls = schema.createVertexClass(type.name)
+        type.ancestors.lastOrNull()?.let { parent -> cls.addSuperClass(checkNotNull(schema.getClass(parent))) }
+        setClassIdIfAbsent(cls, reservation)
+        val inherited = cls.getProperty(LOCAL_ID)
+        if (inherited == null) {
+            cls.createProperty(LOCAL_ID, PropertyType.LONG).setMandatory(true).setNotNull(true)
+        } else {
+            check(inherited.isRequiredLocalId()) { "Incompatible DNQ local ID inherited by ${type.name}" }
         }
+        cls.createIndex(legacyIndexName(type.name, setOf(LOCAL_ID), unique = false),
+            SchemaClass.INDEX_TYPE.NOTUNIQUE, LOCAL_ID)
     }
-    applyIndices(indices)
 }
 
 /**

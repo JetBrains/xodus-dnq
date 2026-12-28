@@ -126,7 +126,7 @@ class HistoricalReviewerScriptsTest {
             candidateWrite {
                 ScalarMigrationScripts(listOf(read)).runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this))
             }
-            candidateRead { assertNull(schema.getClass("different_link")) }
+            candidateRead { assertNull(schema.getClass("Issue__different_link")) }
             for ((index, operation) in operations.withIndex()) {
                 var caught: Throwable? = null
                 val scripts = ScalarMigrationScripts(listOf(MigrationScript("wrong-operation-$index") {
@@ -212,7 +212,7 @@ class HistoricalReviewerScriptsTest {
     private companion object {
         const val ISSUE = "Issue"
         const val REVIEWER = "Reviewer"
-        const val LABEL = "reviewer_link"
+        const val LABEL = "Issue__reviewer_link"
         const val REVIEWER_NAME = "reviewerName"
         val writes = mapOf(ISSUE to setOf(REVIEWER_NAME))
     }

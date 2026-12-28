@@ -49,15 +49,15 @@ class RestoreRetiredRelationshipsDiskTest : SchemaEvolutionTestBase() {
                 mapOf("left" to left.xdId, "first" to first.xdId, "second" to second.xdId)
             }
         }
-        val oldEdge = readDisk { session -> session.edgeId("cards_link") }
+        val oldEdge = readDisk { session -> session.edgeId("RestoreBoard__cards_link") }
         install(BareBoard, BareCard)
         start(MIGRATE_EXISTING, cleanup = MigrationCleanupPolicy()) { }
         readDisk { session ->
-            val edge = session.schema.getClass("cards_link")
+            val edge = session.schema.getClass("RestoreBoard__cards_link")
             assertEquals("many", edge.getCustom(RETIRED_BAG))
-            assertNull(session.schema.getClass("RestoreBoard").getProperty("out_cards_link"))
-            assertNull(session.schema.getClass("RestoreCard").getProperty("in_cards_link"))
-            assertEquals(oldEdge, session.edgeId("cards_link"))
+            assertNull(session.schema.getClass("RestoreBoard").getProperty("out_RestoreBoard__cards_link"))
+            assertNull(session.schema.getClass("RestoreCard").getProperty("in_RestoreBoard__cards_link"))
+            assertEquals(oldEdge, session.edgeId("RestoreBoard__cards_link"))
         }
         install(LinkedBoard, LinkedCard)
         val aborted = rejectStart(MIGRATE_EXISTING, listOf(MigrationScript("abort-restoration") {
@@ -68,9 +68,9 @@ class RestoreRetiredRelationshipsDiskTest : SchemaEvolutionTestBase() {
         assertTrue(generateSequence(aborted) { it.cause }.any { "abort restoration" in it.message.orEmpty() }, "$aborted")
         readDisk { session ->
             // Compatible DDL is prepared separately. The data change and ID must roll back together.
-            assertNull(session.schema.getClass("cards_link").getCustom(RETIRED_BAG))
-            assertNotNull(session.schema.getClass("RestoreBoard").getProperty("out_cards_link"))
-            assertEquals(oldEdge, session.edgeId("cards_link"))
+            assertNull(session.schema.getClass("RestoreBoard__cards_link").getCustom(RETIRED_BAG))
+            assertNotNull(session.schema.getClass("RestoreBoard").getProperty("out_RestoreBoard__cards_link"))
+            assertEquals(oldEdge, session.edgeId("RestoreBoard__cards_link"))
         }
         var retries = 0
         start(MIGRATE_EXISTING, listOf(MigrationScript("abort-restoration") { retries++ })) { store ->
@@ -98,12 +98,12 @@ class RestoreRetiredRelationshipsDiskTest : SchemaEvolutionTestBase() {
             }
         }
         readDisk { session ->
-            val edge = session.schema.getClass("cards_link")
+            val edge = session.schema.getClass("RestoreBoard__cards_link")
             assertNull(edge.getCustom(RETIRED_BAG))
-            assertEquals(1, session.edgeId("cards_link").size)
-            val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, "RestoreBoard_out_cards_link"))
+            assertEquals(1, session.edgeId("RestoreBoard__cards_link").size)
+            val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, "RestoreBoard_out_RestoreBoard__cards_link"))
             assertEquals("NOTUNIQUE", index.type)
-            assertEquals(listOf("out_cards_link by value"), index.definition.fieldsToIndex)
+            assertEquals(listOf("out_RestoreBoard__cards_link by value"), index.definition.fieldsToIndex)
             val right = session.row("RestoreBoard", "right")
             index.getRids(session, session.row("RestoreCard", "first").identity).use {
                 assertEquals(listOf(right.identity), it.toList())
@@ -125,17 +125,17 @@ class RestoreRetiredRelationshipsDiskTest : SchemaEvolutionTestBase() {
                 LinkedCard.new { name = "first"; this.board = board }
             }
         }
-        val original = readDisk { it.edgeId("cards_link") }
+        val original = readDisk { it.edgeId("RestoreBoard__cards_link") }
         install(BareBoard, BareCard)
         start(MIGRATE_EXISTING, cleanup = MigrationCleanupPolicy()) { }
         disk { session ->
             val tx = session.begin()
-            val edge = session.schema.getClass("cards_link")
-            val incoming = session.schema.getClass("RestoreCard").createProperty("in_cards_link", PropertyType.LINKBAG)
+            val edge = session.schema.getClass("RestoreBoard__cards_link")
+            val incoming = session.schema.getClass("RestoreCard").createProperty("in_RestoreBoard__cards_link", PropertyType.LINKBAG)
             incoming.setLinkedClass(edge)
             if (count == 2) {
                 val outgoing = session.schema.getClass("RestoreBoard")
-                    .createProperty("out_cards_link", PropertyType.LINKBAG)
+                    .createProperty("out_RestoreBoard__cards_link", PropertyType.LINKBAG)
                 outgoing.setLinkedClass(edge)
                 outgoing.setMin("0")
             }
@@ -150,10 +150,10 @@ class RestoreRetiredRelationshipsDiskTest : SchemaEvolutionTestBase() {
             }
         }
         readDisk { session ->
-            assertNull(session.schema.getClass("cards_link").getCustom(RETIRED_BAG))
-            assertEquals(original, session.edgeId("cards_link"))
-            assertNotNull(session.schema.getClass("RestoreBoard").getProperty("out_cards_link"))
-            assertNotNull(session.schema.getClass("RestoreCard").getProperty("in_cards_link"))
+            assertNull(session.schema.getClass("RestoreBoard__cards_link").getCustom(RETIRED_BAG))
+            assertEquals(original, session.edgeId("RestoreBoard__cards_link"))
+            assertNotNull(session.schema.getClass("RestoreBoard").getProperty("out_RestoreBoard__cards_link"))
+            assertNotNull(session.schema.getClass("RestoreCard").getProperty("in_RestoreBoard__cards_link"))
         }
     }
 
@@ -166,12 +166,12 @@ class RestoreRetiredRelationshipsDiskTest : SchemaEvolutionTestBase() {
                 DirectedCard.new { name = "first"; this.board = board }.xdId
             }
         }
-        val original = readDisk { it.edgeId("board_link") }
+        val original = readDisk { it.edgeId("RestoreCard__board_link") }
         install(BareBoard, BareCard)
         start(MIGRATE_EXISTING, cleanup = MigrationCleanupPolicy()) { }
         readDisk { session ->
-            assertEquals("one", session.schema.getClass("board_link").getCustom(RETIRED_BAG))
-            assertNull(session.schema.getClass("RestoreCard").getProperty("out_board_link"))
+            assertEquals("one", session.schema.getClass("RestoreCard__board_link").getCustom(RETIRED_BAG))
+            assertNull(session.schema.getClass("RestoreCard").getProperty("out_RestoreCard__board_link"))
         }
         install(BareBoard, DirectedCard)
         start(MIGRATE_EXISTING) { store ->
@@ -183,10 +183,10 @@ class RestoreRetiredRelationshipsDiskTest : SchemaEvolutionTestBase() {
             }
         }
         readDisk { session ->
-            assertNull(session.schema.getClass("board_link").getCustom(RETIRED_BAG))
+            assertNull(session.schema.getClass("RestoreCard__board_link").getCustom(RETIRED_BAG))
             assertTrue(original.isNotEmpty())
-            assertTrue(session.edgeId("board_link").isEmpty())
-            val outgoing = assertNotNull(session.schema.getClass("RestoreCard").getProperty("out_board_link"))
+            assertTrue(session.edgeId("RestoreCard__board_link").isEmpty())
+            val outgoing = assertNotNull(session.schema.getClass("RestoreCard").getProperty("out_RestoreCard__board_link"))
             assertEquals("0", outgoing.min)
             assertEquals("1", outgoing.max)
         }
@@ -201,12 +201,12 @@ class RestoreRetiredRelationshipsDiskTest : SchemaEvolutionTestBase() {
                 LinkedCard.new { name = "first"; this.board = board }
             }
         }
-        val original = readDisk { it.edgeId("cards_link") }
+        val original = readDisk { it.edgeId("RestoreBoard__cards_link") }
         install(BareBoard, BareCard)
         start(MIGRATE_EXISTING, cleanup = MigrationCleanupPolicy()) { }
         disk { session ->
             val tx = session.begin()
-            session.schema.getClass("cards_link").setCustom(RETIRED_BAG, "unrecognized")
+            session.schema.getClass("RestoreBoard__cards_link").setCustom(RETIRED_BAG, "unrecognized")
             tx.commit()
         }
         install(LinkedBoard, LinkedCard)
@@ -215,9 +215,9 @@ class RestoreRetiredRelationshipsDiskTest : SchemaEvolutionTestBase() {
             "Unknown retired relationship marker" in it.message.orEmpty()
         }, "$failure")
         readDisk { session ->
-            assertEquals("unrecognized", session.schema.getClass("cards_link").getCustom(RETIRED_BAG))
-            assertEquals(original, session.edgeId("cards_link"))
-            assertNull(session.schema.getClass("RestoreBoard").getProperty("out_cards_link"))
+            assertEquals("unrecognized", session.schema.getClass("RestoreBoard__cards_link").getCustom(RETIRED_BAG))
+            assertEquals(original, session.edgeId("RestoreBoard__cards_link"))
+            assertNull(session.schema.getClass("RestoreBoard").getProperty("out_RestoreBoard__cards_link"))
         }
     }
 
@@ -234,8 +234,8 @@ class RestoreRetiredRelationshipsDiskTest : SchemaEvolutionTestBase() {
         start(MIGRATE_EXISTING, cleanup = MigrationCleanupPolicy()) { }
         disk { session ->
             val tx = session.begin()
-            session.schema.getClass("RestoreBoard").createProperty("out_cards_link", PropertyType.LINKBAG)
-                .setLinkedClass(session.schema.getClass("board_link"))
+            session.schema.getClass("RestoreBoard").createProperty("out_RestoreBoard__cards_link", PropertyType.LINKBAG)
+                .setLinkedClass(session.schema.getClass("RestoreCard__board_link"))
             tx.commit()
         }
         install(LinkedBoard, LinkedCard)
@@ -244,9 +244,9 @@ class RestoreRetiredRelationshipsDiskTest : SchemaEvolutionTestBase() {
             "Competing retired relationship field" in it.message.orEmpty()
         }, "$failure")
         readDisk { session ->
-            assertEquals("many", session.schema.getClass("cards_link").getCustom(RETIRED_BAG))
-            assertEquals("board_link", session.schema.getClass("RestoreBoard").getProperty("out_cards_link").linkedClass.name)
-            assertEquals(1, session.edgeId("cards_link").size)
+            assertEquals("many", session.schema.getClass("RestoreBoard__cards_link").getCustom(RETIRED_BAG))
+            assertEquals("RestoreCard__board_link", session.schema.getClass("RestoreBoard").getProperty("out_RestoreBoard__cards_link").linkedClass.name)
+            assertEquals(1, session.edgeId("RestoreBoard__cards_link").size)
         }
     }
 

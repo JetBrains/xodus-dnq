@@ -18,6 +18,7 @@ package jetbrains.exodus.query.metadata
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.index.IndexException
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
+import jetbrains.exodus.entitystore.youtrackdb.DeclaredLinkLabels
 import mu.KotlinLogging
 
 private val log = KotlinLogging.logger {}
@@ -154,7 +155,9 @@ internal fun legacyIndexName(owner: String, keys: Collection<String>, unique: Bo
     "${owner}_${keys.sorted().joinToString("_")}${if (unique) "_unique" else ""}".replace(' ', '_')
 
 /** Resolve a failed backing without assuming its lossy name encodes field boundaries or order. */
-internal fun ModelMetaData.declaredUniqueIndexAttribution(indexName: String): Pair<String, String>? {
+internal fun ModelMetaData.declaredUniqueIndexAttribution(
+    indexName: String, labels: DeclaredLinkLabels = DeclaredLinkLabels.EMPTY,
+): Pair<String, String>? {
     var match: Pair<String, String>? = null
     for (owner in entitiesMetaData) {
         val type = owner.type
@@ -162,7 +165,8 @@ internal fun ModelMetaData.declaredUniqueIndexAttribution(indexName: String): Pa
         for (index in owner.ownIndexes) {
             if (!index.isUnique) continue
             val fields = index.fields
-            if (legacyIndexName(type, fields.map { it.nativeIndexPropertyName() }, unique = true) != indexName) continue
+            val keys = fields.map { if (it.isProperty) it.name else it.nativeIndexPropertyName(labels.label(type, it.name)) }
+            if (legacyIndexName(type, keys, unique = true) != indexName) continue
             val attribution = type to fields.first().name
             if (match != null && match != attribution) return null
             match = attribution

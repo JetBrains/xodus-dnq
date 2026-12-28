@@ -67,7 +67,7 @@ class ScriptFreeRequiredRelationshipTest : SchemaEvolutionTestBase() {
         readDisk { session ->
             val assignments = session.activeTransaction.query("select from DirectedTask").use { rows ->
                 rows.vertexStream().iterator().asSequence().associate { source ->
-                    checkNotNull(source.getProperty<String>("code")) to source.getVertices(Direction.OUT, "owner_link")
+                    checkNotNull(source.getProperty<String>("code")) to source.getVertices(Direction.OUT, "DirectedTask__owner_link")
                         .map { checkNotNull(it.getProperty<String>("code")) }
                 }
             }

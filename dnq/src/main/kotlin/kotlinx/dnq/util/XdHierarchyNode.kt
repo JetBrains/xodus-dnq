@@ -63,6 +63,10 @@ class XdHierarchyNode(val entityType: XdEntityType<*>, val parentNode: XdHierarc
     // Only ordinary delegated registration records the member it selected for each local slot kind.
     private val declaredScalarOrigins = HashMap<String, KProperty1<*, *>>()
     private val declaredLinkOrigins = HashMap<String, KProperty1<*, *>>()
+    private val registeredOpposites = HashMap<String, LinkProperty>()
+
+    internal fun isRegisteredOpposite(key: String, slot: LinkProperty): Boolean =
+        linkProperties[key] === slot && registeredOpposites[key] === slot
 
     internal data class PluginPropertyOrigin(
         val plugin: XdModelPlugin, val ordinal: Int, val receiver: XdEntityType<*>,
@@ -200,7 +204,10 @@ class XdHierarchyNode(val entityType: XdEntityType<*>, val parentNode: XdHierarc
                                 ?: XdModel.registerNode(delegate.oppositeEntityType)
                         val previous = presented.linkProperties[oppositeField.name]
                         if (previous == null || previous.property != oppositeField || previous.delegate !== extensionDelegate) {
-                            presented.linkProperties[oppositeField.name] = LinkProperty(oppositeField, extensionDelegate)
+                            val opposite = LinkProperty(oppositeField, extensionDelegate)
+                            presented.linkProperties[oppositeField.name] = opposite
+                            // An automatically discovered extension is not a declared class member.
+                            if (ordinaryDeclaration) presented.registeredOpposites[oppositeField.name] = opposite
                         }
                     }
                 }

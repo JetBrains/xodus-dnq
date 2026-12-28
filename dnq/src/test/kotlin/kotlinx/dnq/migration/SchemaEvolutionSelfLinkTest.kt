@@ -55,10 +55,10 @@ class SchemaEvolutionSelfLinkTest : SchemaEvolutionTestBase() {
             }
         }
         readDisk { session ->
-            assertEquals("peer_link", session.schema.getClass("SelfPerson").getProperty("out_peer_link")?.linkedClass?.name)
+            assertEquals("SelfPerson__peer_link", session.schema.getClass("SelfPerson").getProperty("out_SelfPerson__peer_link")?.linkedClass?.name)
             val rows = session.activeTransaction.query("select from SelfPerson").use { results ->
                 results.vertexStream().iterator().asSequence().associate { vertex ->
-                    checkNotNull(vertex.getProperty<String>("code")) to vertex.getVertices(Direction.OUT, "peer_link")
+                    checkNotNull(vertex.getProperty<String>("code")) to vertex.getVertices(Direction.OUT, "SelfPerson__peer_link")
                         .map { checkNotNull(it.getProperty<String>("code")) }
                 }
             }
@@ -95,8 +95,8 @@ class SchemaEvolutionSelfLinkTest : SchemaEvolutionTestBase() {
         assertPairs()
         assertPairs()
         readDisk { session ->
-            assertEquals("next_link", session.schema.getClass("SelfPerson").getProperty("out_next_link")?.linkedClass?.name)
-            assertEquals("previous_link", session.schema.getClass("SelfPerson").getProperty("out_previous_link")?.linkedClass?.name)
+            assertEquals("SelfPerson__next_link", session.schema.getClass("SelfPerson").getProperty("out_SelfPerson__next_link")?.linkedClass?.name)
+            assertEquals("SelfPerson__previous_link", session.schema.getClass("SelfPerson").getProperty("out_SelfPerson__previous_link")?.linkedClass?.name)
             assertEquals(emptyList(), ScalarMigrationScripts(listOf(script)).pendingIds(session))
         }
     }

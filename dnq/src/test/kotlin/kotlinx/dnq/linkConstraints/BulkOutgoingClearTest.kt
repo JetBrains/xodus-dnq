@@ -95,7 +95,7 @@ class BulkOutgoingClearTest : DBTest() {
 
     private fun assertKeyOwners(root: KeyedRoot, items: List<Item>) {
         val session = (store.persistentStore.currentTransaction as YTDBStoreTransactionImpl).activeYtdbSession()
-        val index = checkNotNull(session.sharedContext.indexManager.getIndex(session, "KeyedRoot_key_out_items_link_unique"))
+        val index = checkNotNull(session.sharedContext.indexManager.getIndex(session, "KeyedRoot_key_out_KeyedRoot__items_link_unique"))
         val source = (root.entityId as RIDEntityId).asOId()
         for (item in items) {
             val key = CompositeKey(root.key, (item.entityId as RIDEntityId).asOId())

@@ -88,15 +88,9 @@ internal class ScalarSchemaMigration private constructor(
         session.checkMigrationView()
         for ((slot, change) in original.changes) {
             if (change.original != null) continue
-            val owner = session.schema.getClass(slot.owner)
+            val owner = checkNotNull(session.schema.getClass(slot.owner)) { "Missing scalar owner ${slot.owner}" }
             // Declaration absence does not prove that records lack this name. Use native checked DDL.
-            if (change.nonPrimitive != null) {
-                NativeNonPrimitiveScalarTarget.prepare(owner, slot.name, change.nonPrimitive)
-                continue
-            }
-            val property = owner.createProperty(slot.name, change.type)
-            if (change.type == PropertyType.STRING) property.setCollate(CaseInsensitiveCollate.NAME)
-            if (change.type == PropertyType.BOOLEAN) property.setDefaultValue("false")
+            createScalar(owner, slot.name, change.type, change.nonPrimitive, required = false)
         }
     }
 
@@ -152,6 +146,43 @@ internal class ScalarSchemaMigration private constructor(
     }
 
     companion object {
+        /**
+         * A fresh, already-created class roster has no installed scalar declarations to compare.
+         * Create each physical owner slot exactly once, including its final requirement flags.
+         */
+        fun prepareFresh(session: DatabaseSessionEmbedded, classes: Map<String, ExpectedStoredScalarClass>) {
+            validateTarget(classes, emptyList())
+            session.checkMigrationView()
+            val slots = linkedSetOf<MigrationSlot>()
+            for ((context, cls) in classes) for ((name, lookup) in cls.lookups) {
+                val slot = checkNotNull(lookup.slot)
+                check(slot.name == name && slot.owner in classes) {
+                    "Invalid physical scalar owner: $context.$name ($slot)"
+                }
+                if (!slots.add(slot)) continue
+                val type = checkNotNull(lookup.type)
+                val declaration = checkNotNull(lookup.selected?.limits?.declaration)
+                val owner = checkNotNull(session.schema.getClass(slot.owner)) { "Missing scalar owner ${slot.owner}" }
+                createScalar(owner, slot.name, type, NativeNonPrimitiveScalarTarget.from(declaration),
+                    required = lookup.mandatory == true)
+            }
+        }
+
+        private fun createScalar(
+            owner: SchemaClass, name: String, type: PropertyType,
+            nonPrimitive: NativeNonPrimitiveScalarTarget.Layout?, required: Boolean,
+        ) {
+            val property = if (nonPrimitive != null) NativeNonPrimitiveScalarTarget.prepare(owner, name, nonPrimitive)
+                else owner.createProperty(name, type).also {
+                    if (type == PropertyType.STRING) it.setCollate(CaseInsensitiveCollate.NAME)
+                    if (type == PropertyType.BOOLEAN) it.setDefaultValue("false")
+                }
+            if (required) {
+                property.setMandatory(true)
+                property.setNotNull(true)
+            }
+        }
+
         /** CREATE_ONLY callers use the same declaration gate before opening any storage. */
         fun validateTarget(
             target: Map<String, ExpectedStoredScalarClass>,
@@ -205,11 +236,13 @@ internal class ScalarSchemaMigration private constructor(
             val writable = buildMap {
                 for ((name, cls) in desired.classes) {
                     if (schema.getClass(name).isAbstract) continue
-                    if (desired.historical.isEmpty() && cls.lookups.values.all { it.type in scalarTypes }) {
-                        put(name, cls.lookups.keys)
-                    } else put(name, cls.lookups.entries.mapNotNullTo(linkedSetOf()) { (key, lookup) ->
+                    put(name, cls.lookups.entries.mapNotNullTo(linkedSetOf()) { (key, lookup) ->
+                        val declaration = lookup.selected?.limits?.declaration
                         val history = desired.historical[checkNotNull(lookup.slot)]
-                        key.takeIf { lookup.type in scalarTypes && (history == null || history.need == IntermediateScalarNeed.PRODUCE) }
+                        key.takeIf { lookup.type in scalarTypes && declaration?.kind == ModelPropertyType.PRIMITIVE &&
+                            declaration.customType == null && declaration.constraints.isEmpty() &&
+                            !lookup.conditionalRequiredCandidate &&
+                            (history == null || history.need == IntermediateScalarNeed.PRODUCE) }
                     })
                 }
             }
@@ -218,6 +251,7 @@ internal class ScalarSchemaMigration private constructor(
 
         private const val HISTORY_CLASS = "DnqMigrationHistory"
         private val nativeName = Regex("[A-Za-z][A-Za-z0-9_]*")
+        private val storedFieldName = Regex("[A-Za-z_][A-Za-z0-9_]*")
         private val absentFacets = setOf(ScalarFacet.INSTALLED_SLOT, ScalarFacet.EFFECTIVE_LOOKUP)
         private val flagFacets = setOf(ScalarFacet.MANDATORY, ScalarFacet.NOT_NULL)
         private val limitFacets = setOf(ScalarFacet.LOWER, ScalarFacet.UPPER)
@@ -237,7 +271,7 @@ internal class ScalarSchemaMigration private constructor(
 
         private fun validateClasses(target: Map<String, ExpectedStoredScalarClass>) {
             val names = hashSetOf<String>()
-            val requiredBySlot = hashMapOf<MigrationSlot, Boolean>()
+            val layoutBySlot = hashMapOf<MigrationSlot, Triple<PropertyType, NativeNonPrimitiveScalarTarget.Layout?, Boolean>>()
             for ((context, cls) in target) {
                 check(nativeName.matches(context) && names.add(context.lowercase()) && !context.equals(HISTORY_CLASS, true) &&
                     youTrackDbEngineSchemaClasses.none { it.equals(context, true) } && cls.gaps.isEmpty()
@@ -252,20 +286,23 @@ internal class ScalarSchemaMigration private constructor(
                     val special = NativeNonPrimitiveScalarTarget.from(declaration)
                     val logicalType = declaration.primitiveTypeName?.lowercase()
                     val supported = if (special != null) type == special.type else
-                        declaration.kind == ModelPropertyType.PRIMITIVE && declaration.customType == null &&
-                            declaration.parameters.isNullOrEmpty() && declaration.constraints.isEmpty() &&
-                            logicalType != null && scalarTypes[type]?.logicalNames?.contains(logicalType) == true
-                    check(supported && expected.gaps.isEmpty() && !expected.conditionalRequiredCandidate &&
+                        declaration.kind == ModelPropertyType.PRIMITIVE &&
+                            declaration.parameters.isNullOrEmpty() &&
+                            logicalType != null && scalarTypes[type]?.logicalNames?.contains(logicalType) == true &&
+                            declaration.customType == null
+                    // Constraints (including conditional requirements) execute in DNQ, not native DDL.
+                    check(supported && expected.gaps.isEmpty() &&
                         required == expected.notNull && scalarNames.add(name.lowercase()) && allowedScalarName(name)
                     ) { "Unsupported or unproved scalar declaration: $path (${expected.gaps})" }
-                    val existing = requiredBySlot.putIfAbsent(slot, required)
-                    check(existing == null || existing == required) { "Conflicting scalar requirements for $slot" }
+                    val layout = Triple(type, special, required)
+                    val existing = layoutBySlot.putIfAbsent(slot, layout)
+                    check(existing == null || existing == layout) { "Conflicting physical scalar layout for $slot" }
                 }
             }
         }
 
         private fun allowedScalarName(name: String): Boolean =
-            nativeName.matches(name) && !name.equals(LOCAL_ID, true) &&
+            storedFieldName.matches(name) && !name.equals(LOCAL_ID, true) &&
                 !name.startsWith("out_", true) && !name.startsWith("in_", true) &&
                 IGNORED_SUFFIXES.none { name.endsWith(it, true) }
 
@@ -287,7 +324,9 @@ internal class ScalarSchemaMigration private constructor(
                 if (owner !in target && need == IntermediateScalarNeed.RETAIN) continue
                 val cls = checkNotNull(target[owner]) { "Unknown historical scalar owner: $owner" }
                 val slot = MigrationSlot(owner, name)
-                check(allowedScalarName(name) && slot !in slots) { "Invalid or duplicate historical scalar: $slot" }
+                check(allowedScalarName(name) && HistoricalScriptEngine.isApplicationName(name) && slot !in slots) {
+                    "Invalid or duplicate historical scalar: $slot"
+                }
                 val (type, scalar) = checkNotNull(scalarTypes.entries.singleOrNull { it.value.javaClass == klass.javaObjectType }) {
                     "Unsupported historical scalar type for $slot: $klass"
                 }
@@ -393,7 +432,23 @@ internal class ScalarSchemaMigration private constructor(
                 }
             }
 
-            val report = compareYouTrackDbStoredScalars(target.classes, stored)
+            // Native schema does not install Kotlin constraints. Compare only physical limits,
+            // while retaining captured declarations and all installed-layout safety checks below.
+            val physical = if (target.classes.values.none { cls -> cls.lookups.values.any { lookup ->
+                lookup.selected?.limits?.declaration?.constraints?.isNotEmpty() == true ||
+                    lookup.candidates.any { it.limits.declaration.constraints.isNotEmpty() }
+            } }) target.classes else target.classes.mapValues { (_, cls) ->
+                cls.copy(lookups = cls.lookups.mapValues { (_, lookup) ->
+                    fun storageRegistration(registration: ScalarRegistration): ScalarRegistration {
+                        val declaration = registration.limits.declaration
+                        return if (declaration.constraints.isEmpty()) registration else registration.copy(
+                            limits = declaration.copy(constraints = emptyList()).expectedYouTrackDbScalarLimits())
+                    }
+                    lookup.copy(selected = lookup.selected?.let(::storageRegistration),
+                        candidates = lookup.candidates.map(::storageRegistration))
+                })
+            }
+            val report = compareYouTrackDbStoredScalars(physical, stored)
             check(report.classGaps.isEmpty() && report.expectedSlotConflicts.isEmpty() && report.collapsedSlots.isEmpty()) {
                 "Unproved scalar schema: classes ${report.classGaps}, conflicting slots ${report.expectedSlotConflicts.keys}, " +
                     "collapsed slots ${report.collapsedSlots.keys}"

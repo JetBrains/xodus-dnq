@@ -22,15 +22,18 @@ import jetbrains.exodus.entitystore.Entity
 import kotlinx.dnq.XdEntity
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
+import kotlinx.dnq.migration.DiskStartupMode.MIGRATE_EXISTING
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.query.XdMutableQuery
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.util.CHILD_TO_PARENT_FIELD
 import kotlinx.dnq.util.PARENT_TO_CHILD_FIELD
+import kotlinx.dnq.xdChild0_1
 import kotlinx.dnq.xdChildren0_N
 import kotlinx.dnq.xdLink0_1
 import kotlinx.dnq.xdLink0_N
 import kotlinx.dnq.xdLink1
+import kotlinx.dnq.xdMultiParent
 import kotlinx.dnq.xdParent
 import kotlinx.dnq.xdRequiredStringProp
 import org.junit.Test
@@ -40,6 +43,60 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
+    @Test
+    fun migratesPairedOptionalSingleChildAndPreservesBothTypedDirections() = isolated {
+        install(IndependentOptionalParent, IndependentOptionalChild)
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                IndependentOptionalParent.new { code = "first" }
+                IndependentOptionalParent.new { code = "second" }
+                IndependentOptionalChild.new { code = "child" }
+            }
+        }
+
+        install(OptionalParent, OptionalChild)
+        start(MIGRATE_EXISTING) { store ->
+            store.transactional {
+                val parents = OptionalParent.all().toList().associateBy { it.code }
+                val child = OptionalChild.all().toList().single()
+                assertNull(child.parent)
+                assertNull(parents.getValue("first").child)
+                parents.getValue("first").child = child
+                assertEquals(parents.getValue("first"), child.parent)
+            }
+        }
+        start(OPEN_EXISTING) { store ->
+            store.transactional {
+                val parents = OptionalParent.all().toList().associateBy { it.code }
+                val child = OptionalChild.all().toList().single()
+                assertEquals(child, parents.getValue("first").child)
+                assertEquals(parents.getValue("first"), child.parent)
+                parents.getValue("second").child = child
+                assertNull(parents.getValue("first").child)
+                assertEquals(parents.getValue("second"), child.parent)
+            }
+        }
+        start(OPEN_EXISTING) { store ->
+            store.transactional(readonly = true) {
+                val parents = OptionalParent.all().toList().associateBy { it.code }
+                val child = OptionalChild.all().toList().single()
+                assertNull(parents.getValue("first").child)
+                assertEquals(child, parents.getValue("second").child)
+                assertEquals(parents.getValue("second"), child.parent)
+            }
+        }
+        readDisk { session ->
+            val parentBag = assertNotNull(session.schema.getClass("OptionalParent").getProperty("out_OptionalParent__child_link"))
+            val childBag = assertNotNull(session.schema.getClass("OptionalChild").getProperty("out_OptionalChild__parent_link"))
+            assertEquals("OptionalParent__child_link", parentBag.linkedClass?.name)
+            assertEquals("OptionalChild__parent_link", childBag.linkedClass?.name)
+            for (bag in listOf(parentBag, childBag)) {
+                assertEquals("0", bag.min)
+                assertEquals("1", bag.max)
+                assertTrue(!bag.isMandatory && !bag.isNotNull)
+            }
+        }
+    }
     @Test
     fun sharesPendingMembershipsAcrossPairedAndCurrentDirectedViews() = isolated {
         install(PairedBoard, PairedCard)
@@ -94,7 +151,7 @@ class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
         }
         reopen()
         val before = readDisk { session ->
-            session.memberships("OverlapBoard", "cards_link") to session.memberships("OverlapCard", "board_link")
+            session.memberships("OverlapBoard", "OverlapBoard__cards_link") to session.memberships("OverlapCard", "OverlapCard__board_link")
         }
         assertEquals(mapOf("board" to listOf("floating", "seeded")) to
             mapOf("floating" to emptyList(), "seeded" to listOf("board")), before)
@@ -116,7 +173,7 @@ class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
         assertTrue(attempted && !returned, "The later inconsistent pair must be rejected at use")
         readDisk { session ->
             assertEquals(listOf(bad.id), ScalarMigrationScripts(failedCatalog).pendingIds(session))
-            assertEquals(before, session.memberships("OverlapBoard", "cards_link") to session.memberships("OverlapCard", "board_link"))
+            assertEquals(before, session.memberships("OverlapBoard", "OverlapBoard__cards_link") to session.memberships("OverlapCard", "OverlapCard__board_link"))
         }
         var readingEmptyInverse = false
         val orphan = MigrationScript("reject-orphan-on-empty-inverse") {
@@ -208,8 +265,8 @@ class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
         readDisk { session ->
             assertEquals(listOf(invalid.id), ScalarMigrationScripts(listOf(invalid)).pendingIds(session))
             assertEquals(mapOf("first" to emptyList(), "second" to emptyList<String>()),
-                session.memberships("OverlapRequest", "approver_link"))
-            assertEquals(mapOf("approver" to emptyList<String>()), session.memberships("OverlapApprover", "request_link"))
+                session.memberships("OverlapRequest", "OverlapRequest__approver_link"))
+            assertEquals(mapOf("approver" to emptyList<String>()), session.memberships("OverlapApprover", "OverlapApprover__request_link"))
         }
     }
 
@@ -237,9 +294,9 @@ class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
         readDisk { session ->
             assertEquals(pending, ScalarMigrationScripts(catalog).pendingIds(session))
             val left = if (forwardOnly) listOf("floating", "seeded") else listOf("seeded")
-            assertEquals(mapOf("left" to left, "right" to emptyList()), session.memberships("OverlapBoard", "cards_link"))
+            assertEquals(mapOf("left" to left, "right" to emptyList()), session.memberships("OverlapBoard", "OverlapBoard__cards_link"))
             assertEquals(mapOf("floating" to emptyList(), "seeded" to listOf("left")),
-                session.memberships("OverlapCard", "board_link"))
+                session.memberships("OverlapCard", "OverlapCard__board_link"))
         }
 
     @Test
@@ -301,8 +358,8 @@ class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
     }
 
     private fun assertAggregationOnDisk() = readDisk { session ->
-        assertEquals(mapOf("document" to listOf("right")), session.memberships("OverlapDocument", "folder_link"))
-        assertEquals(mapOf("left" to emptyList(), "right" to listOf("document")), session.memberships("OverlapFolder", "documents_link"))
+        assertEquals(mapOf("document" to listOf("right")), session.memberships("OverlapDocument", "OverlapDocument__folder_link"))
+        assertEquals(mapOf("left" to emptyList(), "right" to listOf("document")), session.memberships("OverlapFolder", "OverlapFolder__documents_link"))
         val roles = session.activeTransaction.query("select from OverlapDocument").use { rows ->
             val document = rows.entityStream().iterator().asSequence().single() as EntityImpl
             document.rawEntries.filter {
@@ -325,6 +382,28 @@ class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
                 }.sorted()
             }
         }
+
+    class IndependentOptionalParent(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<IndependentOptionalParent>("OptionalParent")
+        var code by xdRequiredStringProp(indexed = false)
+    }
+
+    class IndependentOptionalChild(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<IndependentOptionalChild>("OptionalChild")
+        var code by xdRequiredStringProp(indexed = false)
+    }
+
+    class OptionalParent(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<OptionalParent>("OptionalParent")
+        var code by xdRequiredStringProp(indexed = false)
+        var child by xdChild0_1(OptionalChild::parent)
+    }
+
+    class OptionalChild(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<OptionalChild>("OptionalChild")
+        var code by xdRequiredStringProp(indexed = false)
+        var parent: OptionalParent? by xdMultiParent(OptionalParent::child)
+    }
 
     class PairedBoard(entity: Entity) : XdEntity(entity) {
         companion object : XdNaturalEntityType<PairedBoard>("OverlapBoard")

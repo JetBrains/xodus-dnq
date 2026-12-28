@@ -459,8 +459,8 @@ private fun EntityMetaData.getIndicesContainingLink(
     }
 }
 
-internal fun IndexField.nativeIndexPropertyName(): String =
-    if (isProperty) name else Vertex.getEdgeLinkFieldName(Direction.OUT, YTDBVertexEntity.edgeClassName(name))
+internal fun IndexField.nativeIndexPropertyName(edgeClass: String? = null): String =
+    if (isProperty) name else Vertex.getEdgeLinkFieldName(Direction.OUT, edgeClass ?: YTDBVertexEntity.edgeClassName(name))
 
 /** Lowers a modeled link index without consulting schema or assuming its associations exist yet. */
 internal fun Index.deferredNativeLinkIndex(owner: String = checkNotNull(ownerEntityType)): DeferredIndex {

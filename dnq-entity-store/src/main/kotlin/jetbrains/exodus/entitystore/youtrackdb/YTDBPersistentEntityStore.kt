@@ -23,7 +23,8 @@ import jetbrains.exodus.entitystore.*
 class YTDBPersistentEntityStore(
     private val databaseProvider: YTDBDatabaseProvider,
     private val name: String,
-    private val schemaBuddy: YTDBSchemaBuddy = YTDBSchemaBuddyImpl(databaseProvider)
+    private val schemaBuddy: YTDBSchemaBuddy = YTDBSchemaBuddyImpl(databaseProvider),
+    val linkLabels: DeclaredLinkLabels = DeclaredLinkLabels.EMPTY,
 ) : PersistentEntityStore, YTDBEntityStore {
 
     private val currentTransaction = ThreadLocal<YTDBStoreTransaction>()

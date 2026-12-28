@@ -990,6 +990,11 @@ class YTDBStoreTransactionImpl(
         outClassName: String,
         inClassName: String
     ): SchemaClass {
+        val label = store.declaredLinks.label(outClassName, linkName)
+        if (label != YTDBVertexEntity.edgeClassName(linkName)) {
+            return activeYtdbSession().schema.getClass(label)
+                ?: throw IllegalStateException("Declared edge class $label does not exist")
+        }
         return schemaBuddy.getOrCreateEdgeClass(activeYtdbSession(), linkName, outClassName, inClassName)
     }
 

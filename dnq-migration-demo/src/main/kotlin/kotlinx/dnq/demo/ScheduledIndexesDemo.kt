@@ -40,8 +40,8 @@ private const val DATABASE = "scheduled-indexes"
 private const val MARKER = "xd-1293-two-native-indexes"
 private const val ASSIGN = "assign-project-and-scope"
 private const val REPAIR = "split-project-scope"
-private const val REVIEW_INDEX = "Issue_out_reviewer_link_scope_unique"
-private const val PROJECT_INDEX = "Issue_out_project_link_scope_unique"
+private const val REVIEW_INDEX = "Issue_out_Issue__reviewer_link_scope_unique"
+private const val PROJECT_INDEX = "Issue_out_Issue__project_link_scope_unique"
 private val projectLink = directed(requiredOne("Issue", "project"), "Project")
 
 internal fun runScheduledIndexesDemo(base: Path, phase: IndexRecoveryPhase) {

@@ -49,11 +49,11 @@ class FreshNativeLinkIndexDiskTest {
 
     private val source = "Issue"
     private val target = "Reviewer"
-    private val label = "reviewer_link"
-    private val bag = "out_reviewer_link"
-    private val appIndex = "Issue_out_reviewer_link_scope_unique"
-    private val edgeIndex = "reviewer_link_in_out_unique"
-    private val projectIndex = "Issue_out_project_link_scope_unique"
+    private val label = "Issue__reviewer_link"
+    private val bag = "out_Issue__reviewer_link"
+    private val appIndex = "Issue_out_Issue__reviewer_link_scope_unique"
+    private val edgeIndex = "Issue__reviewer_link_in_out_unique"
+    private val projectIndex = "Issue_out_Issue__project_link_scope_unique"
     private val link = IndexFieldDeclaration("reviewer", false)
     private val scope = IndexFieldDeclaration("scope", true)
 
@@ -136,7 +136,7 @@ class FreshNativeLinkIndexDiskTest {
         assertEquals(setOf("scope"), migration.requiredFields.getValue(source))
         assertEquals(setOf(appIndex, projectIndex), indexes.names)
         assertEquals(model.indexLinkSlots.keys, indexes.linkAddresses)
-        assertEquals(setOf(label, "project_link", "observer_link"), migration.relationships.footprint.edgeLabels)
+        assertEquals(setOf(label, "Issue__project_link", "Issue__observer_link"), migration.relationships.footprint.edgeLabels)
         val incomplete = model.copy(indexLinkSlots = model.indexLinkSlots - IndexFieldAddress(source, 0, 0))
         assertFailsWith<IllegalArgumentException> { MigrationSchemaPlan(incomplete) }
     }
@@ -336,8 +336,8 @@ class FreshNativeLinkIndexDiskTest {
                     candidateVertex(source, i + 1L, "issue-$i").apply {
                         setProperty("scope", 7)
                         addEdge(reviewer, label)
-                        addEdge(project, "project_link")
-                        addEdge(reviewer, "observer_link")
+                        addEdge(project, "Issue__project_link")
+                        addEdge(reviewer, "Issue__observer_link")
                     }
                 }
             }
@@ -389,7 +389,7 @@ class FreshNativeLinkIndexDiskTest {
             setup(capture(extraLinks = true, projectRequired = false), scopeRequired = false)
             candidateRead { assertTrue(plan.inspect(this, allowMissing = true).isEmpty()) }
             session {
-                val keys = arrayOf("scope", "out_project_link by value")
+                val keys = arrayOf("scope", "out_Issue__project_link by value")
                 schema.getClass(source).createIndex(projectIndex, "UNIQUE", null, mapOf("ignoreNullValues" to false), *keys)
             }
             candidateRead { assertEquals(setOf(projectIndex), plan.inspect(this, allowMissing = true)) }
@@ -468,16 +468,16 @@ class FreshNativeLinkIndexDiskTest {
             emptyList(), emptyList(), mapOf(ScalarSlotId(task, "caption") to null, ScalarSlotId(task, "priority") to null),
             types.mapValues { emptyList() },
             types.mapValues { (_, type) -> type.indexes.map { it.fields.map(IndexFieldDeclaration::databaseName) } }, linkSlots)
-        val tuple = "Task_caption_out_projects_link_out_watchers_link_priority_unique"
-        val byWatcher = "Task_out_watchers_link"
+        val tuple = "Task_caption_out_Issue__watchers_link_out_Task__projects_link_priority_unique"
+        val byWatcher = "Task_out_Issue__watchers_link"
         val byCaption = "Task_caption"
         val plan = assertNotNull(NativeLinkIndexes.select(capture))
         assertEquals(linkSlots.keys, plan.linkAddresses)
         assertEquals(listOf(tuple, byWatcher), plan.lookups.map { it.indexName })
         assertEquals(listOf(
-            NativeIndexKey.Link("watchers", "out_watchers_link", "watchers_link", target),
+            NativeIndexKey.Link("watchers", "out_Issue__watchers_link", "Issue__watchers_link", target),
             NativeIndexKey.Scalar("priority", INTEGER, caseInsensitive = false),
-            NativeIndexKey.Link("projects", "out_projects_link", "projects_link", project),
+            NativeIndexKey.Link("projects", "out_Task__projects_link", "Task__projects_link", project),
             NativeIndexKey.Scalar("caption", STRING, caseInsensitive = true),
         ), plan.lookups.first().fields)
         val store = RelationshipCandidateStore(folder.newFolder(), DISK)
@@ -489,7 +489,7 @@ class FreshNativeLinkIndexDiskTest {
                 val mapping = ExpectedRelationshipMapping(capture, RelationshipLabelLayout.DNQ_RUNTIME)
                 val selected = listOf(watchers, projects).map { RelationshipSchemaSelection(DeclarationPropertyId(it.host, it.key), it) }
                 YouTrackDbRelationshipSchemaPreparation(capture, selected, mapping).prepareNewStore(this)
-                applyIndices(listOf("watchers_link", "projects_link").associateWith {
+                applyIndices(listOf("Issue__watchers_link", "Task__projects_link").associateWith {
                     setOf(DeferredIndex(it, setOf("in", "out"), unique = true))
                 })
             }
@@ -498,18 +498,18 @@ class FreshNativeLinkIndexDiskTest {
                 val two = candidateVertex(target, 2, "two")
                 val a = candidateVertex(project, 1, "a")
                 val b = candidateVertex(project, 2, "b")
-                candidateVertex(source, 1, "base").addEdge(one, "watchers_link")
+                candidateVertex(source, 1, "base").addEdge(one, "Issue__watchers_link")
                 candidateVertex(task, 10, "first").apply {
                     setProperty("caption", "MaIN")
                     setProperty("priority", 9)
-                    for (reviewer in listOf(one, two)) addEdge(reviewer, "watchers_link")
-                    for (destination in listOf(a, b)) addEdge(destination, "projects_link")
+                    for (reviewer in listOf(one, two)) addEdge(reviewer, "Issue__watchers_link")
+                    for (destination in listOf(a, b)) addEdge(destination, "Task__projects_link")
                 }
                 candidateVertex(task, 11, "second").apply {
                     setProperty("caption", "Alternate")
                     setProperty("priority", 8)
-                    addEdge(one, "watchers_link")
-                    addEdge(b, "projects_link")
+                    addEdge(one, "Issue__watchers_link")
+                    addEdge(b, "Task__projects_link")
                 }
             }
         }
@@ -523,7 +523,7 @@ class FreshNativeLinkIndexDiskTest {
                 val destinations = listOf("a", "b").map { candidateRow(project, it).identity }
                 val backing = index(tuple)
                 assertEquals(task, backing.definition.className)
-                assertEquals(listOf("priority", "caption collate ci", "out_watchers_link by value", "out_projects_link by value"),
+                assertEquals(listOf("priority", "caption collate ci", "out_Issue__watchers_link by value", "out_Task__projects_link by value"),
                     backing.definition.fieldsToIndex)
                 for (reviewer in reviewers) for (destination in destinations) {
                     assertEquals(listOf(first), backing.getRids(this, CompositeKey(9, "main", reviewer, destination)).use { it.toList() })

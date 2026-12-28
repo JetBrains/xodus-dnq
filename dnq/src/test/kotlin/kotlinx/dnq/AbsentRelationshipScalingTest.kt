@@ -129,6 +129,6 @@ class AbsentRelationshipScalingTest {
         const val ISSUE = "Issue"
         const val PROJECT = "Project"
         const val NAME = "project"
-        const val LABEL = "project_link"
+        const val LABEL = "Issue__project_link"
     }
 }

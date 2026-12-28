@@ -106,7 +106,7 @@ class RegisteredPluginsMigrationDiskTest : SchemaEvolutionTestBase() {
 
     private fun assertInstalled() = readDisk { session ->
         val source = session.schema.getClass("PluginIssue")
-        val edge = session.schema.getClass("plugin_project_link")
+        val edge = session.schema.getClass("PluginIssue__plugin_project_link")
         assertEquals(source.name, source.getProperty(NOTE).ownerClass.name)
         assertEquals(edge.name, source.getProperty(OUT).linkedClass.name)
         assertEquals("PluginProject", edge.getProperty("in").linkedClass.name)
@@ -150,6 +150,6 @@ class RegisteredPluginsMigrationDiskTest : SchemaEvolutionTestBase() {
 private typealias PluginIssue = RegisteredPluginsMigrationDiskTest.PluginIssue
 private typealias PluginProject = RegisteredPluginsMigrationDiskTest.PluginProject
 private const val NOTE = "plugin_note"
-private const val OUT = "out_plugin_project_link"
+private const val OUT = "out_PluginIssue__plugin_project_link"
 private var PluginIssue.pluginNote by xdStringProp(dbName = NOTE, indexed = false)
 private var PluginIssue.pluginProject by xdLink0_1(PluginProject, dbPropertyName = "plugin_project")

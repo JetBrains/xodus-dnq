@@ -57,6 +57,9 @@ class YTDBModelMetaData(
 
     internal var schemaWorkObserver: SchemaWorkObserver? = null
 
+    /** A pre-applied startup schema need not disable later application-driven registration. */
+    internal var allowDynamicAssociations = false
+
     /** Receives the complete current model after committed normal schema/index changes. */
     var nativeIndexesChanged: ((Collection<EntityMetaData>) -> Unit)? = null
 
@@ -297,7 +300,7 @@ class YTDBModelMetaData(
          * and indices are already there needs no DDL pass. The in-JVM model has been updated by
          * ModelMetaDataImpl before this hook runs, which is the part that must always happen.
          */
-        if (dbProvider.skipSchemaApplication) return
+        if (!allowDynamicAssociations && dbProvider.skipSchemaApplication) return
         val active = activeExplicitIndexes
         dbProvider.withSession { session ->
             val nonTransactionalAfterDdl = session.withTx { sessionToWork ->
@@ -327,7 +330,7 @@ class YTDBModelMetaData(
 
     override fun removeAssociation(entityName: String, associationName: String): AssociationMetaData {
         val removed = super.removeAssociation(entityName, associationName)
-        if (!dbProvider.skipSchemaApplication) nativeIndexesChanged?.invoke(entitiesMetaData.toList())
+        if (allowDynamicAssociations || !dbProvider.skipSchemaApplication) nativeIndexesChanged?.invoke(entitiesMetaData.toList())
         return removed
     }
 
@@ -401,8 +404,7 @@ class YTDBModelMetaData(
         if (session.txSchemaState != null) {
             val result =
                 session.addAssociation(link, indicesContainingLink = listOf(), applyLinkCardinality = false)
-            // ad-hoc edge-class paths never need the complementary-property backfill (AD8),
-            // so DDL + index stay one atomic unit in the caller's transaction (AD10)
+            // Create the new edge and its internal index atomically in the caller's transaction.
             session.applyIndices(result.indices)
             return session.schema.getClass(edgeClassName)
                 ?: throw IllegalStateException("$edgeClassName not found, it must never happen")
@@ -419,8 +421,7 @@ class YTDBModelMetaData(
              */
             /*
              * One short immediately-committed transaction for DDL + index (XD-1283, AD10):
-             * ad-hoc edge-class paths never need the complementary-property backfill (AD8),
-             * and a same-tx-created class is exempt from YTDB-1064, so the edge class and its
+             * a same-tx-created class is exempt from YTDB-1064, so the edge class and its
              * indices commit atomically - a failure rolls both back for a clean retry.
              * The 1064 exemption makes the in-tx path safe here, and splitting DDL and index
              * would trade away the atomicity for nothing.
