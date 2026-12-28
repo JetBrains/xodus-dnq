@@ -232,6 +232,32 @@ class YouTrackDbStoredScalarComparisonTest {
     }
 
     @Test
+    fun `unknown first claim cannot mask conflicting siblings on a shared slot`() {
+        val root = rule("Root", "Root", "Root").copy(mandatory = null)
+        val expected = mapOf("Root" to model(root),
+            "Optional" to model(root.copy(mandatory = false), "Root"),
+            "Required" to model(root.copy(mandatory = true), "Root"))
+        val result = compare(expected, absent("Root"), absent("Optional", "Root"), absent("Required", "Root"))
+        val conflict = result.expectedSlotConflicts.getValue(MigrationSlot("Root", "score")).single()
+        assertEquals("Optional" to "Required", conflict.first.context to conflict.second.context)
+        assertEquals(setOf(ScalarFacet.MANDATORY), conflict.facets)
+    }
+
+    @Test
+    fun `unrelated claim never extends or borrows the shared coverage scope`() {
+        val rule = rule("Root", "Root", "Root")
+        val classes = mapOf("Foreign" to model(rule), "Child" to model(rule, "Root"), "Root" to model(rule))
+        for (expected in listOf(classes, classes.entries.reversed().associate { it.toPair() })) {
+            val result = compare(expected, absent("Root"), absent("Child", "Root"), native("Foreign", null))
+            val findings = result.findings.associateBy { it.context }
+            assertEquals(PresenceState.ABSENT, findings.getValue("Root").installed)
+            assertEquals(PresenceState.ABSENT, findings.getValue("Child").installed)
+            assertEquals(PresenceState.UNRESOLVED, findings.getValue("Foreign").installed)
+            assertEquals(setOf(ScalarCoverageGap.EFFECTIVE_LOOKUP), findings.getValue("Foreign").coverage["Foreign"])
+        }
+    }
+
+    @Test
     fun `reports a shared slot minimum conflict from a stricter known contribution`() {
         val opaque = range(7).copy(implementation = ConstraintImplementation.SUBCLASS)
         val child = rule("Child", "Child", "Parent", range(5, 10), opaque)

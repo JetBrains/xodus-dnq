@@ -132,6 +132,18 @@ private class ScalarRosters(
 
     private fun uniqueDeclaration(slot: MigrationSlot) = declarations(slot)?.singleOrNull()?.takeIf { it.owner == slot.owner }
 
+    private val inheritedCoverage = hashMapOf<MigrationSlot, Map<String, Set<ScalarCoverageGap>>>()
+
+    private fun coverageFor(context: String, key: String, slot: MigrationSlot?): Map<String, Set<ScalarCoverageGap>> {
+        // A modeled descendant is already in its owner's scope. A foreign claim can add a
+        // context outside that scope and must neither reuse nor populate the shared result.
+        if (slot == null || slot.owner !in descendants ||
+            (context != slot.owner && slot.owner !in expectedClaims.getValue(context))) {
+            return coverage(context, key, slot)
+        }
+        return inheritedCoverage.getOrPut(slot) { coverage(slot.owner, key, slot) }
+    }
+
     private fun coverage(context: String, key: String, slot: MigrationSlot?): Map<String, Set<ScalarCoverageGap>> {
         val root = slot?.owner ?: context
         val names = linkedSetOf(root, context).apply { addAll(descendants[root].orEmpty()) }
@@ -173,7 +185,7 @@ private class ScalarRosters(
     private fun finding(
         context: String, name: String, target: ExpectedStoredScalarLookup, slot: MigrationSlot?
     ): StoredScalarFinding {
-        val coverage = coverage(context, name, slot)
+        val coverage = coverageFor(context, name, slot)
         // Unmodelled shadows block agreement but do not invalidate a complete native inventory.
         val complete = coverage.values.all { it.all { gap -> gap == ScalarCoverageGap.UNMODELED_SHADOW } }
         val installed = when {
@@ -236,7 +248,7 @@ private class ScalarRosters(
         val findings = claims.map { it.second }
         val valid = claims.mapNotNull { (slot, finding) -> slot?.let { it to finding } }
         val shared = valid.groupBy({ it.first }, { it.second }).mapValues { (_, group) ->
-            group.flatMapIndexed { index, first -> group.drop(index + 1).mapNotNull { second -> conflict(first, second) } }
+            conflicts(group)
         }.filterValues { it.isNotEmpty() }
         // The reader proves native identity. Group by slot only when the roster has one declaration at that slot.
         val collapsed = valid.mapNotNull { claim ->
@@ -248,6 +260,26 @@ private class ScalarRosters(
             .mapValues { (_, group) -> group.map { it.second } }
         return StoredScalarComparison(findings, expected.keys.associateWith(::classGaps).filterValues { it.isNotEmpty() },
             shared, collapsed, expected, stored)
+    }
+}
+
+private fun conflicts(group: List<StoredScalarFinding>): List<StoredScalarConflict> {
+    if (group.size < 2) return emptyList()
+    val first = group.first().expected
+    val limits = first.selected?.limits
+    // Equal physical claims cannot conflict, regardless of registration or index provenance.
+    // Pairwise compatibility alone is not transitive when a claim has unknown facets.
+    if (group.all {
+            val other = it.expected
+            val bounds = other.selected?.limits
+            first.type == other.type && first.mandatory == other.mandatory && first.notNull == other.notNull &&
+                limits?.lower == bounds?.lower && limits?.upper == bounds?.upper
+        }) return emptyList()
+
+    return buildList {
+        for (i in group.indices) for (j in i + 1 until group.size) {
+            conflict(group[i], group[j])?.let(::add)
+        }
     }
 }
 
