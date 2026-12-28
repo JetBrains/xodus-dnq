@@ -230,7 +230,11 @@ internal data class CompleteDeclarationCapture(
     val indexKeys: Map<String, List<List<String>>>,
     val indexLinkSlots: Map<IndexFieldAddress, LinkSlotId> = emptyMap(),
     val originalInheritedGetters: Map<String, Set<ScalarSlotId>> = emptyMap()
-)
+) {
+    // Only immutable declaration facts are shared. Copies and historical projections
+    // have their own topology; session bindings and pending edits stay on the view.
+    val schemaContexts by lazy { DeclarationSchemaContexts(this) }
+}
 
 /**
  * Captures the whole model after registration has completed. Keep registration stable during the call.

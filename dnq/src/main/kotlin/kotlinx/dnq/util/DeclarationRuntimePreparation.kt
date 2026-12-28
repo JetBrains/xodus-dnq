@@ -22,7 +22,7 @@ import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.CLEAR
 
 /** Prepares a fresh detached graph from completed, current declaration capture. */
 internal fun CompleteDeclarationCapture.prepareRuntimeModel(): ModelMetaDataImpl {
-    val contexts = DeclarationSchemaContexts(this)
+    val contexts = schemaContexts
     contexts.requireClosedClasses()
     val validator = LinkValidator()
     // Pair all visits, including visits that selection omits or sees more than once.

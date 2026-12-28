@@ -49,7 +49,7 @@ internal class YouTrackDbBoundRelationshipView private constructor(
         ) = YouTrackDbBoundRelationshipView(session, capture, selections, nativeIndexes, mapping, newLayout, ownedSchema, work)
     }
 
-    val contexts = DeclarationSchemaContexts(capture)
+    val contexts = capture.schemaContexts
     private val binder = YouTrackDbRelationshipOperationBinding(capture, mapping)
     private val selected = selections.associateBy { it.slot }
     private data class Context(val slot: LinkSlotId, val source: String, val target: String?)

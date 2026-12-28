@@ -167,7 +167,7 @@ internal enum class RelationshipLabelLayout { HISTORICAL_QUALIFIED, DNQ_RUNTIME 
 internal fun CompleteDeclarationCapture.expectedRelationshipTarget(
     layout: RelationshipLabelLayout = RelationshipLabelLayout.HISTORICAL_QUALIFIED,
 ): ExpectedRelationshipTarget {
-    val contexts = DeclarationSchemaContexts(this)
+    val contexts = schemaContexts
     val missingOpposites = contexts.visits.filter {
         it.declaration.endType != DirectedAssociationEnd && contexts.localOpposite(it.declaration) == null
     }
