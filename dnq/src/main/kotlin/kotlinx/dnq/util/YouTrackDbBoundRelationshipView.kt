@@ -199,9 +199,9 @@ internal class YouTrackDbBoundRelationshipView private constructor(
 }
 
 internal fun VertexEntityImpl.bag(name: String): LinkBag? {
-    val field = rawEntries.firstOrNull { it.key == name && it.value.exists() }?.value ?: return null
-    val value = field.value ?: return null
-    check(value is LinkBag && (field.type == null || field.type == PropertyTypeInternal.LINKBAG)) {
+    val value = getPropertyInternal<Any>(name, false) ?: return null
+    val type = getPropertyTypeInternal(name)
+    check(value is LinkBag && (type == null || type == PropertyTypeInternal.LINKBAG)) {
         "Unreadable relationship bag [$name] on $identity"
     }
     return value

@@ -63,6 +63,20 @@ class YouTrackDbBoundRelationshipViewTest {
     private fun DatabaseSessionEmbedded.view(work: RelationshipWork? = null) =
         YouTrackDbBoundRelationshipView.prepare(this, capture, listOf(selection), setOf(address), work = work)
 
+    @Test fun wideRowBagLookupUsesExactNamesAndRejectsNonBags() = fixture {
+        candidateWrite(commit = false) {
+            val source = candidateRow("Child", "source")
+            repeat(128) { source.setProperty("padding$it", it) }
+            source.setPropertyInternal("nullProbe", null)
+            assertNull(source.bag("nullProbe"))
+            assertNull(source.bag("missing"))
+            assertNull(source.bag("OUT_$EDGE"))
+            val bag = assertNotNull(source.bag("out_$EDGE"))
+            assertEquals(candidateRow("Target", "target").identity, bag.iterator().asSequence().single().secondaryRid())
+            assertFailsWith<IllegalStateException> { source.bag("padding127") }
+        }
+    }
+
     @Test fun activeOverlayIncludesTemporaryRecordsAndTracksAddDeleteAndRollback() = fixture {
         val old = candidateWrite(commit = false) {
             val source = candidateRow("Child", "source")
