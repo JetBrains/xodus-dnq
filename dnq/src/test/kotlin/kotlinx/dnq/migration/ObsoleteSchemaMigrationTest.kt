@@ -18,6 +18,7 @@ package kotlinx.dnq.migration
 import com.jetbrains.teamsys.dnq.database.TransientEntityStoreImpl
 import com.jetbrains.youtrackdb.api.exception.RecordDuplicatedException
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+import com.jetbrains.youtrackdb.internal.core.index.CompositeKey
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import jetbrains.exodus.database.exceptions.UniqueIndexViolationException
@@ -88,6 +89,73 @@ class ObsoleteSchemaMigrationTest {
                 assertEquals("legacy", row.rawEntries.single { it.key == "retired" && it.value.exists() }.value.value)
                 assertEquals("tenant-1", row.getProperty<String>("tenantCode"))
             }
+        }
+    }
+
+    @Test
+    fun keepsInheritedScalarNeededByClientIndexWhenRemovingObsoleteDeclarations() =
+        preservesInheritedClientIndex(removeObsolete = true)
+
+    @Test
+    fun keepsInheritedScalarAndClientIndexWhenDeclarationCleanupIsDisabled() =
+        preservesInheritedClientIndex(removeObsolete = false)
+
+    private fun preservesInheritedClientIndex(removeObsolete: Boolean) = isolated {
+        val retained = "ClientLeaf_legacy_tenant"
+        val removed = "ClientRecord_unused"
+        install(ClientRecordV1, ClientLeafV1)
+        val originalId = start(CREATE_ONLY) { store ->
+            store.transactional {
+                ClientLeafV1.new { name = "before"; legacy = "archive"; tenant = "tenant-1"; unused = "retired" }.xdId
+            }
+        }
+        // This is the client's own composite, not a DNQ non-unique link index. Both
+        // properties are inherited by the indexed child, but only one is client-owned.
+        withDiskMigrationTarget(folder.root.toPath(), DATABASE, USER, PASSWORD, OPEN_EXISTING, assurances) { target ->
+            target.withSession { session ->
+                session.schema.getClass("ClientLeaf").createIndex(retained, "NOTUNIQUE", "legacy", "tenant")
+            }
+        }
+        val (indexId, rowId) = readDisk { session ->
+            val index = session.installed(retained)
+            assertTrue(session.schema.indexExists(removed))
+            index.getRids(session, CompositeKey("archive", "tenant-1")).use { index.indexId to it.toList().single() }
+        }
+
+        install(ClientRecordV2, ClientLeafV2)
+        val policy = MigrationCleanupPolicy(removeObsoleteScalarDeclarations = removeObsolete, isClientProperty = { owner, name ->
+            owner == "ClientRecord" && name == "tenant"
+        })
+        var executions = 0
+        val edit = MigrationScript("rename-client-record") {
+            val row = rows("ClientLeaf").single()
+            assertEquals("archive", row.requireText("legacy"))
+            row.writeText("name", "after")
+            executions++
+        }
+        val catalog = listOf(edit)
+        start(MIGRATE_EXISTING, catalog, policy) {}
+        start(OPEN_EXISTING, catalog, policy) { store ->
+            store.transactional(readonly = true) {
+                val row = ClientLeafV2.all().toList().single()
+                assertEquals(originalId, row.xdId)
+                assertEquals("after", row.name)
+            }
+        }
+        assertEquals(1, executions)
+        readDisk { session ->
+            assertTrue(ScalarMigrationScripts(catalog).pendingIds(session).isEmpty())
+            val root = session.schema.getClass("ClientRecord")
+            val inherited = assertNotNull(session.schema.getClass("ClientLeaf").getProperty("legacy"))
+            assertEquals(root.name, inherited.ownerClass.name)
+            assertFalse(inherited.isMandatory || inherited.isNotNull)
+            val client = root.getProperty("tenant")
+            assertTrue(client.isMandatory && client.isNotNull)
+            assertEquals(!removeObsolete, root.getProperty("unused") != null)
+            assertFalse(session.schema.indexExists(removed))
+            val index = session.installed(retained)
+            assertEquals(indexId, index.indexId)
+            index.getRids(session, CompositeKey("archive", "tenant-1")).use { assertEquals(listOf(rowId), it.toList()) }
         }
     }
 
@@ -312,6 +380,27 @@ class ObsoleteSchemaMigrationTest {
     class RecordV2(entity: Entity) : XdEntity(entity) {
         companion object : XdNaturalEntityType<RecordV2>("ArchivedItem")
         var summary by xdRequiredStringProp(indexed = false)
+    }
+
+    open class ClientRecordV1(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<ClientRecordV1>("ClientRecord")
+        var name by xdRequiredStringProp(indexed = false)
+        var legacy by xdRequiredStringProp(indexed = false)
+        var tenant by xdRequiredStringProp(indexed = false)
+        var unused by xdRequiredStringProp(indexed = true)
+    }
+
+    class ClientLeafV1(entity: Entity) : ClientRecordV1(entity) {
+        companion object : XdNaturalEntityType<ClientLeafV1>("ClientLeaf")
+    }
+
+    open class ClientRecordV2(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<ClientRecordV2>("ClientRecord")
+        var name by xdRequiredStringProp(indexed = false)
+    }
+
+    class ClientLeafV2(entity: Entity) : ClientRecordV2(entity) {
+        companion object : XdNaturalEntityType<ClientLeafV2>("ClientLeaf")
     }
 
     class Reviewer(entity: Entity) : XdEntity(entity) {

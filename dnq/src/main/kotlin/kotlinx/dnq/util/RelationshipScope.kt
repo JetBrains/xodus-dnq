@@ -19,8 +19,7 @@ import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Edge
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.storage.Storage
-import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
-import jetbrains.exodus.query.metadata.AssociationEndCardinality._1
+import jetbrains.exodus.query.metadata.AssociationEndCardinality
 import jetbrains.exodus.query.metadata.legacyIndexName
 import kotlinx.dnq.util.LinkStorageRole.OUTGOING
 
@@ -28,8 +27,9 @@ import kotlinx.dnq.util.LinkStorageRole.OUTGOING
 internal class RelationshipLayout(
     val group: RelationshipGroup,
     val installed: Boolean,
-    val tightenTo: RelationshipGroup? = null,
-    val relax: Boolean = false,
+    val finalGroup: RelationshipGroup = group,
+    val tightening: Set<String> = emptySet(),
+    val relaxing: Set<String> = emptySet(),
 )
 
 /** A committed schema decision. Never retain native schema objects across the transaction boundary. */
@@ -39,8 +39,8 @@ internal class RelationshipScope private constructor(
     private val storage: Storage,
     private val admittedIndexes: Set<String>,
 ) {
-    val needsFinalization = layouts.any { it.tightenTo != null }
-    val needsRelaxation = layouts.any { it.relax }
+    val needsFinalization = layouts.any { it.tightening.isNotEmpty() }
+    val needsRelaxation = layouts.any { it.relaxing.isNotEmpty() }
     val hasAbsent = layouts.any { !it.installed }
     val requiresFinish = hasAbsent || needsFinalization
     val installedFootprint = if (!hasAbsent) plan.footprint else
@@ -85,8 +85,8 @@ internal class RelationshipScope private constructor(
             owned.applyKnownChanges { relaxScalars(session) }
             requireCommitted(session, owned)
         }
-        for (layout in layouts) if (layout.relax) {
-            owned.changeBounds(session, layout.group, required = false)
+        for (layout in layouts) if (layout.relaxing.isNotEmpty()) {
+            owned.changeBounds(session, layout.group, layout.relaxing, required = false)
         }
         preparedSchema = owned
     }
@@ -107,32 +107,46 @@ internal class RelationshipSchema(
     private val session: DatabaseSessionEmbedded,
     private val admittedIndexes: Set<String>,
     work: RelationshipWork? = null,
+    private val preparing: Set<String> = emptySet(),
 ) {
     private val catalog = RelationshipCatalog(session, work)
 
     fun inspect(group: RelationshipGroup): RelationshipLayout {
         val present = group.edgeLabels.any { session.schema.getClass(it) != null }
-        val layout = if (group.directedSingleton) singleton(group, present) else RelationshipLayout(group, present)
-        // A relaxation is still required in storage at this point, but is optional in the writer.
-        validate(if (layout.relax) group.withBounds(_1) else layout.group, present)
-        return layout
-    }
-
-    private fun singleton(group: RelationshipGroup, present: Boolean): RelationshipLayout {
-        val outgoing = group.bags.single { it.role == OUTGOING }
-        val stored = catalog.facts.classes[outgoing.owner]?.declared?.get(outgoing.name)
-        val required = outgoing.bounds == _1
-        return when {
-            required && (!present || stored?.min == "0") -> RelationshipLayout(group.withBounds(_0_1), present, tightenTo = group)
-            !required && present && stored?.min == "1" -> RelationshipLayout(group, installed = true, relax = true)
-            else -> RelationshipLayout(group, present)
+        // Keep aggregation bounds exact, and preserve the install path for wholly new pairs.
+        if (group.ownership != null || !present && !group.directedSingleton) {
+            validate(group, present)
+            return RelationshipLayout(group, present)
         }
+
+        val tightening = mutableMapOf<String, AssociationEndCardinality>()
+        val relaxing = mutableMapOf<String, AssociationEndCardinality>()
+        for (end in group.directions) {
+            val outgoing = end.edge.storage.single { it.role == OUTGOING }
+            val bounds = checkNotNull(outgoing.bounds)
+            val stored = catalog.facts.classes[outgoing.owner]?.declared?.get(outgoing.name)
+            if (bounds.requiresLink && (!present || stored?.min == "0")) {
+                tightening[end.label] = bounds.withRequiredLink(false)
+            } else if (!bounds.requiresLink && present && stored?.min == "1") {
+                relaxing[end.label] = bounds.withRequiredLink(true)
+            }
+        }
+        val writer = group.withBounds(tightening)
+        // Relaxing directions still have their original required flags in the inspected view.
+        validate(writer.withBounds(relaxing), present)
+        return RelationshipLayout(writer, present, group, tightening.keys, relaxing.keys)
     }
 
     /** Historical descriptors bind only already-installed directions and can never request DDL. */
     fun validate(group: RelationshipGroup, present: Boolean = true) {
         val facts = catalog.facts
+        // New descendants do not have committed extents yet. An installed edge, however,
+        // cannot rely on preparation to provide either of its declaring endpoint classes.
+        check(!present || group.vertexContexts.keys.none { it in preparing }) {
+            "Installed relationship ${group.edgeLabels} references an unprepared endpoint"
+        }
         for (contexts in group.vertexContexts.values) for (name in contexts) {
+            if (name in preparing) continue
             val type = group.capture.declarations.types.getValue(name)
             val cls = session.schema.getClass(name)
             val parent = type.ancestors.lastOrNull() ?: "V"
@@ -153,9 +167,9 @@ internal class RelationshipSchema(
                 val bound = binder.bind(session, group.selections[position], source, target, facts)
                 if (bound is RelationshipOperationCheck.Rejected) error("${bound.failure} ${bound.context}: ${bound.reason}")
             }
-            for (source in group.vertexContexts.getValue(direction.use.source)) bind(source)
+            for (source in group.vertexContexts.getValue(direction.use.source)) if (source !in preparing) bind(source)
             for (target in group.vertexContexts.getValue(direction.use.target)) {
-                if (target != direction.use.target) bind(direction.use.source, target)
+                if (target != direction.use.target && target !in preparing) bind(direction.use.source, target)
             }
         }
         for (field in group.storage) {
@@ -167,6 +181,7 @@ internal class RelationshipSchema(
             }
         }
         for (name in group.fields.keys) {
+            if (name in preparing) continue
             val cls = checkNotNull(session.schema.getClass(name))
             if (name in group.edgeLabels) check(cls.isEdgeType && cls.collectionIds.isNotEmpty()) {
                 "Missing concrete relationship extent for [$name]"
@@ -190,17 +205,24 @@ internal fun OwnedRelationshipSchema.install(session: DatabaseSessionEmbedded, g
 }
 
 internal fun OwnedRelationshipSchema.changeBounds(
-    session: DatabaseSessionEmbedded, group: RelationshipGroup, required: Boolean,
+    session: DatabaseSessionEmbedded, group: RelationshipGroup, labels: Set<String>, required: Boolean,
 ) = applyKnownChanges {
-    val outgoing = group.bags.single { it.role == OUTGOING }
-    val property = session.schema.getClass(outgoing.owner).getProperty(outgoing.name)
-    check(property.min == (if (required) "0" else "1") && property.max == "1" &&
-        property.isMandatory != required && property.isNotNull != required) {
-        "Unexpected predecessor bounds for ${outgoing.owner}.${outgoing.name}"
+    for (end in group.directions) {
+        if (end.label !in labels) continue
+        val outgoing = end.edge.storage.single { it.role == OUTGOING }
+        val bounds = checkNotNull(outgoing.bounds)
+        val previous = bounds.withRequiredLink(!required)
+        val property = session.schema.getClass(outgoing.owner).getProperty(outgoing.name)
+        check(property.name == outgoing.name && property.ownerClass.name == outgoing.owner &&
+            property.min == previous.minimumLinks && property.max == previous.maximumLinks &&
+            property.isMandatory == previous.requiresLink && property.isNotNull == previous.requiresLink) {
+            "Unexpected predecessor bounds for ${outgoing.owner}.${outgoing.name}"
+        }
+        property.setMin(bounds.withRequiredLink(required).minimumLinks)
+        check(ownsTransaction(session)) { "Relationship minimum change lost the caller transaction" }
+        property.setMandatory(required)
+        check(ownsTransaction(session)) { "Relationship mandatory change lost the caller transaction" }
+        property.setNotNull(required)
+        check(ownsTransaction(session)) { "Relationship nullability change lost the caller transaction" }
     }
-    property.setMin(if (required) "1" else "0")
-    check(ownsTransaction(session)) { "Relationship minimum change lost the caller transaction" }
-    property.setMandatory(required)
-    check(ownsTransaction(session)) { "Relationship mandatory change lost the caller transaction" }
-    property.setNotNull(required)
 }

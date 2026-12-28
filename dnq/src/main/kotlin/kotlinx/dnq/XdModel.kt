@@ -111,6 +111,7 @@ object XdModel : KLogging() {
     }
 
     private fun installPlugin(plugin: XdModelPlugin) {
+        val ordinal = plugins.size
         plugins.add(plugin)
         plugin.typeExtensions.forEach {
             val delegate = try {
@@ -127,7 +128,7 @@ object XdModel : KLogging() {
             if (receiverClass != null && XdEntity::class.java.isAssignableFrom(receiverClass)) {
                 @Suppress("UNCHECKED_CAST")
                 val entityType = (receiverClass as Class<XdEntity>).entityType
-                get(entityType)?.process(it, delegate)
+                get(entityType)?.processPlugin(it, delegate, plugin, ordinal, entityType)
                         ?: throw UnsupportedOperationException("Property $it cannot be registered because of unknown delegate")
             } else {
                 throw UnsupportedOperationException("Property $it cannot be registered because receiver of incorrect receiver class $receiverClass")

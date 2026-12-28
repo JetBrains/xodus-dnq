@@ -33,7 +33,7 @@ internal data class BoundRelationshipEdge(
 internal class YouTrackDbBoundRelationshipView private constructor(
     val session: DatabaseSessionEmbedded, capture: CompleteDeclarationCapture,
     selections: List<RelationshipSchemaSelection>, nativeIndexes: Set<IndexFieldAddress>,
-    mapping: ExpectedRelationshipMapping,
+    private val mapping: ExpectedRelationshipMapping,
     newLayout: OwnedNewRelationshipLayout?,
     private val ownedSchema: OwnedRelationshipSchema?,
     private val work: RelationshipWork?,
@@ -99,6 +99,12 @@ internal class YouTrackDbBoundRelationshipView private constructor(
             is Prepared -> result.also { bindings[key] = it }
             is Rejected -> error("${result.failure} $slot [${result.context}]: ${result.reason}")
         }
+    }
+
+    /** Address the incoming side even when the singleton has no peer to bind as a source. */
+    fun incomingStorage(slot: LinkSlotId): ExpectedLinkStorage {
+        val selection = checkNotNull(selected[slot]) { "No prepared selection for $slot" }
+        return mapping.select(selection.declaration, slot).edge.storage.single { it.role == LinkStorageRole.INCOMING }
     }
 
     fun binding(source: VertexEntityImpl, slot: LinkSlotId, target: VertexEntityImpl? = null): Prepared =

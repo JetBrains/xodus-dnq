@@ -55,6 +55,10 @@ internal class RelationshipOperations(
     private val projection by lazy(LazyThreadSafetyMode.NONE) { ScriptRelationshipProjection(capture) }
     private val scriptGroups = mutableMapOf<ScriptRelationship, RelationshipGroup>()
     private val bindings = mutableMapOf<RelationshipGroup, BoundGroup>()
+    // A historical descriptor may edit the same physical direction as a current writer view.
+    private val changedSources = buildMap<String, MutableSet<VertexEntityImpl>> {
+        for (layout in layouts) for (label in layout.tightening) put(label, linkedSetOf())
+    }
     private var historicalSchema: RelationshipSchema? = null
     private var finished = false
 
@@ -103,8 +107,9 @@ internal class RelationshipOperations(
 
     private fun resolveScript(link: StoredLink, definition: ScriptRelationship): End {
         val group = scriptGroups.getOrPut(definition) { selectScript(definition) }
-        val binding = group.directions.single { it.use.source == link.owner }
-        val selected = if (link.owner == definition.forward.owner) definition.forward else checkNotNull(definition.reverse)
+        val binding = group.directions.single { it.storedLink() == link }
+        val selected = definition.forward.takeIf { it.owner == link.owner && it.name == link.name }
+            ?: checkNotNull(definition.reverse)
         return End(group, binding, selected.cardinality)
     }
 
@@ -112,13 +117,13 @@ internal class RelationshipOperations(
         val (owner, name) = definition.forward
         val candidate = current[StoredLink(owner, name, definition.target)]?.group
         if (candidate != null && (candidate.matches(definition) ||
-                original.getValue(candidate).tightenTo?.matches(definition) == true)) return candidate
+                original.getValue(candidate).finalGroup.matches(definition))) return candidate
 
         val declared = RelationshipPlan.create(projection.forScriptRelationship(definition)).groups.single()
         val overlaps = declared.edgeLabels.mapNotNull { claims[it.lowercase()] }
         if (overlaps.isNotEmpty()) {
             val surviving = overlaps.singleOrNull()?.let { original[it] }
-            require(surviving != null && surviving.installed && surviving.tightenTo == null && !surviving.relax &&
+            require(surviving != null && surviving.installed && surviving.relaxing.isEmpty() &&
                 declared.extendsDirectedEnd(surviving.group)) {
                 "Script relationship conflicts with current ownership of ${declared.edgeLabels}"
             }
@@ -148,8 +153,7 @@ internal class RelationshipOperations(
             historicalSchema = null
             schema.install(session, group).also { guard() }
         } else null
-        return BoundGroup(group, session, schema, layout, historical = declared == null,
-            tighten = declared?.tightenTo != null).also { bindings[group] = it }
+        return BoundGroup(group, session, schema, layout, historical = declared == null).also { bindings[group] = it }
     }
 
     private fun read(
@@ -173,7 +177,12 @@ internal class RelationshipOperations(
                 "Clearing requires an installed optional singleton [${link.owner}.${link.name}]"
             }
         } else operand(target, link.target)
-        checkNotNull(bind(end.group, create = target != null)).edit(source, target, end.binding, operation)
+        val changes = checkNotNull(bind(end.group, create = target != null)).edit(source, target, end.binding, operation)
+        if (changedSources.isNotEmpty()) {
+            changedSources[end.binding.label]?.add(source)
+            for (edge in changes.removals) changedSources[edge.binding.expected.label]?.add(edge.source)
+            for (edge in changes.additions) changedSources[edge.binding.expected.label]?.add(edge.source)
+        }
     }
 
     fun linkedRow(
@@ -202,25 +211,28 @@ internal class RelationshipOperations(
 
     fun finish() {
         guard()
-        for (layout in original.values) if (!layout.installed || layout.tightenTo != null) bind(layout.group, create = true)
-        finished = true
         for (layout in original.values) {
-            val required = layout.tightenTo ?: continue
-            bindings.getValue(layout.group).checkChangedSources()
-            schema.changeBounds(session, required, required = true)
+            if (!layout.installed) bind(layout.group, create = true)
+            for (end in layout.group.directions) {
+                val touched = changedSources[end.label] ?: continue
+                if (touched.isNotEmpty()) checkNotNull(bind(layout.group, create = true)).checkChangedSources(end, touched)
+            }
+        }
+        finished = true
+        for (layout in original.values) if (layout.tightening.isNotEmpty()) {
+            schema.changeBounds(session, layout.group, layout.tightening, required = true)
         }
     }
 
     private class BoundGroup(
         private val group: RelationshipGroup, session: DatabaseSessionEmbedded,
         private val schema: OwnedRelationshipSchema, layout: OwnedNewRelationshipLayout?,
-        private val historical: Boolean, tighten: Boolean,
+        private val historical: Boolean,
     ) {
         private val view = YouTrackDbBoundRelationshipView.prepare(
             session, group.capture, group.selections, mapping = group.mapping, ownedSchema = schema, newLayout = layout,
         )
         private val writer = YouTrackDbRelationshipWriter(session)
-        private val changedSources = if (tighten) mutableSetOf<VertexEntityImpl>() else null
 
         fun read(row: VertexEntityImpl, end: ExpectedRelationshipBinding): Collection<BoundRelationshipEdge> {
             val edges = view.readOutgoing(row, end.use.end.slot)
@@ -257,12 +269,10 @@ internal class RelationshipOperations(
             }
         }
 
-        fun edit(source: VertexEntityImpl, target: VertexEntityImpl?, end: ExpectedRelationshipBinding, operation: Edit) {
+        fun edit(
+            source: VertexEntityImpl, target: VertexEntityImpl?, end: ExpectedRelationshipBinding, operation: Edit,
+        ): YouTrackDbRelationshipEditPlan {
             val slot = end.use.end.slot
-            if (historical && operation == Edit.SET && group.reciprocal != null) {
-                val inverse = if (end === group.primary) group.reciprocal else group.primary
-                checkInverseCount(source, inverse, view.countUpTo(source, slot, 2))
-            }
             val edit = when (operation) {
                 Edit.SET -> YouTrackDbRelationshipEditPlan.set(view, source, slot, target)
                 Edit.ADD -> YouTrackDbRelationshipEditPlan.add(view, source, slot, checkNotNull(target), allowExisting = true)
@@ -271,15 +281,12 @@ internal class RelationshipOperations(
             writer.apply(edit)
             schema.changed()
             schema.work?.let { it.operations += edit.additions.size + edit.removals.size }
-            changedSources?.let { touched ->
-                for (edge in edit.removals) touched.add(edge.source)
-                for (edge in edit.additions) touched.add(edge.source)
-            }
+            return edit
         }
 
-        fun checkChangedSources() {
-            val slot = group.primary.use.end.slot
-            for (row in checkNotNull(changedSources)) {
+        fun checkChangedSources(end: ExpectedRelationshipBinding, touched: Set<VertexEntityImpl>) {
+            val slot = end.use.end.slot
+            for (row in touched) {
                 check(view.countUpTo(row, slot, 1) != 0) { "Missing required link $slot on ${row.identity}" }
             }
         }

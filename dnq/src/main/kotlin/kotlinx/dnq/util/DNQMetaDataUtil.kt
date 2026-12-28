@@ -102,16 +102,23 @@ private fun initMetaData(
                 modelMetaData.addLinkMetaData(hierarchy, entityTypeName, sourceEnd, node)
             }
         }
-        val deprecatedNodes = hierarchy.filter {
-            it.value.entityType !is XdNaturalEntityType<*>
-        }
-        XdModel.plugins.flatMap { it.typeExtensions }.forEach { extension ->
-            deprecatedNodes.forEach { (entityTypeName, node) ->
-                node.linkProperties.values.forEach { sourceEnd ->
-                    if (sourceEnd.property == extension) {
-                        linkValidator.oneMore(entityTypeName, sourceEnd)
-                        // will add all data to sub types automatically
-                        modelMetaData.addLinkMetaData(hierarchy, node.entityType.entityType, sourceEnd, node)
+        if (migrationCapture != null) {
+            for (visit in migrationCapture.extensionVisits) for ((host, key) in visit.matches) {
+                val node = hierarchy.getValue(host)
+                val sourceEnd = node.linkProperties.getValue(key)
+                linkValidator.oneMore(host, sourceEnd)
+                modelMetaData.addLinkMetaData(hierarchy, host, sourceEnd, node)
+            }
+        } else {
+            val deprecatedNodes = hierarchy.filterValues { it.entityType !is XdNaturalEntityType<*> }
+            XdModel.plugins.flatMap { it.typeExtensions }.forEach { extension ->
+                deprecatedNodes.forEach { (entityTypeName, node) ->
+                    node.linkProperties.values.forEach { sourceEnd ->
+                        if (sourceEnd.property == extension) {
+                            linkValidator.oneMore(entityTypeName, sourceEnd)
+                            // will add all data to sub types automatically
+                            modelMetaData.addLinkMetaData(hierarchy, node.entityType.entityType, sourceEnd, node)
+                        }
                     }
                 }
             }
@@ -560,10 +567,14 @@ private fun XdHierarchyNode.getCompositeIndices(): Sequence<IndexImpl> {
 /** Resolve references without invoking entity getters or interpreting a bare name as an origin. */
 internal fun XdHierarchyNode.exactCompositeMembers(
     references: List<KProperty1<*, *>>, unique: Boolean, localScalarOnly: Boolean,
+    installedExtensions: Set<XdHierarchyNode.MetaProperty> = emptySet(),
 ): List<XdHierarchyNode.MetaProperty> {
     val source: Class<*> = entityType.enclosingEntityClass
     val members = references.map { reference ->
-        val getter = RelationshipMemberSelection.memberGetter(reference, source)
+        val extensionGetter = if (installedExtensions.isNotEmpty() && reference is CallableReference) {
+            reference.javaGetter?.takeIf { Modifier.isStatic(it.modifiers) }
+        } else null
+        val getter = extensionGetter ?: RelationshipMemberSelection.memberGetter(reference, source)
         val key = reference.name
         val host = requireNotNull(generateSequence(this) { it.parentNode }
             .firstOrNull { key in it.simpleProperties || key in it.linkProperties }) {
@@ -573,6 +584,13 @@ internal fun XdHierarchyNode.exactCompositeMembers(
         val link = host.linkProperties[key]
         require(scalar == null || link == null) { "Ambiguous composite index member ${source.name}::$key" }
         val member = checkNotNull(scalar ?: link)
+        if (extensionGetter != null) {
+            require(member in installedExtensions && member.property.javaGetter == getter &&
+                getter.parameterTypes.singleOrNull()?.isAssignableFrom(source) == true) {
+                "Composite index member is not the installed plugin declaration: $getter on ${source.name}"
+            }
+            return@map member
+        }
         require(host.hasRegisteredPropertyOrigin(key, member) && member.property.javaGetter == getter &&
             getter.declaringClass === host.entityType.enclosingEntityClass
         ) { "Composite index member is not the effective registered declaration: $getter on ${source.name}" }

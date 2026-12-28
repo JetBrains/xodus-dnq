@@ -95,38 +95,3 @@ val snapshot = XdModel.captureModelDeclarations(null, OPPOSITE_PROPERTY.at(a, op
 The `null` traversal argument applies here because there are no registered
 plugins. On each retry, supply all required current facts and, when plugins
 are registered, current traversal evidence.
-
-### Bounded schema target projection
-
-A target schema describes the expected database classes and scalar properties.
-`XdModel.declarationSchemaTarget` captures the registered declarations afresh
-with the current facts you supply. It returns an internal, in-memory result
-for natural types, which have their own database classes. It does not discover
-live plugin traversal.
-
-For example, finish registering natural types `P` and `S : P` and one plugin.
-Keep registration stable during both calls. Suppose `facts` contains the
-current trusted facts for the parent indexes and the scalar that the plugin
-installs. `XdModel.declarationSchemaTarget(null, *facts)` throws
-`MissingDeclarationFact` because the call lacks plugin traversal evidence.
-
-Retry with `XdModel.declarationSchemaTarget(batch, *facts)` and pass all the
-current facts again. The batch identifies the registered plugin at position
-`0` and records its visit to `S::installed`. The visit matches no association
-endpoint.
-
-In this model, `P::original` declares a required string at database name
-`shadow`. `S::replacement` declares an optional integer at the same name.
-`S` uses the child declaration for the type of `shadow`. The requirement from
-`P::original` still makes `shadow` mandatory and non-null on `S`.
-
-| Class | Type of `shadow` | Mandatory | Not null |
-| --- | --- | --- | --- |
-| `P` | String | Yes | Yes |
-| `S` | Integer | Yes | Yes |
-
-Projection fails if a superclass or an endpoint of a selected association
-has no projected class. The result does not include the associations it
-checks. Projection does not evaluate predicates for conditional requirements.
-It neither prepares the runtime nor applies a schema. The result does not
-verify restart behavior or durability.

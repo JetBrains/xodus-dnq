@@ -26,6 +26,10 @@ import kotlinx.dnq.XdEntity
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.MIGRATE_EXISTING
+import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
+import kotlinx.dnq.query.toList
+import kotlinx.dnq.xdLink0_1
+import kotlinx.dnq.xdLink0_N
 import kotlinx.dnq.xdRequiredIntProp
 import kotlinx.dnq.xdRequiredStringProp
 import org.junit.Test
@@ -45,6 +49,28 @@ class ClassPreparationGuardTest : SchemaEvolutionTestBase() {
 
         val failure = rejectMigrationUnchanged()
         assertTrue("GuardLedger.payload" in failure, failure)
+    }
+
+    @Test
+    fun rejectsIncompatibleExistingLinkBeforeProvisioningUnrelatedClass() = isolated {
+        install(CollectionLedger, Account)
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                CollectionLedger.new { payload = "persisted"; accounts.add(Account.new()) }
+            }
+        }
+        install(SingletonLedger, Account, Journal)
+        val failure = rejectMigrationUnchanged()
+        assertTrue("out_accounts_link" in failure, failure)
+
+        install(CollectionLedger, Account)
+        start(OPEN_EXISTING) { store ->
+            store.transactional(readonly = true) {
+                val ledger = CollectionLedger.all().toList().single()
+                assertEquals("persisted", ledger.payload)
+                assertEquals(Account.all().toList(), ledger.accounts.toList())
+            }
+        }
     }
 
     @Test
@@ -159,6 +185,22 @@ class ClassPreparationGuardTest : SchemaEvolutionTestBase() {
     class Ledger(entity: Entity) : XdEntity(entity) {
         companion object : XdNaturalEntityType<Ledger>("GuardLedger")
         var payload by xdRequiredStringProp(indexed = false)
+    }
+
+    class Account(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<Account>("GuardAccount")
+    }
+
+    class CollectionLedger(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<CollectionLedger>("GuardLedger")
+        var payload by xdRequiredStringProp(indexed = false)
+        val accounts by xdLink0_N(Account)
+    }
+
+    class SingletonLedger(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<SingletonLedger>("GuardLedger")
+        var payload by xdRequiredStringProp(indexed = false)
+        var accounts by xdLink0_1(Account)
     }
 
     class IncompatibleLedger(entity: Entity) : XdEntity(entity) {

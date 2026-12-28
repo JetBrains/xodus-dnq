@@ -24,8 +24,6 @@ import jetbrains.exodus.entitystore.youtrackdb.NativeIndexKey
 import jetbrains.exodus.entitystore.youtrackdb.NativeLinkIndexLookup
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
-import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
-import jetbrains.exodus.query.metadata.AssociationEndCardinality._1
 import jetbrains.exodus.query.metadata.CommittedIndexView
 import jetbrains.exodus.query.metadata.ModelIndexCoverage
 import jetbrains.exodus.query.metadata.ModelIndexDefinition
@@ -33,7 +31,6 @@ import jetbrains.exodus.query.metadata.NativeIndexScopeCheck
 import jetbrains.exodus.query.metadata.PhysicalIndexStatus.COMPATIBLE
 import jetbrains.exodus.query.metadata.PhysicalIndexStatus.CONFIRMED_MISSING
 import jetbrains.exodus.query.metadata.PhysicalIndexView
-import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
 import jetbrains.exodus.query.metadata.inPhysicalIndexView
 import jetbrains.exodus.query.metadata.isBareIndexKey
 import jetbrains.exodus.query.metadata.isPlainScalar
@@ -187,12 +184,8 @@ internal class NativeLinkIndexes private constructor(
             fun matches(candidate: AssociationEndCardinality) = out.min == candidate.minimumLinks &&
                 out.max == candidate.maximumLinks && out.isMandatory == candidate.requiresLink && out.isNotNull == candidate.requiresLink
             if (matches(bounds)) return true
-            val predecessor = when (bounds) {
-                _0_1 -> _1
-                _1 -> _0_1
-                else -> null
-            }
-            check(allowPredecessor && predecessor != null && matches(predecessor)) {
+            val predecessor = bounds.withRequiredLink(!bounds.requiresLink)
+            check(allowPredecessor && matches(predecessor)) {
                 "Unsupported native BAG bounds for [$indexName] at $slot"
             }
             val old = predecessors.put(field.edgeClass, predecessor)
@@ -241,12 +234,9 @@ internal class NativeLinkIndexes private constructor(
                                     val end = requireNotNull(type.endpoints.singleOrNull { it.property.kotlinName == slot.key }) {
                                         "Missing or ambiguous native index link $slot"
                                     }
-                                    val origin = capture.links[slot]
-                                    require(type.registrationCategory == NATURAL && end.property.owner == slot.host &&
-                                        end.registrationCategory == NATURAL && end.installedExtension == null &&
-                                        origin != null && origin.declaringType?.let(types::containsKey) == true &&
-                                        origin.delegateTargetCategory == NATURAL &&
-                                        origin.installedPluginOrdinals.isEmpty()) { "Unsupported native index link $slot" }
+                                    require(capture.hasRegisteredRelationshipOrigin(type, end, slot)) {
+                                        "Unsupported native index link $slot"
+                                    }
                                     val binding = mapping.select(end.property, slot)
                                     val incoming = binding.edge.storage.single { it.role == LinkStorageRole.INCOMING }
                                     require(binding.use.target == targetVertexClass && incoming.owner == targetVertexClass &&

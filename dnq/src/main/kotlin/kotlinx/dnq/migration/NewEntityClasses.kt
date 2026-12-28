@@ -17,6 +17,7 @@ package kotlinx.dnq.migration
 
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
 import com.jetbrains.youtrackdb.internal.core.metadata.sequence.DBSequence
 import jetbrains.exodus.entitystore.youtrackdb.ClassIdReservation
@@ -63,6 +64,72 @@ internal fun DatabaseSessionEmbedded.prepareNewEntityClasses(classes: List<TypeD
         }
     }
     applyIndices(indices)
+}
+
+/**
+ * A change of an existing native parent is safe only when the class and its entire old
+ * subtree contain no records. Retain names rather than session-bound schema objects so the
+ * result can cross the read-only preflight / exclusive schema transaction boundary.
+ */
+internal class EmptyClassReparent(
+    val name: String,
+    val oldParent: String?,
+    val newParent: String?,
+    val depth: Int,
+)
+
+internal fun DatabaseSessionEmbedded.planReparent(
+    cls: SchemaClass, type: TypeDeclaration, modeled: Set<String>,
+): EmptyClassReparent? {
+    val parents = cls.superClassesNames
+    check(parents.size in 1..2 && parents.first() == SchemaClass.VERTEX_CLASS_NAME) {
+        "Unsupported DNQ hierarchy for ${type.name}: stored parents $parents"
+    }
+    val oldParent = parents.getOrNull(1)
+    val newParent = type.ancestors.lastOrNull()
+    if (oldParent == newParent) return null
+
+    val change = "Cannot reparent DNQ class ${type.name} from ${oldParent ?: "V"} to ${newParent ?: "V"}"
+    for (member in sequenceOf(cls) + cls.allSubclasses.asSequence()) {
+        val name = member.name
+        check(name in modeled) { "$change: cannot prove emptiness of unmodeled descendant $name" }
+        val count = try {
+            countClass(name, false)
+        } catch (failure: RuntimeException) {
+            if (failure is java.util.concurrent.CancellationException) throw failure
+            throw IllegalStateException("$change: cannot prove emptiness of $name", failure)
+        }
+        check(count >= 0) { "$change: cannot prove emptiness of $name" }
+        check(count == 0L) { "$change: old subtree class $name is populated" }
+    }
+    return EmptyClassReparent(type.name, oldParent, newParent, type.ancestors.size)
+}
+
+/**
+ * Called after any new parent classes have been installed, in one exclusive schema transaction.
+ * Detach first to avoid transient cycles when several empty classes change parent together.
+ * The per-class local-ID index and its class ID/allocator are not recreated or renamed.
+ */
+internal fun DatabaseSessionEmbedded.reparentEmptyClasses(changes: List<EmptyClassReparent>) {
+    for (change in changes) {
+        val cls = checkNotNull(schema.getClass(change.name))
+        check(cls.superClassesNames.filter { it != SchemaClass.VERTEX_CLASS_NAME } == listOfNotNull(change.oldParent)) {
+            "DNQ hierarchy changed during migration for ${change.name}"
+        }
+        change.oldParent?.let { cls.removeSuperClass(checkNotNull(schema.getClass(it))) }
+    }
+    for (change in changes.sortedBy { it.depth }) {
+        val cls = checkNotNull(schema.getClass(change.name))
+        change.newParent?.let { cls.addSuperClass(checkNotNull(schema.getClass(it))) }
+        // A detached standalone class can no longer inherit the mandatory DNQ local ID.
+        if (cls.getProperty(LOCAL_ID) == null) {
+            check(change.newParent == null) { "Missing inherited DNQ local ID for ${change.name}" }
+            cls.createProperty(LOCAL_ID, PropertyType.LONG).setMandatory(true).setNotNull(true)
+        }
+        check(cls.getProperty(LOCAL_ID)?.isRequiredLocalId() == true) {
+            "Incompatible DNQ local ID after reparenting ${change.name}"
+        }
+    }
 }
 
 private fun DatabaseSessionEmbedded.checkNewClassCounters(classes: List<TypeDeclaration>, existingIds: Set<Int>) {

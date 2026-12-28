@@ -17,8 +17,10 @@ package kotlinx.dnq.util
 
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
+import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_n
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._1
+import jetbrains.exodus.query.metadata.AssociationEndCardinality._1_n
 import jetbrains.exodus.query.metadata.AssociationEndType.ChildEnd
 import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
 import jetbrains.exodus.query.metadata.AssociationEndType.ParentEnd
@@ -37,6 +39,9 @@ internal data class RelationshipFootprint(
 internal data class StoredLink(val owner: String, val name: String, val target: String)
 
 internal fun ExpectedRelationshipBinding.storedLink() = StoredLink(use.source, use.end.declaration.databaseName, use.target)
+
+internal fun AssociationEndCardinality.withRequiredLink(required: Boolean): AssociationEndCardinality =
+    if (isMultiple) (if (required) _1_n else _0_n) else (if (required) _1 else _0_1)
 
 /** A model or local script definition, independent of any database session. */
 internal class RelationshipGroup(
@@ -67,16 +72,22 @@ internal class RelationshipGroup(
         contexts.size == 1 && type.ancestors.isEmpty() && !type.isAbstract
     }
 
-    /** The writer may temporarily use an optional outgoing property during a required transition. */
-    fun withBounds(cardinality: AssociationEndCardinality): RelationshipGroup {
-        check(directedSingleton)
-        val use = primary.use
-        val end = use.end.copy(declaration = use.end.declaration.copy(cardinality = cardinality))
-        val adjusted = use.copy(end = end)
-        val edge = primary.edge.copy(uses = listOf(adjusted), storage = adjusted.requirements(primary.label))
-        val projection = ExpectedRelationshipTarget(mapOf(primary.label to edge), emptyList(), emptyList(), emptyMap())
-        val variant = ExpectedRelationshipMapping(projection)
-        return RelationshipGroup(capture, variant, variant.select(end.declaration.property, end.slot), null, vertexContexts)
+    /** Bind a minimum-only variant without changing either direction's storage identity or topology. */
+    fun withBounds(bounds: Map<String, AssociationEndCardinality>): RelationshipGroup {
+        if (bounds.isEmpty()) return this
+        val edges = directions.associate { binding ->
+            val cardinality = bounds[binding.label]
+            binding.label to if (cardinality == null) binding.edge else {
+                val use = binding.use
+                val end = use.end.copy(declaration = use.end.declaration.copy(cardinality = cardinality))
+                val adjusted = use.copy(end = end)
+                binding.edge.copy(uses = listOf(adjusted), storage = adjusted.requirements(binding.label))
+            }
+        }
+        val variant = ExpectedRelationshipMapping(ExpectedRelationshipTarget(edges, emptyList(), emptyList(), emptyMap()))
+        fun select(binding: ExpectedRelationshipBinding) =
+            variant.select(binding.use.end.declaration.property, binding.use.end.slot)
+        return RelationshipGroup(capture, variant, select(primary), reciprocal?.let(::select), vertexContexts)
     }
 
     fun matches(definition: ScriptRelationship): Boolean {
@@ -149,10 +160,7 @@ internal class RelationshipPlan private constructor(
                 }
                 for (end in type.endpoints) {
                     val slot = LinkSlotId(type.name, end.property.kotlinName)
-                    val origin = capture.links[slot]
-                    require(end.registrationCategory == NATURAL && end.installedExtension == null &&
-                        end.property.owner == type.name && origin?.declaringType == type.name &&
-                        origin.delegateTargetCategory == NATURAL && origin.installedPluginOrdinals.isEmpty()) {
+                    require(capture.hasRegisteredRelationshipOrigin(type, end, slot)) {
                         "Unsupported relationship origin for $slot"
                     }
                     val binding = mapping.select(end.property, slot)
@@ -185,7 +193,7 @@ internal class RelationshipPlan private constructor(
                     val forward = first.use.end.declaration
                     val source = first.use.source
                     val target = first.use.target
-                    require(!source.equals(target, ignoreCase = true) && source in contexts && target in contexts) {
+                    require(source in contexts && target in contexts) {
                         "Unsupported relationship endpoints [$source, $target]"
                     }
                     val owners = mapOf(source to contexts.getValue(source), target to contexts.getValue(target))

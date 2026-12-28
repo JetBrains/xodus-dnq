@@ -61,9 +61,9 @@ internal class ScriptRelationshipProjection(capture: CompleteDeclarationCapture)
     /** Synthetic stored-name declarations are not evidence that either direction is installed. */
     fun forScriptRelationship(definition: ScriptRelationship): CompleteDeclarationCapture {
         val (forward, target, reverse) = definition
-        require(!forward.owner.equals(target, ignoreCase = true) && types[forward.owner]?.registrationCategory == NATURAL &&
+        require(types[forward.owner]?.registrationCategory == NATURAL &&
             types[target]?.registrationCategory == NATURAL) {
-            "Expected two distinct modeled endpoint classes for ${forward.owner}.${forward.name} -> $target"
+            "Expected modeled natural endpoint classes for ${forward.owner}.${forward.name} -> $target"
         }
         val forwardLabel = edgeClassName(forward.name)
         val reverseLabel = reverse?.let { edgeClassName(it.name) }
@@ -96,8 +96,10 @@ internal class ScriptRelationshipProjection(capture: CompleteDeclarationCapture)
         val slots = buildMap {
             fun include(end: ScriptRelationshipEnd, destination: String, opposite: ScriptRelationshipEnd?) {
                 val type = slice.getValue(end.owner)
-                slice[end.owner] = type.copy(endpoints = listOf(end.endpoint(destination, opposite)))
-                put(LinkSlotId(end.owner, end.name), LinkProvenance(NATURAL, emptyList(), end.owner))
+                slice[end.owner] = type.copy(endpoints = type.endpoints + end.endpoint(destination, opposite))
+                require(put(LinkSlotId(end.owner, end.name), LinkProvenance(NATURAL, emptyList(), end.owner)) == null) {
+                    "Competing script relationship slot ${end.owner}.${end.name}"
+                }
             }
             include(forward, target, reverse)
             if (reverse != null) include(reverse, forward.owner, forward)

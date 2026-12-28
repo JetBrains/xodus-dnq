@@ -80,8 +80,12 @@ private fun <F : MigrationLink.Kind, R : MigrationLink.Kind> paired(
 ): MigrationRelationship<F, R> {
     val forward = left.descriptor
     val reverse = right.descriptor
+    require(forward.owner != reverse.owner || !forward.name.equals(reverse.name, ignoreCase = true)) {
+        "Reciprocal relationship ends on ${forward.owner} require distinct names"
+    }
     // Keep handle order as written, but key the writer identically for either order of an ordinary pair.
-    val definition = if (!aggregation && forward.owner > reverse.owner)
+    val definition = if (!aggregation && (forward.owner > reverse.owner ||
+            forward.owner == reverse.owner && forward.name > reverse.name))
         ScriptRelationship(reverse, forward.owner, forward)
     else ScriptRelationship(forward, reverse.owner, reverse, aggregation)
     return MigrationRelationship(

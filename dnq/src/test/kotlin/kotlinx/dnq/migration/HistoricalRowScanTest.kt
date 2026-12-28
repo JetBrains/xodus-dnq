@@ -39,7 +39,7 @@ class HistoricalRowScanTest {
                 val tx = store.beginTransaction() as YTDBStoreTransactionImpl
                 val session = tx.activeYtdbSession()
                 try {
-                    HistoricalScriptEngine().run(tx, emptyMap(), listOf({
+                    HistoricalScriptFixture().run(tx, emptyMap(), listOf({
                         // No baseline query in this session: it would warm the rows under measurement.
                         val before = session.stats.loadedRecords.toLong()
                         val cursor = rows(BASE, includeDescendants = false).iterator()
@@ -81,7 +81,7 @@ class HistoricalRowScanTest {
                     it.vertexStream().iterator().asSequence().single()
                 }
                 native.delete(removed)
-                HistoricalScriptEngine().run(tx, emptyMap(), listOf({
+                HistoricalScriptFixture().run(tx, emptyMap(), listOf({
                     val scan = rows(BASE)
                     val expected = (0L..159L).filterNot { it in 32L..99L || it == 150L }
                     assertEquals(expected, scan.map { it.localId }.sorted())
@@ -100,7 +100,7 @@ class HistoricalRowScanTest {
             val tx = store.beginTransaction() as YTDBStoreTransactionImpl
             try {
                 lateinit var expected: Map<String, ObservedRow>
-                HistoricalScriptEngine().run(tx, mapOf(BASE to setOf(TEXT), CHILD to setOf(TEXT)), listOf({
+                HistoricalScriptFixture().run(tx, mapOf(BASE to setOf(TEXT), CHILD to setOf(TEXT)), listOf({
                     val base = rows(BASE, includeDescendants = false)
                     val all = rows(BASE)
                     val baseCursor = base.iterator()

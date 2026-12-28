@@ -22,9 +22,9 @@ import jetbrains.exodus.entitystore.youtrackdb.*
 import kotlinx.dnq.XdModel
 import kotlinx.dnq.migration.HistoricalCreation.Counter
 import kotlinx.dnq.migration.HistoricalCreation.Type
-import kotlinx.dnq.migration.HistoricalScriptEngine.Row
-import kotlinx.dnq.migration.HistoricalScriptEngine.Scan
-import kotlinx.dnq.migration.HistoricalScriptEngine.ValueType
+import kotlinx.dnq.migration.HistoricalScriptFixture.Row
+import kotlinx.dnq.migration.HistoricalScriptFixture.Scan
+import kotlinx.dnq.migration.HistoricalScriptFixture.ValueType
 import org.junit.Rule
 import org.junit.Test
 import kotlin.test.*
@@ -74,13 +74,13 @@ class HistoricalCreationTest {
             setup += names
             s.createSequencesIfAbsent(names)
         }
-        val engine = HistoricalScriptEngine(mapOf(DRAFT to text, OTHER to text), creation = creation)
+        val engine = HistoricalScriptFixture(mapOf(DRAFT to text, OTHER to text), creation = creation)
         val entered = mutableListOf<Int>()
         lateinit var delayed: Scan
         lateinit var copy: List<Row>
         lateinit var iterator: Iterator<Row>
         lateinit var first: Row
-        lateinit var scope: HistoricalScriptEngine.Scope
+        lateinit var scope: HistoricalScriptFixture.Scope
         engine.run(tx, writes, listOf({
             entered += 1
             scope = this
@@ -170,7 +170,7 @@ class HistoricalCreationTest {
             var rejected: Throwable? = null
             val facts = HistoricalCreation(mapOf(DRAFT to Type(null, Counter(-1, null))), Counter(41, null),
                 DatabaseSessionEmbedded::createSequencesIfAbsent)
-            val engine = HistoricalScriptEngine(creation = facts) { throw originalError }
+            val engine = HistoricalScriptFixture(creation = facts) { throw originalError }
             val failure = assertFailsWith<IllegalStateException> {
                 engine.run(tx, writes, listOf({
                     entered += 1
@@ -207,7 +207,7 @@ class HistoricalCreationTest {
         val reports = mutableListOf<Int>()
         var refusal: Throwable? = null
         val failure = assertFailsWith<IllegalArgumentException> {
-            HistoricalScriptEngine(creation = creation).run(tx, mapOf(SOURCE to setOf(LOCAL)), listOf({
+            HistoricalScriptFixture(creation = creation).run(tx, mapOf(SOURCE to setOf(LOCAL)), listOf({
                 entries += 1
                 val row = create(SOURCE)
                 assertEquals(8L, row.localId)
@@ -246,7 +246,7 @@ class HistoricalCreationTest {
             }
             val reports = mutableListOf<Int>()
             val error = assertFailsWith<IllegalStateException> {
-                HistoricalScriptEngine(creation = config) { edits++ }.run(tx, writes, listOf({ create(type) }), { reports += it })
+                HistoricalScriptFixture(creation = config) { edits++ }.run(tx, writes, listOf({ create(type) }), { reports += it })
             }
             assertContains(error.message.orEmpty(), reason)
             assertEquals(listOf(1), reports)

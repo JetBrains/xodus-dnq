@@ -85,6 +85,7 @@ internal class YouTrackDbRelationshipEditPlan private constructor(
     private data class PairKey(val source: RID, val target: RID, val slot: LinkSlotId)
     private class Occupancy(
         val source: VertexEntityImpl, val slot: LinkSlotId, val binding: RelationshipOperationCheck.Prepared,
+        val inverse: LinkSlotId?,
     ) {
         var removals = 0
         var additions = 0
@@ -113,6 +114,9 @@ internal class YouTrackDbRelationshipEditPlan private constructor(
             if (target != null) {
                 inspect(target)
                 view.binding(source, slot, target)
+                // A paired collection lookup can filter the destination's incoming bag by peer.
+                // Validate its singleton before that lookup can hide a different or surplus peer.
+                current.inverse?.let { load(target, it) }
             }
             when (action) {
                 Action.ADD -> {
@@ -138,7 +142,7 @@ internal class YouTrackDbRelationshipEditPlan private constructor(
                 }
                 Action.REMOVE -> {
                     val destination = checkNotNull(target)
-                    val inverse = opposite(current.binding)
+                    val inverse = current.inverse
                     if (inverse == null && end.cardinality.isMultiple) {
                         view.forEachPeer(source, slot, destination) { erase(visit(it)) }
                     } else {
@@ -180,9 +184,34 @@ internal class YouTrackDbRelationshipEditPlan private constructor(
             return occupied.getOrPut(key) {
                 inspect(source)
                 val binding = view.binding(source, slot)
-                opposite(binding)
-                Occupancy(source, slot, binding)
+                val inverse = opposite(binding)
+                if (inverse != null && !binding.expected.use.end.declaration.cardinality.isMultiple) {
+                    requirePairedSingleton(source, slot, binding.outgoing, inverse)
+                }
+                Occupancy(source, slot, binding, inverse)
             }
+        }
+
+        private fun requirePairedSingleton(
+            row: VertexEntityImpl, slot: LinkSlotId, outgoing: ExpectedLinkStorage, inverse: LinkSlotId,
+        ) {
+            fun inconsistent() = "Inconsistent reciprocal membership on ${row.identity} at $slot"
+
+            var peer: RID? = null
+            view.visitBag(row, outgoing) { _, target ->
+                require(peer == null) { inconsistent() }
+                peer = target
+                true
+            }
+            // Compare the actual peer and stop on the first mismatch or surplus. Both absent
+            // is valid before an initial assignment; final cardinality is checked separately.
+            var matched = false
+            view.visitBag(row, view.incomingStorage(inverse)) { _, source ->
+                require(!matched && source == peer) { inconsistent() }
+                matched = true
+                true
+            }
+            require(matched == (peer != null)) { inconsistent() }
         }
 
         private fun inspect(row: VertexEntityImpl) {
@@ -223,7 +252,7 @@ internal class YouTrackDbRelationshipEditPlan private constructor(
             val slot = opposite(edge.binding) ?: return null
             val reverse = load(edge.target, slot)
             val match = peer(reverse, edge.source)
-            require(match != null && match.rid != edge.rid && opposite(reverse.binding) == edge.binding.expected.use.end.slot) {
+            require(match != null && match.rid != edge.rid && reverse.inverse == edge.binding.expected.use.end.slot) {
                 "Missing or ambiguous reciprocal edge for ${edge.rid} at $slot"
             }
             return match

@@ -22,6 +22,7 @@ import com.jetbrains.teamsys.dnq.database.PropertyConstraint
 import kotlinx.dnq.XdEntity
 import kotlinx.dnq.XdEntityType
 import kotlinx.dnq.XdModel
+import kotlinx.dnq.XdModelPlugin
 import kotlinx.dnq.link.OnDeletePolicy
 import kotlinx.dnq.link.XdLink
 import kotlinx.dnq.simple.RequireIfConstraint
@@ -62,6 +63,14 @@ class XdHierarchyNode(val entityType: XdEntityType<*>, val parentNode: XdHierarc
     // Only ordinary delegated registration records the member it selected for each local slot kind.
     private val declaredScalarOrigins = HashMap<String, KProperty1<*, *>>()
     private val declaredLinkOrigins = HashMap<String, KProperty1<*, *>>()
+
+    internal data class PluginPropertyOrigin(
+        val plugin: XdModelPlugin, val ordinal: Int, val receiver: XdEntityType<*>,
+        val slot: MetaProperty, val competing: Boolean,
+    )
+
+    private val pluginOrigins = LinkedHashMap<String, PluginPropertyOrigin>()
+    internal val pluginPropertyOrigins: Collection<PluginPropertyOrigin> get() = pluginOrigins.values
 
     // Reflection cache rebuilds can return different member objects. Use the origin recorded
     // by ordinary registration only if this is the current slot for this node, key and slot kind
@@ -141,6 +150,24 @@ class XdHierarchyNode(val entityType: XdEntityType<*>, val parentNode: XdHierarc
     fun process(property: KProperty1<*, *>, delegate: Any): Any? =
         process(property, delegate, ordinaryDeclaration = false)
 
+    internal fun processPlugin(
+        property: KProperty1<*, *>, delegate: Any, plugin: XdModelPlugin, ordinal: Int, receiver: XdEntityType<*>,
+    ): Any? {
+        val key = property.name
+        val existingLink = linkProperties[key]
+        // A reciprocal delegate may already have registered exactly this end. An explicit
+        // installation is still needed, and a second installer cannot claim the same slot.
+        val automatic = existingLink != null && existingLink.property == property && existingLink.delegate === delegate
+        val competing = key in pluginOrigins || key in simpleProperties || existingLink != null && !automatic
+        val processed = process(property, delegate) ?: return null
+        val slot = when (delegate) {
+            is XdConstrainedProperty<*, *> -> simpleProperties.getValue(key)
+            else -> linkProperties.getValue(key)
+        }
+        pluginOrigins[key] = PluginPropertyOrigin(plugin, ordinal, receiver, slot, competing)
+        return processed
+    }
+
     private fun process(property: KProperty1<*, *>, delegate: Any, ordinaryDeclaration: Boolean): Any? {
         when (delegate) {
             is XdConstrainedProperty<*, *> -> {
@@ -171,7 +198,10 @@ class XdHierarchyNode(val entityType: XdEntityType<*>, val parentNode: XdHierarc
                     if (extensionDelegate != null && extensionDelegate is XdLink<*, *>) {
                         val presented = XdModel[delegate.oppositeEntityType]
                                 ?: XdModel.registerNode(delegate.oppositeEntityType)
-                        presented.linkProperties[oppositeField.name] = LinkProperty(oppositeField, extensionDelegate)
+                        val previous = presented.linkProperties[oppositeField.name]
+                        if (previous == null || previous.property != oppositeField || previous.delegate !== extensionDelegate) {
+                            presented.linkProperties[oppositeField.name] = LinkProperty(oppositeField, extensionDelegate)
+                        }
                     }
                 }
             }

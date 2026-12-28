@@ -132,6 +132,117 @@ class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
     }
 
     @Test
+    fun rejectsCollectionAddToAnOrphanedSingletonInTheSameAttemptAndOnColdOpen() = isolated {
+        seedBoardPair()
+        val current = directed(zeroOrMany("OverlapBoard", "cards"), "OverlapCard")
+        val paired = bidirectional(zeroOrMany("OverlapBoard", "cards"), optionalOne("OverlapCard", "board")).forward
+        var forwardRuns = 0
+        var addAttempts = 0
+        val orphan = MigrationScript("create-forward-only-membership") {
+            forwardRuns++
+            val left = row("OverlapBoard", "left")
+            left.addLink(current, row("OverlapCard", "floating"))
+            assertEquals(listOf("floating", "seeded"), left.codes(current))
+        }
+        val invalid = MigrationScript("reject-paired-collection-add") {
+            val right = row("OverlapBoard", "right")
+            right.addLink(current, row("OverlapCard", "seeded"))
+            assertEquals(listOf("seeded"), right.codes(current))
+            addAttempts++
+            right.addLink(paired, row("OverlapCard", "floating"))
+        }
+        val catalog = listOf(orphan, invalid)
+        rejectInconsistentSingleton(catalog)
+        assertSeededBoards(catalog, pending = listOf(orphan.id, invalid.id), forwardOnly = false)
+
+        start(OPEN_EXISTING, listOf(orphan)) { }
+        rejectInconsistentSingleton(catalog)
+        assertSeededBoards(catalog, pending = listOf(invalid.id), forwardOnly = true)
+        assertEquals(2, forwardRuns, "Cold refusal must not replay the committed preparatory script")
+        assertEquals(2, addAttempts)
+    }
+
+    @Test
+    fun rejectsSingletonSetSourceWhenTheReciprocalCountMatchesButThePeerDiffers() = isolated {
+        seedBoardPair()
+        val current = directed(zeroOrMany("OverlapBoard", "cards"), "OverlapCard")
+        val inverse = bidirectional(zeroOrMany("OverlapBoard", "cards"), optionalOne("OverlapCard", "board")).reverse
+        val invalid = MigrationScript("reject-wrong-singleton-source-peer") {
+            val left = row("OverlapBoard", "left")
+            val right = row("OverlapBoard", "right")
+            val seeded = row("OverlapCard", "seeded")
+            left.removeLink(current, seeded)
+            right.addLink(current, seeded)
+            assertEquals(emptyList(), left.codes(current))
+            assertEquals(listOf("seeded"), right.codes(current))
+            // The retained singleton still points to left; its one actual incoming peer is right.
+            seeded.setLink(inverse, left)
+        }
+        rejectInconsistentSingleton(listOf(invalid))
+        assertSeededBoards(listOf(invalid), pending = listOf(invalid.id), forwardOnly = false)
+    }
+
+    @Test
+    fun rejectsSingletonSetToADestinationWithAnUnpairedIncomingPeer() = isolated {
+        install(PairedRequest, PairedApprover)
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                PairedRequest.new { code = "first" }
+                PairedRequest.new { code = "second" }
+                PairedApprover.new { code = "approver" }
+            }
+        }
+        install(DirectedRequest, UnpairedApprover)
+        val current = directed(optionalOne("OverlapRequest", "approver"), "OverlapApprover")
+        val paired = bidirectional(
+            optionalOne("OverlapRequest", "approver"), optionalOne("OverlapApprover", "request"),
+        ).forward
+        val invalid = MigrationScript("reject-paired-singleton-destination") {
+            val first = row("OverlapRequest", "first")
+            val approver = row("OverlapApprover", "approver")
+            first.setLink(current, approver)
+            assertEquals("approver", first.linkedRow(current)?.requireText("code"))
+            row("OverlapRequest", "second").setLink(paired, approver)
+        }
+        rejectInconsistentSingleton(listOf(invalid))
+        readDisk { session ->
+            assertEquals(listOf(invalid.id), ScalarMigrationScripts(listOf(invalid)).pendingIds(session))
+            assertEquals(mapOf("first" to emptyList(), "second" to emptyList<String>()),
+                session.memberships("OverlapRequest", "approver_link"))
+            assertEquals(mapOf("approver" to emptyList<String>()), session.memberships("OverlapApprover", "request_link"))
+        }
+    }
+
+    private fun seedBoardPair() {
+        install(PairedBoard, PairedCard)
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                val left = PairedBoard.new { code = "left" }
+                PairedBoard.new { code = "right" }
+                PairedCard.new { code = "seeded"; board = left }
+                PairedCard.new { code = "floating" }
+            }
+        }
+        install(DirectedBoard, UnpairedCard)
+    }
+
+    private fun rejectInconsistentSingleton(catalog: List<MigrationScript>) {
+        val failure = rejectStart(OPEN_EXISTING, catalog)
+        assertTrue(generateSequence(failure) { it.cause }.any {
+            it.message.orEmpty().contains("Inconsistent reciprocal membership")
+        }, "$failure")
+    }
+
+    private fun assertSeededBoards(catalog: List<MigrationScript>, pending: List<String>, forwardOnly: Boolean) =
+        readDisk { session ->
+            assertEquals(pending, ScalarMigrationScripts(catalog).pendingIds(session))
+            val left = if (forwardOnly) listOf("floating", "seeded") else listOf("seeded")
+            assertEquals(mapOf("left" to left, "right" to emptyList()), session.memberships("OverlapBoard", "cards_link"))
+            assertEquals(mapOf("floating" to emptyList(), "seeded" to listOf("left")),
+                session.memberships("OverlapCard", "board_link"))
+        }
+
+    @Test
     fun movesRetainedAggregationThroughPairWhileReadingCurrentDirectedEnd() = isolated {
         install(PairedFolder, PairedDocument)
         start(CREATE_ONLY) { store ->
@@ -235,6 +346,29 @@ class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
 
     class UnpairedCard(entity: Entity) : XdEntity(entity) {
         companion object : XdNaturalEntityType<UnpairedCard>("OverlapCard")
+        var code by xdRequiredStringProp(indexed = false)
+    }
+
+    class PairedRequest(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<PairedRequest>("OverlapRequest")
+        var code by xdRequiredStringProp(indexed = false)
+        var approver: PairedApprover? by xdLink0_1(PairedApprover::request)
+    }
+
+    class PairedApprover(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<PairedApprover>("OverlapApprover")
+        var code by xdRequiredStringProp(indexed = false)
+        var request: PairedRequest? by xdLink0_1(PairedRequest::approver)
+    }
+
+    class DirectedRequest(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<DirectedRequest>("OverlapRequest")
+        var code by xdRequiredStringProp(indexed = false)
+        var approver: UnpairedApprover? by xdLink0_1(UnpairedApprover)
+    }
+
+    class UnpairedApprover(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<UnpairedApprover>("OverlapApprover")
         var code by xdRequiredStringProp(indexed = false)
     }
 

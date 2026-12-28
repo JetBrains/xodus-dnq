@@ -18,7 +18,6 @@ package kotlinx.dnq.migration
 import com.jetbrains.youtrackdb.internal.core.collate.CaseInsensitiveCollate
 import com.jetbrains.youtrackdb.internal.core.collate.DefaultCollate
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
-import com.jetbrains.youtrackdb.internal.core.index.IndexDefinitionFactory
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
@@ -65,7 +64,10 @@ internal class ScalarSchemaMigration private constructor(
     private data class Comparison(
         val changes: Map<MigrationSlot, Change>,
         val obsolete: Map<MigrationSlot, PropertyType>,
+        val retainedEdges: Set<String>,
     )
+
+    val retainedEdges get() = original.retainedEdges
 
     val needsPreparation: Boolean get() = original.changes.values.any { it.original == null }
     val needsRelaxation: Boolean get() = original.changes.values.any { it.relaxesRequirement }
@@ -126,26 +128,16 @@ internal class ScalarSchemaMigration private constructor(
         return property
     }
 
-    /** Drop declarations only, after scripts commit and the runner removes their obsolete indexes. */
+    /** Drop only declarations whose surviving index dependencies were excluded during preflight. */
     fun cleanup(session: DatabaseSessionEmbedded) {
         if (!needsCleanup) return
         check(!session.isClosed && session.isActiveOnCurrentThread && session.activeTransactionOrNull == null &&
             session.hooks.isEmpty()) { "Obsolete scalar cleanup requires an unfiltered session outside a transaction" }
-        val indexes = session.sharedContext.indexManager.getIndexes(session)
         for ((slot, type) in original.obsolete) {
             val property = changedProperty(session, slot, type)
             check(property.plainScalar() && !property.isMandatory && !property.isNotNull) {
                 "Changed obsolete scalar ${slot.owner}.${slot.name}"
             }
-            val owner = property.ownerClass
-            val contexts = owner.allSubclasses.mapTo(hashSetOf(owner.name.lowercase())) { it.name.lowercase() }
-            val dependency = indexes.firstOrNull { index ->
-                val definition = index.definition ?: return@firstOrNull false
-                definition.className?.lowercase() in contexts && definition.fieldsToIndex.any {
-                    IndexDefinitionFactory.extractFieldName(it).equals(slot.name, ignoreCase = true)
-                }
-            }
-            check(dependency == null) { "Obsolete scalar ${slot.owner}.${slot.name} still backs index ${dependency?.name}" }
         }
         for (slot in original.obsolete.keys) session.schema.getClass(slot.owner).dropProperty(slot.name)
     }
@@ -172,7 +164,7 @@ internal class ScalarSchemaMigration private constructor(
             cleanup: MigrationCleanupPolicy,
             obsoleteIndexes: Set<String>,
             additions: Set<String>,
-        ) {
+        ): Set<String> {
             val relationships = target.relationships.footprint
             val desired = projectHistorical(target.scalars, historical)
             for ((slot, field) in desired.historical) {
@@ -180,8 +172,8 @@ internal class ScalarSchemaMigration private constructor(
                     "Missing required historical scalar: ${slot.owner}.${slot.name}"
                 }
             }
-            compare(session, desired.copy(classes = desired.classes - additions), relationships,
-                relationships, cleanup, allowCleanup = true, ignoredIndexes = obsoleteIndexes)
+            return compare(session, desired.copy(classes = desired.classes - additions), relationships,
+                relationships, cleanup, allowCleanup = true, ignoredIndexes = obsoleteIndexes).retainedEdges
         }
 
         /** Compare against a clean installed snapshot before schema, scripts or history can write. */
@@ -265,8 +257,8 @@ internal class ScalarSchemaMigration private constructor(
                 IGNORED_SUFFIXES.none { name.endsWith(it, true) }
 
         /**
-         * Project the physical comparison only. Historical slots never become part of the application
-         * model and have no influence on final requiredness.
+         * Supply an optional storage shape for historical-only slots. An exact modeled match keeps
+         * its target shape, including final requirements; the historical entry still controls access.
          */
         private fun projectHistorical(
             target: Map<String, ExpectedStoredScalarClass>,
@@ -298,8 +290,7 @@ internal class ScalarSchemaMigration private constructor(
                 for ((slot, historicalLookup) in inherited) {
                     val prior = fields[slot.name]
                     check(fields.keys.none { it != slot.name && it.equals(slot.name, true) } &&
-                        (prior == null || prior.slot == slot && prior.type == historicalLookup.type &&
-                            prior.mandatory == false && prior.notNull == false)
+                        (prior == null || prior.slot == slot && prior.type == historicalLookup.type)
                     ) { "Historical scalar collision at $context.${slot.name}: expected $slot" }
                     if (prior == null) fields[slot.name] = historicalLookup
                 }
@@ -432,10 +423,34 @@ internal class ScalarSchemaMigration private constructor(
                     }
                 }
             }
-            val remove = if (allowCleanup && cleanup.removeObsoleteScalarDeclarations) {
-                obsolete.mapValues { it.value.type }
+            val remove = if (allowCleanup && cleanup.removeObsoleteScalarDeclarations && obsolete.isNotEmpty()) {
+                declarationsToRemove(session, obsolete, ignoredIndexes)
             } else emptyMap()
-            return Comparison(changes, remove)
+            return Comparison(changes, remove, retained.edges)
+        }
+
+        private fun declarationsToRemove(
+            session: DatabaseSessionEmbedded,
+            obsolete: Map<MigrationSlot, Property>,
+            obsoleteIndexes: Set<String>,
+        ): Map<MigrationSlot, PropertyType> {
+            val remove = obsolete.mapValuesTo(linkedMapOf()) { it.value.type }
+            val schema = session.schema
+            // An index on a subclass can depend on a declaration on its parent. Keep the
+            // declaration whenever its backing survives; no rows or index entries are needed.
+            for (index in session.sharedContext.indexManager.getIndexes(session)) {
+                if (index.name in obsoleteIndexes) continue
+                val definition = index.definition ?: continue
+                val owner = definition.className ?: continue
+                val context = schema.getClass(owner) ?: continue
+                // The native property list is undecorated; a key spec can include COLLATE or BY VALUE.
+                for (field in definition.properties) {
+                    val property = context.getProperty(field) ?: continue
+                    remove.remove(MigrationSlot(property.ownerClass.name, property.name))
+                }
+                if (remove.isEmpty()) break
+            }
+            return remove
         }
 
         private fun SchemaProperty.plainScalar(): Boolean =

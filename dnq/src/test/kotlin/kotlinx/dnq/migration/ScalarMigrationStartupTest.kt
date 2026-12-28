@@ -1300,6 +1300,75 @@ class ScalarMigrationStartupTest {
         assertEquals(2, attempted)
     }
 
+    @Test
+    fun restoringAPairRejectsAStaleInverseBeforeScriptsAndAcceptsAReconciledPair() = isolated {
+        seedApprovals("stale")
+        install(DirectedApprovalIssue, DirectedApprover)
+        fun assign(name: String) = start(OPEN_EXISTING, databaseName = "stale") { store ->
+            store.transactional {
+                val issue = DirectedApprovalIssue.all().toList().single { it.name == "42" }
+                issue.approver = DirectedApprover.all().toList().single { it.name == name }
+            }
+        }
+        // No migration script made this edit. The ordinary directed runtime only owns the forward end.
+        assign("Bob")
+        install(ApprovalIssue, Approver)
+        var ran = false
+        val catalog = listOf(MigrationScript("after-reactivation") { ran = true })
+        val noScript = rejectStart(OPEN_EXISTING, emptyList(), "stale")
+        assertTrue(noScript.message.orEmpty().contains("missing reciprocal edge"), noScript.toString())
+        for (mode in listOf(OPEN_EXISTING, MIGRATE_EXISTING)) {
+            if (mode == MIGRATE_EXISTING) install(ApprovalIssue, Approver, Reviewer)
+            val failure = rejectStart(mode, catalog, "stale")
+            assertTrue(failure.message.orEmpty().contains("missing reciprocal edge"), failure.toString())
+            assertFalse(ran)
+            readDisk("stale") { session -> assertNull(session.schema.getClass("Reviewer")) }
+            assertR29Stored("stale", catalog, listOf("after-reactivation"),
+                mapOf("42" to "Bob", "43" to "Bob"), mapOf("Alice" to "42", "Bob" to "43"))
+        }
+        install(DirectedApprovalIssue, DirectedApprover)
+        assign("Alice")
+        install(ApprovalIssue, Approver)
+        repeat(2) {
+            start(OPEN_EXISTING, catalog, "stale") { store ->
+                store.transactional(readonly = true) {
+                    val issue = ApprovalIssue.all().toList().single { it.name == "42" }
+                    assertEquals("Alice", issue.approver?.name)
+                    assertEquals(issue, issue.approver?.issue)
+                }
+            }
+        }
+        assertTrue(ran)
+    }
+
+    @Test
+    fun pairedMigrationCanKeepBothDirectionsConsistentWhileOneDelegateIsAbsent() = isolated {
+        seedApprovals("direct")
+        seedApprovals("stepped")
+        var executions = 0
+        val catalog = listOf(MigrationScript("move-while-paired") {
+            val (forward, _) = bidirectional(optionalOne("Issue", "approver"), optionalOne("Approver", "issue"))
+            val bob = rows("Approver").single { it.requireText("name") == "Bob" }
+            rows("Issue").single { it.requireText("name") == "42" }.setLink(forward, bob)
+            executions++
+        })
+        install(DirectedApprovalIssue, DirectedApprover)
+        start(OPEN_EXISTING, catalog, "stepped") {}
+        install(ApprovalIssue, Approver)
+        for (database in listOf("direct", "stepped")) repeat(2) {
+            start(OPEN_EXISTING, catalog, database) { store ->
+                store.transactional(readonly = true) {
+                    val issues = ApprovalIssue.all().toList().associateBy { it.name }
+                    val bob = Approver.all().toList().single { it.name == "Bob" }
+                    assertEquals(bob, issues.getValue("42").approver)
+                    assertEquals(issues.getValue("42"), bob.issue)
+                    assertNull(issues.getValue("43").approver)
+                }
+            }
+        }
+        assertEquals(2, executions)
+    }
+
     private fun assertR29Stored(
         database: String, catalog: List<MigrationScript>, pending: List<String>,
         forward: Map<String, String?>, reverse: Map<String, String?>,

@@ -50,6 +50,7 @@ import kotlinx.dnq.simple.XdProperty
 import kotlinx.dnq.simple.XdPropertyRequirement
 import kotlinx.dnq.simple.XdWrappedProperty
 import kotlinx.dnq.simple.custom.type.XdCustomTypeProperty
+import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.lang.reflect.ParameterizedType
 import java.util.Arrays
@@ -242,15 +243,89 @@ internal fun XdModel.captureModelDeclarations(
     traversal: PluginTraversalFacts? = null, vararg facts: DeclarationFact<*>
 ): CompleteDeclarationCapture = TypeCapture(facts).captureModel(this, traversal)
 
-/** Migration startup evaluates index declarations once, before obtaining any storage. */
-internal fun XdModel.captureMigrationDeclarations(): CompleteDeclarationCapture =
-    TypeCapture(migrationIndexFacts()).captureModel(this, traversal = null, bindRegisteredOpposites = true).also { capture ->
-        for (type in capture.declarations.types.values) for (index in type.indexes) {
-            if (index.unique) validateLinkComposite(type.name, index.fields, unique = true)
+/** Migration startup evaluates registered traversal and index declarations once, before obtaining storage. */
+internal fun XdModel.captureMigrationDeclarations(): CompleteDeclarationCapture {
+    val (traversal, installed) = migrationPlugins()
+    return TypeCapture(migrationIndexFacts(installed.keys), installed)
+        .captureModel(this, traversal, bindRegisteredOpposites = true).also { capture ->
+            for (type in capture.declarations.types.values) for (index in type.indexes) {
+                if (index.unique) validateLinkComposite(type.name, index.fields, unique = true)
+            }
+        }
+}
+
+internal fun CompleteDeclarationCapture.hasRegisteredRelationshipOrigin(
+    type: TypeDeclaration, end: EndpointDeclaration, slot: LinkSlotId,
+): Boolean {
+    val origin = links[slot] ?: return false
+    val natural = RegistrationCategory.NATURAL
+    if (type.name != slot.host || type.registrationCategory != natural || end.registrationCategory != natural ||
+        end.property.owner != slot.host || end.property.kotlinName != slot.key || origin.declaringType != slot.host ||
+        origin.delegateTargetCategory != natural) return false
+
+    val extension = end.installedExtension ?: return origin.installedPluginOrdinals.isEmpty()
+    val ordinal = origin.installedPluginOrdinals.singleOrNull() ?: return false
+    return pluginClasses.getOrNull(ordinal) == extension.pluginId &&
+        extension.property.kotlinName == slot.key && extension in type.installedExtensions
+}
+
+private data class RegisteredExtension(
+    val plugin: XdModelPlugin, val ordinal: Int, val declaration: ExtensionDeclaration,
+)
+
+private fun XdModel.migrationPlugins(): Pair<PluginTraversalFacts?, Map<XdHierarchyNode.MetaProperty, RegisteredExtension>> {
+    val installed = IdentityHashMap<XdHierarchyNode.MetaProperty, RegisteredExtension>()
+    val byOccurrence = List(plugins.size) { HashMap<Method, RegisteredExtension>() }
+    val candidates = ArrayList<PluginLinkCandidate>()
+    for ((name, node) in hierarchy) {
+        for (origin in node.pluginPropertyOrigins) {
+            val slot = origin.slot
+            val key = slot.property.name
+            require(!origin.competing && plugins.getOrNull(origin.ordinal) === origin.plugin &&
+                origin.receiver === node.entityType && node.entityType is XdNaturalEntityType<*> &&
+                when (slot) {
+                    is XdHierarchyNode.SimpleProperty -> node.simpleProperties[key] === slot && key !in node.linkProperties
+                    is XdHierarchyNode.LinkProperty -> node.linkProperties[key] === slot && key !in node.simpleProperties
+                    else -> false
+                }
+            ) { "Invalid or ambiguous plugin installation for $name::$key" }
+            val getter = requireNotNull(slot.property.javaGetter) { "Missing registered plugin getter for $name::$key" }
+            require(Modifier.isStatic(getter.modifiers) && !getter.isBridge && !getter.isSynthetic &&
+                getter.parameterTypes.singleOrNull() === node.entityType.enclosingEntityClass
+            ) { "Invalid plugin receiver for $name::$key" }
+            val declaration = ExtensionDeclaration(origin.plugin.javaClass.name, DeclarationPropertyId(getter.declaringClass.name, key))
+            val extension = RegisteredExtension(origin.plugin, origin.ordinal, declaration)
+            require(byOccurrence[origin.ordinal].put(getter, extension) == null && installed.put(slot, extension) == null) {
+                "Ambiguous registered plugin getter for $name::$key"
+            }
+        }
+        if (plugins.isNotEmpty() && node.entityType !is XdNaturalEntityType<*>) {
+            for ((key, slot) in node.linkProperties) candidates.add(PluginLinkCandidate(node, key, slot))
         }
     }
+    if (plugins.isEmpty()) return null to installed
+    val visits = plugins.mapIndexed { ordinal, plugin ->
+        val remaining = byOccurrence[ordinal]
+        val extensions = plugin.typeExtensions.map { property ->
+            val getter = requireNotNull(property.javaGetter) { "Missing traversal getter for plugin #$ordinal: ${property.name}" }
+            val extension = requireNotNull(remaining.remove(getter)) {
+                "Plugin #$ordinal traversed an extension it did not install: ${property.name}"
+            }
+            require(extension.declaration.property.kotlinName == property.name) {
+                "Plugin #$ordinal changed its registered extension name: ${property.name}"
+            }
+            val matches = candidates.indices.filter { candidates[it].slot.property == property }.toIntArray()
+            ExtensionVisitFact(extension.declaration.property, *matches)
+        }
+        require(remaining.isEmpty()) { "Plugin #$ordinal omitted installed extensions from its traversal" }
+        PluginOccurrenceFact(ordinal, plugin, *extensions.toTypedArray())
+    }
+    return PluginTraversalFacts(candidates.toTypedArray(), *visits.toTypedArray()) to installed
+}
 
-private fun XdModel.migrationIndexFacts(): Array<DeclarationFact<*>> = buildList {
+private fun XdModel.migrationIndexFacts(
+    installedExtensions: Set<XdHierarchyNode.MetaProperty>,
+): Array<DeclarationFact<*>> = buildList {
     val inherited by lazy(LazyThreadSafetyMode.NONE) {
         InheritedScalarBindings(hierarchy.filterValues { it.entityType is XdNaturalEntityType<*> })
     }
@@ -266,7 +341,7 @@ private fun XdModel.migrationIndexFacts(): Array<DeclarationFact<*>> = buildList
         ) {
             if (type.usesGetter(getter, List::class.java, XdNaturalEntityType::class.java)) return
             val fields = read().map { index ->
-                node.exactCompositeMembers(index, unique, localScalarOnly = true)
+                node.exactCompositeMembers(index, unique, localScalarOnly = true, installedExtensions = installedExtensions)
                     .map { it.property.name }.toTypedArray()
             }.toTypedArray()
             add(kind.at(node, ExplicitIndexFacts(*fields)))
@@ -325,7 +400,10 @@ private class ModelIdentityChecks {
     }
 }
 
-private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
+private class TypeCapture(
+    evidence: Array<out DeclarationFact<*>>,
+    private val installed: Map<XdHierarchyNode.MetaProperty, RegisteredExtension> = emptyMap(),
+) {
     private val supplied = LinkedHashMap<FactAddress, DeclarationFact<*>>()
     private val used = HashSet<FactAddress>()
     private val reflected = IdentityHashMap<XdHierarchyNode, Map<String, KProperty1<*, *>>>()
@@ -422,8 +500,8 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
                 trustedProperty(node, key, slot)?.let { identities.ordinaryMembers.add(it) }
             }
             for ((key, slot) in node.linkProperties) {
-                trustedProperty(node, key, slot)?.let {
-                    identities.ordinaryMembers.add(it)
+                capturedProperty(node, key, slot)?.let {
+                    if (slot !in installed) identities.ordinaryMembers.add(it)
                     val id = DeclarationPropertyId(name, it.name)
                     identities.property(it, id, "$name::$key")
                     identities.trustedLinks[it] = id
@@ -439,10 +517,13 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
             val endpoints = node.linkProperties.map { (key, slot) ->
                 if (node.entityType !is XdNaturalEntityType<*>) candidates.add(PluginLinkCandidate(node, key, slot))
                 val target = slot.delegate.oppositeEntityType
-                val member = trustedProperty(node, key, slot)
-                val knownOrigins = if (model.plugins.isEmpty() || slot.property in identities.ordinaryMembers) {
-                    InstalledLinkOrigins()
-                } else null
+                val member = capturedProperty(node, key, slot)
+                val extension = installed[slot]
+                val knownOrigins = when {
+                    extension != null -> InstalledLinkOrigins(extension.ordinal)
+                    model.plugins.isEmpty() || slot.property in identities.ordinaryMembers -> InstalledLinkOrigins()
+                    else -> null
+                }
                 val origins = fact(DeclarationFactKind.LINK_INSTALL_ORIGINS, node, slot, key, knownOrigins)
                 require(origins.pluginOrdinals.size <= 1 && origins.pluginOrdinals.all { it in model.plugins.indices }) {
                     "Invalid link installation origin for $name::$key"
@@ -456,11 +537,15 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
                 } else null
                 links[LinkSlotId(name, key)] = LinkProvenance(target.category(), origins.pluginOrdinals, declaringType)
                 val targetName = names[target]
+                require(extension == null || targetName != null && target is XdNaturalEntityType<*>) {
+                    "Invalid registered target for plugin extension $name::$key"
+                }
                 val registeredTarget = if (!bindRegisteredOpposites) null else when (slot.delegate.endType) {
                     UndirectedAssociationEnd, ParentEnd, ChildEnd -> targetName?.let(model.hierarchy::get)
                     DirectedAssociationEnd -> null
                 }
-                captureEndpoint(node, name, key, slot, member, targetName, identities, registeredTarget)
+                val endpoint = captureEndpoint(node, name, key, slot, member, targetName, identities, registeredTarget)
+                if (extension == null) endpoint else endpoint.copy(installedExtension = extension.declaration)
             }
             val declaration = capture(
                 node,
@@ -479,7 +564,22 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
                 val key = scalar.property.kotlinName
                 identities.scalarType(node.simpleProperties.getValue(key).property, scalar, "$name::$key")
             }
-            declaration.copy(endpoints = endpoints)
+            val installedExtensions = if (installed.isEmpty()) emptyList()
+                else node.pluginPropertyOrigins.mapNotNull { installed[it.slot]?.declaration }
+            if (installedExtensions.isNotEmpty()) {
+                val storedFields = (declaration.scalars.map { it.databaseName } + endpoints.map { it.databaseName })
+                    .groupingBy { it.lowercase() }.eachCount()
+                for (extension in node.pluginPropertyOrigins) {
+                    if (extension.slot !in installed) continue
+                    val key = extension.slot.property.name
+                    val field = declaration.scalars.singleOrNull { it.property.kotlinName == key }?.databaseName
+                        ?: endpoints.single { it.property.kotlinName == key }.databaseName
+                    require(storedFields.getValue(field.lowercase()) == 1) {
+                        "Ambiguous stored name [$field] for plugin extension $name::$key"
+                    }
+                }
+            }
+            declaration.copy(endpoints = endpoints, installedExtensions = installedExtensions)
         }
         val visits = captureVisits(model.plugins, traversal, candidates, names)
         val natural = types.filterValues { it.registrationCategory == RegistrationCategory.NATURAL }
@@ -571,7 +671,12 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
         node: XdHierarchyNode, key: String, slot: XdHierarchyNode.SimpleProperty,
         nonExtension: Boolean, plugins: ArrayList<XdModelPlugin>
     ): Int? {
-        val known = if (plugins.isEmpty() || nonExtension) ScalarInstallerFact.NoPlugin else null
+        val extension = installed[slot]
+        val known = when {
+            extension != null -> ScalarInstallerFact.Occurrence(extension.plugin, extension.ordinal)
+            plugins.isEmpty() || nonExtension -> ScalarInstallerFact.NoPlugin
+            else -> null
+        }
         val kind = DeclarationFactKind.SCALAR_INSTALLER
         return when (val installer = fact(kind, node, slot, key, known)) {
             ScalarInstallerFact.NoPlugin -> null
@@ -666,6 +771,12 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
         reference: KProperty1<*, *>, identities: ModelIdentityChecks,
     ): DeclarationPropertyId? {
         val entityClass = entityType.javaClass.enclosingClass
+        val method = reference.javaGetter
+        if (method != null && Modifier.isStatic(method.modifiers)) {
+            val slot = linkProperties.values.singleOrNull { it in installed && it.property.javaGetter == method }
+                ?: return null
+            return identities.trustedLinks[slot.property]
+        }
         val getter = RelationshipMemberSelection.memberGetter(reference, entityClass)
         if (getter.declaringClass !== entityClass) return null
         val slot = linkProperties.entries.singleOrNull { (key, slot) ->
@@ -684,7 +795,7 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
         val ancestors = generateSequence(node.parentNode) { it.parentNode }.toList().asReversed().map(::typeName)
         val conditionalCandidates = linkedSetOf<String>()
         val scalars = node.simpleProperties.mapValues { (key, scalar) ->
-            val property = trustedProperty(node, key, scalar)
+            val property = capturedProperty(node, key, scalar)
             val declaringOwner = scalarOwner?.invoke(key, scalar, property != null) ?: owner
             captureScalar(node, declaringOwner, key, scalar, property, conditionalCandidates,
                 wholeModel = scalarOwner != null)
@@ -743,6 +854,9 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
         }[key]?.takeIf { it === slot.property }
     }
 
+    private fun capturedProperty(node: XdHierarchyNode, key: String, slot: XdHierarchyNode.MetaProperty): KProperty1<*, *>? =
+        if (slot in installed) slot.property else trustedProperty(node, key, slot)
+
     private fun kotlinName(
         node: XdHierarchyNode, key: String, slot: XdHierarchyNode.MetaProperty, known: String?
     ): String = fact(DeclarationFactKind.KOTLIN_NAME, node, slot, key, known).also {
@@ -759,7 +873,7 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
             return IndexFieldDeclaration(name, true)
         }
         node.linkProperties[key]?.let { link ->
-            val name = link.delegate.dbPropertyName ?: kotlinName(node, key, link, trustedProperty(node, key, link)?.name)
+            val name = link.delegate.dbPropertyName ?: kotlinName(node, key, link, capturedProperty(node, key, link)?.name)
             onLink(node)
             return IndexFieldDeclaration(name, false)
         }
@@ -774,7 +888,7 @@ private class TypeCapture(evidence: Array<out DeclarationFact<*>>) {
         name: String? = null
     ): String {
         val known = if (storage.usesGetter("getDbPropertyName", String::class.java, XdConstrainedProperty::class.java)) {
-            storage.dbPropertyName ?: name ?: kotlinName(node, key, scalar, trustedProperty(node, key, scalar)?.name)
+            storage.dbPropertyName ?: name ?: kotlinName(node, key, scalar, capturedProperty(node, key, scalar)?.name)
         } else null
         return fact(DeclarationFactKind.DATABASE_NAME, node, scalar, key, known)
     }

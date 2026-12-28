@@ -33,8 +33,8 @@ import jetbrains.exodus.query.metadata.legacyIndexName
 import jetbrains.exodus.query.metadata.withTx
 import kotlinx.dnq.util.CompleteDeclarationCapture
 import kotlinx.dnq.util.NativeLinkIndexes
-import kotlinx.dnq.util.RelationshipFootprint
 import kotlinx.dnq.util.RelationshipScope
+import kotlinx.dnq.util.RelationshipSchema
 import kotlinx.dnq.util.prepareMigrationBootstrap
 
 /** Owns all migration transactions. The target and launcher custody outlive this runner. */
@@ -56,10 +56,12 @@ internal class ScalarMigrationRunner(
 
     private sealed interface Preparation
 
-    private class ClassAdditions(
+    private class ClassChanges(
         val classes: List<TypeDeclaration>,
+        val reparents: List<EmptyClassReparent>,
         val history: ScalarMigrationScripts.HistoryState,
         val extra: ExtraIndexes,
+        val pairing: Map<String, String?>?,
     ) : Preparation
 
     private data class Preflight(
@@ -67,6 +69,7 @@ internal class ScalarMigrationRunner(
         val scalars: ScalarSchemaMigration,
         val links: RelationshipScope,
         val indexes: IndexChanges,
+        val pairing: Map<String, String?>,
     ) : Preparation
 
     /** Only obsolete indexes are dropped. Client and surviving indexes remain live through scripts. */
@@ -114,35 +117,67 @@ internal class ScalarMigrationRunner(
     private fun prepareExisting(target: DiskMigrationTarget): Preflight {
         val phase = target.inTransaction(writable = false) { session ->
             val history = readHistory(target, session)
-            val additions = inspectEntityClasses(session)
+            val reparents = mutableListOf<EmptyClassReparent>()
+            val additions = inspectEntityClasses(session, reparents)
+            check(mayBuild || reparents.isEmpty()) { "Changing class parents requires MIGRATE_EXISTING" }
             val extra = extraIndexes(session)
-            if (additions.isEmpty()) return@inTransaction preflight(session, history, extra)
-            ScalarSchemaMigration.checkClassExtension(schema, session, history.intermediates,
-                cleanup, extra.obsolete, additions.mapTo(hashSetOf()) { it.name })
-            ClassAdditions(additions, history, extra)
+            if (additions.isEmpty() && reparents.isEmpty()) return@inTransaction preflight(session, history, extra)
+            val pairing = if (reparents.isEmpty()) {
+                checkClassChanges(session, history, extra, additions.mapTo(hashSetOf()) { it.name })
+            } else null
+            ClassChanges(additions, reparents, history, extra, pairing)
         }
         return when (phase) {
             is Preflight -> phase
-            is ClassAdditions -> {
-                target.inTransaction(writable = true) { it.prepareNewEntityClasses(phase.classes) }
-                target.inTransaction(writable = false) { preflight(it, phase.history, phase.extra) }
+            is ClassChanges -> {
+                val pairing = target.inTransaction(writable = true) { session ->
+                    if (phase.classes.isNotEmpty()) session.prepareNewEntityClasses(phase.classes)
+                    if (phase.pairing != null) return@inTransaction phase.pairing
+                    session.reparentEmptyClasses(phase.reparents)
+                    // Validate the changed hierarchy in this writer before allowing it to commit.
+                    checkClassChanges(session, phase.history, phase.extra, emptySet())
+                }
+                target.inTransaction(writable = false) { preflight(it, phase.history, phase.extra, pairing) }
             }
         }
+    }
+
+    private fun checkClassChanges(
+        session: DatabaseSessionEmbedded, history: ScalarMigrationScripts.HistoryState,
+        extra: ExtraIndexes, additions: Set<String>,
+    ): Map<String, String?> {
+        val retained = ScalarSchemaMigration.checkClassExtension(schema, session, history.intermediates,
+            cleanup, extra.obsolete, additions)
+
+        // Existing endpoints can be bound now, even when some descendants have yet to be
+        // installed. Index names only filter footprint conflicts; admission still follows commit.
+        if (relationships.groups.isNotEmpty()) {
+            val admitted = indexes?.names.orEmpty() + extra.obsolete + extra.clients
+            val reader = RelationshipSchema(session, admitted, preparing = additions)
+            for (group in relationships.groups) {
+                val installed = reader.inspect(group).installed
+                if (installed) for (edge in group.edgeLabels) verifyEdgeIndex(session, edge)
+            }
+        }
+        // Class preparation never changes edges. Reuse this decision rather than scanning a returning pair twice.
+        return relationships.pairingChanges(session, retained)
     }
 
     /** The target model and the installed schema determine preparation, never a script declaration. */
     private fun preflight(
         session: DatabaseSessionEmbedded, state: ScalarMigrationScripts.HistoryState, extra: ExtraIndexes,
+        pairing: Map<String, String?>? = null,
     ): Preflight {
         val pending = state.pendingIds.isNotEmpty()
         val changes = planIndexes(session, extra)
         val links = relationships.acquireOriginal(session, admittedIndexes = changes.installed)
-        verifyEdgeIndexes(session, links.installedFootprint)
+        for (edge in links.installedFootprint?.edgeLabels.orEmpty()) verifyEdgeIndex(session, edge)
         val scalars = ScalarSchemaMigration.preflight(
             schema, session, state.intermediates, storedRelationship = links.installedFootprint,
             cleanup = cleanup, allowCleanup = mayBuild, ignoredIndexes = changes.obsolete,
         )
-        return Preflight(pending, scalars, links, changes)
+        return Preflight(pending, scalars, links, changes,
+            pairing ?: relationships.pairingChanges(session, scalars.retainedEdges))
     }
 
     private data class ExtraIndexes(val obsolete: Set<String>, val clients: Set<String>)
@@ -198,12 +233,12 @@ internal class ScalarMigrationRunner(
         commitMigration(target, prepareExisting(target))
 
     private fun commitMigration(target: DiskMigrationTarget, plan: Preflight) {
-        val (pending, scalars, links, changes) = plan
+        val (pending, scalars, links, changes, pairing) = plan
         changes.removeObsolete(target)
         if (scalars.needsPreparation) target.inTransaction(writable = true, operation = scalars::prepare)
         val finishLinks = links.requiresFinish
         val relax = links.needsRelaxation || scalars.needsRelaxation
-        if (!relax && !pending && !finishLinks && !scalars.needsFinalization) return
+        if (!relax && !pending && !finishLinks && !scalars.needsFinalization && pairing.isEmpty()) return
         target.inTransaction(writable = true) { session ->
             if (relax) links.prepareWriter(session, if (scalars.needsRelaxation) scalars::relaxSchema else null)
             if (pending) {
@@ -214,6 +249,7 @@ internal class ScalarMigrationRunner(
                 links.open(session).finish()
             }
             scalars.finalizeSchema(session)
+            session.applyPairingChanges(pairing)
         }
     }
 
@@ -239,7 +275,9 @@ internal class ScalarMigrationRunner(
                 "XD-1293: unsupported application index requested during bootstrap"
             }
             // Normal DNQ's untyped link setup does not establish exact endpoint referents.
+            val pairing = relationships.pairingChanges(session)
             relationships.prepareNewStore(session)
+            session.applyPairingChanges(pairing)
             result.indices
         }
         target.inTransaction(writable = true) { session ->
@@ -254,7 +292,9 @@ internal class ScalarMigrationRunner(
         setOf(DeferredIndex(label, EDGE_KEYS, unique = true))
     }
 
-    private fun inspectEntityClasses(session: DatabaseSessionEmbedded): List<TypeDeclaration> {
+    private fun inspectEntityClasses(
+        session: DatabaseSessionEmbedded, reparents: MutableList<EmptyClassReparent>,
+    ): List<TypeDeclaration> {
         val sequences = session.metadata.sequenceLibrary
         check(sequences.getSequence(CLASS_ID_SEQUENCE_NAME) != null) { "XD-1293: missing DNQ class ID sequence" }
         val classIds = HashSet<Int>(entityNames.size)
@@ -268,6 +308,7 @@ internal class ScalarMigrationRunner(
             }
             check(cls.name == name && cls.isVertexType) { "XD-1293: expected vertex $name, found ${cls.name}" }
             check(classIds.add(cls.requireClassId())) { "XD-1293: ambiguous DNQ class ID for $name" }
+            session.planReparent(cls, type, entityNames)?.let(reparents::add)
             check(sequences.getSequence(localEntityIdSequenceName(name)) != null) {
                 "XD-1293: missing DNQ local ID sequence for $name"
             }
@@ -287,16 +328,14 @@ internal class ScalarMigrationRunner(
         return missing
     }
 
-    private fun verifyEdgeIndexes(session: DatabaseSessionEmbedded, installed: RelationshipFootprint?) {
-        for (edge in installed?.edgeLabels.orEmpty()) {
-            val indexName = legacyIndexName(edge, EDGE_KEYS, unique = true)
-            val index = session.sharedContext.indexManager.getIndex(session, indexName)
-            val definition = index?.definition
-            check(index?.type == SchemaClass.INDEX_TYPE.UNIQUE.name && definition?.className == edge &&
-                definition.properties == EDGE_FIELDS && definition.types.size == EDGE_FIELDS.size &&
-                definition.types.all { it == PropertyTypeInternal.LINK }) {
-                "XD-1293: missing or incompatible DNQ relationship index $indexName"
-            }
+    private fun verifyEdgeIndex(session: DatabaseSessionEmbedded, edge: String) {
+        val indexName = legacyIndexName(edge, EDGE_KEYS, unique = true)
+        val index = session.sharedContext.indexManager.getIndex(session, indexName)
+        val definition = index?.definition
+        check(index?.type == SchemaClass.INDEX_TYPE.UNIQUE.name && definition?.className == edge &&
+            definition.properties == EDGE_FIELDS && definition.types.size == EDGE_FIELDS.size &&
+            definition.types.all { it == PropertyTypeInternal.LINK }) {
+            "XD-1293: missing or incompatible DNQ relationship index $indexName"
         }
     }
 

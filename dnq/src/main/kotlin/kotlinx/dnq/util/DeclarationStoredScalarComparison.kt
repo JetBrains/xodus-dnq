@@ -86,11 +86,13 @@ internal fun Map<String, ExpectedScalarClass>.toStoredScalarTarget(
 private fun ExpectedScalarLookup.toComparisonLookup(
     requiredKeysByOwner: Map<String, Set<String>>?,
 ): ExpectedStoredScalarLookup {
-    // A descendant's unique index can require a value on writes in that subtree, but cannot
-    // strengthen the inherited database property for its parent and siblings.
-    val physical = requiredKeysByOwner?.let { required ->
-        candidates.any { it.declaration.requirement == REQUIRED || it.slot.key in required.getValue(it.slot.host) }
-    }
+    // An inherited property has one native set of flags. Requirements from a descendant alias
+    // or index apply to logical writes in that subtree, not to the storage owner and siblings.
+    val physical = if (requiredKeysByOwner != null && owner != null) {
+        val registration = candidates.first { it.slot.host == owner.declaringClass }
+        registration.declaration.requirement == REQUIRED ||
+            registration.slot.key in requiredKeysByOwner.getValue(owner.declaringClass)
+    } else null
     return ExpectedStoredScalarLookup(
         slot = owner?.let { MigrationSlot(it.declaringClass, it.databaseName) },
         type = owner?.type,
