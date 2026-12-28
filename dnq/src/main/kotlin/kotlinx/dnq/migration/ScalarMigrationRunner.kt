@@ -136,7 +136,7 @@ internal class ScalarMigrationRunner(
             val history = readHistory(target, session)
             val additions = inspectEntityClasses(session)
             val extra = extraIndexes(session)
-            if (additions.isEmpty()) return@inTransaction preflight(target, session, history, extra)
+            if (additions.isEmpty()) return@inTransaction preflight(session, history, extra)
             ScalarSchemaMigration.checkClassExtension(storage, session, groups.footprint, history.intermediates,
                 cleanup, extra.obsolete, additions.mapTo(hashSetOf()) { it.name })
             ClassAdditions(additions, history, extra)
@@ -145,22 +145,20 @@ internal class ScalarMigrationRunner(
             is Preflight -> phase
             is ClassAdditions -> {
                 target.inTransaction(writable = true) { it.prepareNewEntityClasses(phase.classes) }
-                target.inTransaction(writable = false) { preflight(target, it, phase.history, phase.extra) }
+                target.inTransaction(writable = false) { preflight(it, phase.history, phase.extra) }
             }
         }
     }
 
     /** The target model and the installed schema determine preparation, never a script declaration. */
     private fun preflight(
-        target: DiskMigrationTarget, session: DatabaseSessionEmbedded,
-        state: ScalarMigrationScripts.HistoryState, extra: ExtraIndexes,
+        session: DatabaseSessionEmbedded, state: ScalarMigrationScripts.HistoryState, extra: ExtraIndexes,
     ): Preflight {
         val pending = state.pendingIds.isNotEmpty()
         val changes = planIndexes(session, extra)
         val current = if (changes.installed.isEmpty()) groups
             else ExistingRelationshipMove.selectOperationLocalGroups(storage, changes.installed)
         val links = current.acquireOriginal(session)
-        check(!links.hasAbsent || pending) { "${target.description}: missing current relationship storage" }
         verifyEdgeIndexes(session, links.installedFootprint)
         val scalars = ScalarSchemaMigration.preflight(
             storage, session, current.footprint, state.intermediates,
@@ -227,15 +225,19 @@ internal class ScalarMigrationRunner(
         val (pending, scalars, links, changes) = plan
         changes.removeObsolete(target)
         if (scalars.needsPreparation) target.inTransaction(writable = true, operation = scalars::prepare)
-        val runScripts = pending || links.requiresFinish()
+        val finishLinks = links.requiresFinish()
         val relax = links.needsRelaxation || scalars.needsRelaxation
-        if (relax || runScripts || scalars.needsFinalization) {
-            target.inTransaction(writable = true) { session ->
-                if (relax) links.prepareWriter(session, if (scalars.needsRelaxation) scalars::relaxSchema else null)
-                if (runScripts) scripts.runPending(session, scalars.writableFields, operationLocalLink = links,
+        if (!relax && !pending && !finishLinks && !scalars.needsFinalization) return
+        target.inTransaction(writable = true) { session ->
+            if (relax) links.prepareWriter(session, if (scalars.needsRelaxation) scalars::relaxSchema else null)
+            if (pending) {
+                scripts.runPending(session, scalars.writableFields, operationLocalLink = links,
                     requiredFields = scalars.requirements.onWrite)
-                scalars.finalizeSchema(session)
+            } else if (finishLinks) {
+                // Model-only additions use the same writer without running or recording a script.
+                links.open(session).finish()
             }
+            scalars.finalizeSchema(session)
         }
     }
 

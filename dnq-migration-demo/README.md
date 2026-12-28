@@ -313,6 +313,8 @@ V2 moves `ISSUE-42` to Sam and writes the optional `normalizedQueue` for every i
 
 Use `MIGRATE_EXISTING` to add new model classes, including empty subclasses of populated types. DNQ creates parents before their children and assigns identities before running scripts. A script failure can leave prepared, empty classes in place; retry reuses their identities. `OPEN_EXISTING` refuses to provision a missing class. This does not support changing the parents of existing classes.
 
+Both modes install wholly new optional and required relationships from the model, even with no pending scripts. Partial or incompatible storage still blocks startup. Making a relationship required does not assign existing rows: provide a backfill if they need values. Use `MIGRATE_EXISTING` when the change also adds an entity class or an application index.
+
 `MIGRATE_EXISTING` authorizes removal of obsolete application indexes before scripts and nontransactional index builds after commit. `OPEN_EXISTING` can run transactional migrations but refuses missing or obsolete application indexes. If a launch stops with an unconfirmed build and its index is still registered, resolve the registration before reopening. Committed scripts are not replayed to repair indexes.
 
 By default, `MIGRATE_EXISTING` drops obsolete scalar declarations after scripts commit, without erasing their values. Pass `cleanup = MigrationCleanupPolicy(removeObsoleteScalarDeclarations = false)` to `withMigratedDiskStore` to retain the declarations with their old requirements relaxed. `isClientProperty` exempts client-owned fields by declaring type and stored name. Index cleanup is independent of the declaration toggle. Reusing an old field name requires compatible data.
