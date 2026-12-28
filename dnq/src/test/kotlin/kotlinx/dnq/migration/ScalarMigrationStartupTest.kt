@@ -18,6 +18,7 @@ package kotlinx.dnq.migration
 import com.jetbrains.teamsys.dnq.database.TransientEntityStoreImpl
 import com.jetbrains.youtrackdb.api.exception.RecordDuplicatedException
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+import com.jetbrains.youtrackdb.internal.core.db.record.record.Direction
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag
 import com.jetbrains.youtrackdb.internal.core.index.CompositeKey
@@ -1082,6 +1083,18 @@ class ScalarMigrationStartupTest {
         assertUnpublished()
     }
 
+    private fun seedApprovals(database: String) {
+        install(ApprovalIssue, Approver)
+        start(CREATE_ONLY, databaseName = database) { store ->
+            store.transactional {
+                val alice = Approver.new { name = "Alice" }
+                val bob = Approver.new { name = "Bob" }
+                ApprovalIssue.new { name = "42"; approver = alice }
+                ApprovalIssue.new { name = "43"; approver = bob }
+            }
+        }
+    }
+
     @Test
     fun r05DirectAndSteppedOneToOneReplacementDisplaceTheSameIssue() = isolated {
         var executions = 0
@@ -1096,17 +1109,8 @@ class ScalarMigrationStartupTest {
         })
 
         // V1 and V2 both enforce an optional one-to-one relationship.
-        install(ApprovalIssue, Approver)
-        for (database in listOf("stepped", "direct")) {
-            start(CREATE_ONLY, databaseName = database) { store ->
-                store.transactional {
-                    val alice = Approver.new { name = "Alice" }
-                    val bob = Approver.new { name = "Bob" }
-                    ApprovalIssue.new { name = "42"; approver = alice }
-                    ApprovalIssue.new { name = "43"; approver = bob }
-                }
-            }
-        }
+        seedApprovals("stepped")
+        seedApprovals("direct")
         start(OPEN_EXISTING, catalog, "stepped") { store ->
             store.transactional(readonly = true) {
                 assertEquals(mapOf("Alice" to null, "Bob" to "42"),
@@ -1132,6 +1136,84 @@ class ScalarMigrationStartupTest {
 
         assertEquals(mapOf("42" to "Bob", "43" to null), stepped)
         assertEquals(stepped, direct)
+    }
+
+    @Test
+    fun r29PairedWriteThenDirectedReadWorksSteppedButRollsBackOnDirectUpgrade() = isolated {
+        seedApprovals("direct")
+        seedApprovals("stepped")
+        val entered = mutableListOf<String>()
+        val assign = MigrationScript("assign-bob") {
+            entered += "assign"
+            val (approver, issue) = bidirectional(optionalOne("Issue", "approver"), optionalOne("Approver", "issue"))
+            val bob = rows("Approver").single { it.requireText("name") == "Bob" }
+            val issues = rows("Issue").associateBy { it.requireText("name") }
+            issues.getValue("42").setLink(approver, bob)
+            assertEquals("42", bob.linkedRow(issue)?.requireText("name"))
+            assertNull(issues.getValue("43").linkedRow(approver))
+        }
+        val copy = MigrationScript("populate-approver-name") {
+            entered += "copy"
+            val approver = directed(optionalOne("Issue", "approver"), "Approver")
+            for (issue in rows("Issue")) {
+                issue.writeText("approverName", issue.linkedRow(approver)?.requireText("name"))
+            }
+        }
+        val catalog = listOf(assign, copy)
+        start(OPEN_EXISTING, listOf(assign), "stepped") {}
+        install(ApprovalSummaryIssue, DirectedApprover)
+        repeat(2) {
+            start(OPEN_EXISTING, catalog, "stepped") { store ->
+                store.transactional(readonly = true) {
+                    val issues = ApprovalSummaryIssue.all().toList()
+                    val expected = mapOf("42" to "Bob", "43" to null)
+                    assertEquals(expected, issues.associate { it.name to it.approver?.name })
+                    assertEquals(expected, issues.associate { it.name to it.approverName })
+                }
+            }
+        }
+        assertEquals(listOf("assign", "copy"), entered)
+        entered.clear()
+        assertR29ConflictAndRollback(catalog)
+        assertEquals(listOf("assign", "copy"), entered)
+    }
+
+    @Test
+    fun r29DirectedReadThenRetainedPairWriteConflictsEvenWithoutAnEarlierWrite() = isolated {
+        seedApprovals("direct")
+        install(ApprovalSummaryIssue, DirectedApprover)
+        var observed: String? = null
+        val read = MigrationScript("read-current-approver") {
+            val approver = directed(optionalOne("Issue", "approver"), "Approver")
+            val issue = rows("Issue").single { it.requireText("name") == "42" }
+            observed = issue.linkedRow(approver)?.requireText("name")
+        }
+        val assign = MigrationScript("assign-through-retained-pair") {
+            val (approver, _) = bidirectional(optionalOne("Issue", "approver"), optionalOne("Approver", "issue"))
+            val bob = rows("Approver").single { it.requireText("name") == "Bob" }
+            rows("Issue").single { it.requireText("name") == "42" }.setLink(approver, bob)
+        }
+        assertR29ConflictAndRollback(listOf(read, assign))
+        assertEquals("Alice", observed)
+    }
+
+    // Characterize the open R29 defect, not a requirement to forbid these two descriptors.
+    private fun assertR29ConflictAndRollback(catalog: List<MigrationScript>) {
+        val failure = rejectStart(OPEN_EXISTING, catalog, "direct")
+        assertTrue(generateSequence(failure) { it.cause }.any {
+            it is IllegalStateException && it.message == "Conflicting active relationship writer for [approver_link]"
+        }, failure.toString())
+        readDisk("direct") { session ->
+            assertEquals(catalog.map { it.id }, ScalarMigrationScripts(catalog).pendingIds(session))
+            fun assignments(type: String, edge: String) = session.activeTransaction.query("select from $type").use { rows ->
+                rows.vertexStream().iterator().asSequence().associate { source ->
+                    val target = source.getVertices(Direction.OUT, edge).single()
+                    assertNotNull(source.getProperty<String>("name")) to assertNotNull(target.getProperty<String>("name"))
+                }
+            }
+            assertEquals(mapOf("42" to "Alice", "43" to "Bob"), assignments("Issue", "approver_link"))
+            assertEquals(mapOf("Alice" to "42", "Bob" to "43"), assignments("Approver", "issue_link"))
+        }
     }
 
     @Test
@@ -4813,6 +4895,13 @@ class ScalarMigrationStartupTest {
         companion object : XdNaturalEntityType<DirectedApprovalIssue>("Issue")
         var name by xdRequiredStringProp()
         var approver: DirectedApprover? by xdLink0_1(DirectedApprover)
+    }
+
+    class ApprovalSummaryIssue(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<ApprovalSummaryIssue>("Issue")
+        var name by xdRequiredStringProp()
+        var approver: DirectedApprover? by xdLink0_1(DirectedApprover)
+        var approverName by xdStringProp()
     }
 
     class DirectedApprover(entity: Entity) : XdEntity(entity) {
