@@ -18,7 +18,7 @@ package kotlinx.dnq.util
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import jetbrains.exodus.entitystore.youtrackdb.RIDEntityId
 
-/** Inactive query operands. Only the capture determines which bindings must be proved, never the rows. */
+/** Test adapter for exercising captured relationship bindings independently of the migration writer. */
 internal class YouTrackDbRelationshipQueries(private val view: YouTrackDbBoundRelationshipView) {
     private val classes = view.contexts.classes
     private val families by lazy(LazyThreadSafetyMode.NONE) {

@@ -48,28 +48,36 @@ internal class NativeLinkIndexes private constructor(
     val linkAddresses: Set<IndexFieldAddress>,
     private val phases: DeclarationIndexPhases,
     private val evidence: YouTrackDbIndexEvidence,
-    private val verifyCatalog: (PhysicalIndexView) -> Unit,
+    private val verifyCatalog: (PhysicalIndexView, Set<String>) -> Unit,
 ) {
     val lookups: List<NativeLinkIndexLookup> = entries.mapNotNull(Entry::lookup)
-    private val names = entries.mapTo(linkedSetOf(), Entry::name)
+    val names: Set<String> = entries.mapTo(linkedSetOf(), Entry::name)
 
     /** The runner owns exclusive custody of a newly created store and has committed its typed schema. */
-    fun buildNew(session: DatabaseSessionEmbedded) = phases.build(session, names, emptySet(), requireEmpty = true)
+    fun buildNew(session: DatabaseSessionEmbedded) = phases.build(session, names, emptySet())
 
-    /** Outside a transaction; verify surviving indexes and build only missing ones in declaration order. */
-    fun buildPopulated(session: DatabaseSessionEmbedded) = phases.build(session, names, emptySet())
+    /** Outside a transaction; verify surviving definitions and build only missing ones in declaration order. */
+    fun buildPopulated(
+        session: DatabaseSessionEmbedded,
+        ignoredIndexes: Set<String> = emptySet(),
+        beforeCreate: (String) -> Unit = {},
+    ) = phases.build(session, names, emptySet(), ignoredIndexes = ignoredIndexes, beforeCreate = beforeCreate)
+
+    /** Explicit diagnostic; normal startup and build do not audit physical entries. */
+    fun verifyEntries(session: DatabaseSessionEmbedded) = phases.verifyEntries(session, names)
 
     /** Metadata only. Independent schema preflight must authorize preparation of any absent or weaker input. */
     fun inspect(
         session: DatabaseSessionEmbedded,
         allowMissing: Boolean,
         allowPredecessor: Boolean = allowMissing,
+        ignoredIndexes: Set<String> = emptySet(),
     ): Set<String> {
         val origin = CommittedIndexView(session)
         val installed = session.inPhysicalIndexView<Set<String>>(
             { throw it.rejection("native application indexes") }, allowScalarPredecessor = allowPredecessor,
         ) { view ->
-            verifyCatalog(view)
+            verifyCatalog(view, ignoredIndexes)
             val predecessors = mutableMapOf<String, AssociationEndCardinality>()
             val installedLinkOnly = mutableMapOf<IndexFieldAddress, NativeLinkBindingRequest>()
             val linkPresence = mutableMapOf<LinkInput, Boolean>()
@@ -196,14 +204,12 @@ internal class NativeLinkIndexes private constructor(
     companion object {
         fun select(capture: CompleteDeclarationCapture): NativeLinkIndexes? {
             val types = capture.declarations.types
-            if (capture.indexLinkSlots.isEmpty() && types.values.none { type ->
-                    type.indexes.any { index -> index.fields.any { !it.isProperty } }
-                }) return null
             val plan = capture.planIndexes(autoIndex = false)
             require(plan.indexLinkSlots == capture.indexLinkSlots) { "Missing or ambiguous ordered native index links" }
             require(plan.model.coverage.count { it.declaredIndexPosition != null } == types.values.sumOf { it.indexes.size }) {
                 "Incomplete application index declaration plan"
             }
+            if (plan.model.required.isEmpty()) return null
             val projection = capture.expectedRelationshipTarget(RelationshipLabelLayout.DNQ_RUNTIME)
             val mapping = ExpectedRelationshipMapping(projection)
             val adapter = ExpectedNativeLinkIndexAdapter(projection)
@@ -275,9 +281,11 @@ internal class NativeLinkIndexes private constructor(
                 names.add(entry.name)
             }
             val owners = types.keys + projection.edges.keys
-            val verifyCatalog: (PhysicalIndexView) -> Unit = { it.requireOnlyOwnedIndexes(owners, names) }
+            val verifyCatalog: (PhysicalIndexView, Set<String>) -> Unit = { view, ignored ->
+                view.requireOnlyOwnedIndexes(owners, if (ignored.isEmpty()) names else names + ignored)
+            }
             val evidence = YouTrackDbIndexEvidence(capture, mapping)
-            val phases = DeclarationIndexPhases(plan, adapter, evidence, reserved) { _, view -> verifyCatalog(view) }
+            val phases = DeclarationIndexPhases(plan, adapter, evidence, reserved) { _, view, ignored -> verifyCatalog(view, ignored) }
             return NativeLinkIndexes(entries, addresses, phases, evidence, verifyCatalog)
         }
     }

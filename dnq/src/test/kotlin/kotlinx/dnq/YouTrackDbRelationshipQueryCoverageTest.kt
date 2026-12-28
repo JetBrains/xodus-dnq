@@ -18,10 +18,8 @@
 package kotlinx.dnq
 
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
-import com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINK
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINKBAG
-import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import jetbrains.exodus.query.metadata.*
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_n
 import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
@@ -217,7 +215,7 @@ class YouTrackDbRelationshipQueryCoverageTest {
         }
     }
 
-    @Test fun unlistedAndWrongPairsDoNotReturnTheGoodLabelsPartialUnion() = store {
+    @Test fun unselectedLabelsDoNotReturnAPartialUnion() = store {
         val capture = model()
         val selected = listOf(base, other)
         candidateWrite {
@@ -238,22 +236,6 @@ class YouTrackDbRelationshipQueryCoverageTest {
             assertEquals(listOf(first.identity, second.identity), query.reverse(target, name).map { it.asOId() })
             assertFailsWith<IllegalStateException> { queries(capture, listOf(base)).reverse(target, name) }
         }
-        candidateWrite(false) {
-            val first = candidateRow("Base", "base")
-            val second = candidateRow("Other", "other")
-            val target = candidateRow("Target", "target")
-            val query = queries(capture, selected)
-            val pair = target.raw("in_$otherEdge").iterator().asSequence().single()
-            target.setPropertyInternal("in_$otherEdge", LinkBag(this).apply { add(pair.primaryRid(), first.identity) })
-            assertFailsWith<IllegalStateException> { query.reverse(target, name) }
-            assertFailsWith<IllegalStateException> { query.reverse(listOf(target), name) }
-            assertFailsWith<IllegalStateException> { query.forward(second, name) }
-        }
-        candidateWrite(false) {
-            val target = candidateRow("Target", "target")
-            target.setPropertyInternal("in_$otherEdge", LinkBag(this))
-            assertFailsWith<IllegalStateException> { queries(capture, selected).reverse(target, name) }
-        }
     }
 
     private fun store(block: com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl.() -> Unit) =
@@ -261,8 +243,6 @@ class YouTrackDbRelationshipQueryCoverageTest {
 
     private fun DatabaseSessionEmbedded.queries(capture: CompleteDeclarationCapture, selected: List<RelationshipSchemaSelection>) =
         YouTrackDbRelationshipQueries(YouTrackDbBoundRelationshipView.prepare(this, capture, selected))
-
-    private fun VertexEntityImpl.raw(field: String) = assertIs<LinkBag>(rawEntries.single { it.key == field }.value.value)
 
     private fun selection(owner: String) = RelationshipSchemaSelection(
         DeclarationPropertyId(owner, name), LinkSlotId(owner, name))

@@ -70,6 +70,32 @@ class YouTrackDbStoredScalarSchemaTest {
     }
 
     @Test
+    fun `scoped snapshots skip unrelated lookups but include inherited declarations`() {
+        seed()
+        freshSession().use { s ->
+            val tx = s.begin()
+            val schema = s.schema
+            schema.getClass("Namesake").createProperty("otherStored", INTEGER)
+            val classes = schema.classes
+            val child = classes.single { it.name == "Inherited" }
+            mockkObject(schema, child) {
+                every { schema.classes } returns classes
+                val scoped = s.youTrackDbStoredScalarSchema(
+                    mapOf("Inherited" to setOf("childExpected"), "Namesake" to setOf("otherExpected")),
+                )
+                assertEquals(mapOf("score" to Lookup.Found(parent), "childExpected" to Lookup.Absent),
+                    scoped.fact("Inherited").effective)
+                assertEquals(setOf("score", "otherStored", "otherExpected"), scoped.fact("Namesake").effective.keys)
+                verify(exactly = 0) { child.getProperty("otherExpected") }
+                verify(exactly = 0) { child.getProperty("otherStored") }
+                val allKeys = s.youTrackDbStoredScalarSchema(setOf("childExpected", "otherExpected"))
+                assertEquals(Lookup.Absent, allKeys.fact("Inherited").effective["otherExpected"])
+            }
+            tx.rollback()
+        }
+    }
+
+    @Test
     fun `unrelated non-null lookup stays unresolved even when a declaration has the same key`() {
         seed()
         freshSession().use { s ->

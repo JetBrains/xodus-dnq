@@ -27,6 +27,7 @@ import jetbrains.exodus.entitystore.asYTDBIterable
 import jetbrains.exodus.entitystore.iterate.EntityIdSet
 import jetbrains.exodus.entitystore.util.EntityIdSetFactory
 import jetbrains.exodus.entitystore.util.unsupported
+import jetbrains.exodus.entitystore.youtrackdb.DirectLinkIndexReads
 import jetbrains.exodus.entitystore.youtrackdb.DirectReads
 import jetbrains.exodus.entitystore.youtrackdb.YTDBEntityId
 import jetbrains.exodus.entitystore.youtrackdb.YTDBEntityStore
@@ -244,20 +245,22 @@ class YTDBEntityIterableImpl private constructor(
                 } ?: iterator(traversal(false, transaction))
             }.asEntityIterator()
         }
-        val persistentStore = oStore as? YTDBPersistentEntityStore
-        val lookups = persistentStore?.nativeLinkIndexLookups
-        val nativeLookup = lookups?.match(query, linkTargets, polymorphic)
-        if (nativeLookup != null) {
-            return FirstPullVertices(oStore) { transaction ->
-                if (transaction is YTDBStoreTransactionImpl && persistentStore.nativeLinkIndexLookups === lookups) {
-                    val results = nativeLookup.read(transaction)
-                    if (results != null) {
-                        if (persistentStore.nativeLinkIndexLookups === lookups) return@FirstPullVertices results
-                        results.dispose()
+        if (DirectLinkIndexReads.enabled) {
+            val persistentStore = oStore as? YTDBPersistentEntityStore
+            val lookups = persistentStore?.nativeLinkIndexLookups
+            val nativeLookup = lookups?.match(query, linkTargets, polymorphic)
+            if (nativeLookup != null) {
+                return FirstPullVertices(oStore) { transaction ->
+                    if (transaction is YTDBStoreTransactionImpl && persistentStore.nativeLinkIndexLookups === lookups) {
+                        val results = nativeLookup.read(transaction)
+                        if (results != null) {
+                            if (persistentStore.nativeLinkIndexLookups === lookups) return@FirstPullVertices results
+                            results.dispose()
+                        }
                     }
-                }
-                iterator(traversal(false, transaction))
-            }.asEntityIterator()
+                    iterator(traversal(false, transaction))
+                }.asEntityIterator()
+            }
         }
         // Match the whole query before consulting the transaction or diagnostics.
         val root = query

@@ -311,7 +311,17 @@ internal fun <T> withDemoStore(
     mode: DiskStartupMode,
     scripts: List<MigrationScript> = emptyList(),
     started: (TransientEntityStoreImpl) -> T,
-): T = StaticStoreContainer.withMigratedDiskStore(base, database, USER, PASSWORD, mode, assurances, scripts, started)
+): T = StaticStoreContainer.withMigratedDiskStore(base, database, USER, PASSWORD, mode, assurances, scripts, services = started)
+
+internal inline fun <T> withDemoNativeLinkReads(action: () -> T): T {
+    val property = "dnq.query.directLinkIndex.enabled"
+    val previous = System.setProperty(property, "true")
+    try {
+        return action()
+    } finally {
+        if (previous == null) System.clearProperty(property) else System.setProperty(property, previous)
+    }
+}
 
 /** Read-only app-fixture guard and persisted-state diagnostic; migration itself always uses DNQ startup. */
 internal fun <T> readSeededDemo(

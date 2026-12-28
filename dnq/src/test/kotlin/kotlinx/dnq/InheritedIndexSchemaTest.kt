@@ -2958,7 +2958,7 @@ class InheritedIndexSchemaTest {
     fun completeBatchCollisions() {
         for ((type, shared, fields) in listOf(
             Triple(ScalarCollision, "a_b_unique", listOf("a", "b")),
-            Triple(LinkCollision, "out_b_link_z_unique", listOf("out_b_link by value", "z"))
+            Triple(LinkCollision, "out_b_link_z_unique", listOf("z", "out_b_link by value"))
         )) withModel(type, *if (type == LinkCollision) arrayOf(IndexRoot) else emptyArray()) {
             val name = "${type.entityType}_$shared"
             // A link and a scalar requesting the same name conflict even with an empty catalog.

@@ -78,8 +78,8 @@ class NativeIndexEntryVerificationTest {
             val ids = recordIds()
             val classes = setOf("Source", "Leaf")
             val plan = listOf(solo, mixed, both).map {
-                IndexEntrySource(it.name, classes, it.components, it.includesNulls, installed = true)
-            } + IndexEntrySource("scalar", classes, listOf(code), includesNulls = true, installed = true)
+                IndexEntrySource(it.name, classes, it.components, it.includesNulls)
+            } + IndexEntrySource("scalar", classes, listOf(code), includesNulls = true)
             val origin = CommittedIndexView(this)
             val bags = checkedBags(ids)
             val entries = readIndexSources(plan, VerifiedIndexMembership(origin, bags))
@@ -104,26 +104,17 @@ class NativeIndexEntryVerificationTest {
     }
 
     @Test
-    fun checksPendingMembershipWithoutDerivingPendingKeysAlongsideAnInstalledScalar() = fixture {
+    fun diagnosticDerivesOnlyNonNullKeysForAnIndexThatExcludesNulls() = fixture {
         readCommitted {
             val ids = recordIds()
             val classes = setOf("Source", "Leaf")
-            val pending = IndexEntrySource("pending", classes, listOf(rel, other), includesNulls = true, installed = false)
             val label = NativeIndexComponent.Scalar(ModelIndexField(
                 IndexFieldDeclaration("label", true), DeclarationPropertyId("Parent", "label"),
                 STRING, CaseInsensitiveCollate::class.java.name, optional = true, options = emptyMap()
             ))
-            val scalar = IndexEntrySource("label", classes, listOf(label), includesNulls = false, installed = true)
-            val origin = CommittedIndexView(this)
-            val bags = checkedBags(ids)
-            val membership = VerifiedIndexMembership(origin, bags)
-            assertEquals(emptyMap(), readIndexSources(listOf(pending), membership))
-            val entries = readIndexSources(listOf(scalar, pending), membership)
-            assertEquals(setOf("label"), entries.keys)
+            val scalar = IndexEntrySource("label", classes, listOf(label), includesNulls = false)
+            val entries = readIndexSources(listOf(scalar), VerifiedIndexMembership(CommittedIndexView(this), emptyMap()))
             assertEquals(setOf(NativeIndexEntry("case", ids.getValue("source"))), entries.getValue("label"))
-            val incomplete = VerifiedIndexMembership(origin, bags - IndexBagField("Leaf", rel))
-            assertFailsWith<IllegalStateException> { readIndexSources(listOf(pending), incomplete) }
-            assertFailsWith<IllegalStateException> { readIndexSources(listOf(scalar, pending), incomplete) }
         }
     }
 

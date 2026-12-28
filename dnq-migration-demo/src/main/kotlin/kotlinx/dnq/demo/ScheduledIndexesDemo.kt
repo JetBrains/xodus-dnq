@@ -101,17 +101,19 @@ internal fun runScheduledIndexesDemo(base: Path, phase: IndexRecoveryPhase) {
         store.transactional(readonly = true) {
             val project = IndependentLinkProject.all().toList().single()
             val reviewers = Reviewer.all().toList().associateBy { it.name }
-            GremlinQueryCollector.withCollection {
-                for ((label, scope, key) in listOf(Triple("Kai", 1, "ISSUE-42"), Triple("Sam", 2, "ISSUE-17"))) {
-                    val reviewer = reviewers.getValue(label)
-                    val start = GremlinQueryCollector.snapshot()
-                    val byReviewer = ScheduledIssue.filter { (it.reviewer eq reviewer) and (it.scope eq scope) }.toList().single()
-                    val byProject = ScheduledIssue.filter { (it.project eq project) and (it.scope eq scope) }.toList().single()
-                    check(byReviewer.xdId == byProject.xdId && byProject.name == key)
-                    for (index in listOf(REVIEW_INDEX, PROJECT_INDEX)) {
-                        check(GremlinQueryCollector.countSince(start) { it == "NativeLinkIndex($index)" } == 1)
+            withDemoNativeLinkReads {
+                GremlinQueryCollector.withCollection {
+                    for ((label, scope, key) in listOf(Triple("Kai", 1, "ISSUE-42"), Triple("Sam", 2, "ISSUE-17"))) {
+                        val reviewer = reviewers.getValue(label)
+                        val start = GremlinQueryCollector.snapshot()
+                        val byReviewer = ScheduledIssue.filter { (it.reviewer eq reviewer) and (it.scope eq scope) }.toList().single()
+                        val byProject = ScheduledIssue.filter { (it.project eq project) and (it.scope eq scope) }.toList().single()
+                        check(byReviewer.xdId == byProject.xdId && byProject.name == key)
+                        for (index in listOf(REVIEW_INDEX, PROJECT_INDEX)) {
+                            check(GremlinQueryCollector.countSince(start) { it == "NativeLinkIndex($index)" } == 1)
+                        }
+                        println("$label / ${project.name} / $scope -> $key via both native indexes")
                     }
-                    println("$label / ${project.name} / $scope -> $key via both native indexes")
                 }
             }
         }

@@ -19,14 +19,11 @@ package kotlinx.dnq
 
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
-import com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag
-import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import jetbrains.exodus.query.metadata.*
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_n
 import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.*
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
-import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.ExtentOpens
 import kotlinx.dnq.util.*
 import org.junit.Rule
 import org.junit.Test
@@ -63,8 +60,8 @@ class YouTrackDbBoundRelationshipViewTest {
         block()
     }
 
-    private fun DatabaseSessionEmbedded.view(extentOpens: ExtentOpens? = null, work: RelationshipWork? = null) =
-        YouTrackDbBoundRelationshipView.prepare(this, capture, listOf(selection), setOf(address), extentOpens = extentOpens, work = work)
+    private fun DatabaseSessionEmbedded.view(work: RelationshipWork? = null) =
+        YouTrackDbBoundRelationshipView.prepare(this, capture, listOf(selection), setOf(address), work = work)
 
     @Test fun activeOverlayIncludesTemporaryRecordsAndTracksAddDeleteAndRollback() = fixture {
         val old = candidateWrite(commit = false) {
@@ -101,79 +98,17 @@ class YouTrackDbBoundRelationshipViewTest {
         }
     }
 
-    @Test fun unlistedCommittedEdgeIsNotAnEmptyLinkInEitherDirection() = fixture {
-        candidateWrite {
-            val source = candidateRow("Child", "source")
-            val target = candidateRow("Target", "target")
-            val edge = source.raw(OUT).iterator().asSequence().single().primaryRid()
-            assertTrue(source.raw(OUT).remove(edge))
-            assertTrue(target.raw(IN).remove(edge))
-        }
-        candidateRead {
-            val view = view()
-            val source = candidateRow("Child", "source")
-            val target = candidateRow("Target", "target")
-            val idle = candidateRow("Child", "empty")
-            assertEquals(emptyList(), view.targets(idle, slot))
-            assertEquals(0, view.countUpTo(source, slot, 1)) // Not a full read.
-            assertContains(assertFailsWith<IllegalStateException> { view.targets(source, slot) }.message.orEmpty(), OUT)
-            assertContains(assertFailsWith<IllegalStateException> { view.sources(target, slot, "Child") }.message.orEmpty(), IN)
-            assertFailsWith<IllegalStateException> { YouTrackDbRelationshipEditPlan.clear(view, source, slot) }
-        }
-    }
-
-    @Test fun pendingEdgeIsStillVisibleWhenBothBagsOmitItBeforeOrAfterPreparation() = fixture {
-        for (prepareFirst in listOf(false, true)) candidateWrite(false) {
-            val source = candidateRow("Child", "empty")
-            val prepared = if (prepareFirst) view() else null
-            val target = candidateVertex("Target", 16)
-            val rid = source.addEdge(target, EDGE).identity
-            assertFalse(rid.isPersistent)
-            assertTrue(source.raw(OUT).remove(rid))
-            assertTrue(target.raw(IN).remove(rid))
-            val view = prepared ?: view()
-            val before = activeTransaction.mutationVersion
-            assertContains(assertFailsWith<IllegalStateException> { view.targets(source, slot) }.message.orEmpty(), OUT)
-            assertContains(assertFailsWith<IllegalStateException> { view.sources(target, slot, "Child") }.message.orEmpty(), IN)
-            assertContains(assertFailsWith<IllegalStateException> {
-                YouTrackDbRelationshipEditPlan.clear(view, source, slot)
-            }.message.orEmpty(), OUT)
-            assertEquals(before, activeTransaction.mutationVersion)
-        }
-    }
-
-    @Test fun wrongEdgeAndOppositeIdsAreRejectedSeparatelyOnEachSide() = fixture {
-        for (incoming in listOf(false, true)) for (wrongEdge in listOf(false, true)) candidateWrite(false) {
-            val source = candidateRow("Child", "source")
-            val target = candidateRow("Target", "target")
-            val other = candidateVertex("Base", 6)
-            val otherTarget = candidateVertex("Target", 10)
-            val otherEdge = other.addEdge(otherTarget, EDGE)
-            val view = view()
-            val field = if (incoming) IN else OUT
-            val owner = if (incoming) target else source
-            val pair = owner.raw(field).iterator().asSequence().single()
-            val edge = if (wrongEdge) otherEdge.identity else pair.primaryRid()
-            val opposite = if (wrongEdge) pair.secondaryRid() else if (incoming) other.identity else otherTarget.identity
-            owner.setPropertyInternal(field, LinkBag(this).apply { add(edge, opposite) })
-            assertContains(assertFailsWith<IllegalStateException> { view.targets(source, slot) }.message.orEmpty(), field)
-            assertContains(assertFailsWith<IllegalStateException> { view.sources(target, slot, "Child") }.message.orEmpty(), field)
-        }
-    }
-
     @Test fun repeatedEdgesAndDirtyChangesAreNotLost() = fixture {
         candidateWrite(false) {
             val source = candidateRow("Child", "source")
             val target = candidateRow("Target", "target")
-            val work = RelationshipWork()
-            val view = view(work = work)
+            val view = view()
             val repeated = source.addEdge(target, EDGE)
             assertEquals(listOf(5L, 5L), view.targets(source, slot).map { it.localId })
             source.setProperty("marker", "dirty")
             val plan = YouTrackDbRelationshipEditPlan.clear(view, source, slot)
             source.setProperty("marker", "dirtier")
             assertFailsWith<IllegalStateException> { plan.claim(this) }
-            assertTrue(work.dirtyChecks > 0, "Unowned callers still require dirty-counter verification")
             repeated.delete()
             assertEquals(listOf(5L), view.targets(source, slot).map { it.localId })
             assertEquals(listOf(7L), view.sources(target, slot, "Child").map { it.localId })
@@ -201,28 +136,21 @@ class YouTrackDbBoundRelationshipViewTest {
                 val source = candidateRow("Child", "source")
                 val target = candidateRow("Target", "target")
                 val empty = candidateRow("Child", "empty")
-                val opened = ExtentOpens()
-                val view = view(opened)
-                val extents = schema.getClass(EDGE).collectionIds.toList()
-                assertEquals(extents, opened.ids)
-                val baseline = stats.loadedRecords
+                val work = RelationshipWork()
+                val view = view(work)
+                assertEquals(0L, work.bagPairs, "Preparing bindings must not walk native BAGs")
                 repeat(3) { step ->
                     empty.setProperty("step", step)
                     assertEquals(listOf(target.identity), view.targets(source, slot).map { it.asOId() })
                     assertEquals(listOf(source.identity), view.sources(target, slot, "Child").map { it.asOId() })
                     assertTrue(view.targets(empty, slot).isEmpty())
                 }
-                assertEquals(extents, opened.ids, "Repeated reads reopened the prepared edge class")
-                assertEquals(baseline, stats.loadedRecords, "Unexpected additional storage loads after preparation")
+                assertTrue(work.bagPairs in 6L..12L, "Fixed-degree reads consumed ${work.bagPairs} BAG pairs with $amount unrelated edges")
             }
         }
     }
 
-    private fun VertexEntityImpl.raw(field: String) = assertIs<LinkBag>(rawEntries.single { it.key == field }.value.value)
-
     private companion object {
         const val EDGE = "Base__peer_link"
-        const val OUT = "out_Base__peer_link"
-        const val IN = "in_Base__peer_link"
     }
 }

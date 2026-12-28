@@ -26,8 +26,10 @@ import jetbrains.exodus.entitystore.Entity
 import jetbrains.exodus.entitystore.EntityId
 import jetbrains.exodus.entitystore.EntityIterable
 import jetbrains.exodus.entitystore.StoreTransaction
-import jetbrains.exodus.entitystore.youtrackdb.NativeLinkIndexLookup
 import jetbrains.exodus.entitystore.youtrackdb.NativeIndexKey
+import jetbrains.exodus.entitystore.youtrackdb.NativeLinkIndexAttribution
+import jetbrains.exodus.entitystore.youtrackdb.NativeLinkIndexLookup
+import jetbrains.exodus.entitystore.youtrackdb.NativeLinkIndexRegistration
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProviderImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBPersistentEntityStore
@@ -35,6 +37,7 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBSchemaBuddyImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransactionImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity
 import jetbrains.exodus.entitystore.youtrackdb.createSequencesIfAbsent
+import jetbrains.exodus.entitystore.youtrackdb.scalarFirstNativeIndexKeys
 import jetbrains.exodus.entitystore.youtrackdb.setClassIdIfAbsent
 import jetbrains.exodus.entitystore.youtrackdb.withTx
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinQueryCollector
@@ -43,6 +46,8 @@ import jetbrains.exodus.query.metadata.LinkMetadata
 import jetbrains.exodus.query.metadata.addAssociation
 import jetbrains.exodus.query.metadata.initializeIndicesInTx
 import jetbrains.exodus.query.metadata.merged
+import org.junit.After
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -52,6 +57,27 @@ import kotlin.test.assertNull
 
 class NativeLinkIndexLookupTest {
     @Rule @JvmField val disk = TemporaryFolder()
+
+    private val directLink = "dnq.query.directLinkIndex.enabled"
+    private val directReads = "dnq.query.directReads.enabled"
+    private var previousLink: String? = null
+    private var previousReads: String? = null
+
+    @Before
+    fun enableDirectLinkReads() {
+        previousLink = System.setProperty(directLink, "true")
+        previousReads = System.setProperty(directReads, "true")
+    }
+
+    @After
+    fun restoreReadSwitches() {
+        restoreProperty(directLink, previousLink)
+        restoreProperty(directReads, previousReads)
+    }
+
+    private fun restoreProperty(key: String, previous: String?) {
+        if (previous == null) System.clearProperty(key) else System.setProperty(key, previous)
+    }
 
     private val reviewer = link("reviewer")
     private val approver = link("approver")
@@ -64,6 +90,48 @@ class NativeLinkIndexLookupTest {
     private val byApprover = lookup.copy(indexName = "approver_scope", fields = listOf(approver, scopeKey))
 
     private fun link(name: String) = NativeIndexKey.Link(name, "out_${name}_link", "${name}_link", "Reviewer")
+
+    @Test
+    fun directLinkSwitchIsOptInAndLeavesAttributionAvailable() {
+        open(params(), create = true) { store ->
+            val (target, hit) = store.computeInTransaction { tx ->
+                val reviewer = tx.newEntity("Reviewer")
+                reviewer.id to tx.newIssue(reviewer, 9).id
+            }
+            val attribution = NativeLinkIndexAttribution(lookup.indexName, "Issue", "reviewer")
+            var descriptions = 0
+            store.replaceNativeLinkIndexRegistrations(listOf(NativeLinkIndexRegistration(attribution) {
+                descriptions++
+                lookup
+            }))
+            System.clearProperty(directLink)
+            assertEquals(attribution, store.admittedNativeLinkIndex(lookup.indexName))
+            store.computeInTransaction { tx ->
+                assertLookup(store, tx, target, 9, listOf(hit), indexed = false)
+                assertEquals(0, descriptions)
+
+                System.setProperty(directLink, "true")
+                System.setProperty(directReads, "false")
+                assertLookup(store, tx, target, 9, listOf(hit), indexed = false)
+                assertEquals(0, descriptions)
+
+                System.setProperty(directReads, "true")
+                repeat(2) { assertLookup(store, tx, target, 9, listOf(hit), indexed = true) }
+                assertEquals(1, descriptions)
+
+                val node = NodeFactory.and(NodeFactory.hasLinkTo("reviewer", tx.getEntity(target)), NodeFactory.propEqual("scope", 9))
+                val pending = filter(store, node).iterator()
+                System.setProperty(directLink, "false")
+                assertRoutes(null) {
+                    try {
+                        assertEquals(listOf(hit), pending.asSequence().map { it.id }.toList())
+                    } finally {
+                        pending.dispose()
+                    }
+                }
+            }
+        }
+    }
 
     @Test
     fun ordinaryConjunctionUsesIndexForHitsAndMissesAcrossReopen() {
@@ -160,8 +228,8 @@ class NativeLinkIndexLookupTest {
                 }
             }
             assertEquals(byPriority.indexName, duplicate.indexName)
-            assertEquals(byPriority, store.admittedNativeLinkIndex(duplicate.indexName))
-            assertEquals("priority", store.admittedNativeLinkIndex(duplicate.indexName)?.fields?.first()?.name)
+            assertEquals(NativeLinkIndexAttribution(byPriority.indexName, "Issue", "priority"),
+                store.admittedNativeLinkIndex(duplicate.indexName))
             assertNull(store.admittedNativeLinkIndex(duplicate.indexName.uppercase()))
         }
     }
@@ -434,7 +502,8 @@ class NativeLinkIndexLookupTest {
                 }
                 session.initializeIndicesInTx(schema)
                 for (binding in indexes) {
-                    val fields = binding.fields.map { if (it is NativeIndexKey.Link) "${it.outgoingBag} by value" else it.name }
+                    val fields = binding.fields.scalarFirstNativeIndexKeys { it is NativeIndexKey.Scalar }
+                        .map { if (it is NativeIndexKey.Link) "${it.outgoingBag} by value" else it.name }
                     session.schema.getClass(binding.sourceClass).createIndex(binding.indexName, if (binding.unique) "UNIQUE" else "NOTUNIQUE", null,
                         mapOf("ignoreNullValues" to false), *(if (reversedIndex) fields.reversed() else fields).toTypedArray())
                 }

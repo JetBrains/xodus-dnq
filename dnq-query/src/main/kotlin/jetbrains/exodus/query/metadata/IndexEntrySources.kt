@@ -65,14 +65,14 @@ internal class VerifiedIndexMembership(
     }
 }
 
-/** For a due absence check membership now, but derive its entries only after the build. */
+/** An installed index selected by an explicit integrity diagnostic. */
 internal class IndexEntrySource(
     val name: String, val classes: Set<String>, val fields: List<NativeIndexComponent>,
-    val includesNulls: Boolean, val installed: Boolean
+    val includesNulls: Boolean
 )
 
 /**
- * The phase supplies checked components and exact class scopes. Scan each source extent once,
+ * The diagnostic supplies checked components and exact class scopes. Scan each source extent once,
  * independently of all indexes. No expected key is obtained from an index or its extractor.
  */
 internal fun DatabaseSessionEmbedded.readIndexSources(
@@ -82,7 +82,7 @@ internal fun DatabaseSessionEmbedded.readIndexSources(
     val byClass = mutableMapOf<String, MutableList<IndexEntrySource>>()
     val entries = mutableMapOf<String, MutableSet<NativeIndexEntry>>()
     for (index in plan) {
-        if (index.installed) entries[index.name] = hashSetOf()
+        entries[index.name] = hashSetOf()
         for (name in index.classes) byClass.getOrPut(name) { mutableListOf() }.add(index)
     }
     var checkedFields = 0
@@ -90,19 +90,13 @@ internal fun DatabaseSessionEmbedded.readIndexSources(
         val owner = checkNotNull(schema.getClass(name))
         val links = mutableMapOf<LinkBagByValue, Map<RID, VerifiedIndexBag>>()
         val scalars = mutableMapOf<String, Scalar>()
-        val installedLinks = hashSetOf<LinkBagByValue>()
-        val installed = indexes.filter { it.installed }
         for (index in indexes) for (component in index.fields) when (component) {
-            is LinkBagByValue -> {
-                links.getOrPut(component) {
-                    checkNotNull(bags[IndexBagField(name, component)]) { "Missing membership for $name.$component" }
-                }
-                if (index.installed) installedLinks.add(component)
+            is LinkBagByValue -> links.getOrPut(component) {
+                checkNotNull(bags[IndexBagField(name, component)]) { "Missing membership for $name.$component" }
             }
-            is Scalar -> if (index.installed) scalars[component.property] = component
+            is Scalar -> scalars[component.property] = component
         }
         checkedFields += links.size
-        if (links.isEmpty() && installed.isEmpty()) continue
         val collations = scalars.mapValues { (key, scalar) ->
             val field = checkNotNull(owner.getProperty(key))
             check(field.matchesScalar(key, scalar.binding)) { "Unexpected scalar binding for $name.$key" }
@@ -125,7 +119,7 @@ internal fun DatabaseSessionEmbedded.readIndexSources(
                     values.clear()
                     for ((link, roster) in links) {
                         val bag = checkNotNull(roster[source]) { "Missing membership for $name.${link.property} on $source" }
-                        if (link in installedLinks) values[link.property] = bag.keyChoices()
+                        values[link.property] = bag.keyChoices()
                     }
                     if (scalars.isNotEmpty()) for ((key, entry) in row.rawEntries) {
                         if (key in scalars && entry.exists()) {
@@ -133,7 +127,7 @@ internal fun DatabaseSessionEmbedded.readIndexSources(
                             values[key] = listOf(if (value == null) null else collations.getValue(key).transform(value))
                         }
                     }
-                    for (index in installed) index.addEntries(source, values, entries.getValue(index.name))
+                    for (index in indexes) index.addEntries(source, values, entries.getValue(index.name))
                 }
             }
         }

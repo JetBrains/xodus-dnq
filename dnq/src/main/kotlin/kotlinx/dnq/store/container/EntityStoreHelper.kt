@@ -19,14 +19,17 @@ import com.jetbrains.teamsys.dnq.database.TransientEntityStoreImpl
 import com.jetbrains.teamsys.dnq.database.TransientSortEngineImpl
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import jetbrains.exodus.entitystore.youtrackdb.NativeIndexKey
+import jetbrains.exodus.entitystore.youtrackdb.NativeLinkIndexAttribution
 import jetbrains.exodus.entitystore.youtrackdb.NativeLinkIndexLookup
+import jetbrains.exodus.entitystore.youtrackdb.NativeLinkIndexRegistration
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProvider
 import jetbrains.exodus.entitystore.youtrackdb.YTDBPersistentEntityStore
 import jetbrains.exodus.entitystore.youtrackdb.YTDBSchemaBuddyImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.edgeClassName
 import jetbrains.exodus.query.metadata.EntityMetaData
 import jetbrains.exodus.query.metadata.YTDBModelMetaData
-import jetbrains.exodus.query.metadata.deferredNativeLinkIndex
+import jetbrains.exodus.query.metadata.legacyIndexName
+import jetbrains.exodus.query.metadata.nativeIndexPropertyName
 import jetbrains.exodus.query.metadata.toYouTrackDbProperty
 import kotlinx.dnq.store.XdQueryEngine
 
@@ -45,7 +48,7 @@ fun createTransientEntityStore(
         this.persistentStore = oStore
         this.modelMetaData = YTDBModelMetaData(databaseProvider, schemaBuddy).apply {
             nativeIndexesChanged = { entities ->
-                oStore.replaceNativeLinkIndexLookups(entities.nativeLookups())
+                oStore.replaceNativeLinkIndexRegistrations(entities.nativeLinkIndexRegistrations())
             }
         }
         this.queryEngine = XdQueryEngine(store).apply {
@@ -55,25 +58,32 @@ fun createTransientEntityStore(
 }
 
 /** Only publish complete indexes: dynamic association installation can visit the ends separately. */
-private fun Collection<EntityMetaData>.nativeLookups(): List<NativeLinkIndexLookup> = buildList {
-    for (entity in this@nativeLookups) {
-        nextIndex@ for (index in entity.ownIndexes) {
-            if (index.fields.all { it.isProperty }) continue
-            val physical = index.deferredNativeLinkIndex(entity.type)
-            val properties = physical.properties.iterator()
-            val keys = ArrayList<NativeIndexKey>(index.fields.size)
-            for (field in index.fields) {
-                val name = field.name
-                val property = properties.next()
-                if (field.isProperty) {
-                    val type = entity.getPropertyMetaData(name)?.toYouTrackDbProperty()?.type ?: continue@nextIndex
-                    keys.add(NativeIndexKey.Scalar(name, type, type == PropertyType.STRING))
-                } else {
-                    val end = entity.getAssociationEndMetaData(name) ?: continue@nextIndex
-                    keys.add(NativeIndexKey.Link(name, property, edgeClassName(name), end.oppositeEntityMetaData.type))
+private fun Collection<EntityMetaData>.nativeLinkIndexRegistrations(): List<NativeLinkIndexRegistration> = buildList {
+    for (entity in this@nativeLinkIndexRegistrations) {
+        for (index in entity.ownIndexes) {
+            val fields = index.fields
+            if (fields.all { it.isProperty } || fields.any { field ->
+                    if (field.isProperty) entity.getPropertyMetaData(field.name) == null
+                    else entity.getAssociationEndMetaData(field.name) == null
                 }
-            }
-            add(NativeLinkIndexLookup(physical.indexName, entity.type, keys, physical.unique))
+            ) continue
+            val unique = index.isUnique
+            val properties = fields.map { it.nativeIndexPropertyName() }
+            val name = legacyIndexName(entity.type, properties, unique)
+            val attribution = NativeLinkIndexAttribution(name, entity.type, fields.first().name)
+            add(NativeLinkIndexRegistration(attribution) describe@{
+                val keys = fields.mapIndexed { i, field ->
+                    val logical = field.name
+                    if (field.isProperty) {
+                        val type = entity.getPropertyMetaData(logical)?.toYouTrackDbProperty()?.type ?: return@describe null
+                        NativeIndexKey.Scalar(logical, type, type == PropertyType.STRING)
+                    } else {
+                        val end = entity.getAssociationEndMetaData(logical) ?: return@describe null
+                        NativeIndexKey.Link(logical, properties[i], edgeClassName(logical), end.oppositeEntityMetaData.type)
+                    }
+                }
+                NativeLinkIndexLookup(name, attribution.sourceClass, keys, unique)
+            })
         }
     }
 }

@@ -206,7 +206,7 @@ class DeclarationIndexDefinitionComparisonTest {
                     *arrayOf("code", "out_S__local_link by value"))
                 owner.createIndex("Sub_rank", "NOTUNIQUE", null, options, *arrayOf("rank"))
                 if (installLater) session.schema.getClass("Sibling").createIndex(
-                    "Sibling_code_out_Sibling__other_link", "NOTUNIQUE", null, options, *arrayOf("out_Sibling__other_link by value", "code")
+                    "Sibling_code_out_Sibling__other_link", "NOTUNIQUE", null, options, *arrayOf("code", "out_Sibling__other_link by value")
                 )
                 session.beginReadOnly()
                 try {

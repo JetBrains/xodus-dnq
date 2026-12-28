@@ -224,6 +224,44 @@ class YouTrackDbRelationshipEditPlanTest {
     }
 
     @Test
+    fun reciprocalReplacementCannotDisplaceAnOwnerWithARequiredLink() = store {
+        val capture = reciprocalModel(ownerBounds = _1)
+        val ownerSlot = LinkSlotId("Owner", "link")
+        val backSlot = LinkSlotId("Target", "back")
+        val selections = listOf(selection("Owner", "link"), selection("Target", "back"))
+        candidateWrite {
+            candidateSetup(capture, selections)
+            val first = candidateVertex("Owner", 1, "first")
+            val displaced = candidateVertex("Owner", 2, "displaced")
+            val old = candidateVertex("Target", 1, "old")
+            val replacement = candidateVertex("Target", 2, "replacement")
+            first.addEdge(old, "Owner__link_link")
+            old.addEdge(first, "Target__back_link")
+            displaced.addEdge(replacement, "Owner__link_link")
+            replacement.addEdge(displaced, "Target__back_link")
+        }
+        candidateWrite {
+            val first = candidateRow("Owner", "first")
+            val displaced = candidateRow("Owner", "displaced")
+            val old = candidateRow("Target", "old")
+            val replacement = candidateRow("Target", "replacement")
+            val view = view(capture, selections)
+            val before = view.stamp()
+
+            assertFailsWith<IllegalArgumentException> {
+                YouTrackDbRelationshipWriter(this).apply(
+                    YouTrackDbRelationshipEditPlan.set(view, first, ownerSlot, replacement))
+            }
+
+            assertEquals(before, view.stamp())
+            assertEquals(listOf(old.identity), view.targets(first, ownerSlot).map { it.asOId() })
+            assertEquals(listOf(replacement.identity), view.targets(displaced, ownerSlot).map { it.asOId() })
+            assertEquals(listOf(first.identity), view.targets(old, backSlot).map { it.asOId() })
+            assertEquals(listOf(displaced.identity), view.targets(replacement, backSlot).map { it.asOId() })
+        }
+    }
+
+    @Test
     fun absentReciprocalAndWrongClassNewOperandAreRejectedBeforeAnyWrite() = store {
         val capture = reciprocalModel()
         val selections = listOf(selection("Owner", "link"), selection("Target", "back"))
@@ -245,10 +283,7 @@ class YouTrackDbRelationshipEditPlanTest {
             assertContains(assertFailsWith<IllegalStateException> {
                 YouTrackDbRelationshipEditPlan.set(view, wrong, LinkSlotId("Owner", "link"), source)
             }.message.orEmpty(), "CONFLICT")
-            // The empty back end has an unpaired incoming edge from the other direction.
-            assertContains(assertFailsWith<IllegalArgumentException> {
-                YouTrackDbRelationshipEditPlan.clear(view, target, LinkSlotId("Target", "back"))
-            }.message.orEmpty(), "reciprocal")
+            // The forward edge targeted by these operations has no matching logical inverse.
             assertContains(assertFailsWith<IllegalArgumentException> {
                 YouTrackDbRelationshipEditPlan.set(view, source, LinkSlotId("Owner", "link"), validNew)
             }.message.orEmpty(), "reciprocal")
@@ -401,10 +436,10 @@ class YouTrackDbRelationshipEditPlanTest {
                 DeclarationPropertyId("Parent", "beta"), null, _0_1, ChildEnd, CLEAR, FAIL, NATURAL)))
     ))
 
-    private fun reciprocalModel() = candidateCapture(listOf(
+    private fun reciprocalModel(ownerBounds: AssociationEndCardinality = _0_1) = candidateCapture(listOf(
         TypeDeclaration("Owner", false, emptyList(), NATURAL, endpoints = listOf(
             EndpointDeclaration(DeclarationPropertyId("Owner", "link"), "link", null, "Target",
-                DeclarationPropertyId("Target", "back"), null, _0_1, UndirectedAssociationEnd, CLEAR, FAIL, NATURAL))),
+                DeclarationPropertyId("Target", "back"), null, ownerBounds, UndirectedAssociationEnd, CLEAR, FAIL, NATURAL))),
         TypeDeclaration("Target", false, emptyList(), NATURAL, endpoints = listOf(
             EndpointDeclaration(DeclarationPropertyId("Target", "back"), "back", null, "Owner",
                 DeclarationPropertyId("Owner", "link"), null, _0_1, UndirectedAssociationEnd, CLEAR, FAIL, NATURAL)))

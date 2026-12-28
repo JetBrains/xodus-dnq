@@ -106,80 +106,64 @@ internal class BoundPhaseIndex(val modeled: PhysicalIndexDefinition, val native:
     fun compare(view: PhysicalIndexView) = if (native == null) view.compareScalarOnVertexScope(modeled) else view.compareNative(native)
 }
 
-internal class BoundIndexPhase(
-    val indexes: List<BoundPhaseIndex>,
-    val readMembership: (Set<String>) -> VerifiedIndexMembership
-)
-
 /**
- * The caller supplies exclusivity from preparation through verification. Resolve every declaration
- * again in each committed view. No prior comparison, entry set or registration authorizes a build.
- * An empty selection verifies only, including after scripts or on reopen.
+ * Compare the plan's catalog definitions, build missing selections, and check each new definition
+ * in a fresh view. Trust native population and uniqueness enforcement; neither path reads contents.
+ * The caller owns exclusive access and readiness after an uncertain operation. [beforeCreate]
+ * may persist that obligation but must not change the prepared schema or leave a transaction open.
  */
 internal fun DatabaseSessionEmbedded.buildVerifiedIndexPhase(
     selected: Set<String>,
     requiredInstalled: Set<String>,
-    resolve: (PhysicalIndexView) -> BoundIndexPhase,
+    resolve: (PhysicalIndexView) -> List<BoundPhaseIndex>,
+    beforeCreate: (String) -> Unit = {},
     duplicate: (ModelIndexDefinition, RecordDuplicatedException) -> Throwable
 ) {
     check(!isTxActive) { "A verified index phase requires a fresh committed view" }
     require(selected.none { it in requiredInstalled }) { "Cannot select an earlier required index" }
     val due = selected + requiredInstalled
-    fun inspect(mayCreate: Set<String>): List<BoundPhaseIndex> = withTx {
+    val missing = withTx {
         val origin = CommittedIndexView(this)
         inPhysicalIndexView({ throw it.rejection("catalog") }) { view ->
-            val phase = resolve(view)
+            val indexes = resolve(view)
             origin.requireCurrent(this)
             val names = HashSet<String>()
             val missing = mutableListOf<BoundPhaseIndex>()
-            val sources = mutableListOf<IndexEntrySource>()
-            for (index in phase.indexes) {
+            for (index in indexes) {
                 val name = index.name
                 require(names.add(name)) { "Conflicting index name '$name'" }
                 val result = index.compare(view)
                 when (result.status) {
                     COMPATIBLE -> Unit
-                    CONFIRMED_MISSING -> if (name in due) {
-                        check(name in mayCreate) { "Required index '$name' is missing" }
-                        missing.add(index)
+                    CONFIRMED_MISSING -> {
+                        check(name !in requiredInstalled) { "Required index '$name' is missing" }
+                        if (name in selected) missing.add(index)
                     }
                     INCOMPATIBLE, UNVERIFIABLE -> throw result.rejection(name)
                 }
-                if (name !in due) continue
-                val backing = index.modeled.backing
-                val classes = when (val scope = view.nativeSourceScope(backing.owner, emptySet())) {
-                    is NativeIndexScopeCheck.Resolved -> scope.sourceClasses
-                    is NativeIndexScopeCheck.Rejected -> throw scope.check.rejection(name)
-                }
-                val fields = index.native?.components ?: backing.fields.map { NativeIndexComponent.Scalar(it) }
-                sources.add(IndexEntrySource(name, classes, fields, backing.includesNulls, result.status == COMPATIBLE))
             }
             require(names.containsAll(due)) { "Unknown index phase names: ${due - names}" }
-            val membership = phase.readMembership(due)
-            origin.requireCurrent(this)
-            for ((name, entries) in readIndexSources(sources, membership)) {
-                when (val check = view.compareEntries(name, entries)) {
-                    NativeIndexEntryCheck.Verified -> Unit
-                    is NativeIndexEntryCheck.DefinitionRejected -> throw check.check.rejection(name)
-                    is NativeIndexEntryCheck.Unreadable -> throw IllegalStateException("Cannot verify '$name'", check.cause)
-                    is NativeIndexEntryCheck.Different -> error("Incomplete or unexpected index entries for '$name': $check")
-                }
-            }
             origin.requireCurrent(this)
             missing
         }
     }
-
-    val missing = inspect(selected)
     for (index in missing) {
+        beforeCreate(index.name)
+        check(!isTxActive) { "Non-transactional index creation requires no active transaction" }
         try {
             createPhysicalIndex(index.modeled, Creation.VERIFIED, index.native)
         } catch (failure: RecordDuplicatedException) {
             if (failure.indexName != index.name || !index.modeled.backing.unique) throw failure
             throw duplicate(index.modeled.backing, failure)
         }
+        // Verify this DDL before the caller advances its durable obligation to another name.
+        withTx {
+            inPhysicalIndexView({ throw it.rejection(index.name) }) { view ->
+                val result = index.compare(view)
+                if (result.status != COMPATIBLE) throw result.rejection(index.name)
+            }
+        }
     }
-    if (missing.isNotEmpty()) inspect(emptySet())
 }
 
 internal fun IndexDefinitionCheck.rejection(name: String) =

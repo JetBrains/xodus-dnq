@@ -70,12 +70,11 @@ class ScalarSchemaMigrationDiskTest {
         val target = capture()
         val v1 = target.onlyLabel()
         val params = databaseParams()
-        val plan = open(params, create = true) { session ->
+        open(params, create = true) { session ->
             session.seed()
             session.read {
                 val loaded = session.stats.loadedRecords
                 val unchanged = ScalarSchemaMigration.preflight(v1, session)
-                unchanged.verifyPersisted(session)
                 assertFalse(unchanged.needsPreparation || unchanged.needsFinalization)
                 assertEquals(loaded, session.stats.loadedRecords)
             }
@@ -86,7 +85,6 @@ class ScalarSchemaMigrationDiskTest {
                 session.assertSchema(required = false)
                 assertEquals(mapOf<String, String?>("parent" to null, "child" to null), session.references())
             }
-            pending
         }
         open(params) { session ->
             val restart = session.read { ScalarSchemaMigration.preflight(target, session) }
@@ -95,7 +93,6 @@ class ScalarSchemaMigrationDiskTest {
             assertEquals(setOf("label", "reference", "memo"), restart.writableFields.getValue("ChildLedger"))
             session.withTx {
                 for (row in session.rows()) row.setProperty("reference", row.label().uppercase())
-                // A transaction-local insertion must participate in the final check too.
                 session.newVertex("ChildLedger").apply {
                     setProperty("label", "new")
                     setProperty("reference", "NEW")
@@ -105,7 +102,6 @@ class ScalarSchemaMigrationDiskTest {
         }
         open(params) { session ->
             session.read {
-                plan.verifyPersisted(session)
                 session.assertSchema(required = true)
                 assertEquals(mapOf<String, String?>("parent" to "PARENT", "child" to "CHILD", "new" to "NEW"),
                     session.references())
@@ -117,7 +113,7 @@ class ScalarSchemaMigrationDiskTest {
     }
 
     @Test
-    fun relaxesOnlyTheModeledSlotAndRollsBackOnFailedStrengthening() = withPreparationHierarchy {
+    fun relaxesOnlyTheModeledSlotAndRollsBackOnAbort() = withPreparationHierarchy {
         val capture = capture()
         val target = capture.copy(declarations = capture.declarations.copy(types = capture.declarations.types.mapValues { (_, cls) ->
             cls.copy(scalars = cls.scalars.map {
@@ -154,7 +150,8 @@ class ScalarSchemaMigrationDiskTest {
             assertEquals(setOf("label", "reference", "memo"), plan.writableFields.getValue("ChildLedger"))
             session.withTx(plan::prepare)
 
-            val failure = assertFailsWith<IllegalStateException> {
+            val failure = IllegalStateException("migration aborted")
+            val raised = assertFailsWith<IllegalStateException> {
                 session.withTx {
                     assertEquals(strict, session.flags("label"))
                     assertEquals(optional, session.flags("reference"))
@@ -164,17 +161,12 @@ class ScalarSchemaMigrationDiskTest {
                     val parent = session.rows().single { it.label() == "parent" }
                     parent.removeProperty<String>("label")
                     parent.setProperty("reference", "PARENT")
-                    try {
-                        plan.finalizeSchema(session)
-                    } catch (failure: IllegalStateException) {
-                        assertEquals(optional, session.flags("reference"))
-                        throw failure
-                    }
+                    throw failure
                 }
             }
-            assertTrue(failure.message.orEmpty().startsWith("Required scalar Ledger.reference missing"), failure.toString())
+            assertEquals(failure, raised)
         }
-        val retry = open(params) { session ->
+        open(params) { session ->
             val plan = session.read {
                 assertEquals(strict, session.flags("label"))
                 assertEquals(strict, session.flags("memo"))
@@ -202,16 +194,13 @@ class ScalarSchemaMigrationDiskTest {
                 }
                 plan.finalizeSchema(session)
             }
-            plan
         }
         open(params) { session ->
             session.read {
                 val before = session.stats.loadedRecords
                 val unchanged = ScalarSchemaMigration.preflight(target, session)
                 assertFalse(unchanged.needsPreparation || unchanged.needsRelaxation || unchanged.needsFinalization)
-                unchanged.verifyPersisted(session)
                 assertEquals(before, session.stats.loadedRecords)
-                retry.verifyPersisted(session)
                 assertEquals(optional, session.flags("label"))
                 assertEquals(strict, session.flags("reference"))
                 assertEquals(strict, session.flags("memo"))
@@ -245,48 +234,29 @@ class ScalarSchemaMigrationDiskTest {
     }
 
     @Test
-    fun rejectsUntouchedInvalidDescendantBeforeTighteningOrCommittingEdits() = withPreparationHierarchy {
+    fun tightensNativeFlagsWithoutValidatingUntouchedDescendantStrings() = withPreparationHierarchy {
         val target = capture()
         val params = databaseParams()
         open(params, create = true) { session ->
             session.seed()
             val plan = session.read { ScalarSchemaMigration.preflight(target, session) }
+            assertEquals(setOf("label", "reference"), plan.requirements.onWrite.getValue("ChildLedger"))
             session.withTx(plan::prepare)
-            val failure = assertFailsWith<IllegalStateException> {
-                session.withTx {
-                    session.rows().single { it.getProperty<String>("label") == "parent" }
-                        .setProperty("reference", "PARENT")
-                    try {
-                        plan.finalizeSchema(session)
-                    } catch (failure: IllegalStateException) {
-                        session.assertSchema(required = false)
-                        throw failure
-                    }
-                }
+            session.withTx {
+                for (row in session.rows()) row.setProperty("reference", if (row.label() == "parent") "PARENT" else "")
             }
-            assertTrue(failure.message.orEmpty().startsWith("Required scalar Ledger.reference missing"), failure.toString())
-
-            // An invalid insert must be found in finalizeSchema, not only by native commit.
-            val pendingInvalid = assertFailsWith<IllegalStateException> {
-                session.withTx {
-                    for (row in session.rows()) row.setProperty("reference", "filled")
-                    session.newVertex("ChildLedger").setProperty("label", "pending")
-                    plan.finalizeSchema(session)
-                }
-            }
-            assertTrue(pendingInvalid.message.orEmpty().startsWith("Required scalar Ledger.reference missing"),
-                pendingInvalid.toString())
+            session.withTx(plan::finalizeSchema)
         }
         open(params) { session ->
             session.read {
-                session.assertSchema(required = false)
-                assertEquals(mapOf<String, String?>("parent" to null, "child" to null), session.references())
+                session.assertSchema(required = true)
+                assertEquals(mapOf("parent" to "PARENT", "child" to ""), session.references())
             }
         }
     }
 
     @Test
-    fun rejectsTypeDriftAndUndeclaredValuesBeforePreparation() = withPreparationHierarchy {
+    fun rejectsTypeDriftButLeavesRawNameReuseToNativePreparation() = withPreparationHierarchy {
         val target = capture()
         val params = databaseParams()
         open(params, create = true) { session ->
@@ -310,15 +280,75 @@ class ScalarSchemaMigrationDiskTest {
             session.withTx {
                 session.rows().single { it.getProperty<String>("label") == "child" }.setProperty("memo", "retained")
             }
-            val failure = assertFailsWith<IllegalStateException> {
-                session.read { ScalarSchemaMigration.preflight(target, session) }
+            val plan = session.read {
+                val before = session.stats.loadedRecords
+                ScalarSchemaMigration.preflight(target, session).also {
+                    assertEquals(before, session.stats.loadedRecords)
+                }
             }
-            assertTrue(failure.message.orEmpty().contains("Undeclared scalar Ledger.memo already has storage"))
+            session.withTx(plan::prepare)
             session.read {
-                assertNull(session.schema.getClass("Ledger").getProperty("reference"))
-                assertNull(session.schema.getClass("Ledger").getProperty("memo"))
-                assertEquals("retained", session.rows().single { it.getProperty<String>("label") == "child" }
-                    .getProperty<String>("memo"))
+                assertEquals(STRING, session.schema.getClass("Ledger").getProperty("memo").type)
+                assertEquals("retained", session.rows().single { it.label() == "child" }.getProperty<String>("memo"))
+            }
+        }
+    }
+
+    @Test
+    fun obsoleteDeclarationsAreRelaxedThenOptionallyDroppedWithoutErasingValues() = withPreparationHierarchy {
+        val target = capture().onlyLabel()
+        for (remove in listOf(false, true)) {
+            val params = databaseParams()
+            val policy = MigrationCleanupPolicy(removeObsoleteScalarDeclarations = remove,
+                isClientProperty = { owner, name -> owner == "Ledger" && name == "client" })
+            open(params, create = true) { session ->
+                session.seed()
+                session.withTx {
+                    val root = session.schema.getClass("Ledger")
+                    val obsolete = root.createProperty("memo", STRING)
+                    val client = root.createProperty("client", STRING)
+                    for (row in session.rows()) {
+                        row.setProperty("memo", row.label())
+                        row.setProperty("client", "client value")
+                    }
+                    obsolete.setMandatory(true).setNotNull(true)
+                    client.setMandatory(true).setNotNull(true)
+                }
+                val plan = session.read {
+                    assertFailsWith<IllegalStateException> {
+                        ScalarSchemaMigration.preflight(target, session, cleanup = policy)
+                    }
+                    val before = session.stats.loadedRecords
+                    ScalarSchemaMigration.preflight(target, session, cleanup = policy, allowCleanup = true).also {
+                        assertEquals(before, session.stats.loadedRecords)
+                    }
+                }
+                assertEquals(remove, plan.needsCleanup)
+                assertTrue(plan.needsRelaxation)
+                assertEquals(setOf("label"), plan.writableFields.getValue("ChildLedger"))
+                session.withTx {
+                    plan.relaxSchema(session)
+                    val memo = session.schema.getClass("ChildLedger").getProperty("memo")
+                    assertFalse(memo.isMandatory || memo.isNotNull)
+                    assertEquals("child", session.rows().single { it.label() == "child" }.getProperty<String>("memo"))
+                    session.newVertex("ChildLedger").apply {
+                        setProperty("label", "new")
+                        setProperty("client", "client value")
+                    }
+                }
+                plan.cleanup(session)
+            }
+            open(params) { session ->
+                session.read {
+                    val open = ScalarSchemaMigration.preflight(target, session, cleanup = policy)
+                    assertFalse(open.needsRelaxation || open.needsCleanup)
+                    val root = session.schema.getClass("Ledger")
+                    assertEquals(remove, root.getProperty("memo") == null)
+                    assertTrue(root.getProperty("label").isMandatory)
+                    assertTrue(root.getProperty("client").isMandatory)
+                    assertEquals(mapOf("parent" to "parent", "child" to "child", "new" to null),
+                        session.rows().associate { it.label() to it.getProperty<String>("memo") })
+                }
             }
         }
     }
@@ -345,10 +375,9 @@ class ScalarSchemaMigrationDiskTest {
                     session.withTx {
                         for (row in session.rows()) row.setProperty("memo", row.label().uppercase())
                     }
-                    session.read { plan.verifyPersisted(session) }
                 }
             }
-            val plan = open(params) { session ->
+            open(params) { session ->
                 val upgrade = session.read {
                     ScalarSchemaMigration.preflight(v3, session, historical = if (stepped) consume else produce)
                 }
@@ -364,17 +393,14 @@ class ScalarSchemaMigrationDiskTest {
                     }
                     upgrade.finalizeSchema(session)
                 }
-                upgrade
             }
             open(params) { session ->
                 session.read {
                     val loaded = session.stats.loadedRecords
-                    val unchanged = ScalarSchemaMigration.preflight(v3, session, historical = retain)
-                    assertFalse(unchanged.needsPreparation || unchanged.needsFinalization)
+                    val unchanged = ScalarSchemaMigration.preflight(v3, session, historical = retain, allowCleanup = true)
+                    assertFalse(unchanged.needsPreparation || unchanged.needsFinalization || unchanged.needsCleanup)
                     assertEquals(setOf("label", "reference"), unchanged.writableFields.getValue("ChildLedger"))
-                    unchanged.verifyPersisted(session)
                     assertEquals(loaded, session.stats.loadedRecords)
-                    plan.verifyPersisted(session)
                     session.assertSchema(required = true)
                     val names = mapOf<String, String?>("parent" to "PARENT", "child" to "CHILD")
                     assertEquals(names, session.references())
@@ -411,7 +437,6 @@ class ScalarSchemaMigrationDiskTest {
             assertFalse(plan.needsPreparation || plan.needsFinalization)
             session.withTx(plan::prepare)
             session.read {
-                plan.verifyPersisted(session)
                 val root = session.schema.getClass("Ledger")
                 assertTrue(root.getProperty("reference").isMandatory)
                 assertNull(root.getProperty("memo"))
@@ -442,7 +467,7 @@ class ScalarSchemaMigrationDiskTest {
     }
 
     @Test
-    fun refusesMissingConsumerStorageAndUnapprovedOrIncompatibleIntermediateBeforePreparation() = withPreparationHierarchy {
+    fun validatesHistoricalDeclarationsWithoutScanningUndeclaredValues() = withPreparationHierarchy {
         val target = capture()
         val v2 = target.keepingScalars("label", "memo")
         val v3 = target.keepingScalars("label", "reference")
@@ -470,11 +495,17 @@ class ScalarSchemaMigrationDiskTest {
             session.withTx {
                 session.rows().single { it.label() == "child" }.setProperty("memo", 12)
             }
-            rejects(plan(IntermediateScalarNeed.PRODUCE), "Undeclared scalar Ledger.memo already has storage")
+            session.read {
+                val loaded = session.stats.loadedRecords
+                val producer = ScalarSchemaMigration.preflight(v3, session, historical = plan(IntermediateScalarNeed.PRODUCE))
+                assertTrue(producer.needsPreparation)
+                assertEquals(loaded, session.stats.loadedRecords)
+            }
             session.withTx { session.schema.getClass("Ledger").createProperty("memo", INTEGER) }
             rejects(plan(IntermediateScalarNeed.CONSUME), "Unsupported scalar change")
-            rejects(emptyList(), "Unsupported stored fields")
             session.read {
+                val ordinary = ScalarSchemaMigration.preflight(v3, session)
+                assertFalse("memo" in ordinary.writableFields.getValue("ChildLedger"))
                 assertEquals(INTEGER, session.schema.getClass("Ledger").getProperty("memo").type)
                 assertEquals(12, session.rows().single { it.label() == "child" }.getProperty<Int>("memo"))
             }
@@ -517,7 +548,6 @@ class ScalarSchemaMigrationDiskTest {
                     val plan = ScalarSchemaMigration.preflight(target, session, relationship = active)
                     assertFalse(plan.needsPreparation || plan.needsFinalization)
                     assertEquals(setOf("label"), plan.writableFields.getValue("ChildLedger"))
-                    plan.verifyPersisted(session)
                 }
                 assertEquals(loaded, session.stats.loadedRecords)
                 val failure = assertFailsWith<IllegalStateException> {
@@ -526,7 +556,7 @@ class ScalarSchemaMigrationDiskTest {
                 assertTrue(failure.message.orEmpty().contains("Unsupported class roster"), failure.toString())
                 assertEquals(original, listOf(session.edgeRows("reviewer_link"), session.edgeRows("project_link")))
             }
-            session.withTx { session.schema.getClass("Observer").createProperty("unexplained", STRING) }
+            session.withTx { session.schema.getClass("Observer").createProperty("out_unexplained_link", STRING) }
             session.assertRefusal(target, "Unsupported stored fields on Observer")
         }
     }

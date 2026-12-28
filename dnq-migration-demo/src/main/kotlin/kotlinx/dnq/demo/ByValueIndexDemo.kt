@@ -267,7 +267,7 @@ private fun DatabaseSessionEmbedded.issueIds(): Map<String, String> = activeTran
 
 private fun DatabaseSessionEmbedded.reviewerBackings() =
     sharedContext.indexManager.getClassInvolvedIndexes(this, "Issue", setOf(OUTGOING, "scope"))
-        .filter { it.definition.className == "Issue" && it.definition.fieldsToIndex == listOf("$OUTGOING by value", "scope") }
+        .filter { it.definition.className == "Issue" && it.definition.fieldsToIndex == listOf("scope", "$OUTGOING by value") }
 
 private fun TransientEntityStoreImpl.checkReviewerQueries(
     expected: Map<String, Assignment>, originalIds: Map<String, String>?,
@@ -283,22 +283,24 @@ private fun TransientEntityStoreImpl.checkReviewerQueries(
     }
     val index = session.reviewerBackings().single()
     check(index.type == "UNIQUE" && !index.definition.isNullValuesIgnored) { "Unexpected reviewer index definition" }
-    println("${index.name}: UNIQUE ($OUTGOING BY VALUE, scope)")
+    println("${index.name}: UNIQUE (scope, $OUTGOING BY VALUE)")
 
     val reviewers = IndexedReviewer.all().toList().sortedBy { it.name }
     val route = "NativeLinkIndex(${index.name})"
     val scopes = expected.values.mapTo(sortedSetOf()) { it.scope }
-    GremlinQueryCollector.withCollection {
-        for (reviewer in reviewers) {
-            for (scope in scopes) {
-                val before = GremlinQueryCollector.snapshot()
-                val rows = IndexedReview.filter { (it.reviewer eq reviewer) and (it.scope eq scope) }.toList()
-                check(GremlinQueryCollector.countSince(before) { it == route } == 1) {
-                    "DNQ lookup for (${reviewer.name}, $scope) did not execute $route exactly once"
+    withDemoNativeLinkReads {
+        GremlinQueryCollector.withCollection {
+            for (reviewer in reviewers) {
+                for (scope in scopes) {
+                    val before = GremlinQueryCollector.snapshot()
+                    val rows = IndexedReview.filter { (it.reviewer eq reviewer) and (it.scope eq scope) }.toList()
+                    check(GremlinQueryCollector.countSince(before) { it == route } == 1) {
+                        "DNQ lookup for (${reviewer.name}, $scope) did not execute $route exactly once"
+                    }
+                    val fromScan = issues.filter { it.scope == scope && it.reviewer == reviewer }.map { it.entityId }
+                    check(rows.map { it.entityId } == fromScan) { "Unexpected DNQ lookup for (${reviewer.name}, $scope)" }
+                    println("(${reviewer.name}, $scope) -> ${rows.map { it.name }}")
                 }
-                val fromScan = issues.filter { it.scope == scope && it.reviewer == reviewer }.map { it.entityId }
-                check(rows.map { it.entityId } == fromScan) { "Unexpected DNQ lookup for (${reviewer.name}, $scope)" }
-                println("(${reviewer.name}, $scope) -> ${rows.map { it.name }}")
             }
         }
     }

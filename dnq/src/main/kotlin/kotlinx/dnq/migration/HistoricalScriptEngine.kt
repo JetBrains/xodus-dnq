@@ -111,8 +111,8 @@ internal class HistoricalScriptEngine(
         operationLocalLink: ExistingRelationshipMove.OperationLocalScope?,
         requiredFields: Map<String, Set<String>>,
         invoke: Run.(S) -> Unit,
-    ): ExistingRelationshipMove.Outcome? {
-        if (scripts.isEmpty() && targets.isEmpty() && !operationLocalLink.requiresFinish()) return null
+    ) {
+        if (scripts.isEmpty() && targets.isEmpty() && !operationLocalLink.requiresFinish()) return
         check(executingRun.get() == null) { "Historical script runs cannot overlap on one thread" }
         val run = Run(
             session, owner, writableFields.mapValues { it.value.toSet() }, undeclaredFields,
@@ -136,7 +136,7 @@ internal class HistoricalScriptEngine(
                 }
             }
             run.complete()
-            return run.relationshipOutcome()
+            run.finishRelationships()
         } catch (failure: Throwable) {
             // A preflight or completion error is not a failure of an individual script.
             throw run.invalidate(failure)
@@ -206,10 +206,11 @@ internal class HistoricalScriptEngine(
             }
         }
 
-        fun relationshipOutcome(): ExistingRelationshipMove.Outcome? =
+        fun finishRelationships() {
             if (operationLocalOperations != null || operationLocalLink.requiresFinish()) {
                 withRelationship { operationLocalOperations().finish() }
-            } else null
+            }
+        }
 
         private fun relationshipVertex(handle: MigrationRow): VertexEntityImpl {
             require(handle is NativeRow) { "Relationship endpoint belongs to another script attempt" }
@@ -611,9 +612,9 @@ internal class HistoricalScriptEngine(
                 } else destination(name, shape)
                 val next = writableValue(name, type, value)
                 if (next == null) clear(name)
-                else change(name, slot, shape, next) { row.setProperty(slot, next, scalarType(type)) }
+                else change(name, slot, shape) { row.setProperty(slot, next, scalarType(type)) }
 
-                // Track only changed rows; finalization covers any required checks on untouched rows.
+                // The migration author owns backfill coverage of untouched rows.
                 // A later script may repair a null or empty write before completion.
                 if (requiredFields.isEmpty()) return
                 if (isEmptyPrimitiveProperty(next)) {
@@ -635,7 +636,7 @@ internal class HistoricalScriptEngine(
                 checkActive()
                 val slot = destination(name, shape)
                 if (next.isEmpty()) return clear(name)
-                change(name, slot, shape, next) { row.newEmbeddedSet<Any>(slot, scalarType(type)).addAll(next) }
+                change(name, slot, shape) { row.newEmbeddedSet<Any>(slot, scalarType(type)).addAll(next) }
             }
 
             private fun clear(name: String) = mutate {
@@ -654,7 +655,6 @@ internal class HistoricalScriptEngine(
                 row.removeProperty<Any?>(slot)
                 afterNativeWrite()
                 checkActive()
-                check(row.field(slot) == null) { "Native removal failed: ${row.schemaClassName}.$slot" }
             }
 
             override fun addMember(name: String, type: KClass<*>, value: Any): Boolean =
@@ -674,8 +674,7 @@ internal class HistoricalScriptEngine(
                     clear(name)
                     return true
                 }
-                val next = if (add) current + item else current - item
-                change(name, slot, shape, next) {
+                change(name, slot, shape) {
                     val stored = row.getEmbeddedSet<Any>(slot)
                     if (add) (stored ?: row.newEmbeddedSet(slot, scalarType(type))).add(item)
                     else checkNotNull(stored).remove(item)
@@ -737,17 +736,12 @@ internal class HistoricalScriptEngine(
                 return slot
             }
 
-            private inline fun change(name: String, slot: String, shape: ValueType, expected: Any, edit: () -> Unit) =
+            private inline fun change(name: String, slot: String, shape: ValueType, edit: () -> Unit) =
                 mutate {
                     edit()
                     if (slot != name) pending.getOrPut(row.identity) { mutableMapOf() }[name] = shape
                     afterNativeWrite()
                     checkActive()
-                    val entry = checkNotNull(row.field(slot))
-                    checkStored(name, shape, entry)
-                    check(entry.value == expected) {
-                        "Native write did not store the requested value: ${row.schemaClassName}.$name"
-                    }
                     if (slot == name) retire(name)
                 }
 
@@ -755,7 +749,6 @@ internal class HistoricalScriptEngine(
                 checkActive()
                 try {
                     edit()
-                    operationLocalOperations?.scalarChanged()
                 } catch (failure: Throwable) {
                     throw invalidate(failure)
                 }

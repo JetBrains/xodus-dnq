@@ -87,11 +87,10 @@ class HistoricalReviewerScriptsTest {
                 assertPersisted("old", reviewerName = null)
                 val state = scripts.readState(this)
                 assertEquals(listOf("move-reviewer", "derive-reviewer-name"), state.pendingIds)
-                assertNull(state.relationshipReceipt)
             }
             candidateWrite {
                 val tx = activeTransaction
-                assertNull(scripts.runPending(this, writes, operationLocalLink = groups.acquireOriginal(this)))
+                scripts.runPending(this, writes, operationLocalLink = groups.acquireOriginal(this))
                 assertSame(tx, activeTransaction)
             }
         }
@@ -100,13 +99,12 @@ class HistoricalReviewerScriptsTest {
                 assertPersisted("new", reviewerName = "new")
                 val state = scripts.readState(this)
                 assertEquals(emptyList(), state.pendingIds)
-                assertNull(state.relationshipReceipt)
             }
         }
         val replay = ScalarMigrationScripts(listOf("move-reviewer", "derive-reviewer-name").map { id ->
             MigrationScript(id) { fail("Script $id replayed") }
         })
-        store.open(create = false) { candidateWrite { assertNull(replay.runPending(this, emptyMap())) } }
+        store.open(create = false) { candidateWrite { replay.runPending(this, emptyMap()) } }
     }
 
     @Test
@@ -135,7 +133,6 @@ class HistoricalReviewerScriptsTest {
                 candidateRead {
                     val state = scripts.readState(this)
                     assertEquals(listOf("wrong-operation-$index"), state.pendingIds)
-                    assertNull(state.relationshipReceipt)
                 }
             }
             candidateRead { assertPersisted("old", reviewerName = null) }
@@ -152,7 +149,7 @@ class HistoricalReviewerScriptsTest {
         store.open(create = false) {
             candidateRead { assertEquals(listOf("unrelated"), scripts.pendingIds(this)) }
             candidateWrite {
-                assertNull(scripts.runPending(this, writes, operationLocalLink = groups.acquireOriginal(this)))
+                scripts.runPending(this, writes, operationLocalLink = groups.acquireOriginal(this))
             }
             candidateRead {
                 assertNull(schema.getClass(LABEL))

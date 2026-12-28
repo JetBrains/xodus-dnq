@@ -108,14 +108,6 @@ class ScalarMigrationStartupTest {
         assertEquals(1, failedRuns)
         verifyRolledBack(listOf(throwing))
 
-        val incomplete = MigrationScript("display") {
-            failedRuns++
-            rows("Person").first().writeText("displayName", "must also roll back")
-        }
-        rejectStart(OPEN_EXISTING, listOf(incomplete))
-        assertEquals(2, failedRuns)
-        verifyRolledBack(listOf(incomplete))
-
         var runs = 0
         val fill = MigrationScript("display") {
             runs++
@@ -346,7 +338,6 @@ class ScalarMigrationStartupTest {
         ) = readDisk(database) { session ->
             val state = ScalarMigrationScripts(catalog).readState(session)
             assertEquals(pending, state.pendingIds)
-            assertNull(state.relationshipReceipt)
             session.activeTransaction.query("select name, memo, summary from Ledger").use { rows ->
                 val data = rows.toList()
                 assertEquals(expectedMemos, data.associate {
@@ -422,10 +413,7 @@ class ScalarMigrationStartupTest {
         val person = session.schema.getClass("Person")
         val intermediate = person.getProperty("normalizedName")
         if (normalized.values.any { it != null }) assertNotNull(intermediate)
-        if (intermediate != null) {
-            assertFalse(intermediate.isMandatory)
-            assertFalse(intermediate.isNotNull)
-        }
+        if (intermediate != null) assertFalse(intermediate.isMandatory || intermediate.isNotNull)
         val output = person.getProperty("displayName")
         if (required) assertNotNull(output)
         assertEquals(required, output?.isMandatory == true)
@@ -466,16 +454,11 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
-    fun refusesUnsupportedTargetsAndMissingOriginBeforeReleasingServices() = isolated {
+    fun refusesMissingTargetAndOriginBeforeReleasingServices() = isolated {
         install(PersonV1)
         rejectStart(OPEN_EXISTING)
         assertFalse(Files.exists(base.resolve(NAME)))
 
-        install(IndexedPerson)
-        rejectStart(CREATE_ONLY)
-        assertFalse(Files.exists(base.resolve(NAME)))
-
-        install(PersonV1)
         // A crash before durable origin looks like physical creation without any history.
         withDiskMigrationTarget(base, NAME, USER, PASSWORD, CREATE_ONLY, assurances) { }
         var ran = false
@@ -485,6 +468,28 @@ class ScalarMigrationStartupTest {
         assertTrue(refusal.message.orEmpty().contains("history", ignoreCase = true))
         assertFalse(ran)
         readDisk { session -> assertNull(session.schema.getClass("DnqMigrationHistory")) }
+    }
+
+    @Test
+    fun createsScalarOnlyIndexAndOpensItsBackingCold() = isolated {
+        install(IndexedPerson)
+        val id = start(CREATE_ONLY) { store ->
+            store.transactional { IndexedPerson.new { firstName = "Dana" }.xdId }
+        }
+        fun readBacking() = readDisk { session ->
+            val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, "Person_firstName"))
+            assertEquals(listOf("firstName"), index.definition.properties)
+            assertEquals("NOTUNIQUE", index.type)
+            index.indexId
+        }
+        val indexId = readBacking()
+        start(OPEN_EXISTING) { store ->
+            store.transactional(readonly = true) {
+                val person = IndexedPerson.filter { it.firstName eq "Dana" }.toList().single()
+                assertEquals(id, person.xdId)
+            }
+        }
+        assertEquals(indexId, readBacking())
     }
 
     @Test
@@ -563,7 +568,6 @@ class ScalarMigrationStartupTest {
         readDisk { session ->
             val state = ScalarMigrationScripts(catalog).readState(session)
             assertEquals(emptyList(), state.pendingIds)
-            assertNull(state.relationshipReceipt)
         }
         assertEquals(2, moveRuns)
         assertEquals(2, observeRuns)
@@ -622,7 +626,6 @@ class ScalarMigrationStartupTest {
         readDisk { session ->
             val state = scripts.readState(session)
             assertEquals(listOf("move-reviewer", "observe-reviewer"), state.pendingIds)
-            assertNull(state.relationshipReceipt)
         }
         start(OPEN_EXISTING) { assertReviewers(it, before) }
 
@@ -631,7 +634,6 @@ class ScalarMigrationStartupTest {
         readDisk { session ->
             val state = scripts.readState(session)
             assertEquals(emptyList(), state.pendingIds)
-            assertNull(state.relationshipReceipt)
         }
         assertEquals(2, moveRuns)
         assertEquals(2, observeRuns)
@@ -709,7 +711,6 @@ class ScalarMigrationStartupTest {
         readDisk { session ->
             val state = scripts.readState(session)
             assertEquals(listOf("remove-watch", "observe-watch-removal"), state.pendingIds)
-            assertNull(state.relationshipReceipt)
         }
         start(OPEN_EXISTING) { assertMembership(it, removed = false) }
 
@@ -718,7 +719,6 @@ class ScalarMigrationStartupTest {
         readDisk { session ->
             val state = scripts.readState(session)
             assertEquals(emptyList(), state.pendingIds)
-            assertNull(state.relationshipReceipt)
         }
         assertEquals(2, removeRuns)
         assertEquals(2, observeRuns)
@@ -796,7 +796,6 @@ class ScalarMigrationStartupTest {
         readDisk { session ->
             val state = scripts.readState(session)
             assertEquals(listOf("add-watch", "observe-watch-add"), state.pendingIds)
-            assertNull(state.relationshipReceipt)
         }
         start(OPEN_EXISTING, v2) { assertMembership(it, afterRemoval) }
 
@@ -805,7 +804,6 @@ class ScalarMigrationStartupTest {
         readDisk { session ->
             val state = scripts.readState(session)
             assertEquals(emptyList(), state.pendingIds)
-            assertNull(state.relationshipReceipt)
         }
         val completedRuns = failedRuns + listOf("add-watch", "observe-watch-add")
         assertEquals(completedRuns, executions)
@@ -857,7 +855,6 @@ class ScalarMigrationStartupTest {
         fun checkHistory(catalog: List<MigrationScript>, pending: List<String>) = readDisk { session ->
             val state = ScalarMigrationScripts(catalog).readState(session)
             assertEquals(pending, state.pendingIds)
-            assertNull(state.relationshipReceipt)
         }
 
         val add = MigrationScript("add-watcher") {
@@ -959,7 +956,6 @@ class ScalarMigrationStartupTest {
         readDisk { session ->
             val state = scripts.readState(session)
             assertEquals(listOf("replace-approver", "observe-replacement"), state.pendingIds)
-            assertNull(state.relationshipReceipt)
         }
         start(OPEN_EXISTING) { assertPairs(it, replaced = false) }
 
@@ -968,7 +964,6 @@ class ScalarMigrationStartupTest {
         readDisk { session ->
             val state = scripts.readState(session)
             assertEquals(emptyList(), state.pendingIds)
-            assertNull(state.relationshipReceipt)
         }
         assertEquals(2, moveRuns)
         assertEquals(2, observeRuns)
@@ -1042,7 +1037,6 @@ class ScalarMigrationStartupTest {
             readDisk(database) { session ->
                 val state = scripts.readState(session)
                 assertEquals(if (database == direct) catalog.map { it.id } else listOf(observe.id), state.pendingIds)
-                assertNull(state.relationshipReceipt)
                 val memo = session.schema.getClass("Issue").getProperty("memo")
                 assertTrue(memo.isMandatory && memo.isNotNull)
                 session.activeTransaction.query("select name, memo from Issue").use { rows ->
@@ -1079,7 +1073,6 @@ class ScalarMigrationStartupTest {
             readDisk(database) { session ->
                 val state = scripts.readState(session)
                 assertTrue(state.pendingIds.isEmpty())
-                assertNull(state.relationshipReceipt)
                 val memo = session.schema.getClass("Issue").getProperty("memo")
                 assertFalse(memo.isMandatory || memo.isNotNull)
             }
@@ -1216,7 +1209,6 @@ class ScalarMigrationStartupTest {
             readDisk(database) { session ->
                 val state = ScalarMigrationScripts(scripts).readState(session)
                 assertEquals(if (database == direct) listOf(move, observe) else listOf(observe), state.pendingIds)
-                assertNull(state.relationshipReceipt)
             }
         }
         assertEquals(listOf(move, observe), directRuns)
@@ -1239,7 +1231,6 @@ class ScalarMigrationStartupTest {
             val scripts = ScalarMigrationScripts(directCatalog + invalid)
             val state = scripts.readState(session)
             assertEquals(listOf(move, observe, "wrong-project-inverse"), state.pendingIds)
-            assertNull(state.relationshipReceipt)
         }
 
         install(Issue, Project)
@@ -1262,7 +1253,6 @@ class ScalarMigrationStartupTest {
             readDisk(database) { session ->
                 val state = ScalarMigrationScripts(scripts).readState(session)
                 assertTrue(state.pendingIds.isEmpty())
-                assertNull(state.relationshipReceipt)
             }
         }
         assertEquals(listOf(move, observe, move, observe), directRuns)
@@ -1363,7 +1353,6 @@ class ScalarMigrationStartupTest {
             assertTrue(ownerBag.isNotNull)
             val state = scripts.readState(session)
             assertEquals(pending, state.pendingIds)
-            assertNull(state.relationshipReceipt)
         }
 
         val attempt = listOf("move-owner", "observe-owner")
@@ -1425,7 +1414,6 @@ class ScalarMigrationStartupTest {
         fun assertPersisted(installed: Boolean) = readDisk { session ->
             val state = scripts.readState(session)
             assertEquals(if (installed) emptyList() else attempt, state.pendingIds)
-            assertNull(state.relationshipReceipt)
             val field = session.schema.getClass("Document").getProperty("out_folder_link")
             if (installed) {
                 val required = assertNotNull(field)
@@ -1445,14 +1433,6 @@ class ScalarMigrationStartupTest {
                 }
             }
         }
-
-        val partial = MigrationScript("assign-required-folders") {
-            rows("Document").first().setLink(folder, rows("Folder").first())
-        }
-        val incomplete = rejectStart(OPEN_EXISTING, listOf(partial))
-        assertTrue(generateSequence(incomplete) { it.cause }.any { it.message?.contains("Missing required link") == true },
-            incomplete.toString())
-        assertPersisted(installed = false)
 
         val failure = rejectStart(OPEN_EXISTING, catalog)
         assertTrue(generateSequence(failure) { it.cause }.any { it === injected }, "$failure")
@@ -1543,7 +1523,6 @@ class ScalarMigrationStartupTest {
         fun checkPersisted(pending: List<String>) = readDisk { session ->
             val state = scripts.readState(session)
             assertEquals(pending, state.pendingIds)
-            assertNull(state.relationshipReceipt)
             assertEquals(originalRids, checkRoles(session))
         }
         fun assertOwnership(store: TransientEntityStoreImpl, owners: Map<String, String>) = store.transactional(readonly = true) {
@@ -1637,7 +1616,6 @@ class ScalarMigrationStartupTest {
             assertEquals(originalRecords, checkRawRoles(session))
             val state = scripts.readState(session)
             assertEquals(pending, state.pendingIds)
-            assertNull(state.relationshipReceipt)
         }
 
         val failed = rejectStart(OPEN_EXISTING, catalog)
@@ -1656,7 +1634,7 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
-    fun bindsOverriddenLinkToItsOwnBagWithInheritedAndBooleanScalars() = isolated {
+    fun bindsOverriddenLinkToItsOwnBagWithInheritedAndBooleanScalars() = isolated(directIndex = true) {
         install(BaseTask, SpecialTask, Reviewer)
         val indexName = "SpecialTask_active_counter_out_approver_link"
         val id = start(CREATE_ONLY) { store ->
@@ -1681,12 +1659,12 @@ class ScalarMigrationStartupTest {
         }
         readDisk { session ->
             val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, indexName))
-            assertEquals(listOf("counter", "out_approver_link by value", "active"), index.definition.fieldsToIndex)
+            assertEquals(listOf("counter", "active", "out_approver_link by value"), index.definition.fieldsToIndex)
         }
     }
 
     @Test
-    fun buildsBothAggregationIndexesOnPopulatedDataThenMovesAChildWithoutRebuilding() = isolated {
+    fun buildsBothAggregationIndexesOnPopulatedDataThenMovesAChildWithoutRebuilding() = isolated(directIndex = true) {
         install(Folder, Document)
         val id = start(CREATE_ONLY) { store ->
             store.transactional {
@@ -1733,7 +1711,7 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
-    fun buildsNativeIndexAfterOperationLocalLinksAndRecoversWithoutReplay() = isolated {
+    fun buildsNativeIndexAfterOperationLocalLinksAndRecoversWithoutReplay() = isolated(directIndex = true) {
         val link = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
         val nativeName = "Issue_out_reviewer_link_scope_unique"
         val retry = "local-retry"
@@ -1785,14 +1763,13 @@ class ScalarMigrationStartupTest {
         readDisk(cold) { session ->
             val state = coldScripts.readState(session)
             assertEquals(attempt, state.pendingIds)
-            assertNull(state.relationshipReceipt)
             assertNull(session.schema.getClass("reviewer_link"))
             assertNull(session.schema.getClass("Issue").getProperty("out_reviewer_link"))
         }
         occupyIndex(false)
         val runner = ScalarMigrationRunner(XdModel.captureMigrationDeclarations(), coldScripts, MIGRATE_EXISTING)
-        val receipt = withDiskMigrationTarget(base, cold, USER, PASSWORD, MIGRATE_EXISTING, assurances) {
-            assertNotNull(runner.commitMigration(it).outcome).evidence
+        withDiskMigrationTarget(base, cold, USER, PASSWORD, MIGRATE_EXISTING, assurances) {
+            runner.commitMigration(it)
         }
         rejectStart(OPEN_EXISTING, coldCatalog, cold)
         occupyIndex(true)
@@ -1800,7 +1777,6 @@ class ScalarMigrationStartupTest {
         readDisk(cold) { session ->
             val state = coldScripts.readState(session)
             assertTrue(state.pendingIds.isEmpty())
-            assertEquals(receipt, state.relationshipReceipt)
             assertTrue(session.schema.indexExists("reviewer_link_in_out_unique"))
         }
         occupyIndex(false)
@@ -1816,7 +1792,6 @@ class ScalarMigrationStartupTest {
         readDisk(retry) { session ->
             val state = ScalarMigrationScripts(retryCatalog).readState(session)
             assertTrue(state.pendingIds.isEmpty())
-            assertNull(state.relationshipReceipt)
             assertNull(session.sharedContext.indexManager.getIndex(session, nativeName))
         }
         rejectStart(OPEN_EXISTING, retryCatalog, retry)
@@ -1846,7 +1821,6 @@ class ScalarMigrationStartupTest {
             readDisk(database) { session ->
                 val state = ScalarMigrationScripts(scripts).readState(session)
                 assertTrue(state.pendingIds.isEmpty())
-                assertNull(state.relationshipReceipt)
                 val tx = session.activeTransaction
                 val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, nativeName))
                 val target = tx.query("select from Reviewer").use { rows ->
@@ -1856,7 +1830,7 @@ class ScalarMigrationStartupTest {
                     val issue = tx.query("select from Issue where scope = ?", scope).use { rows ->
                         (rows.entityStream().iterator().asSequence().single() as EntityImpl).identity
                     }
-                    index.getRids(session, CompositeKey(target, scope)).use { assertEquals(listOf(issue), it.toList()) }
+                    index.getRids(session, CompositeKey(scope, target)).use { assertEquals(listOf(issue), it.toList()) }
                 }
             }
         }
@@ -1866,7 +1840,7 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
-    fun backfillsReviewersBeforeBuildingNativeIndexAndRecoversWithoutReplay() = isolated {
+    fun backfillsReviewersBeforeBuildingNativeIndexAndRecoversWithoutReplay() = isolated(directIndex = true) {
         val link = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
         val nativeName = "Issue_out_reviewer_link_scope_unique"
         val retry = "retry"
@@ -1916,7 +1890,6 @@ class ScalarMigrationStartupTest {
         readDisk(collision) { session ->
             val state = ScalarMigrationScripts(collisionCatalog).readState(session)
             assertEquals(attempt, state.pendingIds)
-            assertNull(state.relationshipReceipt)
             assertNull(session.schema.getClass("reviewer_link"))
             assertNull(session.schema.getClass("Issue").getProperty("out_reviewer_link"))
             val existing = assertNotNull(session.sharedContext.indexManager.getIndex(session, nativeName))
@@ -1934,7 +1907,6 @@ class ScalarMigrationStartupTest {
         readDisk(retry) { session ->
             val state = ScalarMigrationScripts(retryCatalog).readState(session)
             assertTrue(state.pendingIds.isEmpty())
-            assertNull(state.relationshipReceipt)
             assertNull(session.sharedContext.indexManager.getIndex(session, nativeName))
         }
         rejectStart(OPEN_EXISTING, retryCatalog, retry)
@@ -1956,14 +1928,13 @@ class ScalarMigrationStartupTest {
         val coldCatalog = catalog(coldRuns)
         val coldScripts = ScalarMigrationScripts(coldCatalog)
         val runner = ScalarMigrationRunner(XdModel.captureMigrationDeclarations(), coldScripts, MIGRATE_EXISTING)
-        val receipt = withDiskMigrationTarget(base, cold, USER, PASSWORD, MIGRATE_EXISTING, assurances) {
-            assertNotNull(runner.commitMigration(it).outcome).evidence
+        withDiskMigrationTarget(base, cold, USER, PASSWORD, MIGRATE_EXISTING, assurances) {
+            runner.commitMigration(it)
         }
         rejectStart(OPEN_EXISTING, coldCatalog, cold)
         readDisk(cold) { session ->
             val state = coldScripts.readState(session)
             assertTrue(state.pendingIds.isEmpty())
-            assertEquals(receipt, state.relationshipReceipt)
             assertNull(session.sharedContext.indexManager.getIndex(session, nativeName))
         }
         for ((database, scripts) in mapOf(retry to retryCatalog, cold to coldCatalog)) {
@@ -1978,7 +1949,6 @@ class ScalarMigrationStartupTest {
             readDisk(database) { session ->
                 val state = ScalarMigrationScripts(scripts).readState(session)
                 assertTrue(state.pendingIds.isEmpty())
-                assertNull(state.relationshipReceipt)
             }
         }
         assertEquals(attempt, retryRuns)
@@ -1987,7 +1957,7 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
-    fun indexesInstalledLinkAndScopeEditsTogetherAfterCommit() = isolated {
+    fun indexesInstalledLinkAndScopeEditsTogetherAfterCommit() = isolated(directIndex = true) {
         install(UnindexedNativeIssue, Reviewer)
         val id = start(CREATE_ONLY) { store ->
             store.transactional {
@@ -2016,7 +1986,7 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
-    fun commitsScopeCleanupBeforeNativeBuildAndDoesNotReplayOnRetry() = isolated {
+    fun commitsScopeCleanupBeforeNativeBuildAndDoesNotReplayOnRetry() = isolated(directIndex = true) {
         val nativeName = "Issue_out_reviewer_link_scope_unique"
         install(UnindexedNativeIssue, Reviewer)
         val (issueIds, reviewerId) = start(CREATE_ONLY) { store ->
@@ -2057,7 +2027,6 @@ class ScalarMigrationStartupTest {
         readDisk { session ->
             val state = ScalarMigrationScripts(catalog + wrongField).readState(session)
             assertEquals(listOf("write-undeclared-reviewer-field"), state.pendingIds)
-            assertNull(state.relationshipReceipt)
             assertNull(session.sharedContext.indexManager.getIndex(session, nativeName))
         }
         val unavailable = rejectStart(OPEN_EXISTING, catalog)
@@ -2102,7 +2071,7 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
-    fun buildsTwoNativeIndexesAfterRequiredDataAndResumesAfterTheSecondFails() = isolated {
+    fun buildsTwoNativeIndexesAfterRequiredDataAndResumesAfterTheSecondFails() = isolated(directIndex = true) {
         val projectLink = MigrationHistoricalDirectedLink("Issue", "project", "Project")
         val reviewerIndex = "Issue_out_reviewer_link_scope_unique"
         val projectIndex = "Issue_out_project_link_scope_unique"
@@ -2123,48 +2092,30 @@ class ScalarMigrationStartupTest {
         }
 
         install(ScheduledIndexIssueV2, Reviewer, IssueProject)
-        val incomplete = listOf(
-            Triple("missing-scope", false, true),
-            Triple("missing-project", true, false),
-            Triple("untouched-beta", false, false),
-        )
-        for ((id, betaScope, betaProject) in incomplete) {
-            var ran = false
-            val script = MigrationScript(id) {
-                val target = rows("Project").single()
-                val issues = rows("Issue").associateBy { it.requireText("name") }
-                val alpha = issues.getValue("alpha")
-                val beta = issues.getValue("beta")
-                alpha.setLink(projectLink, target)
-                alpha.writeValue("scope", Int::class, 11)
-                if (betaScope) beta.writeValue("scope", Int::class, 22)
-                if (betaProject) beta.setLink(projectLink, target)
-                ran = true
+        var cleared = false
+        val invalid = MigrationScript("clear-modified-required-scope") {
+            val target = rows("Project").single()
+            for (issue in rows("Issue")) {
+                issue.setLink(projectLink, target)
+                issue.writeValue("scope", Int::class, 11)
             }
-            val failure = rejectStart(MIGRATE_EXISTING, listOf(script))
-            assertTrue(ran, "$id must fail finalization after the script ran: $failure")
-            val missing = when {
-                betaProject -> listOf("scope")
-                betaScope -> listOf("project")
-                else -> listOf("scope", "project")
-            }
-            assertTrue(generateSequence(failure) { it.cause }.any { cause ->
-                missing.any { cause.message.orEmpty().contains(it, ignoreCase = true) }
-            }, "$id: $failure")
-            readDisk { session ->
-                val state = ScalarMigrationScripts(listOf(script)).readState(session)
-                assertEquals(listOf(id), state.pendingIds)
-                assertNull(state.relationshipReceipt)
-                assertNull(session.schema.getClass("project_link"))
-                assertNull(session.schema.getClass("Issue").getProperty("out_project_link"))
-                assertNull(session.schema.getClass("Project").getProperty("in_project_link"))
-                assertFalse(session.schema.indexExists("project_link_in_out_unique"))
-                assertFalse(session.schema.indexExists(reviewerIndex))
-                assertFalse(session.schema.indexExists(projectIndex))
-                session.schema.getClass("Issue").getProperty("scope")?.let { assertFalse(it.isMandatory || it.isNotNull) }
-                session.activeTransaction.query("select from Issue").use { rows ->
-                    assertTrue(rows.toList().all { it.getProperty<Int>("scope") == null })
-                }
+            rows("Issue").single { it.requireText("name") == "alpha" }.writeValue("scope", Int::class, null)
+            cleared = true
+        }
+        val failure = rejectStart(MIGRATE_EXISTING, listOf(invalid))
+        assertTrue(cleared, "The modified scope must fail after the script ran: $failure")
+        assertTrue(generateSequence(failure) { it.cause }.any { it.message.orEmpty().contains("scope") }, "$failure")
+        readDisk { session ->
+            assertEquals(listOf(invalid.id), ScalarMigrationScripts(listOf(invalid)).pendingIds(session))
+            assertNull(session.schema.getClass("project_link"))
+            assertNull(session.schema.getClass("Issue").getProperty("out_project_link"))
+            assertNull(session.schema.getClass("Project").getProperty("in_project_link"))
+            assertFalse(session.schema.indexExists("project_link_in_out_unique"))
+            assertFalse(session.schema.indexExists(reviewerIndex))
+            assertFalse(session.schema.indexExists(projectIndex))
+            session.schema.getClass("Issue").getProperty("scope")?.let { assertFalse(it.isMandatory || it.isNotNull) }
+            session.activeTransaction.query("select from Issue").use { rows ->
+                assertTrue(rows.toList().all { it.getProperty<Int>("scope") == null })
             }
         }
 
@@ -2185,7 +2136,6 @@ class ScalarMigrationStartupTest {
         val firstPhysicalId = readDisk { session ->
             val state = ScalarMigrationScripts(catalog).readState(session)
             assertTrue(state.pendingIds.isEmpty())
-            assertNull(state.relationshipReceipt)
             val schema = session.schema
             val projectBag = schema.getClass("Issue").getProperty("out_project_link")
             assertEquals("1", projectBag.min)
@@ -2204,7 +2154,7 @@ class ScalarMigrationStartupTest {
             }
             assertNull(session.sharedContext.indexManager.getIndex(session, projectIndex))
             val earlier = assertNotNull(session.sharedContext.indexManager.getIndex(session, reviewerIndex))
-            assertEquals(listOf("out_reviewer_link by value", "scope"), earlier.definition.fieldsToIndex)
+            assertEquals(listOf("scope", "out_reviewer_link by value"), earlier.definition.fieldsToIndex)
             earlier.indexId
         }
 
@@ -2263,11 +2213,10 @@ class ScalarMigrationStartupTest {
         readDisk { session ->
             val state = ScalarMigrationScripts(completed).readState(session)
             assertTrue(state.pendingIds.isEmpty())
-            assertNull(state.relationshipReceipt)
             val manager = session.sharedContext.indexManager
             assertEquals(firstPhysicalId, assertNotNull(manager.getIndex(session, reviewerIndex)).indexId)
             val installed = assertNotNull(manager.getIndex(session, projectIndex))
-            assertEquals(listOf("out_project_link by value", "scope"), installed.definition.fieldsToIndex)
+            assertEquals(listOf("scope", "out_project_link by value"), installed.definition.fieldsToIndex)
         }
         assertEquals(1, backfillRuns)
         assertEquals(1, repairRuns)
@@ -2276,7 +2225,7 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
-    fun retainsInstalledIndexAcrossRequirednessChangesAndTracksBothEdits() = isolated {
+    fun retainsInstalledIndexAcrossRequirednessChangesAndTracksBothEdits() = isolated(directIndex = true) {
         val link = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
         val indexName = "Issue_out_reviewer_link_scope_unique"
         fun physicalId() = readDisk { session ->
@@ -2330,7 +2279,7 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
-    fun retainsNonuniqueNativeIndexWhileClearingAndRequiringItsScalarComponent() = isolated {
+    fun retainsNonuniqueNativeIndexWhileClearingAndRequiringItsScalarComponent() = isolated(directIndex = true) {
         val indexName = "Issue_out_reviewer_link_projectCode"
         install(RequiredIndexedProjectCodeIssue, Reviewer)
         val issueIds = start(CREATE_ONLY) { store ->
@@ -2349,7 +2298,6 @@ class ScalarMigrationStartupTest {
             readDisk { session ->
                 val state = ScalarMigrationScripts(catalog).readState(session)
                 assertEquals(pending, state.pendingIds)
-                assertNull(state.relationshipReceipt)
                 val property = session.schema.getClass("Issue").getProperty("projectCode")
                 assertEquals(required, property.isMandatory)
                 assertEquals(required, property.isNotNull)
@@ -2369,7 +2317,7 @@ class ScalarMigrationStartupTest {
                         "keep" -> listOf(originalRids.getValue("untouched"))
                         else -> emptyList()
                     }
-                    index.getRids(session, CompositeKey(reviewer, key)).use { assertEquals(expected, it.toList(), "$key") }
+                    index.getRids(session, CompositeKey(key, reviewer)).use { assertEquals(expected, it.toList(), "$key") }
                 }
             }
 
@@ -2438,7 +2386,7 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
-    fun refusesNativeUniqueBuildWithMissingInheritedComponentOnAnExistingGrandchild() = isolated {
+    fun validatesModifiedInheritedNativeUniqueComponentsBeforeCommit() = isolated {
         val indexName = "Bug_code_out_reviewer_link_unique"
         val original = mapOf("base" to null, "feature" to null, "bug" to "present", "critical" to null)
         val corrected = original + mapOf("bug" to "updated", "critical" to "urgent")
@@ -2464,14 +2412,6 @@ class ScalarMigrationStartupTest {
             }
         }
         install(IndexedCodeTask, IndexedCodeFeature, IndexedCodeBug, IndexedCodeCriticalBug, Reviewer)
-        val missing = rejectStart(MIGRATE_EXISTING)
-        assertTrue(missing.message.orEmpty().contains("Task.code") && missing.message.orEmpty().contains("CriticalBug"),
-            missing.toString())
-        readDisk { session ->
-            assertFalse(session.schema.indexExists(indexName))
-            checkCodes(session, original)
-        }
-
         var writes = 0
         val backfill = MigrationScript("fill-inherited-bug-code") {
             val bugs = rows("Bug").associateBy { it.requireText("name") }
@@ -2577,7 +2517,7 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
-    fun explicitlyPreparesAPopulatedNativeCompositeWithoutProvisioningOnNormalOpen() = isolated {
+    fun explicitlyPreparesAPopulatedNativeCompositeWithoutProvisioningOnNormalOpen() = isolated(directIndex = true) {
         val nativeName = "Issue_out_reviewer_link_scope_unique"
         install(UnindexedNativeIssue, Reviewer)
         val (original, reviewers, unlinked) = start(CREATE_ONLY) { store ->
@@ -2635,14 +2575,14 @@ class ScalarMigrationStartupTest {
         readDisk { session ->
             val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, nativeName))
             assertEquals("UNIQUE", index.type)
-            assertEquals(listOf("out_reviewer_link by value", "scope"), index.definition.fieldsToIndex)
+            assertEquals(listOf("scope", "out_reviewer_link by value"), index.definition.fieldsToIndex)
             assertFalse(index.definition.isNullValuesIgnored)
         }
         assertUnpublished()
     }
 
     @Test
-    fun usesNativeSingleAndTwoLinkKeysAcrossWritesRollbackAndReopen() = isolated {
+    fun usesNativeSingleAndTwoLinkKeysAcrossWritesRollbackAndReopen() = isolated(directIndex = true) {
         install(NativePeopleSkillIssue, Reviewer, IssueProject)
         val pairIndex = "Issue_out_person_link_out_skill_link_unique"
         val tagIndex = "Issue_out_tag_link_unique"
@@ -2766,7 +2706,7 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
-    fun usesScalarFirstCaseInsensitiveAndNonuniqueManyLinkNativeKeys() = isolated {
+    fun usesScalarFirstCaseInsensitiveAndNonuniqueManyLinkNativeKeys() = isolated(directIndex = true) {
         install(NativeWatchedIssue, DirectedWatcher)
         val unique = "Issue_channel_out_audience_link_unique"
         val shared = "Issue_out_audience_link"
@@ -2891,7 +2831,7 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
-    fun clearsAnInheritedRenamedReciprocalLinkThroughItsNativeIndex() = isolated {
+    fun clearsAnInheritedRenamedReciprocalLinkThroughItsNativeIndex() = isolated(directIndex = true) {
         install(NativeMemberBase, NativeMember, NativeGroup)
         val id = start(CREATE_ONLY) { store ->
             store.transactional {
@@ -2955,7 +2895,7 @@ class ScalarMigrationStartupTest {
         }
 
     @Test
-    fun freshNativeCompositeUsesByValueAndDoesNotRebuildOnReopen() = isolated {
+    fun freshNativeCompositeUsesByValueAndDoesNotRebuildOnReopen() = isolated(directIndex = true) {
         install(NativeIndexedIssue, Reviewer)
         val readsBefore = NativeIndexedIssue.indexReads
         val nativeName = "Issue_out_reviewer_link_scope_unique"
@@ -2973,7 +2913,7 @@ class ScalarMigrationStartupTest {
                 session.read {
                     val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, nativeName))
                     assertEquals("Issue", index.definition.className)
-                    assertEquals(listOf("out_reviewer_link by value", "scope"), index.definition.fieldsToIndex)
+                    assertEquals(listOf("scope", "out_reviewer_link by value"), index.definition.fieldsToIndex)
                     assertEquals("UNIQUE", index.type)
                     assertFalse(index.definition.isNullValuesIgnored)
                     assertEquals(setOf("localEntityId", "scope", "out_reviewer_link"),
@@ -3023,7 +2963,7 @@ class ScalarMigrationStartupTest {
                 (rows.entityStream().iterator().asSequence().single() as EntityImpl).identity
             }
             val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, nativeName))
-            index.getRids(session, CompositeKey(left, 1)).use { assertEquals(0L, it.count()) }
+            index.getRids(session, CompositeKey(1, left)).use { assertEquals(0L, it.count()) }
             fun EntityImpl.reviewerBag() =
                 rawEntries.singleOrNull { it.key == "out_reviewer_link" && it.value.exists() }?.value
             session.activeTransaction.query("select from Issue where scope = 1").use { rows ->
@@ -3031,14 +2971,14 @@ class ScalarMigrationStartupTest {
                     val bag = issue.reviewerBag()
                     bag == null || !(bag.value as LinkBag).iterator().hasNext()
                 }
-                index.getRids(session, CompositeKey(null, 1)).use {
+                index.getRids(session, CompositeKey(1, null)).use {
                     assertEquals(listOf(cleared.identity), it.toList())
                 }
             }
             session.activeTransaction.query("select from Issue where scope = 3").use { rows ->
                 val absent = rows.entityStream().iterator().asSequence().single() as EntityImpl
                 assertNull(absent.reviewerBag())
-                index.getRids(session, CompositeKey(null, 3)).use {
+                index.getRids(session, CompositeKey(3, null)).use {
                     assertEquals(listOf(absent.identity), it.toList())
                 }
             }
@@ -3222,7 +3162,6 @@ class ScalarMigrationStartupTest {
                 val state = ScalarMigrationScripts(catalog.scripts).readState(session)
                 val pending = if (database == "stepped") listOf("record-reviewer") else listOf("move-reviewer", "record-reviewer")
                 assertEquals(pending, state.pendingIds)
-                assertNull(state.relationshipReceipt)
                 session.activeTransaction.query("select reviewerName from Issue").use { rows ->
                     assertEquals(List(before.size) { null }, rows.toList().map { it.getProperty<String>("reviewerName") })
                 }
@@ -3246,7 +3185,6 @@ class ScalarMigrationStartupTest {
                 assertTrue(reviewerName.isMandatory && reviewerName.isNotNull)
                 val state = ScalarMigrationScripts(catalog.scripts).readState(session)
                 assertEquals(emptyList(), state.pendingIds)
-                assertNull(state.relationshipReceipt)
             }
             val runs = if (database == "stepped") listOf("move-reviewer", "record-reviewer", "record-reviewer")
                 else listOf("move-reviewer", "record-reviewer", "move-reviewer", "record-reviewer")
@@ -3326,7 +3264,6 @@ class ScalarMigrationStartupTest {
             readDisk(database) { session ->
                 val state = ScalarMigrationScripts(catalog.all).readState(session)
                 assertEquals(expectedPending, state.pendingIds)
-                assertNull(state.relationshipReceipt)
                 session.activeTransaction.query("select name, normalizedQueue, routingLabel from Issue").use { rows ->
                     val issues = rows.toList()
                     assertEquals(if (database == "stepped") queues else before.mapValues { null }, issues.associate {
@@ -3412,7 +3349,6 @@ class ScalarMigrationStartupTest {
             }
             val state = ScalarMigrationScripts(catalog.scripts).readState(session)
             assertEquals(listOf("move-reviewer", "record-reviewer"), state.pendingIds)
-            assertNull(state.relationshipReceipt)
         }
     }
 
@@ -3516,18 +3452,13 @@ class ScalarMigrationStartupTest {
         assertSame(abort, rejectStart(OPEN_EXISTING, steppedCatalog, stepped))
         failStepped = false
         val optional = ScalarMigrationRunner(XdModel.captureMigrationDeclarations(), steppedScripts, OPEN_EXISTING)
-        val oldReceipt = withDiskMigrationTarget(base, stepped, USER, PASSWORD, OPEN_EXISTING, assurances) {
-            assertNotNull(optional.commitMigration(it).outcome).evidence
+        withDiskMigrationTarget(base, stepped, USER, PASSWORD, OPEN_EXISTING, assurances) {
+            optional.commitMigration(it)
         }
-        install(ProjectCodeIssueV3, CodedProject)
-        rejectStart(OPEN_EXISTING, steppedCatalog, stepped)
         readDisk(stepped) { session ->
-            val state = steppedScripts.readState(session)
-            assertTrue(state.pendingIds.isEmpty())
-            assertEquals(oldReceipt, state.relationshipReceipt)
+            assertTrue(steppedScripts.pendingIds(session).isEmpty())
             assertEquals("0", session.schema.getClass("Issue").getProperty("out_project_link").min)
         }
-        install(ProjectCodeIssueV2, CodedProject)
         start(OPEN_EXISTING, steppedCatalog, stepped) { store ->
             store.transactional {
                 assertEquals(expected, ProjectCodeIssueV2.all().toList().associate { it.name to it.project?.code })
@@ -3543,7 +3474,6 @@ class ScalarMigrationStartupTest {
         readDisk(direct) { session ->
             val state = ScalarMigrationScripts(directCatalog).readState(session)
             assertEquals(attempt, state.pendingIds)
-            assertNull(state.relationshipReceipt)
             assertNull(session.schema.getClass("project_link"))
             assertNull(session.schema.getClass("Issue").getProperty("out_project_link"))
             assertNull(session.schema.getClass("Project").getProperty("in_project_link"))
@@ -3557,12 +3487,11 @@ class ScalarMigrationStartupTest {
         val runner = ScalarMigrationRunner(XdModel.captureMigrationDeclarations(), scripts, OPEN_EXISTING)
         // Commit using the production write path, deliberately omit readiness.
         withDiskMigrationTarget(base, interrupted, USER, PASSWORD, OPEN_EXISTING, assurances) {
-            assertNull(runner.commitMigration(it).outcome)
+            runner.commitMigration(it)
         }
         readDisk(interrupted) { session ->
             val state = scripts.readState(session)
             assertTrue(state.pendingIds.isEmpty())
-            assertNull(state.relationshipReceipt)
             val bag = session.schema.getClass("Issue").getProperty("out_project_link")
             assertEquals("1", bag.min)
             assertTrue(bag.isMandatory && bag.isNotNull)
@@ -3584,7 +3513,6 @@ class ScalarMigrationStartupTest {
             readDisk(database) { session ->
                 val state = ScalarMigrationScripts(scriptsForDatabase).readState(session)
                 assertTrue(state.pendingIds.isEmpty())
-                assertNull(state.relationshipReceipt)
                 val bag = session.schema.getClass("Issue").getProperty("out_project_link")
                 assertEquals("1", bag.min)
                 assertEquals("1", bag.max)
@@ -3606,7 +3534,7 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
-    fun makesTheBackfilledProjectRequiredOnlyAfterEveryIssueHasAProject() = isolated {
+    fun fillsMissingProjectInPendingScriptBeforeMakingLinkRequired() = isolated {
         val link = MigrationHistoricalDirectedLink("Issue", "project", "Project")
         val backfilled = mapOf("alpha" to "a", "beta" to "b", "unmatched" to null)
         val required = backfilled + ("unmatched" to "repair")
@@ -3643,22 +3571,6 @@ class ScalarMigrationStartupTest {
             }
         }
 
-        install(ProjectCodeIssueV3, CodedProject)
-        val leap = rejectStart(OPEN_EXISTING, catalog)
-        assertTrue(leap.message.orEmpty().contains("Missing required relationship on [Issue.out_project_link]"), "$leap")
-        val failedDirect = listOf("backfill", "observe")
-        val completedStaged = failedDirect + failedDirect
-        assertEquals(failedDirect, executions)
-        readDisk { session ->
-            val state = ScalarMigrationScripts(catalog).readState(session)
-            assertEquals(listOf("backfill-project", "observe-project"), state.pendingIds)
-            assertNull(state.relationshipReceipt)
-            assertNull(session.schema.getClass("project_link"))
-            assertNull(session.schema.getClass("Issue").getProperty("out_project_link"))
-            assertNull(session.schema.getClass("Project").getProperty("in_project_link"))
-            assertFalse(session.schema.indexExists("project_link_in_out_unique"))
-        }
-
         fun assertOptionalRows() = start(OPEN_EXISTING, catalog) { store ->
             store.transactional {
                 val issues = ProjectCodeIssueV2.all().toList()
@@ -3670,7 +3582,6 @@ class ScalarMigrationStartupTest {
         fun assertBounds(required: Boolean, scripts: List<MigrationScript> = catalog) = readDisk { session ->
             val state = ScalarMigrationScripts(scripts).readState(session)
             assertTrue(state.pendingIds.isEmpty())
-            assertNull(state.relationshipReceipt)
             val bag = session.schema.getClass("Issue").getProperty("out_project_link")
             assertEquals(if (required) "1" else "0", bag.min)
             assertEquals("1", bag.max)
@@ -3680,17 +3591,9 @@ class ScalarMigrationStartupTest {
 
         install(ProjectCodeIssueV2, CodedProject)
         assertOptionalRows()
+        val completedStaged = listOf("backfill", "observe")
         assertEquals(completedStaged, executions)
         assertBounds(required = false)
-
-        install(ProjectCodeIssueV3, CodedProject)
-        val missing = rejectStart(OPEN_EXISTING, catalog)
-        assertTrue(missing.message.orEmpty().contains("Missing required relationship on [Issue.out_project_link]"), "$missing")
-        assertBounds(required = false)
-        assertEquals(completedStaged, executions)
-
-        install(ProjectCodeIssueV2, CodedProject)
-        assertOptionalRows()
         val fill = MigrationScript("fill-before-requiring-project") {
             executions += "fill"
             val issue = rows("Issue").single { it.requireText("name") == "unmatched" }
@@ -3716,7 +3619,7 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
-    fun relaxesOnlyChangedRequirementsAndRollsThemBackIfFinalCoverageFails() = isolated {
+    fun relaxesOnlyChangedRequirementsAndRollsThemBackOnScriptFailure() = isolated {
         install(ProjectCodeIssueV3, CodedProject)
         start(CREATE_ONLY) { store ->
             store.transactional {
@@ -3729,6 +3632,8 @@ class ScalarMigrationStartupTest {
         install(RelaxedProjectIssue, CodedProject)
         val link = MigrationHistoricalDirectedLink("Issue", "project", "Project")
         var runs = 0
+        var fail = true
+        val abort = IllegalStateException("abort after releasing project and code")
         val release = MigrationScript("release-project") {
             runs++
             val issue = rows("Issue").single { it.requireText("name") == "release" }
@@ -3738,6 +3643,7 @@ class ScalarMigrationStartupTest {
             issue.setLink(link, null)
             assertNull(issue.linkedRow(link))
             issue.writeText("routingLabel", "unassigned")
+            if (fail) throw abort
         }
         fun checkConstraints(required: Boolean) = readDisk { session ->
             val issue = session.schema.getClass("Issue")
@@ -3752,9 +3658,17 @@ class ScalarMigrationStartupTest {
             assertEquals(!required, issue.getProperty("routingLabel").isMandatory)
             assertEquals(!required, issue.getProperty("routingLabel").isNotNull)
         }
-        val failure = rejectStart(OPEN_EXISTING, listOf(release))
-        assertTrue("routingLabel" in failure.message.orEmpty(), "$failure")
+        assertSame(abort, rejectStart(OPEN_EXISTING, listOf(release)))
         checkConstraints(required = true)
+        readDisk { session ->
+            assertEquals(listOf(release.id), ScalarMigrationScripts(listOf(release)).pendingIds(session))
+            session.activeTransaction.query("select projectCode, routingLabel from Issue where name = 'release'").use {
+                val row = it.toList().single()
+                assertEquals("core", row.getProperty<String>("projectCode"))
+                assertNull(row.getProperty<String>("routingLabel"))
+            }
+        }
+        fail = false
         val complete = listOf(release, MigrationScript("summarize-retained-project") {
             val keep = rows("Issue").single { it.requireText("name") == "keep" }
             keep.writeText("routingLabel", keep.linkedRow(link)?.requireText("code"))
@@ -3807,7 +3721,7 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
-    fun finalizesRequiredLinksOnlyAfterAllScriptsAndRollsBackMixedChangesOnMissingCoverage() = isolated {
+    fun finalizesRequiredLinksOnlyAfterAllScriptsAndRollsBackMixedChangesOnScriptFailure() = isolated {
         install(MixedRoutingIssueV1, Reviewer, IssueProject, DirectedWatcher)
         start(CREATE_ONLY) { store ->
             store.transactional {
@@ -3830,21 +3744,23 @@ class ScalarMigrationStartupTest {
                 if (issue.linkedRow(link) == null) issue.setLink(link, rows("Project").single())
             }
         }
+        val abort = IllegalStateException("abort after editing mixed relationships and their summary")
+        var fail = true
         val summarize = MigrationScript("record-project") {
-            for (issue in rows("Issue")) issue.writeText("routingSummary", issue.linkedRow(link)?.requireText("name") ?: "missing")
+            for (issue in rows("Issue")) issue.writeText("routingSummary", checkNotNull(issue.linkedRow(link)).requireText("name"))
+            if (fail) throw abort
         }
-        val incomplete = listOf(assign, summarize)
-        val failure = rejectStart(OPEN_EXISTING, incomplete)
-        assertTrue("out_project_link" in failure.message.orEmpty(), "$failure")
+        val complete = listOf(assign, finish, summarize)
+        assertSame(abort, rejectStart(OPEN_EXISTING, complete))
         readDisk { session ->
             assertNull(session.schema.getClass("project_link"))
-            assertEquals(incomplete.map { it.id }, ScalarMigrationScripts(incomplete).pendingIds(session))
+            assertEquals(complete.map { it.id }, ScalarMigrationScripts(complete).pendingIds(session))
             session.activeTransaction.query("select from watchers_link").use { assertFalse(it.entityStream().iterator().hasNext()) }
             session.activeTransaction.query("select from Issue").use { rows ->
                 rows.toList().forEach { assertNull(it.getProperty<String>("routingSummary")) }
             }
         }
-        val complete = listOf(assign, finish, summarize)
+        fail = false
         repeat(2) {
             start(OPEN_EXISTING, complete) { store ->
                 store.transactional {
@@ -3959,7 +3875,6 @@ class ScalarMigrationStartupTest {
             readDisk(database) { session ->
                 val state = ScalarMigrationScripts(catalog).readState(session)
                 assertEquals(pending, state.pendingIds)
-                assertNull(state.relationshipReceipt)
                 val hasProject = links == changed
                 val edge = "project_link"
                 assertEquals(hasProject, session.schema.getClass(edge) != null)
@@ -4021,7 +3936,6 @@ class ScalarMigrationStartupTest {
             readDisk(database) { session ->
                 val state = ScalarMigrationScripts(scripts).readState(session)
                 assertTrue(state.pendingIds.isEmpty())
-                assertNull(state.relationshipReceipt)
                 val summary = session.schema.getClass("Issue").getProperty("routingSummary")
                 assertTrue(summary.isMandatory && summary.isNotNull)
             }
@@ -4076,15 +3990,15 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
-    fun createsOperationLocalProjectLinkOnlyOnWriteAndRollsItBackWithScripts() = isolated {
+    fun createsOperationLocalProjectLayoutWithOrWithoutAssignmentsAndRollsBackOnFailure() = isolated {
         val link = MigrationHistoricalDirectedLink("Issue", "project", "Project")
         val expected = mapOf("alpha" to "a", "beta" to "b", "unmatched" to null)
         val trial = "first-use"
-        val cold = "cold"
+        val unassigned = "unassigned"
         val collision = "occupied"
         val attempt = listOf("set-projects", "observe-projects")
         install(ProjectCodeIssueV1, CodedProject)
-        val originalIds = listOf(trial, cold, collision).associateWith { database ->
+        val originalIds = listOf(trial, unassigned, collision).associateWith { database ->
             start(CREATE_ONLY, databaseName = database) { store ->
                 store.transactional {
                     val projects = listOf("a", "b").associateWith { code -> CodedProject.new { this.code = code }.xdId }
@@ -4132,7 +4046,6 @@ class ScalarMigrationStartupTest {
         readDisk(collision) { session ->
             val state = ScalarMigrationScripts(catalog).readState(session)
             assertEquals(attempt, state.pendingIds)
-            assertNull(state.relationshipReceipt)
             assertEquals(PropertyType.STRING, session.schema.getClass("Issue").getProperty("out_project_link").type)
             assertNull(session.schema.getClass("project_link"))
             assertNull(session.schema.getClass("Project").getProperty("in_project_link"))
@@ -4141,27 +4054,28 @@ class ScalarMigrationStartupTest {
         fun assertAbsent(database: String, scripts: List<MigrationScript>) = readDisk(database) { session ->
             val state = ScalarMigrationScripts(scripts).readState(session)
             assertEquals(scripts.map { it.id }, state.pendingIds)
-            assertNull(state.relationshipReceipt)
             assertNull(session.schema.getClass("project_link"))
             assertFalse(session.schema.indexExists("project_link_in_out_unique"))
             assertNull(session.schema.getClass("Issue").getProperty("out_project_link"))
             assertNull(session.schema.getClass("Project").getProperty("in_project_link"))
         }
-        rejectStart(OPEN_EXISTING, databaseName = trial)
-        val unused = listOf(MigrationScript("no-project-match") {
+        var looked = false
+        val noMatch = listOf(MigrationScript("no-project-match") {
             val project = rows("Project").first()
             for (issue in rows("Issue").filter { it.requireText("name") == "nonexistent" }) issue.setLink(link, project)
-        })
-        rejectStart(OPEN_EXISTING, unused, trial)
-        assertAbsent(trial, unused)
-        var looked = false
-        val readOnly = listOf(MigrationScript("look-at-uninstalled-project") {
             assertNull(rows("Issue").first().linkedRow(link))
             looked = true
         })
-        rejectStart(OPEN_EXISTING, readOnly, trial)
+        start(OPEN_EXISTING, noMatch, unassigned) { store ->
+            store.transactional {
+                assertTrue(ProjectCodeIssueV2.all().toList().all { it.project == null })
+            }
+        }
         assertTrue(looked)
-        assertAbsent(trial, readOnly)
+        readDisk(unassigned) { session ->
+            assertTrue(ScalarMigrationScripts(noMatch).pendingIds(session).isEmpty())
+            assertTrue(session.schema.indexExists("project_link_in_out_unique"))
+        }
         assertSame(injected, rejectStart(OPEN_EXISTING, catalog, trial))
         assertEquals(attempt, executions)
         assertAbsent(trial, catalog)
@@ -4188,7 +4102,6 @@ class ScalarMigrationStartupTest {
         readDisk(trial) { session ->
             val state = ScalarMigrationScripts(catalog).readState(session)
             assertTrue(state.pendingIds.isEmpty())
-            assertNull(state.relationshipReceipt)
             assertTrue(session.schema.indexExists("project_link_in_out_unique"))
             val tx = session.activeTransaction
             fun vertices(name: String) = tx.query("select from $name").use { rows ->
@@ -4214,29 +4127,6 @@ class ScalarMigrationStartupTest {
         }
         assertEquals(attempt + attempt, executions)
 
-        // Leave the actual operation-local commit on disk, without executing readiness.
-        val local = ExistingRelationshipMove.selectOperationLocalGroups(XdModel.captureMigrationDeclarations())
-        val scripts = ScalarMigrationScripts(catalog)
-        val receipt = withDiskMigrationTarget(base, cold, USER, PASSWORD, OPEN_EXISTING, assurances) { target ->
-            val original = target.withSession { session -> session.read { local.acquireOriginal(session) } }
-            target.withSession { session ->
-                val tx = session.begin()
-                val outcome = assertNotNull(scripts.runPending(
-                    session, mapOf("Issue" to setOf("projectCode")), operationLocalLink = original,
-                ))
-                tx.commit()
-                outcome.evidence
-            }
-        }
-        assertTrue(local.isOperationLocalReceipt(receipt))
-        readDisk(cold) { session ->
-            val state = scripts.readState(session)
-            assertTrue(state.pendingIds.isEmpty())
-            assertEquals(receipt, state.relationshipReceipt)
-        }
-        assertReopens(cold)
-        readDisk(cold) { assertNull(scripts.readState(it).relationshipReceipt) }
-        assertEquals(attempt + attempt + attempt, executions)
         assertUnpublished()
     }
 
@@ -4299,7 +4189,6 @@ class ScalarMigrationStartupTest {
         fun assertUninstalled(database: String) = readDisk(database) { session ->
             val state = ScalarMigrationScripts(catalog).readState(session)
             assertEquals(listOf("populate-project"), state.pendingIds)
-            assertNull(state.relationshipReceipt)
             assertNull(session.schema.getClass(preparedEdge))
             assertNull(session.schema.getClass("Issue").getProperty("out_$preparedEdge"))
             assertNull(session.schema.getClass("Project").getProperty("in_$preparedEdge"))
@@ -4333,7 +4222,6 @@ class ScalarMigrationStartupTest {
         readDisk(retry) { session ->
             val state = ScalarMigrationScripts(catalog).readState(session)
             assertTrue(state.pendingIds.isEmpty())
-            assertNull(state.relationshipReceipt)
             assertEquals(preparedEdge, session.schema.getClass("Issue").getProperty("out_$preparedEdge").linkedClass?.name)
             assertEquals(preparedEdge, session.schema.getClass("Project").getProperty("in_$preparedEdge").linkedClass?.name)
             assertTrue(session.schema.indexExists("${preparedEdge}_in_out_unique"))
@@ -4374,13 +4262,12 @@ class ScalarMigrationStartupTest {
             readDisk(database) { session ->
                 val state = ScalarMigrationScripts(catalog).readState(session)
                 assertTrue(state.pendingIds.isEmpty())
-                assertNull(state.relationshipReceipt)
             }
         }
     }
 
     @Test
-    fun commitsInstalledLinkEditsWithHistoryWithoutASeparateReceipt() = isolated {
+    fun commitsInstalledLinkEditsAndHistoryBeforeRuntimeOpens() = isolated {
         val reviewer = MigrationHistoricalDirectedLink("Issue", "reviewer", "Reviewer")
         val project = MigrationHistoricalDirectedLink("Issue", "project", "Project")
         val before = mapOf("moving" to ("left" to "current"), "untouched" to ("right" to "other"))
@@ -4446,7 +4333,6 @@ class ScalarMigrationStartupTest {
         readDisk(trial) { session ->
             val state = scripts.readState(session)
             assertEquals(attempt, state.pendingIds)
-            assertNull(state.relationshipReceipt)
         }
         start(OPEN_EXISTING, databaseName = trial) { assertOrdinary(trial, it, moved = false) }
 
@@ -4460,14 +4346,13 @@ class ScalarMigrationStartupTest {
             }
             target.withSession { session ->
                 val tx = session.begin()
-                assertNull(scripts.runPending(session, emptyMap(), operationLocalLink = scope))
+                scripts.runPending(session, emptyMap(), operationLocalLink = scope)
                 tx.commit()
             }
         }
         readDisk(cold) { session ->
             val state = scripts.readState(session)
             assertEquals(emptyList(), state.pendingIds)
-            assertNull(state.relationshipReceipt)
         }
         assertEquals(attempt + attempt + attempt, executions)
         for (database in listOf(trial, cold)) {
@@ -4475,7 +4360,6 @@ class ScalarMigrationStartupTest {
             readDisk(database) { session ->
                 val state = scripts.readState(session)
                 assertEquals(emptyList(), state.pendingIds)
-                assertNull(state.relationshipReceipt)
             }
         }
         assertEquals(attempt + attempt + attempt, executions)
@@ -4591,7 +4475,6 @@ class ScalarMigrationStartupTest {
         readDisk { session ->
             val state = ScalarMigrationScripts(catalog).readState(session)
             assertEquals(attempt, state.pendingIds)
-            assertNull(state.relationshipReceipt)
         }
         start(OPEN_EXISTING) { assertOrdinary(it, moved = false) }
 
@@ -4600,7 +4483,6 @@ class ScalarMigrationStartupTest {
         readDisk { session ->
             val state = ScalarMigrationScripts(catalog).readState(session)
             assertEquals(emptyList(), state.pendingIds)
-            assertNull(state.relationshipReceipt)
             for (link in listOf("reviewer", "project")) {
                 val edge = "${link}_link"
                 assertEquals(edge, session.schema.getClass("Issue").getProperty("out_$edge").linkedClass?.name)
@@ -4632,14 +4514,13 @@ class ScalarMigrationStartupTest {
             val scope = target.withSession { session -> session.read { groups.acquireOriginal(session) } }
             target.withSession { session ->
                 val tx = session.begin()
-                assertNull(scripts.runPending(session, emptyMap(), operationLocalLink = scope))
+                scripts.runPending(session, emptyMap(), operationLocalLink = scope)
                 tx.commit()
             }
         }
         readDisk { session ->
             val state = scripts.readState(session)
             assertEquals(emptyList(), state.pendingIds)
-            assertNull(state.relationshipReceipt)
         }
 
         start(OPEN_EXISTING, catalog) { assertNormalLinks(it, moved = true) }
@@ -4647,7 +4528,6 @@ class ScalarMigrationStartupTest {
         readDisk { session ->
             val state = scripts.readState(session)
             assertEquals(emptyList(), state.pendingIds)
-            assertNull(state.relationshipReceipt)
         }
     }
 
@@ -4722,7 +4602,7 @@ class ScalarMigrationStartupTest {
         scripts: List<MigrationScript> = emptyList(),
         databaseName: String = NAME,
         services: (TransientEntityStoreImpl) -> T,
-    ): T = StaticStoreContainer.withMigratedDiskStore(base, databaseName, USER, PASSWORD, mode, assurances, scripts, services)
+    ): T = StaticStoreContainer.withMigratedDiskStore(base, databaseName, USER, PASSWORD, mode, assurances, scripts, services = services)
 
     private fun rejectStart(
         mode: DiskStartupMode, scripts: List<MigrationScript> = emptyList(), databaseName: String = NAME,
@@ -4756,7 +4636,9 @@ class ScalarMigrationStartupTest {
         assertFailsWith<IllegalStateException> { StaticStoreContainer.store }
     }
 
-    private fun isolated(body: () -> Unit) {
+    private fun isolated(directIndex: Boolean = false, body: () -> Unit) {
+        val directIndexFlag = "dnq.query.directLinkIndex.enabled"
+        val previousDirectIndex = System.getProperty(directIndexFlag)
         val container = StaticStoreContainer
         val backing = StaticStoreContainer::class.java.getDeclaredField("_store").apply { isAccessible = true }
         val previousStore = backing.get(container)
@@ -4769,8 +4651,13 @@ class ScalarMigrationStartupTest {
         container.db = null
         XdModel.plugins.clear()
         try {
+            if (directIndex) System.setProperty(directIndexFlag, "true")
             body()
         } finally {
+            if (directIndex) {
+                if (previousDirectIndex == null) System.clearProperty(directIndexFlag)
+                else System.setProperty(directIndexFlag, previousDirectIndex)
+            }
             PersonV1.onInitialize = {}
             XdModel.hierarchy.clear()
             XdModel.hierarchy.putAll(hierarchy)

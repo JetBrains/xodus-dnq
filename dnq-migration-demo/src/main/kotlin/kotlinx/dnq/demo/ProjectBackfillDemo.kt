@@ -158,6 +158,7 @@ internal fun runProjectQualificationDemo(base: Path, phase: ProjectQualification
     check(before.completed == completedScripts) { "Run the optional V2 backfill first" }
     check(before.bounds == if (repeat) ProjectBounds.REQUIRED else ProjectBounds.OPTIONAL) { "Unexpected starting project bounds" }
     if (resolve) check(before.links == fixture.backfilled) { "Expected the original completed V2 assignments" }
+    else check(before.links == expected) { "Resolve the missing project before requiring it: run project-backfill resolve" }
 
     XdModel.registerNode(BackfillProject)
     XdModel.registerNode(if (resolve) BackfilledProjectIssue else RequiredBackfilledProjectIssue)

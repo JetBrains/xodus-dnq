@@ -49,7 +49,6 @@ import org.junit.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertNotNull
-import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.test.fail
@@ -76,7 +75,7 @@ class InstalledOperationLocalScriptsTest {
     }
 
     @Test
-    fun omittedInstalledLinkAndIntermediateScalarShareTheWriterWithoutAReceipt() = withPreparationHierarchy {
+    fun omittedInstalledLinkAndIntermediateScalarShareTheWriter() = withPreparationHierarchy {
         XdModel.registerNode(Issue)
         XdModel.registerNode(Project)
         val desired = XdModel.captureModelDeclarations()
@@ -135,13 +134,12 @@ class InstalledOperationLocalScriptsTest {
                 assertStored(1L, expectedScalar = null)
                 val state = scripts.readState(this)
                 assertEquals(ids, state.pendingIds)
-                assertNull(state.relationshipReceipt)
                 groups.acquireOriginal(this) to
                     ScalarSchemaMigration.preflight(desired, this, historical = state.intermediates)
             }
             candidateWrite {
                 val tx = activeTransaction
-                assertNull(scripts.runPending(this, plan.writableFields, operationLocalLink = scope))
+                scripts.runPending(this, plan.writableFields, operationLocalLink = scope)
                 assertSame(tx, activeTransaction)
                 assertEquals(emptyList(), scripts.pendingIds(this))
                 plan.finalizeSchema(this)
@@ -152,7 +150,6 @@ class InstalledOperationLocalScriptsTest {
                 assertStored(3L, "project-2")
                 val state = scripts.readState(this)
                 assertEquals(emptyList(), state.pendingIds)
-                assertNull(state.relationshipReceipt)
                 val property = schema.getClass(project.owner).getProperty(DISPLAY)
                 assertTrue(property.isMandatory && property.isNotNull)
             }
@@ -160,7 +157,7 @@ class InstalledOperationLocalScriptsTest {
                 MigrationScript(PRODUCE, produces = intermediate) { fail("producer replayed") },
                 MigrationScript(CONSUME, consumes = intermediate) { fail("consumer replayed") },
             ))
-            candidateWrite { assertNull(replay.runPending(this, emptyMap())) }
+            candidateWrite { replay.runPending(this, emptyMap()) }
         }
     }
 

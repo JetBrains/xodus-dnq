@@ -78,6 +78,17 @@ private class ScalarRosters(
     private val actualAncestry = actual.mapValues { (_, entries) -> entries.flatMap { it.parents + it.ancestors } }
     private val expectedClaims = expectedAncestry.mapValues { ancestry(it.value, expectedAncestry::get) }
     private val actualClaims = actualAncestry.mapValues { ancestry(it.value, actualAncestry::get) }
+    private val declarationsByOwner = actual.mapValues { (_, entries) -> entries.singleOrNull()?.declared?.groupBy { it.name } }
+    // Preserve roster order and use both kinds of links so disputed descendants are not lost.
+    private val descendants = buildMap<String, MutableList<String>> {
+        for (name in expected.keys + actual.keys) {
+            val model = expectedClaims[name].orEmpty()
+            for (root in model) getOrPut(root) { arrayListOf() }.add(name)
+            for (root in actualClaims[name].orEmpty()) {
+                if (root !in model) getOrPut(root) { arrayListOf() }.add(name)
+            }
+        }
+    }
 
     private fun actualClass(name: String) = actual[name]?.singleOrNull()
 
@@ -113,18 +124,20 @@ private class ScalarRosters(
         }
     }
 
-    private fun declarations(slot: MigrationSlot) = actualClass(slot.owner)?.declared?.filter { it.name == slot.name }
+    private fun declarations(slot: MigrationSlot) = declarationsByOwner[slot.owner]?.let { it[slot.name].orEmpty() }
 
     private fun uniqueDeclaration(slot: MigrationSlot) = declarations(slot)?.singleOrNull()?.takeIf { it.owner == slot.owner }
 
     private fun coverage(context: String, key: String, slot: MigrationSlot?): Map<String, Set<ScalarCoverageGap>> {
         val root = slot?.owner ?: context
-        // Use both kinds of links so a disputed descendant cannot disappear from the coverage check.
-        val names = (expected.keys + actual.keys).filterTo(linkedSetOf(root, context)) { name ->
-            root in expectedClaims[name].orEmpty() || root in actualClaims[name].orEmpty()
-        }
+        val names = linkedSetOf(root, context).apply { addAll(descendants[root].orEmpty()) }
         // Ancestors contribute class evidence but need no lookup claim above the audited scope.
-        val ancestors = names.flatMapTo(linkedSetOf()) { expectedClaims[it].orEmpty() + actualClaims[it].orEmpty() }
+        val ancestors = buildSet {
+            for (name in names) {
+                addAll(expectedClaims[name].orEmpty())
+                addAll(actualClaims[name].orEmpty())
+            }
+        }
         return (names + ancestors).associateWith { name -> buildSet {
             addAll(classGaps(name))
             if (name !in names) return@buildSet

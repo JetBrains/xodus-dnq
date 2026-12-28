@@ -84,13 +84,9 @@ class YouTrackDbRelationshipWriterTest {
                 val source = candidateVertex("Child", 1, "source")
                 val old = candidateVertex("Target", 2, "old")
                 candidateVertex("Target", 3, "new")
-                val receipt = YouTrackDbRelationshipWriter(this).apply(
-                    YouTrackDbRelationshipEditPlan.set(view, source, inherited, old))
-                assertTrue(receipt.removals.isEmpty())
-                val edge = receipt.additions.single()
+                YouTrackDbRelationshipWriter(this).apply(YouTrackDbRelationshipEditPlan.set(view, source, inherited, old))
+                val edge = view.outgoing(source, inherited).single()
                 assertEquals(source.identity to old.identity, edge.source.identity to edge.target.identity)
-                assertEquals(edge.rid, view.outgoing(source, inherited).single().rid)
-                assertTrue(receipt.parentChanges.isEmpty())
             }
             candidateRead {
                 listOf(candidateRow("Child", "source"), candidateRow("Target", "old"),
@@ -113,9 +109,9 @@ class YouTrackDbRelationshipWriterTest {
                 }.message.orEmpty(), "CONFLICT")
                 assertFailsWith<IllegalArgumentException> { YouTrackDbRelationshipEditPlan.set(view, source, inherited, null) }
                 assertFailsWith<IllegalArgumentException> { YouTrackDbRelationshipEditPlan.clear(view, source, inherited) }
-                val noop = writer.apply(YouTrackDbRelationshipEditPlan.set(view, source, inherited, old))
-                assertTrue(noop.removals.isEmpty())
-                assertTrue(noop.additions.isEmpty())
+                val oldEdge = view.outgoing(source, inherited).single().rid
+                writer.apply(YouTrackDbRelationshipEditPlan.set(view, source, inherited, old))
+                assertEquals(oldEdge, view.outgoing(source, inherited).single().rid)
                 assertEquals(before, view.stamp())
                 val stale = YouTrackDbRelationshipEditPlan.set(view, source, inherited, newer)
                 source.setProperty("touch", true)
@@ -130,9 +126,8 @@ class YouTrackDbRelationshipWriterTest {
                     val view = view(capture, selections)
                     val plan = YouTrackDbRelationshipEditPlan.set(view, source, inherited, newer)
                     val writer = YouTrackDbRelationshipWriter(this)
-                    val receipt = writer.apply(plan)
-                    assertEquals(listOf(oldId), receipt.removals.map { it.target.identity })
-                    assertEquals(listOf(newId), receipt.additions.map { it.target.identity })
+                    writer.apply(plan)
+                    assertTrue(view.sources(candidateRow("Target", "old"), inherited, "Child").isEmpty())
                     assertFailsWith<IllegalStateException> { writer.apply(plan) }
                     assertEquals(listOf(newId), view.targets(source, inherited).map { it.asOId() })
                     assertEquals(listOf(sourceId), view.sources(newer, inherited, "Child").map { it.asOId() })
@@ -188,14 +183,13 @@ class YouTrackDbRelationshipWriterTest {
             val second = candidateRow("Target", "second")
             val view = view(capture, selections)
             val writer = YouTrackDbRelationshipWriter(this)
-            val absent = writer.apply(YouTrackDbRelationshipEditPlan.remove(view, source, overridden,
-                candidateRow("Target", "first")))
-            assertTrue(absent.removals.isEmpty())
-            assertTrue(absent.additions.isEmpty())
+            val only = view.outgoing(source, overridden).single().rid
+            writer.apply(YouTrackDbRelationshipEditPlan.remove(view, source, overridden, candidateRow("Target", "first")))
+            assertEquals(only, view.outgoing(source, overridden).single().rid)
             writer.apply(YouTrackDbRelationshipEditPlan.add(view, source, overridden,
                 candidateRow("Target", "first")))
-            val removed = writer.apply(YouTrackDbRelationshipEditPlan.remove(view, source, overridden, second))
-            assertEquals(listOf(secondId), removed.removals.map { it.target.identity })
+            writer.apply(YouTrackDbRelationshipEditPlan.remove(view, source, overridden, second))
+            assertTrue(view.sources(second, overridden, "Child").isEmpty())
         }
         candidateRead { assertCandidateGraph(capture, selections,
             CandidateEdge("Base__db_link_link", sourceId, firstId),
@@ -204,10 +198,9 @@ class YouTrackDbRelationshipWriterTest {
             val source = candidateRow("Child", "source")
             val view = view(capture, selections)
             val writer = YouTrackDbRelationshipWriter(this)
-            val cleared = writer.apply(YouTrackDbRelationshipEditPlan.clear(view, source, overridden))
-            assertEquals(listOf(firstId), cleared.removals.map { it.target.identity })
-            val unset = writer.apply(YouTrackDbRelationshipEditPlan.set(view, source, inherited, null))
-            assertEquals(listOf(firstId), unset.removals.map { it.target.identity })
+            writer.apply(YouTrackDbRelationshipEditPlan.clear(view, source, overridden))
+            assertEquals(listOf(firstId), view.targets(source, inherited).map { it.asOId() })
+            writer.apply(YouTrackDbRelationshipEditPlan.set(view, source, inherited, null))
         }
         candidateRead { assertCandidateGraph(capture, selections) }
     }

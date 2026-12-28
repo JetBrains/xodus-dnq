@@ -997,9 +997,16 @@ requiring every lookup to specify the key:
 override val nonUniqueCompositeIndices = listOf(listOf(XdAPI::service))
 ```
 
-Keep the fields in the desired index order. A collection contributes one key per
-distinct target. Two collections in one index contribute each combination of targets.
-A non-unique index does not make an optional property required.
+YouTrackDB stores scalar fields before links, preserving the declared order within
+each group. For example, the unique index above uses `key` followed by `service`
+BY VALUE, so queries on `key` can use the scalar prefix. A collection contributes
+one key per distinct target. Two collections in one index contribute each combination
+of targets. A non-unique index does not make an optional property required.
+
+By default, DNQ uses Gremlin for these filters. `-Ddnq.query.directLinkIndex.enabled=true`
+opts into direct full-key lookups for eligible queries. `-Ddnq.query.directReads.enabled=false`
+disables direct reads even when that opt-in is set. Neither switch changes index
+creation or uniqueness enforcement.
 
 It is also possible to define an index with a single property to make it unique. Technically two following code blocks
 do the same thing.

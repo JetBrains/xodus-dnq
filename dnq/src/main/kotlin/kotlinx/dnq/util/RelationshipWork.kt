@@ -17,10 +17,7 @@ package kotlinx.dnq.util
 
 /** Optional per-writer operation counts for scaling tests. No shared or per-record instrumentation state. */
 internal class RelationshipWork {
-    var operations = 0L
-    var dirtyChecks = 0L
+    var operations = 0L // Native edge additions and removals.
     var bagPairs = 0L
     var peerVisits = 0L
-    var absenceOpens = 0L
-    var absenceRows = 0L
 }

@@ -92,12 +92,12 @@ class YouTrackDbNativeIndexPhaseTest {
         schema.getClass("S").createProperty("zScope", STRING).setCollate("ci")
     }
 
-    private fun DatabaseSessionEmbedded.edit(model: CompleteDeclarationCapture, owner: String, target: String?): RelationshipEditReceipt {
+    private fun DatabaseSessionEmbedded.edit(model: CompleteDeclarationCapture, owner: String, target: String?) {
         val view = YouTrackDbBoundRelationshipView.prepare(this, model, selections, nativeIndexes = model.indexLinkSlots.keys)
         val source = candidateRow("S", owner)
         val plan = if (target == null) YouTrackDbRelationshipEditPlan.clear(view, source, slot)
             else YouTrackDbRelationshipEditPlan.set(view, source, slot, candidateRow("Target", target))
-        return YouTrackDbRelationshipWriter(this).apply(plan)
+        YouTrackDbRelationshipWriter(this).apply(plan)
     }
 
     private fun YouTrackDBImpl.seed(model: CompleteDeclarationCapture, scope: String = "Two", explicitNull: Boolean = false) {
@@ -142,7 +142,7 @@ class YouTrackDbNativeIndexPhaseTest {
 
     private fun YouTrackDBImpl.checkRows(
         model: CompleteDeclarationCapture, target: String?, scope: String = "two", initial: InitialBag = InitialBag.ABSENT,
-        order: Order? = Order.SCOPE_FIRST, soloDue: Boolean = true
+        mixedDue: Boolean = true, soloDue: Boolean = true
     ): RID? = candidateRead {
         val source = candidateRow("Leaf", "source")
         val missing = candidateRow("Sub", "missing")
@@ -168,16 +168,9 @@ class YouTrackDbNativeIndexPhaseTest {
             assertEquals(expected, entries(solo))
             for (id in targets) point(solo, id, source.identity.takeIf { id == destination })
         }
-        if (order != null) {
-            fun key(code: String, id: RID?) = when (order) {
-                Order.SCOPE_FIRST -> CompositeKey(code, id)
-                Order.LINK_FIRST -> CompositeKey(id, code)
-            }
-            val fields = when (order) {
-                Order.SCOPE_FIRST -> listOf("zScope collate ci", "$out by value")
-                Order.LINK_FIRST -> listOf("$out by value", "zScope collate ci")
-            }
-            assertEquals(fields, installed(mixed).definition.fieldsToIndex)
+        if (mixedDue) {
+            fun key(code: String, id: RID?) = CompositeKey(code, id)
+            assertEquals(listOf("zScope collate ci", "$out by value"), installed(mixed).definition.fieldsToIndex)
             assertEquals(mapOf<Any?, RID>(key("one", null) to missing.identity, key(scope, destination) to source.identity), entries(mixed))
             point(mixed, key("one", null), missing.identity)
             point(mixed, key("two", null), source.identity.takeIf { destination == null })
@@ -194,7 +187,10 @@ class YouTrackDbNativeIndexPhaseTest {
             seed(model)
             val prep = setOf(scalar, solo)
             phase { indexes.build(this, prep, emptySet()) }
-            candidateWrite { assertTrue(edit(model, "missing", null).removals.isEmpty()) }
+            candidateWrite {
+                edit(model, "missing", null)
+                candidateRow("Sub", "missing").assertBag(InitialBag.ABSENT)
+            }
             phase { indexes.build(this, setOf(mixed), prep) }
             checkRows(model, "old")
             val duplicate = assertFailsWith<RecordDuplicatedException> { candidateWrite { edit(model, "missing", "old") } }
@@ -204,13 +200,19 @@ class YouTrackDbNativeIndexPhaseTest {
             candidateWrite { edit(model, "source", "new") }
             phase { indexes.verify(this, all) }
             val replaced = assertNotNull(checkRows(model, "new"))
-            candidateWrite(commit = false) { assertEquals(replaced, edit(model, "source", null).removals.single().rid) }
+            candidateWrite(commit = false) {
+                edit(model, "source", null)
+                assertFalse(candidateRow("Leaf", "source").bag(out)?.iterator()?.hasNext() == true)
+            }
             phase { indexes.verify(this, all) }
             assertEquals(replaced, checkRows(model, "new"))
-            candidateWrite { assertEquals(replaced, edit(model, "source", null).removals.single().rid) }
+            candidateWrite { edit(model, "source", null) }
             phase { indexes.verify(this, all) }
             checkRows(model, null)
-            candidateWrite { assertTrue(edit(model, "source", null).removals.isEmpty()) }
+            candidateWrite {
+                edit(model, "source", null)
+                assertFalse(candidateRow("Leaf", "source").bag(out)?.iterator()?.hasNext() == true)
+            }
             val secondAbsent = assertFailsWith<RecordDuplicatedException> {
                 candidateWrite { candidateVertex("Sub", 3, "extra").apply { setProperty("rank", 3); setProperty("zScope", "Three") } }
             }
@@ -242,15 +244,16 @@ class YouTrackDbNativeIndexPhaseTest {
             seed(model, scope = "ONE", explicitNull = initial == InitialBag.NULL)
             if (initial == InitialBag.EMPTY) {
                 candidateWrite { edit(model, "missing", "new") }
-                candidateWrite { assertEquals(1, edit(model, "missing", null).removals.size) }
+                candidateWrite { edit(model, "missing", null) }
             }
             candidateRead { candidateRow("Sub", "missing").assertBag(initial) }
             phase { indexes.build(this, due, emptySet()) }
-            val edge = assertNotNull(checkRows(model, "old", "one", initial, order, soloDue))
+            val edge = assertNotNull(checkRows(model, "old", "one", initial, soloDue = soloDue))
             phase {
                 val tx = begin()
                 try {
-                    assertEquals(edge, edit(model, "source", null).removals.single().rid)
+                    edit(model, "source", null)
+                    assertFalse(candidateRow("Leaf", "source").bag(out)?.iterator()?.hasNext() == true)
                     val failure = assertFailsWith<RecordDuplicatedException> { tx.commit() }
                     assertEquals(mixed, failure.indexName)
                 } finally {
@@ -258,20 +261,20 @@ class YouTrackDbNativeIndexPhaseTest {
                 }
             }
             phase { indexes.verify(this, due) }
-            assertEquals(edge, checkRows(model, "old", "one", initial, order, soloDue))
+            assertEquals(edge, checkRows(model, "old", "one", initial, soloDue = soloDue))
             edge
         }
         store.open(create = false) {
             phase { indexes.verify(this, due) }
-            assertEquals(before, checkRows(model, "old", "one", initial, order, soloDue))
+            assertEquals(before, checkRows(model, "old", "one", initial, soloDue = soloDue))
             candidateWrite { candidateRow("Leaf", "source").setProperty("zScope", "Two") }
-            candidateWrite { assertEquals(before, edit(model, "source", null).removals.single().rid) }
+            candidateWrite { edit(model, "source", null) }
             phase { indexes.verify(this, due) }
-            checkRows(model, null, "two", initial, order, soloDue)
+            checkRows(model, null, "two", initial, soloDue = soloDue)
         }
         store.open(create = false) {
             phase { indexes.verify(this, due) }
-            checkRows(model, null, "two", initial, order, soloDue)
+            checkRows(model, null, "two", initial, soloDue = soloDue)
         }
     }
 
@@ -320,15 +323,15 @@ class YouTrackDbNativeIndexPhaseTest {
             candidateWrite { edit(model, "missing", null) }
             candidateWrite { candidateRow("Sub", "missing").setPropertyInternal(out, null) }
             phase { indexes.build(this, setOf(solo), prep) }
-            checkRows(model, "old", initial = InitialBag.NULL, order = null)
+            checkRows(model, "old", initial = InitialBag.NULL, mixedDue = false)
         }
         store.open(create = false) {
             phase { indexes.verify(this, setOf(scalar, solo)) }
-            checkRows(model, "old", initial = InitialBag.NULL, order = null)
+            checkRows(model, "old", initial = InitialBag.NULL, mixedDue = false)
         }
     }
 
-    @Test fun twoWriterSlotsPreserveOrderedProductsAndRequireIntactPreparationContentsAfterReopen() {
+    @Test fun twoWriterSlotsPreserveScalarFirstProductsAndExplicitlyDiagnoseStaleContentsAfterReopen() {
         val store = RelationshipCandidateStore(folder.newFolder(), DISK)
         val left = LinkSlotId("S", "left")
         val right = LinkSlotId("S", "right")
@@ -358,13 +361,13 @@ class YouTrackDbNativeIndexPhaseTest {
         val prep = "Sub_out_S__west_link_unique"
         val product = "Sub_out_S__east_link_out_S__west_link_zScope_unique"
         val due = setOf(prep, product)
-        fun DatabaseSessionEmbedded.change(side: LinkSlotId, marker: String, remove: Boolean = false): RelationshipEditReceipt {
+        fun DatabaseSessionEmbedded.change(side: LinkSlotId, marker: String, remove: Boolean = false) {
             val view = YouTrackDbBoundRelationshipView.prepare(this, model, links, model.indexLinkSlots.keys)
             val source = candidateRow("Leaf", "source")
             val target = candidateRow("Target", marker)
             val plan = if (remove) YouTrackDbRelationshipEditPlan.remove(view, source, side, target)
                 else YouTrackDbRelationshipEditPlan.add(view, source, side, target)
-            return YouTrackDbRelationshipWriter(this).apply(plan)
+            YouTrackDbRelationshipWriter(this).apply(plan)
         }
         fun DatabaseSessionEmbedded.prove(repeated: Boolean, damaged: Boolean = false) {
             val source = candidateRow("Leaf", "source").identity
@@ -374,16 +377,16 @@ class YouTrackDbNativeIndexPhaseTest {
                 CandidateEdge("S__east_link", source, c), CandidateEdge("S__east_link", source, d))
             if (repeated) repeat(2) { graph += CandidateEdge("S__west_link", source, a) }
             assertCandidateGraph(model, links, *graph.toTypedArray())
-            assertEquals(listOf("out_S__west_link by value", "zScope collate ci", "out_S__east_link by value"),
+            assertEquals(listOf("zScope collate ci", "out_S__west_link by value", "out_S__east_link by value"),
                 installed(product).definition.fieldsToIndex)
             val keys = mutableMapOf<Any?, RID>(null to missing, b to if (damaged) missing else source, e to source)
-            val tuples = mutableMapOf<Any?, RID>(CompositeKey(null, "missing", null) to missing,
-                CompositeKey(b, "mixed", c) to source, CompositeKey(b, "mixed", d) to source,
-                CompositeKey(e, "mixed", c) to source, CompositeKey(e, "mixed", d) to source)
+            val tuples = mutableMapOf<Any?, RID>(CompositeKey("missing", null, null) to missing,
+                CompositeKey("mixed", b, c) to source, CompositeKey("mixed", b, d) to source,
+                CompositeKey("mixed", e, c) to source, CompositeKey("mixed", e, d) to source)
             if (repeated) {
                 keys[a] = source
-                tuples[CompositeKey(a, "mixed", c)] = source
-                tuples[CompositeKey(a, "mixed", d)] = source
+                tuples[CompositeKey("mixed", a, c)] = source
+                tuples[CompositeKey("mixed", a, d)] = source
             }
             assertEquals(keys, entries(prep))
             assertEquals(tuples, entries(product))
@@ -407,7 +410,12 @@ class YouTrackDbNativeIndexPhaseTest {
             phase { indexes.build(this, setOf(product), setOf(prep)) }
             candidateRead { prove(repeated = true) }
             for (commit in listOf(false, true)) {
-                candidateWrite(commit) { assertEquals(2, change(left, "a", remove = true).removals.map { it.rid }.toSet().size) }
+                candidateWrite(commit) {
+                    change(left, "a", remove = true)
+                    val target = candidateRow("Target", "a").identity
+                    val bag = assertNotNull(candidateRow("Leaf", "source").bag("out_S__west_link"))
+                    assertFalse(bag.iterator().asSequence().any { it.secondaryRid() == target })
+                }
                 phase { indexes.verify(this, due) }
                 candidateRead { prove(repeated = !commit) }
             }
@@ -424,7 +432,8 @@ class YouTrackDbNativeIndexPhaseTest {
         }
         store.open(create = false) {
             phase {
-                val failure = assertFailsWith<IllegalStateException> { indexes.build(this, setOf(product), setOf(prep)) }
+                indexes.build(this, setOf(product), setOf(prep), beforeCreate = { error("Already installed: $it") })
+                val failure = assertFailsWith<IllegalStateException> { indexes.verifyEntries(this, setOf(prep)) }
                 assertContains(failure.message.orEmpty(), prep)
                 assertContains(failure.message.orEmpty(), "missingCount=1, unexpectedCount=1")
             }
@@ -455,13 +464,13 @@ class YouTrackDbNativeIndexPhaseTest {
         }
     }
 
-    @Test fun rejectsWrongEdgeOrTargetAndRechecksIncomingEvenWhenAnInstalledIndexStillMatches() {
+    @Test fun explicitDiagnosticRejectsWrongPhysicalAdjacencyEvenWhenDefinitionsStillMatch() {
         val model = capture(listOf("back"))
         val indexes = model.nativeIndexPhases(false, emptySet())
         val due = setOf(scalar, solo)
         for (fault in listOf("primary", "secondary", "incoming")) RelationshipCandidateStore(folder.newFolder()).open {
             seed(model)
-            if (fault == "incoming") phase { indexes.build(this, due, emptySet()) }
+            phase { indexes.build(this, due, emptySet()) }
             candidateWrite {
                 val source = candidateRow("Leaf", "source")
                 val target = candidateRow("Target", "old")
@@ -474,15 +483,16 @@ class YouTrackDbNativeIndexPhaseTest {
                 }
             }
             phase {
-                val failure = assertFailsWith<IllegalStateException> { indexes.build(this, due, emptySet()) }
+                indexes.verify(this, due)
+                val failure = assertFailsWith<IllegalStateException> { indexes.verifyEntries(this, due) }
                 val reason = when (fault) {
                     "primary" -> "Unexpected stored ID"
                     "secondary" -> "Wrong stored opposite ID"
                     else -> "Missing stored members"
                 }
                 assertContains(failure.message.orEmpty(), reason)
-                assertEquals(fault == "incoming", schema.indexExists(scalar))
-                assertEquals(fault == "incoming", schema.indexExists(solo))
+                assertTrue(schema.indexExists(scalar))
+                assertTrue(schema.indexExists(solo))
             }
             if (fault == "incoming") candidateRead {
                 assertEquals(mapOf<Any?, RID>(null to candidateRow("Sub", "missing").identity,

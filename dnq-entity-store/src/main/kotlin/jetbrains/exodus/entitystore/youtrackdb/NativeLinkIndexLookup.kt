@@ -18,17 +18,21 @@ package jetbrains.exodus.entitystore.youtrackdb
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration
 import com.jetbrains.youtrackdb.internal.core.collate.CaseInsensitiveCollate
 import com.jetbrains.youtrackdb.internal.core.collate.DefaultCollate
+import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Direction
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.index.CompositeIndexDefinition
 import com.jetbrains.youtrackdb.internal.core.index.CompositeKey
+import com.jetbrains.youtrackdb.internal.core.index.Index
 import com.jetbrains.youtrackdb.internal.core.index.IndexDefinition
 import com.jetbrains.youtrackdb.internal.core.index.PropertyIndexDefinition
 import com.jetbrains.youtrackdb.internal.core.index.PropertyLinkBagSecondaryIndexDefinition
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.ImmutableSchema
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared.ABSTRACT_COLLECTION_ID
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinBlock
@@ -37,8 +41,9 @@ import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinQueryCollector
 import jetbrains.exodus.entitystore.youtrackdb.iterate.YTDBEntityIterator
 import org.apache.tinkerpop.gremlin.structure.T
 import java.math.BigDecimal
+import java.util.concurrent.ConcurrentHashMap
 
-/** An admitted native automatic index. [fields] are in declared physical key order. */
+/** An admitted native automatic index. [fields] are in logical declaration order. */
 data class NativeLinkIndexLookup(
     val indexName: String,
     val sourceClass: String,
@@ -63,33 +68,56 @@ sealed interface NativeIndexKey {
     ) : NativeIndexKey
 }
 
-/** A published snapshot: exact exception attribution and full, unordered logical query signatures. */
-internal class NativeLinkIndexLookups(lookups: List<NativeLinkIndexLookup>) {
-    private val names: Map<String, NativeLinkIndexLookup>
-    private val shapes: Map<Set<PredicateKey>, List<Binding>>
+/** Preserve relative order in each group; never reorder the logical declaration itself. */
+inline fun <T> Iterable<T>.scalarFirstNativeIndexKeys(isScalar: (T) -> Boolean): List<T> {
+    val scalars = ArrayList<T>()
+    val links = ArrayList<T>()
+    for (field in this) (if (isScalar(field)) scalars else links).add(field)
+    scalars.addAll(links)
+    return scalars
+}
 
-    init {
-        val byName = HashMap<String, NativeLinkIndexLookup>(lookups.size)
-        val byShape = HashMap<Set<PredicateKey>, MutableList<Binding>>()
-        for (supplied in lookups) {
-            val lookup = supplied.copy(fields = java.util.List.copyOf(supplied.fields))
-            val shape = lookup.fields.mapTo(HashSet()) { PredicateKey(it.name, it is NativeIndexKey.Link) }
-            require(lookup.fields.any { it is NativeIndexKey.Link } && shape.size == lookup.fields.size) {
-                "Invalid native link index fields: ${lookup.indexName}"
-            }
-            require(byName.putIfAbsent(lookup.indexName, lookup) == null) {
-                "Duplicate native link index name: ${lookup.indexName}"
-            }
-            byShape.getOrPut(shape) { ArrayList() }.add(Binding(lookup))
+internal object DirectLinkIndexReads {
+    val enabled: Boolean
+        get() = System.getProperty("dnq.query.directLinkIndex.enabled").equals("true", ignoreCase = true) && DirectReads.enabled
+}
+
+data class NativeLinkIndexAttribution(val indexName: String, val sourceClass: String, val firstDeclaredField: String)
+
+/** Ordinary startup can register the name without resolving any query-only metadata. */
+class NativeLinkIndexRegistration(
+    val attribution: NativeLinkIndexAttribution,
+    internal val describe: () -> NativeLinkIndexLookup?,
+)
+
+/** A published snapshot: exact exception attribution, with query signatures prepared only on demand. */
+internal class NativeLinkIndexLookups(registrations: List<NativeLinkIndexRegistration>) {
+    private val names = buildMap {
+        for (registration in registrations) {
+            val name = registration.attribution.indexName
+            require(put(name, registration) == null) { "Duplicate native link index name: $name" }
         }
-        names = byName
-        shapes = byShape
     }
 
-    fun byName(indexName: String): NativeLinkIndexLookup? = names[indexName]
+    private val shapes by lazy {
+        val byShape = HashMap<Set<PredicateKey>, MutableList<Binding>>()
+        for ((name, registration) in names) {
+            val lookup = registration.describe() ?: continue
+            check(lookup.attribution() == registration.attribution) { "Native index attribution changed for $name" }
+            val binding = Binding(lookup)
+            val shape = binding.keys.toSet()
+            require(lookup.fields.any { it is NativeIndexKey.Link } && shape.size == lookup.fields.size) {
+                "Invalid native link index fields: $name"
+            }
+            byShape.getOrPut(shape) { ArrayList() }.add(binding)
+        }
+        byShape
+    }
+
+    fun byName(indexName: String): NativeLinkIndexAttribution? = names[indexName]?.attribution
 
     fun match(query: GremlinQuery, targets: Map<RID, YTDBEntityId>, polymorphic: Boolean): Read? {
-        if (targets.isEmpty() || shapes.isEmpty()) return null
+        if (targets.isEmpty() || names.isEmpty()) return null
         val labeled = query as? GremlinQuery.Labeled ?: return null
         val block = (labeled.inner as? GremlinQuery.Where)?.block ?: return null
         // Only a bare vertex filter is eligible. Ordering, pagination and other traversals stay in Gremlin.
@@ -121,15 +149,129 @@ internal class NativeLinkIndexLookups(lookups: List<NativeLinkIndexLookup>) {
     internal data class PredicateKey(val name: String, val link: Boolean)
 
     internal class Binding(val lookup: NativeLinkIndexLookup) {
-        val keys = lookup.fields.map { PredicateKey(it.name, it is NativeIndexKey.Link) }
-        val specifications = lookup.fields.map {
+        val fields = lookup.fields.scalarFirstNativeIndexKeys { it is NativeIndexKey.Scalar }
+        val keys = fields.map { PredicateKey(it.name, it is NativeIndexKey.Link) }
+        private val specifications = fields.map {
             when (it) {
                 is NativeIndexKey.Link -> "${it.outgoingBag} by value"
                 is NativeIndexKey.Scalar -> if (it.caseInsensitive) "${it.name} collate ${CaseInsensitiveCollate.NAME}" else it.name
             }
         }
-        val caseInsensitivePositions = lookup.fields.indices.filter { (lookup.fields[it] as? NativeIndexKey.Scalar)?.caseInsensitive == true }
+        val caseInsensitivePositions = fields.indices.filter { (fields[it] as? NativeIndexKey.Scalar)?.caseInsensitive == true }
+
+        @Volatile
+        private var cached: Epoch? = null
+
+        private class Epoch(
+            val schema: ImmutableSchema,
+            val index: Index,
+            val indexId: Int,
+            val definition: IndexDefinition,
+            val layout: Layout?,
+        ) {
+            fun matches(schema: ImmutableSchema, index: Index, id: Int, definition: IndexDefinition) =
+                this.schema === schema && this.index === index && indexId == id && this.definition === definition
+        }
+
+        fun layout(
+            session: DatabaseSessionEmbedded, schema: ImmutableSchema, owner: SchemaClass, index: Index, id: Int,
+            definition: IndexDefinition,
+        ): Layout? {
+            cached?.takeIf { it.matches(schema, index, id, definition) }?.let { return it.layout }
+            return synchronized(this) {
+                cached?.takeIf { it.matches(schema, index, id, definition) }?.let { return@synchronized it.layout }
+                val layout = validate(session, schema, owner, index, definition)
+                cached = Epoch(schema, index, id, definition, layout)
+                layout
+            }
+        }
+
+        private fun validate(
+            session: DatabaseSessionEmbedded, schema: ImmutableSchema, owner: SchemaClass, index: Index,
+            definition: IndexDefinition,
+        ): Layout? {
+            if (index.name != lookup.indexName || index.isUnique != lookup.unique || !index.canBeUsedInEqualityOperators() ||
+                !definition.isAutomatic || definition.className != owner.name || definition.fieldsToIndex != specifications
+            ) return null
+            val components = (definition as? CompositeIndexDefinition)?.indexDefinitions
+            val types = definition.types
+            if ((components?.size ?: 1) != fields.size || types.size != fields.size) return null
+
+            val indexCollections = index.collections
+            var covered = 0
+            for (id in owner.polymorphicCollectionIds) {
+                if (id == ABSTRACT_COLLECTION_ID) continue
+                val member = schema.getClassByCollectionId(id) ?: return null
+                if (!member.isVertexType || !member.isSubClassOf(owner.name) ||
+                    session.getCollectionNameById(id) !in indexCollections
+                ) return null
+                covered++
+            }
+            if (covered != indexCollections.size) return null
+
+            val properties = ArrayList<SchemaProperty>(fields.size)
+            val endpoints = arrayOfNulls<Endpoints>(fields.size)
+            for (i in fields.indices) {
+                val field = fields[i]
+                val component = components?.get(i) ?: definition
+                val propertyName = if (field is NativeIndexKey.Link) field.outgoingBag else field.name
+                val declared = owner.getProperty(propertyName)?.takeIf { it.name == propertyName } ?: return null
+                properties.add(declared)
+                when (field) {
+                    is NativeIndexKey.Link -> {
+                        if (declared.type != PropertyType.LINKBAG || component !is PropertyLinkBagSecondaryIndexDefinition ||
+                            types[i] != PropertyTypeInternal.LINK || declared.linkedClass?.name?.let { it != field.edgeClass } == true ||
+                            field.edgeClass != YTDBVertexEntity.edgeClassName(field.name) ||
+                            field.outgoingBag != VertexEntityImpl.getEdgeLinkFieldName(Direction.OUT, field.edgeClass, true)
+                        ) return null
+                        val edge = schema.getClassInternal(field.edgeClass) ?: return null
+                        val expected = schema.getClassInternal(field.targetClass) ?: return null
+                        if (edge.name != field.edgeClass || !edge.isEdgeType || edge.subclasses.isNotEmpty() ||
+                            expected.name != field.targetClass || !expected.isVertexType
+                        ) return null
+                        endpoints[i] = Endpoints(expected.name, edge.getProperty("in")?.linkedClass?.name,
+                            edge.getProperty("out")?.linkedClass?.name)
+                    }
+                    is NativeIndexKey.Scalar -> {
+                        if (declared.type != field.type || types[i] != PropertyTypeInternal.convertFromPublicType(field.type) ||
+                            component.javaClass != PropertyIndexDefinition::class.java ||
+                            !field.matchesCollate(component) || declared.collate != component.collate
+                        ) return null
+                    }
+                }
+            }
+            return Layout(properties, endpoints)
+        }
     }
+
+    internal class Layout(private val properties: List<SchemaProperty>, val endpoints: Array<Endpoints?>) {
+        private enum class Scope { NONE, EXACT, POLYMORPHIC }
+        private val scopes = ConcurrentHashMap<String, Scope>()
+
+        fun covers(request: SchemaClass, polymorphic: Boolean): Boolean {
+            val scope = scopes[request.name] ?: scopes.computeIfAbsent(request.name) {
+                when {
+                    !hasSameFields(request) -> Scope.NONE
+                    request.allSubclasses.all(::hasSameFields) -> Scope.POLYMORPHIC
+                    else -> Scope.EXACT
+                }
+            }
+            return scope == Scope.POLYMORPHIC || scope == Scope.EXACT && !polymorphic
+        }
+
+        // A subclass can shadow a property or collation. Validate the full requested extent
+        // once per epoch, without penalizing a query limited to an unaffected sibling.
+        private fun hasSameFields(type: SchemaClass): Boolean = properties.indices.all { i ->
+            val declared = properties[i]
+            val effective = type.getProperty(declared.name) ?: return@all false
+            effective.name == declared.name && effective.ownerClass.name == declared.ownerClass.name &&
+                effective.type == declared.type && effective.collate == declared.collate &&
+                effective.linkedClass?.name == declared.linkedClass?.name &&
+                endpoints[i]?.out?.let(type::isSubClassOf) != false
+        }
+    }
+
+    internal data class Endpoints(val target: String, val `in`: String?, val out: String?)
 
     internal class Read(
         private val label: String,
@@ -139,7 +281,7 @@ internal class NativeLinkIndexLookups(lookups: List<NativeLinkIndexLookup>) {
     ) {
         /** Null declines to the original Gremlin traversal; an empty iterator is a proved miss. */
         fun read(tx: YTDBStoreTransactionImpl): YTDBEntityIterator? {
-            if (!DirectReads.enabled) return null
+            if (!DirectLinkIndexReads.enabled) return null
             val session = tx.activeYtdbSession()
             val active = session.activeTransaction
             if (session.txSchemaState != null || active.recordOperationsCount != 0 || active.indexOperations.isNotEmpty() ||
@@ -180,78 +322,36 @@ internal class NativeLinkIndexLookups(lookups: List<NativeLinkIndexLookup>) {
             val lookup = binding.lookup
             val manager = session.sharedContext.indexManager
             val index = manager.getIndex(session, lookup.indexName) ?: return null
+            val indexId = index.indexId
+            if (indexId < 0 || index.isRebuilding) return null
             val definition = index.definition ?: return null
-            if (index.name != lookup.indexName || index.indexId < 0 || index.isRebuilding || index.isUnique != lookup.unique ||
-                !index.canBeUsedInEqualityOperators() || !definition.isAutomatic || definition.className != owner.name ||
-                definition.fieldsToIndex != binding.specifications
-            ) return null
-            val composite = definition as? CompositeIndexDefinition
-            val components = composite?.indexDefinitions
-            val types = definition.types
-            if ((components?.size ?: 1) != lookup.fields.size || types.size != lookup.fields.size) return null
+            val layout = binding.layout(session, schema, owner, index, indexId, definition) ?: return null
+            if (!layout.covers(request, includeSubtypes)) return null
 
-            val indexCollections = index.collections
-            var covered = 0
-            for (id in owner.polymorphicCollectionIds) {
-                if (id == ABSTRACT_COLLECTION_ID) continue
-                val member = schema.getClassByCollectionId(id) ?: return null
-                if (!member.isVertexType || !member.isSubClassOf(owner.name) ||
-                    session.getCollectionNameById(id) !in indexCollections
-                ) return null
-                covered++
-            }
-            if (covered != indexCollections.size) return null
-
-            val values = Array<Any?>(lookup.fields.size) { i -> matches.getValue(binding.keys[i]) }
-            for (i in lookup.fields.indices) {
-                val field = lookup.fields[i]
-                val component = components?.get(i) ?: definition
-                val propertyName = if (field is NativeIndexKey.Link) field.outgoingBag else field.name
-                val declared = owner.getProperty(propertyName)?.takeIf { it.name == propertyName } ?: return null
-                // A subclass can shadow a property (including its collation). Verify the queried extent,
-                // not just the index owner's view of it, before making even an empty result authoritative.
-                fun matchesField(type: SchemaClass): Boolean {
-                    val effective = type.getProperty(propertyName) ?: return false
-                    return effective.name == propertyName && effective.ownerClass.name == declared.ownerClass.name &&
-                        effective.type == declared.type && effective.collate == declared.collate &&
-                        effective.linkedClass?.name == declared.linkedClass?.name
-                }
-                if (!matchesField(request) || includeSubtypes && request.allSubclasses.any { !matchesField(it) }) return null
-                val value = checkNotNull(values[i])
-                values[i] = when (field) {
+            val values = arrayOfNulls<Any>(binding.fields.size)
+            for (i in binding.fields.indices) {
+                val value = matches.getValue(binding.keys[i])
+                values[i] = when (val field = binding.fields[i]) {
                     is NativeIndexKey.Link -> {
-                        if (declared.type != PropertyType.LINKBAG || component !is PropertyLinkBagSecondaryIndexDefinition ||
-                            types[i] != PropertyTypeInternal.LINK || declared.linkedClass?.name?.let { it != field.edgeClass } == true ||
-                            field.edgeClass != YTDBVertexEntity.edgeClassName(field.name) ||
-                            field.outgoingBag != VertexEntityImpl.getEdgeLinkFieldName(Direction.OUT, field.edgeClass, true)
-                        ) return null
-                        val edge = schema.getClassInternal(field.edgeClass) ?: return null
                         val target = value as YTDBEntityId
-                        val expected = schema.getClassInternal(field.targetClass) ?: return null
-                        if (edge.name != field.edgeClass || !edge.isEdgeType || edge.subclasses.isNotEmpty() ||
-                            expected.name != field.targetClass || !expected.isVertexType
-                        ) return null
-                        val vertex = tx.loadVertexOrNull(target.asOId()) ?: return null
+                        val rid = target.asOId()
+                        val vertex = tx.loadVertexOrNull(rid) ?: return null
                         val actual = vertex.requireSchemaClass()
-                        if (!actual.isSubClassOf(expected.name) || actual.name != target.getTypeNameOrNull() ||
+                        val endpoints = checkNotNull(layout.endpoints[i])
+                        if (!actual.isSubClassOf(endpoints.target) || actual.name != target.getTypeNameOrNull() ||
                             actual.requireClassId() != target.typeId ||
                             vertex.property<Long>(LOCAL_ENTITY_ID_PROPERTY_NAME).orElse(null) != target.localId ||
-                            edge.getProperty("in")?.linkedClass?.let { !actual.isSubClassOf(it.name) } == true ||
-                            edge.getProperty("out")?.linkedClass?.let { !request.isSubClassOf(it.name) } == true
+                            endpoints.`in`?.let(actual::isSubClassOf) == false
                         ) return null
-                        target.asOId()
+                        rid
                     }
-                    is NativeIndexKey.Scalar -> {
-                        if (declared.type != field.type || types[i] != PropertyTypeInternal.convertFromPublicType(field.type) ||
-                            component.javaClass != PropertyIndexDefinition::class.java ||
-                            !field.matchesCollate(component) || declared.collate != component.collate || !field.accepts(value)
-                        ) return null
-                        value
-                    }
+                    is NativeIndexKey.Scalar -> if (field.accepts(value)) value else return null
                 }
             }
 
-            if (session.metadata.immutableSchemaSnapshot !== schema || manager.getIndex(lookup.indexName) !== index) return null
+            if (session.metadata.immutableSchemaSnapshot !== schema || manager.getIndex(lookup.indexName) !== index ||
+                index.indexId != indexId || index.definition !== definition || index.isRebuilding
+            ) return null
             val key = if (values.size == 1) values[0] else CompositeKey(*values)
             val entities = ArrayList<YTDBVertexEntity>(if (lookup.unique) 1 else 8)
             index.getRids(session, key).use { rids ->
@@ -265,13 +365,15 @@ internal class NativeLinkIndexLookups(lookups: List<NativeLinkIndexLookup>) {
                     // The CI key is a superset in either case. Accept exact spellings; otherwise let the
                     // original traversal decide without having emitted a partial result.
                     if (binding.caseInsensitivePositions.any { i ->
-                            vertex.property<String>(lookup.fields[i].name).orElse(null) != values[i]
+                            vertex.property<String>(binding.fields[i].name).orElse(null) != values[i]
                         }
                     ) return null
                     entities.add(YTDBVertexEntity(vertex, tx.getStore()))
                 }
             }
-            if (session.metadata.immutableSchemaSnapshot !== schema || manager.getIndex(lookup.indexName) !== index) return null
+            if (session.metadata.immutableSchemaSnapshot !== schema || manager.getIndex(lookup.indexName) !== index ||
+                index.indexId != indexId || index.definition !== definition || index.isRebuilding
+            ) return null
             if (GremlinQueryCollector.enabled) GremlinQueryCollector.record("NativeLinkIndex(${lookup.indexName})")
             return if (entities.isEmpty()) YTDBEntityIterator.EMPTY else YTDBEntityIterator(entities.iterator())
         }
@@ -279,8 +381,15 @@ internal class NativeLinkIndexLookups(lookups: List<NativeLinkIndexLookup>) {
 
     companion object {
         private val tokenKeys = T.values().mapTo(HashSet()) { it.accessor }
+
+        fun fromLookups(lookups: List<NativeLinkIndexLookup>) = NativeLinkIndexLookups(lookups.map { supplied ->
+            val lookup = supplied.copy(fields = java.util.List.copyOf(supplied.fields))
+            NativeLinkIndexRegistration(lookup.attribution()) { lookup }
+        })
     }
 }
+
+private fun NativeLinkIndexLookup.attribution() = NativeLinkIndexAttribution(indexName, sourceClass, fields.first().name)
 
 private fun NativeIndexKey.Scalar.matchesCollate(component: IndexDefinition): Boolean =
     if (caseInsensitive) type == PropertyType.STRING && component.collate is CaseInsensitiveCollate

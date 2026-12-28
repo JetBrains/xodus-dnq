@@ -43,7 +43,6 @@ import org.junit.Rule
 import org.junit.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.fail
 
@@ -103,11 +102,10 @@ class HistoricalMembershipRemovalScriptTest {
             store.open(create = false) {
                 candidateWrite {
                     val tx = activeTransaction
-                    assertNull(scripts.runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this)))
+                    scripts.runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this))
                     assertSame(tx, activeTransaction)
                     val state = scripts.readState(this)
                     assertEquals(emptyList(), state.pendingIds)
-                    assertNull(state.relationshipReceipt)
                     throw abort
                 }
             }
@@ -118,10 +116,9 @@ class HistoricalMembershipRemovalScriptTest {
                 assertMembership("A" to "X", "A" to "Y", "B" to "X")
                 val state = scripts.readState(this)
                 assertEquals(scriptIds, state.pendingIds)
-                assertNull(state.relationshipReceipt)
             }
             candidateWrite {
-                assertNull(scripts.runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this)))
+                scripts.runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this))
             }
         }
 
@@ -130,11 +127,10 @@ class HistoricalMembershipRemovalScriptTest {
                 assertMembership("A" to "Y", "B" to "X")
                 val state = scripts.readState(this)
                 assertEquals(emptyList(), state.pendingIds)
-                assertNull(state.relationshipReceipt)
             }
             val replay = ScalarMigrationScripts(scriptIds.map { id -> MigrationScript(id) { fail("Script $id replayed") } })
             candidateWrite {
-                assertNull(replay.runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this)))
+                replay.runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this))
             }
         }
     }

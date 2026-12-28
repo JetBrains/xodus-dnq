@@ -40,7 +40,6 @@ import org.junit.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertNotNull
-import kotlin.test.assertNull
 import kotlin.test.assertSame
 
 class OperationLocalCollectionScriptsTest {
@@ -123,12 +122,11 @@ class OperationLocalCollectionScriptsTest {
                 assertMember(PROJECT, "p")
                 val history = success.readState(this)
                 assertEquals(listOf(ADD, REMOVE), history.pendingIds)
-                assertNull(history.relationshipReceipt)
                 groups.acquireOriginal(this)
             }
             candidateWrite {
                 val tx = activeTransaction
-                assertNull(success.runPending(this, emptyMap(), operationLocalLink = scope))
+                success.runPending(this, emptyMap(), operationLocalLink = scope)
                 assertSame(tx, activeTransaction)
             }
         }
@@ -138,7 +136,6 @@ class OperationLocalCollectionScriptsTest {
                 assertMember(PROJECT, "q")
                 val history = success.readState(this)
                 assertEquals(emptyList(), history.pendingIds)
-                assertNull(history.relationshipReceipt)
             }
         }
     }

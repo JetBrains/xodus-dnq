@@ -46,13 +46,23 @@ internal data class YouTrackDbStoredScalarSchema(val classes: List<ClassFact>) {
  * policies, and exclusive database access. This borrows the caller's transaction.
  * Look up the requested keys and any keys declared on each class or its ancestors.
  */
-internal fun DatabaseSessionEmbedded.youTrackDbStoredScalarSchema(keys: Set<String>): YouTrackDbStoredScalarSchema {
+internal fun DatabaseSessionEmbedded.youTrackDbStoredScalarSchema(keys: Set<String>): YouTrackDbStoredScalarSchema =
+    storedScalarSchema { keys }
+
+/** Add each class's own requested keys to its stored declaration and ancestry evidence. */
+internal fun DatabaseSessionEmbedded.youTrackDbStoredScalarSchema(
+    keysByClass: Map<String, Set<String>>,
+): YouTrackDbStoredScalarSchema = storedScalarSchema { keysByClass[it].orEmpty() }
+
+private fun DatabaseSessionEmbedded.storedScalarSchema(
+    requestedKeys: (String) -> Set<String>,
+): YouTrackDbStoredScalarSchema {
     check(!isClosed) { "Session is closed" }
     check(isActiveOnCurrentThread) { "Session is not active on the current thread" }
     val tx = checkNotNull(activeTransactionOrNull) { "Session has no active transaction" }
     check(effectiveReadAtomicOperation === tx.atomicOperation) { "Session reads use a different atomic operation" }
     check(hooks.isEmpty()) { "Session has record hooks" }
-    return capture(schema, keys)
+    return capture(schema, requestedKeys)
 }
 
 private data class NativeDeclaration(val id: Int?, val property: YouTrackDbStoredScalarSchema.Property)
@@ -66,6 +76,7 @@ private class NativeClass(val schemaClass: SchemaClass) {
     val parents = schemaClass.superClassesNames.toList()
     val ancestors = schemaClass.allSuperClasses.map { it.name }
     val declared = schemaClass.declaredProperties.map { NativeDeclaration(it.id, it.observe()) }
+    val declaredByName = declared.groupBy { it.property.name }
 }
 
 private fun reachableNames(
@@ -82,9 +93,13 @@ private fun reachableNames(
     return visited
 }
 
-private fun capture(schema: Schema, keys: Set<String>): YouTrackDbStoredScalarSchema {
+private fun capture(schema: Schema, requestedKeys: (String) -> Set<String>): YouTrackDbStoredScalarSchema {
     val classes = schema.classes.map(::NativeClass)
     val byName = classes.groupBy { it.name }
+    val declaredKeysByOwner = byName.mapValues { (_, entries) ->
+        entries.singleOrNull()?.declaredByName?.keys
+            ?: entries.flatMapTo(hashSetOf()) { it.declaredByName.keys }
+    }
     val parentsByName = byName.mapValues { (_, entries) -> entries.flatMap { it.parents } }
     fun parentsOf(name: String) = parentsByName[name].orEmpty()
 
@@ -112,10 +127,11 @@ private fun capture(schema: Schema, keys: Set<String>): YouTrackDbStoredScalarSc
         val relevant = if (complete) {
             reachable
         } else reachableNames(ancestryClaimsOf(cls.name), parentsOf = ::ancestryClaimsOf)
-        val declaredKeys = (relevant + cls.name).flatMap { owner ->
-            byName[owner].orEmpty().flatMap { it.declared }
-        }.mapTo(mutableSetOf()) { it.property.name }
-        val effective = (keys + declaredKeys).associateWith { key ->
+        val declaredKeys = buildSet {
+            addAll(declaredKeysByOwner[cls.name].orEmpty())
+            for (owner in relevant) addAll(declaredKeysByOwner[owner].orEmpty())
+        }
+        val effective = (requestedKeys(cls.name) + declaredKeys).associateWith { key ->
             val lookup = cls.schemaClass.getProperty(key)
             if (lookup == null) {
                 if (complete && key !in declaredKeys) Lookup.Absent else Lookup.Unresolved(null)
@@ -123,8 +139,8 @@ private fun capture(schema: Schema, keys: Set<String>): YouTrackDbStoredScalarSc
                 val observed = lookup.observe()
                 val id = lookup.id
                 // The native ID may be shared across classes. Corroborate it in the reported owner's roster.
-                val declared = byName[observed.owner]?.singleOrNull()?.declared?.singleOrNull {
-                    it.id == id && it.property.name == key
+                val declared = byName[observed.owner]?.singleOrNull()?.declaredByName?.get(key)?.singleOrNull {
+                    it.id == id
                 }
                 if (id != null && declared?.property == observed &&
                     (observed.owner == cls.name || observed.owner in proven)

@@ -15,18 +15,13 @@
  */
 package kotlinx.dnq.migration
 
-import com.jetbrains.teamsys.dnq.database.ConstraintsUtil.isEmptyPrimitiveProperty
 import com.jetbrains.youtrackdb.internal.core.collate.CaseInsensitiveCollate
 import com.jetbrains.youtrackdb.internal.core.collate.DefaultCollate
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
-import com.jetbrains.youtrackdb.internal.core.iterator.RecordIteratorCollection
-import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
-import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaClassInternal
-import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared
+import com.jetbrains.youtrackdb.internal.core.index.IndexDefinitionFactory
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
-import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.IGNORED_SUFFIXES
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME as LOCAL_ID
 import jetbrains.exodus.query.metadata.DeclarationPropertyId
@@ -54,12 +49,10 @@ import kotlinx.dnq.util.toStoredScalarTarget
 /**
  * Borrowed-transaction primitives for an initialized, exclusively held DNQ database. The runner
  * proves origin/history, unfiltered and safely decodable access, and excludes independent schema
- * or data writers from preflight through fresh verification. Scripts have no native schema access.
- * No class, relationship, index, bound or destructive migration is performed here.
+ * or data writers from preflight through postcommit cleanup. Scripts have no native schema access.
+ * Only scalar declarations and requirement flags are changed here; values and indexes are not dropped.
  */
 internal class ScalarSchemaMigration private constructor(
-    private val target: StorageTarget,
-    private val relationship: RelationshipFootprint?,
     private val original: Comparison,
     val writableFields: Map<String, Set<String>>,
     val requirements: ScalarRequirementPlan,
@@ -75,8 +68,7 @@ internal class ScalarSchemaMigration private constructor(
     }
     private data class Comparison(
         val changes: Map<MigrationSlot, Change>,
-        val absentRetained: Set<MigrationSlot>,
-        val retainedRelationships: RetainedRelationshipSchema,
+        val obsolete: Map<MigrationSlot, PropertyType>,
     )
 
     val needsPreparation: Boolean get() = original.changes.values.any { it.original == null }
@@ -84,7 +76,8 @@ internal class ScalarSchemaMigration private constructor(
     private val tightening = buildMap {
         for ((slot, change) in original.changes) if (change.required) put(slot, change.type)
     }
-    val needsFinalization: Boolean get() = tightening.isNotEmpty() || requirements.byExtent.isNotEmpty()
+    val needsFinalization: Boolean get() = tightening.isNotEmpty()
+    val needsCleanup: Boolean get() = original.obsolete.isNotEmpty()
 
     /** May commit independently. New fields start optional, including fields required by the target. */
     fun prepare(session: DatabaseSessionEmbedded) {
@@ -92,11 +85,9 @@ internal class ScalarSchemaMigration private constructor(
         session.checkMigrationView()
         for ((slot, change) in original.changes) {
             if (change.original != null) continue
-            val owner = session.schema.getClass(slot.owner) as SchemaClassInternal
-            // Preflight proved this field physically absent in the whole extent. There is nothing
-            // for the engine's create-property type check or data-rewrite pass to examine.
-            val linkedType: PropertyTypeInternal? = null
-            val property = owner.createProperty(slot.name, PropertyTypeInternal.convertFromPublicType(change.type), linkedType, true)
+            val owner = session.schema.getClass(slot.owner)
+            // Declaration absence does not prove that records lack this name. Use native checked DDL.
+            val property = owner.createProperty(slot.name, change.type)
             if (change.type == PropertyType.STRING) property.setCollate(CaseInsensitiveCollate.NAME)
             if (change.type == PropertyType.BOOLEAN) property.setDefaultValue("false")
         }
@@ -118,11 +109,10 @@ internal class ScalarSchemaMigration private constructor(
         }
     }
 
-    /** Run after scripts, in their transaction. All affected rows must pass before any tightening. */
+    /** Run after scripts, in their transaction. DNQ checks modified values, not backfill coverage. */
     fun finalizeSchema(session: DatabaseSessionEmbedded) {
         if (!needsFinalization) return
         session.checkMigrationView()
-        validateRequiredRows(session, requirements.byExtent)
         for ((slot, type) in tightening) {
             val property = changedProperty(session, slot, type)
             if (!property.isMandatory) property.setMandatory(true)
@@ -140,29 +130,28 @@ internal class ScalarSchemaMigration private constructor(
         return property
     }
 
-    /** Recheck metadata in a fresh committed view. Exact-schema restarts never enumerate records. */
-    fun verifyPersisted(session: DatabaseSessionEmbedded) {
-        session.checkCleanView()
-        // At readiness the runner has bound the complete target, including layouts created by scripts.
-        val current = compare(session, target, relationship, relationship, original.absentRetained)
-        check(current.changes.isEmpty()) { "Scalar schema changes not persisted: ${current.changes.keys}" }
-        check(current.retainedRelationships == original.retainedRelationships) {
-            "Retained relationship schema changed during scalar migration"
-        }
-        if (tightening.isNotEmpty()) validateRequiredRows(session, emptyMap())
-    }
-
-    private fun validateRequiredRows(
-        session: DatabaseSessionEmbedded, scoped: Map<String, Map<MigrationSlot, PropertyType>>,
-    ) {
-        visitAffectedRows(session, target.classes, tightening, scoped) { row, fields ->
-            for ((slot, type) in fields) {
-                val value = row.rawEntries.firstOrNull { it.key == slot.name && it.value.exists() }?.value?.value
-                check(value?.javaClass == scalarTypes.getValue(type).javaClass && !isEmptyPrimitiveProperty(value)) {
-                    "Required scalar ${slot.owner}.${slot.name} missing, null, empty or wrong type on ${row.schemaClassName} at ${row.identity}"
+    /** Drop declarations only, after scripts commit and the runner removes their obsolete indexes. */
+    fun cleanup(session: DatabaseSessionEmbedded) {
+        if (!needsCleanup) return
+        check(!session.isClosed && session.isActiveOnCurrentThread && session.activeTransactionOrNull == null &&
+            session.hooks.isEmpty()) { "Obsolete scalar cleanup requires an unfiltered session outside a transaction" }
+        val indexes = session.sharedContext.indexManager.getIndexes(session)
+        for ((slot, type) in original.obsolete) {
+            val property = changedProperty(session, slot, type)
+            check(property.plainScalar() && !property.isMandatory && !property.isNotNull) {
+                "Changed obsolete scalar ${slot.owner}.${slot.name}"
+            }
+            val owner = property.ownerClass
+            val contexts = owner.allSubclasses.mapTo(hashSetOf(owner.name.lowercase())) { it.name.lowercase() }
+            val dependency = indexes.firstOrNull { index ->
+                val definition = index.definition ?: return@firstOrNull false
+                definition.className?.lowercase() in contexts && definition.fieldsToIndex.any {
+                    IndexDefinitionFactory.extractFieldName(it).equals(slot.name, ignoreCase = true)
                 }
             }
+            check(dependency == null) { "Obsolete scalar ${slot.owner}.${slot.name} still backs index ${dependency?.name}" }
         }
+        for (slot in original.obsolete.keys) session.schema.getClass(slot.owner).dropProperty(slot.name)
     }
 
     companion object {
@@ -184,34 +173,15 @@ internal class ScalarSchemaMigration private constructor(
             storedRelationship: RelationshipFootprint? = relationship,
             requireUnchanged: Boolean = false,
             declarations: CompleteDeclarationCapture? = null,
-            validateScopedRequirements: Boolean = false,
+            cleanup: MigrationCleanupPolicy = MigrationCleanupPolicy(),
+            allowCleanup: Boolean = false,
+            ignoredIndexes: Set<String> = emptySet(),
         ): ScalarSchemaMigration {
             session.checkCleanView()
             val desired = projectHistorical(projectTarget(target, relationship), historical)
-            val original = compare(session, desired, relationship, storedRelationship)
-            check(!requireUnchanged || original.changes.isEmpty()) {
+            val original = compare(session, desired, relationship, storedRelationship, cleanup, allowCleanup, ignoredIndexes)
+            check(!requireUnchanged || original.changes.isEmpty() && original.obsolete.isEmpty()) {
                 "Relationship addition requires unchanged scalar declarations"
-            }
-            val added = original.changes.filterValues { it.original == null }
-            val inspect = buildMap {
-                for ((slot, change) in added) put(slot, change.type)
-                for ((slot, history) in desired.historical) {
-                    if (history.need != IntermediateScalarNeed.RETAIN) put(slot, history.type)
-                }
-            }
-            if (inspect.isNotEmpty()) visitAffectedRows(session, desired.classes, inspect) { row, fields ->
-                for ((slot, type) in fields) {
-                    for ((key, entry) in row.rawEntries) {
-                        if (!key.equals(slot.name, ignoreCase = true) || !entry.exists()) continue
-                        check(slot !in added) {
-                            "Undeclared scalar ${slot.owner}.${slot.name} already has storage at ${row.identity}"
-                        }
-                        val value = entry.value
-                        check(key == slot.name && (value == null || value.javaClass == scalarTypes.getValue(type).javaClass)) {
-                            "Incompatible historical scalar ${slot.owner}.${slot.name} at ${row.identity}"
-                        }
-                    }
-                }
             }
             val schema = session.schema
             val writable = buildMap {
@@ -224,11 +194,11 @@ internal class ScalarSchemaMigration private constructor(
                     })
                 }
             }
-            val requirements = if (declarations == null) ScalarRequirementPlan.EMPTY else ScalarRequirementPlan(
-                desired.classes, if (declarations === target) emptyMap() else declarations.expectedScalarOwnership(),
-                validateScopedRequirements,
+            val requirements = ScalarRequirementPlan(
+                desired.classes,
+                if (declarations == null || declarations === target) emptyMap() else declarations.expectedScalarOwnership(),
             )
-            return ScalarSchemaMigration(desired, relationship, original, writable, requirements)
+            return ScalarSchemaMigration(original, writable, requirements)
         }
 
         private const val HISTORY_CLASS = "DnqMigrationHistory"
@@ -342,11 +312,15 @@ internal class ScalarSchemaMigration private constructor(
             target: StorageTarget,
             relationship: RelationshipFootprint?,
             storedRelationship: RelationshipFootprint?,
-            verifyAbsent: Set<MigrationSlot>? = null,
+            cleanup: MigrationCleanupPolicy,
+            allowCleanup: Boolean,
+            ignoredIndexes: Set<String>,
         ): Comparison {
             val schema = session.schema
-            val stored = session.youTrackDbStoredScalarSchema(target.classes.values.flatMapTo(hashSetOf()) { it.lookups.keys })
-            val retained = RetainedRelationshipSchema.discover(session, stored, target.classes.keys, relationship, storedRelationship)
+            val stored = session.youTrackDbStoredScalarSchema(target.classes.mapValues { it.value.lookups.keys })
+            val retained = RetainedRelationshipSchema.discover(
+                session, stored, target.classes.keys, relationship, storedRelationship, ignoredIndexes,
+            )
             val application = stored.classes.filterNot { cls ->
                 cls.name in youTrackDbEngineSchemaClasses || storedRelationship?.edgeLabels?.contains(cls.name) == true ||
                     cls.name in retained.edges ||
@@ -357,6 +331,8 @@ internal class ScalarSchemaMigration private constructor(
             check(appNames.size == application.size && appNames == target.classes.keys) {
                 "Unsupported class roster: missing ${target.classes.keys - appNames}, extra ${appNames - target.classes.keys}"
             }
+            val obsolete = linkedMapOf<MigrationSlot, Property>()
+            val client = hashSetOf<MigrationSlot>()
             for (cls in application) {
                 val desired = target.classes.getValue(cls.name)
                 // DNQ installs each vertex over V before adding its modeled parent.
@@ -366,9 +342,37 @@ internal class ScalarSchemaMigration private constructor(
                     (!cls.abstract || desired.abstract)) { "Unsupported class shape: ${cls.name}" }
                 val relationshipFields = storedRelationship?.vertexFields?.get(cls.name).orEmpty()
                 val retainedFields = retained.vertexFields[cls.name].orEmpty()
-                val extra = cls.effective.filter { (name, lookup) -> name != LOCAL_ID && name !in desired.lookups &&
-                    name !in relationshipFields && name !in retainedFields && lookup != Lookup.Absent }
-                check(extra.isEmpty()) { "Unsupported stored fields on ${cls.name}: ${extra.keys}" }
+                for ((name, lookup) in cls.effective) {
+                    if (name == LOCAL_ID || name in desired.lookups || name in relationshipFields ||
+                        name in retainedFields || lookup == Lookup.Absent) continue
+                    val actual = (lookup as? Lookup.Found)?.property
+                    val unsupported = "Unsupported stored fields on ${cls.name}: $name"
+                    check(actual != null && actual.owner in appNames && actual.name == name) { unsupported }
+                    val slot = MigrationSlot(actual.owner, actual.name)
+                    if (slot in client || slot in obsolete) continue
+                    if (cleanup.isClientProperty(slot.owner, slot.name)) {
+                        client += slot
+                        continue
+                    }
+                    val owner = schema.getClass(slot.owner)
+                    val property = owner.getProperty(slot.name)
+                    check(allowedScalarName(name) && !owner.isStrictMode && property != null && property.plainScalar()) {
+                        unsupported
+                    }
+                    // Protect target and historical slots even where the installed declaration is hidden by a shadow.
+                    val contexts = sequenceOf(owner) + owner.allSubclasses.asSequence()
+                    check(contexts.none { context ->
+                        target.classes.getValue(context.name).lookups.keys.any { it.equals(slot.name, ignoreCase = true) } ||
+                            context.getProperty(slot.name)?.ownerClass?.name != slot.owner ||
+                            context.declaredProperties.any {
+                                it.name.equals(slot.name, ignoreCase = true) && (context.name != slot.owner || it.name != slot.name)
+                            }
+                    }) { unsupported }
+                    check(allowCleanup || !actual.mandatory && !actual.notNull) {
+                        "Obsolete scalar $slot has active requirements; run a migration to relax it"
+                    }
+                    obsolete[slot] = actual
+                }
             }
 
             val report = compareYouTrackDbStoredScalars(target.classes, stored)
@@ -376,8 +380,10 @@ internal class ScalarSchemaMigration private constructor(
                 "Unproved scalar schema: classes ${report.classGaps}, conflicting slots ${report.expectedSlotConflicts.keys}, " +
                     "collapsed slots ${report.collapsedSlots.keys}"
             }
-            val absentRetained = linkedSetOf<MigrationSlot>()
             val changes = buildMap {
+                for ((slot, extra) in obsolete) {
+                    if (extra.mandatory || extra.notNull) put(slot, Change(extra.type, extra, required = false))
+                }
                 for (finding in report.findings) {
                     val expected = finding.expected
                     val path = "${finding.context}.${finding.name}"
@@ -390,20 +396,13 @@ internal class ScalarSchemaMigration private constructor(
                         check(finding.lookup == Lookup.Absent && finding.installed == PresenceState.ABSENT &&
                             finding.differences == absentFacets && finding.unresolved.isEmpty()) { "Unproved absence: $path" }
                         if (historical != null) {
-                            val retainAbsent = if (verifyAbsent == null) {
-                                historical.need == IntermediateScalarNeed.RETAIN && !historical.modeled
-                            } else slot in verifyAbsent
-                            if (retainAbsent) {
-                                absentRetained += slot
-                                continue
-                            }
-                            check(verifyAbsent == null && historical.need != IntermediateScalarNeed.CONSUME) {
+                            if (historical.need == IntermediateScalarNeed.RETAIN && !historical.modeled) continue
+                            check(historical.need != IntermediateScalarNeed.CONSUME) {
                                 "Missing required historical scalar: $path"
                             }
                         }
                         put(slot, Change(type, null, expected.mandatory == true))
                     } else {
-                        check(verifyAbsent == null || slot !in verifyAbsent) { "Unexpected historical scalar: $path" }
                         val property = checkNotNull(schema.getClass(actual.owner)?.getProperty(actual.name))
                         val defaultValue = if (type == PropertyType.BOOLEAN) "false" else null
                         check(actual.min == null && actual.max == null && !property.isReadonly &&
@@ -431,8 +430,17 @@ internal class ScalarSchemaMigration private constructor(
                     }
                 }
             }
-            return Comparison(changes, absentRetained, retained)
+            val remove = if (allowCleanup && cleanup.removeObsoleteScalarDeclarations) {
+                obsolete.mapValues { it.value.type }
+            } else emptyMap()
+            return Comparison(changes, remove)
         }
+
+        private fun SchemaProperty.plainScalar(): Boolean =
+            type in scalarTypes && min == null && max == null && !isReadonly && regexp == null &&
+                linkedType == null && linkedClass == null && defaultValue == (if (type == PropertyType.BOOLEAN) "false" else null) &&
+                (collate.javaClass == DefaultCollate::class.java ||
+                    type == PropertyType.STRING && collate.javaClass == CaseInsensitiveCollate::class.java)
 
         private fun DatabaseSessionEmbedded.checkMigrationView() {
             check(!isClosed && isActiveOnCurrentThread) { "Inactive scalar migration session" }
@@ -447,44 +455,6 @@ internal class ScalarSchemaMigration private constructor(
             val tx = activeTransaction
             check(txSchemaState == null && tx.recordOperationsCount == 0 && tx.indexOperations.isEmpty()) {
                 "Scalar migration comparison requires a clean stored view"
-            }
-        }
-
-        private inline fun <T : Any> visitAffectedRows(
-            session: DatabaseSessionEmbedded,
-            target: Map<String, ExpectedStoredScalarClass>,
-            fields: Map<MigrationSlot, T>,
-            byExtent: Map<String, Map<MigrationSlot, T>> = emptyMap(),
-            visit: (EntityImpl, Map<MigrationSlot, T>) -> Unit,
-        ) {
-            val schema = session.schema
-            for ((name, cls) in target) {
-                val relevant = buildMap {
-                    byExtent[name]?.let { putAll(it) }
-                    for (lookup in cls.lookups.values) {
-                        val slot = checkNotNull(lookup.slot)
-                        fields[slot]?.let { put(slot, it) }
-                    }
-                }
-                if (relevant.isEmpty()) continue
-                val actual = checkNotNull(schema.getClass(name)) { "Missing scalar class: $name" }
-                val collections = actual.collectionIds
-                check(actual.isAbstract || collections.any { it != SchemaShared.ABSTRACT_COLLECTION_ID }) {
-                    "Missing collections for scalar class $name"
-                }
-                for (id in collections) {
-                    if (id == SchemaShared.ABSTRACT_COLLECTION_ID) continue
-                    check(schema.getClassByCollectionId(id)?.name == name) { "Unproved collection $id for $name" }
-                    RecordIteratorCollection<EntityImpl>(session, id, true).use { rows ->
-                        while (rows.hasNext()) {
-                            val row = rows.next()
-                            check(row.identity.collectionId == id && row.schemaClassName == name) {
-                                "Unexpected record ${row.identity} in scalar class $name"
-                            }
-                            visit(row, relevant)
-                        }
-                    }
-                }
             }
         }
     }

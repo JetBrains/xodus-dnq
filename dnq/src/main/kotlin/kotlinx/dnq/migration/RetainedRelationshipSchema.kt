@@ -53,6 +53,7 @@ internal data class RetainedRelationshipSchema(
             modeled: Set<String>,
             target: RelationshipFootprint?,
             active: RelationshipFootprint?,
+            obsoleteIndexes: Set<String> = emptySet(),
         ): RetainedRelationshipSchema {
             val schema = session.schema
             val reservedEdges = hashSetOf<String>()
@@ -123,6 +124,7 @@ internal data class RetainedRelationshipSchema(
 
             val seenIndexes = hashSetOf<String>()
             for (index in session.sharedContext.indexManager.getIndexes(session)) {
+                if (index.name in obsoleteIndexes) continue
                 val definition = index.definition
                 val label = indexes[index.name.lowercase()]
                 if (label == null && definition?.className?.lowercase() !in labels &&

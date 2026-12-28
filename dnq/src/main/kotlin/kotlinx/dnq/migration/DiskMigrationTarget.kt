@@ -31,9 +31,19 @@ enum class DiskStartupMode {
     CREATE_ONLY,
     /** Allow transactional migrations, but never provision a missing application index. */
     OPEN_EXISTING,
-    /** Additionally authorize nontransactional index creation and content verification before services. */
+    /** Authorize application index changes and obsolete scalar declaration cleanup. */
     MIGRATE_EXISTING,
 }
+
+/**
+ * Cleanup never erases stored values. An obsolete managed scalar that is retained becomes optional.
+ * [isClientProperty] protects application-owned extensions by declaring class and stored field name.
+ * Supply the same ownership policy on every open. It must not depend on database contents.
+ */
+class MigrationCleanupPolicy(
+    val removeObsoleteScalarDeclarations: Boolean = true,
+    val isClientProperty: (owner: String, name: String) -> Boolean = { _, _ -> false },
+)
 
 /**
  * Deployment prerequisites, not properties that can be inferred by opening or scanning the store.

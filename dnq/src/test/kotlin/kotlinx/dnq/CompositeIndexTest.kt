@@ -150,7 +150,7 @@ class CompositeIndexTest : DBTest() {
         val (left, right) = transactional { Service.new() to Service.new() }
         val role = transactional { DefaultRole.new { key = "read"; name = "reader"; service = left } }
 
-        fun checkOwners(expected: Service) = store.transactional(readonly = true) {
+        fun checkOwners(expected: Service, nativeReads: Boolean) = store.transactional(readonly = true) {
             GremlinQueryCollector.withCollection {
                 val before = GremlinQueryCollector.snapshot()
                 for (owner in listOf(left, right)) {
@@ -159,17 +159,27 @@ class CompositeIndexTest : DBTest() {
                 }
                 assertThat(GremlinQueryCollector.countSince(before) {
                     it == "NativeLinkIndex(DefaultRole_key_out_service_link_unique)"
-                }).isEqualTo(2)
+                }).isEqualTo(if (nativeReads) 2 else 0)
             }
         }
-        checkOwners(left)
-        transactional { role.service = right }
-        checkOwners(right)
-        val duplicate = assertFailsWith<ConstraintsValidationException> {
-            transactional { DefaultRole.new { key = "READ"; name = "another"; service = right } }
+        val property = "dnq.query.directLinkIndex.enabled"
+        val previous = System.clearProperty(property)
+        try {
+            checkOwners(left, nativeReads = false)
+            System.setProperty(property, "true")
+            checkOwners(left, nativeReads = true)
+            transactional { role.service = right }
+            checkOwners(right, nativeReads = true)
+            System.clearProperty(property)
+            val duplicate = assertFailsWith<ConstraintsValidationException> {
+                transactional { DefaultRole.new { key = "READ"; name = "another"; service = right } }
+            }
+            // Physical scalar-first ordering must not turn a link-first declaration into a key error.
+            assertThat((duplicate.causes.single() as UniqueIndexViolationException).propertyName).isEqualTo("service")
+            checkOwners(right, nativeReads = false)
+        } finally {
+            if (previous == null) System.clearProperty(property) else System.setProperty(property, previous)
         }
-        assertThat((duplicate.causes.single() as UniqueIndexViolationException).propertyName).isEqualTo("service")
-        checkOwners(right)
     }
 
     @Test

@@ -18,16 +18,18 @@ package kotlinx.dnq.util
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag
+import com.jetbrains.youtrackdb.internal.core.index.CompositeKey
+import com.jetbrains.youtrackdb.internal.core.index.Index
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import jetbrains.exodus.entitystore.youtrackdb.RIDEntityId
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME
 import jetbrains.exodus.entitystore.youtrackdb.requireClassId
 import jetbrains.exodus.entitystore.youtrackdb.requireSchemaClass
-import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.ExtentOpens
+import jetbrains.exodus.query.metadata.legacyIndexName
 import kotlinx.dnq.util.RelationshipOperationCheck.Prepared
 import kotlinx.dnq.util.RelationshipOperationCheck.Rejected
-import kotlinx.dnq.util.YouTrackDbRelationshipEndpoints.Edge
+import kotlinx.dnq.util.YouTrackDbRelationshipEndpoints.Stamp
 
 internal data class BoundRelationshipEdge(
     val source: VertexEntityImpl, val target: VertexEntityImpl, val binding: Prepared, val rid: RID
@@ -36,22 +38,21 @@ internal data class BoundRelationshipEdge(
 /** Inactive direct operations. Keep this prepared batch for the lifetime of the caller transaction. */
 internal class YouTrackDbBoundRelationshipView private constructor(
     val session: DatabaseSessionEmbedded, capture: CompleteDeclarationCapture,
-    selections: List<RelationshipSchemaSelection>, nativeIndexes: Set<IndexFieldAddress>, extentOpens: ExtentOpens?,
+    selections: List<RelationshipSchemaSelection>, nativeIndexes: Set<IndexFieldAddress>,
     mapping: ExpectedRelationshipMapping,
     newLayout: OwnedNewRelationshipLayout?,
-    private val ownedSchema: OwnedRelationshipSchema?,
+    ownedSchema: OwnedRelationshipSchema?,
     private val work: RelationshipWork?,
 ) {
     companion object {
         fun prepare(
             session: DatabaseSessionEmbedded, capture: CompleteDeclarationCapture,
             selections: List<RelationshipSchemaSelection>, nativeIndexes: Set<IndexFieldAddress> = emptySet(),
-            extentOpens: ExtentOpens? = null,
             mapping: ExpectedRelationshipMapping = ExpectedRelationshipMapping(capture),
             ownedSchema: OwnedRelationshipSchema? = null,
             newLayout: OwnedNewRelationshipLayout? = null,
             work: RelationshipWork? = ownedSchema?.work,
-        ) = YouTrackDbBoundRelationshipView(session, capture, selections, nativeIndexes, extentOpens, mapping, newLayout, ownedSchema, work)
+        ) = YouTrackDbBoundRelationshipView(session, capture, selections, nativeIndexes, mapping, newLayout, ownedSchema, work)
     }
 
     val contexts = DeclarationSchemaContexts(capture)
@@ -61,6 +62,10 @@ internal class YouTrackDbBoundRelationshipView private constructor(
     private data class Context(val slot: LinkSlotId, val source: String, val target: String?)
     private val bindings = mutableMapOf<Context, Prepared>()
     private val names = mutableMapOf<Pair<String, String>, LinkSlotId>()
+    private val pointIndexes = mutableMapOf<String, Index?>()
+    internal data class Point(val label: String, val source: RID, val target: RID)
+    // Stock index reads can lag the owned writer. A null value masks a deleted key.
+    private val pendingPoints = if (ownedSchema == null) null else mutableMapOf<Point, RID?>()
     private val endpoints: YouTrackDbRelationshipEndpoints
 
     init {
@@ -78,24 +83,12 @@ internal class YouTrackDbBoundRelationshipView private constructor(
             labels.add(expected.label)
         }
         require(nativeIndexes.all { mapping.indexFields[it]?.link in selected }) { "Unknown native relationship index scope" }
-        endpoints = YouTrackDbRelationshipEndpoints(session, labels, extentOpens, newLayout, ownedSchema, work)
+        endpoints = YouTrackDbRelationshipEndpoints(session, labels, newLayout, ownedSchema)
     }
-
-    /** Snapshot of one physical bag, without re-reading every neighbor's opposite bag. */
-    fun snapshotSide(row: VertexEntityImpl, slot: LinkSlotId, outgoing: Boolean): List<Edge> {
-        checkNotNull(ownedSchema)
-        stamp()
-        return if (outgoing) checkedOutgoing(row, binding(row, slot))
-        else incoming(row, bind(slot, slot.host, type(row)))
-    }
-
-    fun refreshOwned() = endpoints.refreshOwned()
 
     fun stamp() = endpoints.stamp()
 
-    fun visitScopeEdges(label: String, visit: (Edge) -> Unit) = endpoints.visitScopeEdges(label, visit)
-
-    fun requireCurrent(session: DatabaseSessionEmbedded, stamp: Long) {
+    fun requireCurrent(session: DatabaseSessionEmbedded, stamp: Stamp) {
         check(session === this.session && stamp == stamp()) { "Stale relationship plan" }
     }
 
@@ -159,13 +152,12 @@ internal class YouTrackDbBoundRelationshipView private constructor(
         val version = stamp()
         val targetType = type(target)
         val verified = classes.associateWith { bind(slot, it, targetType) }
-        val rows = incoming(target, verified.values.first())
         val result = mutableListOf<RIDEntityId>()
-        for (edge in rows) {
-            val source = vertex(edge.source)
-            val concrete = verified[type(source)] ?: continue
-            for (row in checkedOutgoing(source, concrete)) binding(source, slot, vertex(row.target))
-            result.add(id(source))
+        val field = verified.values.first().incoming
+        visitBag(target, field) { _, peer ->
+            val source = vertex(peer)
+            if (type(source) in verified) result.add(id(source))
+            true
         }
         requireCurrent(session, version)
         return result
@@ -177,92 +169,113 @@ internal class YouTrackDbBoundRelationshipView private constructor(
             vertex.identity, cls.name)
     }
 
-    /** A bounded observation, not a certificate of full membership. */
+    /** The caller decides how much of this adjacency is necessary. No edge record or inverse bag is loaded. */
     fun countUpTo(source: VertexEntityImpl, slot: LinkSlotId, limit: Int): Int {
         require(limit >= 0) { "Negative relationship limit" }
-        val binding = binding(source, slot)
+        val field = binding(source, slot).outgoing
         if (limit == 0) return 0
-        val pairs = source.bag(binding.outgoing.name)?.iterator() ?: return 0
         var count = 0
-        while (count < limit && pairs.hasNext()) {
-            val pair = pairs.next()
-            val row = endpoints.read(session.activeTransaction.loadRecord(pair.primaryRid()), binding.expected.label)
-            check(row.source == source.identity && row.target == pair.secondaryRid()) { "Wrong pair for $slot" }
-            binding(source, slot, vertex(row.target))
-            count++
-        }
+        visitBag(source, field) { _, _ -> ++count < limit }
         return count
     }
 
-    /** A missing required link may be filled by the edit. The planner checks final lower bounds. */
     fun outgoing(source: VertexEntityImpl, slot: LinkSlotId): List<BoundRelationshipEdge> {
         val version = stamp()
-        val binding = binding(source, slot)
-        val result = checkedOutgoing(source, binding).map { edge ->
-            val target = vertex(edge.target)
-            val concrete = binding(source, slot, target)
-            incoming(target, concrete)
-            BoundRelationshipEdge(source, target, concrete, edge.rid)
-        }
-        requireCurrent(session, version)
-        return result
-    }
-
-    fun checkIncoming(target: VertexEntityImpl, binding: Prepared) {
-        val version = stamp()
-        incoming(target, binding)
-        requireCurrent(session, version)
-    }
-
-    /** Physical incoming edges, including each member's actual typed outgoing bag. */
-    fun readIncoming(target: VertexEntityImpl, slot: LinkSlotId, exactSource: String? = null): List<Edge> {
-        val version = stamp()
-        val rows = incoming(target, bind(slot, exactSource ?: slot.host, type(target)))
-        for (edge in rows) {
-            val source = vertex(edge.source)
-            val concrete = binding(source, slot, target)
-            check((exactSource == null || concrete.sourceContext == exactSource) &&
-                checkedOutgoing(source, concrete).singleOrNull { it.target == target.identity } == edge) {
-                "Unproved incoming member at $slot for ${target.identity}: ${edge.rid}"
+        val prepared = binding(source, slot)
+        val rows = buildList {
+            visitBag(source, prepared.outgoing) { edge, peer ->
+                val target = vertex(peer)
+                add(BoundRelationshipEdge(source, target, binding(source, slot, target), edge))
+                true
             }
         }
+        check(prepared.outgoing.bounds!!.isMultiple || rows.size <= 1) { "Too many edges for ${prepared.expected.label}" }
         requireCurrent(session, version)
         return rows
     }
 
-    /** The inverse direction can contain an orphan even when the edited end is empty. */
-    fun checkReciprocal(owner: VertexEntityImpl, slot: LinkSlotId, edges: List<BoundRelationshipEdge>) {
-        val reverse = incoming(owner, bind(slot, slot.host, type(owner)))
-        val expected = edges.mapTo(hashSetOf()) { it.target.identity }
-        require(expected.size == edges.size && reverse.all { expected.remove(it.source) } && expected.isEmpty()) {
-            "Missing or ambiguous reciprocal relationship at $slot for ${owner.identity}"
+    /** A directed collection without a unique endpoint index can have several edges to one peer. */
+    inline fun forEachPeer(
+        source: VertexEntityImpl, slot: LinkSlotId, target: VertexEntityImpl, visit: (BoundRelationshipEdge) -> Unit,
+    ) {
+        val binding = binding(source, slot, target)
+        val end = binding.expected.use.end.declaration
+        val useIncoming = end.cardinality.isMultiple && hasSingletonInverse(binding)
+        if (end.cardinality.isMultiple && !useIncoming) {
+            val label = binding.expected.label
+            val index = pointIndex(label)
+            if (index != null) {
+                val pending = pendingPoints
+                if (pending != null) {
+                    val point = Point(label, source.identity, target.identity)
+                    if (point in pending) {
+                        pending[point]?.let { visit(BoundRelationshipEdge(source, target, binding, it)) }
+                        return
+                    }
+                }
+                index.getRids(session, CompositeKey(target.identity, source.identity)).use { rows ->
+                    for (rid in rows.iterator()) visit(BoundRelationshipEdge(source, target, binding, rid))
+                }
+                return
+            }
+        }
+        val row = if (useIncoming) target else source
+        val field = if (useIncoming) binding.incoming else binding.outgoing
+        val peer = if (useIncoming) source.identity else target.identity
+        visitBag(row, field) { edge, candidate ->
+            if (candidate == peer) visit(BoundRelationshipEdge(source, target, binding, edge))
+            true
         }
     }
 
-    private fun incoming(target: VertexEntityImpl, binding: Prepared): List<Edge> {
-        val rows = endpoints.edges(binding.expected.label, target.identity, false)
-        verifyBag(target, binding.incoming, rows)
-        for (edge in rows) binding(vertex(edge.source), binding.expected.use.end.slot, target)
-        return rows
+    fun peer(source: VertexEntityImpl, slot: LinkSlotId, target: VertexEntityImpl): BoundRelationshipEdge? {
+        var found: BoundRelationshipEdge? = null
+        forEachPeer(source, slot, target) {
+            check(found == null) { "Duplicate relationship [$slot] on ${source.identity}" }
+            found = it
+        }
+        return found
     }
 
-    private fun checkedOutgoing(source: VertexEntityImpl, binding: Prepared): List<Edge> {
-        val rows = endpoints.edges(binding.expected.label, source.identity, true)
-        check(rows.size <= 1 || binding.outgoing.bounds!!.isMultiple) { "Too many edges for ${binding.expected.label}" }
-        verifyBag(source, binding.outgoing, rows)
-        return rows
+    private fun hasSingletonInverse(binding: Prepared): Boolean =
+        contexts.localOpposite(binding.expected.use.end.declaration)?.declaration?.cardinality?.isMultiple == false
+
+    private fun pointIndex(label: String): Index? =
+        if (pointIndexes.containsKey(label)) pointIndexes[label] else stockIndex(label).also { pointIndexes[label] = it }
+
+    fun recordPointChange(source: RID, target: RID, binding: Prepared, edge: RID?) {
+        val pending = pendingPoints ?: return
+        if (!binding.expected.use.end.declaration.cardinality.isMultiple || hasSingletonInverse(binding)) return
+        val label = binding.expected.label
+        if (pointIndex(label) != null) pending[Point(label, source, target)] = edge
     }
 
-    private fun verifyBag(owner: VertexEntityImpl, field: ExpectedLinkStorage, rows: List<Edge>) {
-        val wanted = rows.associateByTo(hashMapOf()) { it.rid }
-        owner.bag(field.name)?.iterator()?.forEach { pair ->
+    private fun stockIndex(label: String): Index? {
+        val fields = listOf("in", "out")
+        val name = legacyIndexName(label, fields, unique = true)
+        val index = session.sharedContext.indexManager.getIndex(session, name) ?: return null
+        val definition = index.definition
+        check(index.name == name && index.type == "UNIQUE" && definition?.className == label &&
+            definition.properties == fields && definition.fieldsToIndex == fields &&
+            definition.types.size == fields.size && definition.types.all { it == PropertyTypeInternal.LINK }) {
+            "Unexpected relationship point index [$name]"
+        }
+        return index
+    }
+
+    private inline fun visitBag(
+        row: VertexEntityImpl, field: ExpectedLinkStorage, visit: (edge: RID, peer: RID) -> Boolean,
+    ) {
+        val pairs = row.bag(field.name)?.iterator() ?: return
+        while (pairs.hasNext()) {
+            val pair = pairs.next()
             work?.let { it.bagPairs++ }
-            val edge = wanted.remove(pair.primaryRid())
-            check(edge != null && pair.secondaryRid() == if (field.role == LinkStorageRole.OUTGOING) edge.target else edge.source) {
-                "Wrong stored pair in [${field.name}] on ${owner.identity}: $pair"
-            }
+            if (!visit(pair.primaryRid(), pair.secondaryRid())) return
         }
-        check(wanted.isEmpty()) { "Missing stored members in [${field.name}] on ${owner.identity}" }
+    }
+
+    fun visitPeer() {
+        work?.let { it.peerVisits++ }
     }
 }
 

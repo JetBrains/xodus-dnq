@@ -134,7 +134,7 @@ Continue with the completed optional backfill directory above. The first V3 laun
 "$demo" project-backfill required-repeat "$backfill"
 ```
 
-The required startup checks the existing assignments before tightening the stored constraint. Reopening V3 reads all projects through the required delegate.
+The demo launcher checks its input before asking DNQ to tighten the constraint. Migration authors are responsible for backfilling existing rows: DNQ does not scan untouched issues for missing assignments. Reopening V3 reads all projects through the required delegate.
 
 ## Skip V2: go directly to a required project link
 
@@ -154,7 +154,7 @@ stepped=$(mktemp -d)
 "$demo" required-project-leap compare "$direct" "$stepped"
 ```
 
-Both routes use the same ordinary `setLink` script. The V3 model requires the project; the script does not predeclare that requirement. DNQ checks every issue after all scripts run, then enforces the constraint in their transaction. The failed direct attempt leaves no project layout, assignments or completed scripts. Both success routes preserve row identities. Restart runs neither script.
+Both routes use the same ordinary `setLink` script. The V3 model requires the project; the script does not predeclare that requirement. The observer script checks all assignments, then DNQ applies the constraint in their transaction. The failed direct attempt leaves no project layout, assignments or completed scripts. Both success routes preserve row identities. Restart runs neither script.
 
 ## Many-to-many watcher membership changes
 
@@ -311,7 +311,9 @@ V2 moves `ISSUE-42` to Sam and writes the optional `normalizedQueue` for every i
 
 ## Schedule constraints and recover a partially built set of indexes
 
-`MIGRATE_EXISTING` authorizes nontransactional native index builds. It replaces both index preparation modes. DNQ chooses the order from the stored schema and current model, not the script list. `OPEN_EXISTING` can still run transactional migrations but never creates a missing application index.
+`MIGRATE_EXISTING` authorizes removal of obsolete application indexes before scripts and nontransactional index builds after commit. `OPEN_EXISTING` can run transactional migrations but refuses missing or obsolete application indexes. If a launch stops with an unconfirmed build and its index is still registered, resolve the registration before reopening. Committed scripts are not replayed to repair indexes.
+
+By default, `MIGRATE_EXISTING` drops obsolete scalar declarations after scripts commit, without erasing their values. Pass `cleanup = MigrationCleanupPolicy(removeObsoleteScalarDeclarations = false)` to `withMigratedDiskStore` to retain the declarations with their old requirements relaxed. `isClientProperty` exempts client-owned fields by declaring type and stored name. Index cleanup is independent of the declaration toggle. Reusing an old field name requires compatible data.
 
 ```sh
 scheduled=$(mktemp -d)
@@ -322,7 +324,7 @@ scheduled=$(mktemp -d)
 "$demo" scheduled-indexes open "$scheduled"
 ```
 
-The target adds required `project` and `scope` to existing issues. Scripts run before DNQ checks every issue and commits the stronger constraints with script completion. Two unique indexes follow outside that transaction: `(reviewer BY VALUE, scope)` succeeds, then `(project BY VALUE, scope)` fails on a duplicate.
+The target adds required `project` and `scope` to existing issues. The script fills both before DNQ commits the stronger constraints with script completion. Two unique indexes follow outside that transaction: `(scope, reviewer BY VALUE)` succeeds, then `(scope, project BY VALUE)` fails on a duplicate.
 
 `repair` supplies a new script to split the duplicate. The original script stays complete. The launcher checks that the first index keeps its physical ID and that ordinary DNQ filters use both indexes after recovery. `open` reruns neither script.
 
@@ -330,7 +332,7 @@ When a required scalar or directed link becomes optional, DNQ relaxes it before 
 
 ## Fresh BY VALUE reviewer index
 
-Use a fresh directory. This scenario starts with one native unique index over `(reviewer BY VALUE, scope)`.
+Use a fresh directory. This scenario starts with one native unique index over `(scope, reviewer BY VALUE)`.
 
 ```sh
 reviews=$(mktemp -d)
@@ -372,7 +374,7 @@ cleanup=$(mktemp -d)
 
 ## Add and index a reviewer link in one upgrade
 
-Use a fresh directory. V1 contains Issues and Reviewers but no reviewer link. `prepare` backfills the new link, verifies the committed assignments, and then builds the BY VALUE index. A duplicate reviewer/scope key blocks startup after the backfill commits.
+Use a fresh directory. V1 contains Issues and Reviewers but no reviewer link. `prepare` backfills the new link, commits the assignments, and then builds the BY VALUE index. A duplicate reviewer/scope key blocks startup after the backfill commits.
 
 ```sh
 indexed_link=$(mktemp -d)

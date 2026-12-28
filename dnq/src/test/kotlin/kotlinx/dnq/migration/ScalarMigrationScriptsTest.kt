@@ -20,6 +20,7 @@ import com.jetbrains.youtrackdb.api.DatabaseType
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
 import org.junit.Rule
 import org.junit.Test
@@ -160,6 +161,28 @@ class ScalarMigrationScriptsTest {
             val property = schema.getClass(PERSON).getProperty(DISPLAY)
             assertTrue(property.isMandatory && property.isNotNull)
         }
+    }
+
+    @Test
+    fun interruptedBuildBlocksARegisteredIndexButDoesNotReplayScriptsWhenAbsent() {
+        val db = Database()
+        val scripts = ScalarMigrationScripts(listOf(neverRun("committed")))
+        val index = "HistoryPerson_firstName"
+        db.create {
+            schema.createVertexClass(PERSON).createProperty(FIRST, PropertyType.STRING)
+            scripts.initializeNewDatabase(this)
+            scripts.markIndexBuild(this, index)
+        }
+        db.read { assertEquals(emptyList(), scripts.pendingIds(this)) }
+        db.write {
+            schema.getClass(PERSON).createIndex(index, SchemaClass.INDEX_TYPE.NOTUNIQUE, FIRST)
+        }
+        db.read {
+            val failure = assertFailsWith<IllegalStateException> { scripts.pendingIds(this) }
+            assertTrue(index in failure.message.orEmpty())
+        }
+        db.write { scripts.markIndexBuild(this, null) }
+        db.read { assertEquals(emptyList(), scripts.pendingIds(this)) }
     }
 
     @Test

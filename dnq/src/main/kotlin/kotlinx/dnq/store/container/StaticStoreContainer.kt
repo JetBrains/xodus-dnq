@@ -29,6 +29,7 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBPersistentEntityStore
 import kotlinx.dnq.XdModel
 import kotlinx.dnq.migration.DiskStartupAssurances
 import kotlinx.dnq.migration.DiskStartupMode
+import kotlinx.dnq.migration.MigrationCleanupPolicy
 import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.migration.ScalarMigrationRunner
 import kotlinx.dnq.migration.ScalarMigrationScripts
@@ -81,10 +82,10 @@ object StaticStoreContainer : StoreContainer {
      * migration readiness and successful DNQ runtime initialization. The store is closed and
      * unpublished when [services] returns or throws; stop services before leaving the block.
      *
-     * [DiskStartupMode.OPEN_EXISTING] never creates an application index. Use
-     * [DiskStartupMode.MIGRATE_EXISTING] to authorize populated native index builds. The runner
-     * relaxes changed requirements before scripts, enforces final requirements before commit,
-     * and builds and verifies the requested indexes outside the transaction before services.
+     * [DiskStartupMode.OPEN_EXISTING] does not change application indexes. Use
+     * [DiskStartupMode.MIGRATE_EXISTING] to remove obsolete application indexes before scripts
+     * and build missing ones after commit. [cleanup] controls obsolete scalar declarations,
+     * not index removal. Migration authors must backfill untouched rows when tightening requirements.
      * A failed index build does not roll back completed scripts or earlier index builds.
      * Register the complete model first and keep it stable. Entity-type initializers must not
      * publish the store or start services.
@@ -99,6 +100,7 @@ object StaticStoreContainer : StoreContainer {
         mode: DiskStartupMode,
         assurances: DiskStartupAssurances,
         scripts: List<MigrationScript> = emptyList(),
+        cleanup: MigrationCleanupPolicy = MigrationCleanupPolicy(),
         services: (TransientEntityStoreImpl) -> T,
     ): T {
         check(_store == null && dbProvider == null && db == null && initializingMigratedStore.get() == null) {
@@ -106,7 +108,7 @@ object StaticStoreContainer : StoreContainer {
         }
         val catalog = ScalarMigrationScripts(scripts)
         val capture = XdModel.captureMigrationDeclarations()
-        val runner = ScalarMigrationRunner(capture, catalog, mode)
+        val runner = ScalarMigrationRunner(capture, catalog, mode, cleanup)
         return withDiskMigrationTarget(baseDirectory, databaseName, user, password, mode, assurances) { target ->
             runner.prepareForRuntime(target)
             val provider = target.openVerifiedRuntimeProvider()

@@ -57,7 +57,7 @@ class BulkOutgoingClearTest : DBTest() {
         companion object : XdNaturalEntityType<ItemB>()
     }
 
-    /** Each item contributes one (target RID, key) entry. */
+    /** Each item contributes one (key, target RID) entry. */
     class KeyedRoot(entity: Entity) : XdEntity(entity) {
         companion object : XdNaturalEntityType<KeyedRoot>() {
             override val compositeIndices = listOf(listOf(KeyedRoot::items, KeyedRoot::key))
@@ -98,7 +98,7 @@ class BulkOutgoingClearTest : DBTest() {
         val index = checkNotNull(session.sharedContext.indexManager.getIndex(session, "KeyedRoot_key_out_items_link_unique"))
         val source = (root.entityId as RIDEntityId).asOId()
         for (item in items) {
-            val key = CompositeKey((item.entityId as RIDEntityId).asOId(), root.key)
+            val key = CompositeKey(root.key, (item.entityId as RIDEntityId).asOId())
             index.getRids(session, key).use { assertThat(it.toList()).containsExactly(source) }
         }
     }

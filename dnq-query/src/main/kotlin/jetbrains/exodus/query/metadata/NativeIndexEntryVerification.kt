@@ -93,7 +93,7 @@ internal fun DatabaseSessionEmbedded.verifyNativeIndexEntries(
     }.also { origin.requireCurrent(this) }
 }
 
-/** Consume a private expectation set; never copy the phase's entire source inventory a second time. */
+/** Consume the diagnostic's private expectation set without copying its source inventory. */
 internal fun DatabaseSessionEmbedded.compareEntries(
     index: Index, remaining: MutableSet<NativeIndexEntry>
 ): NativeIndexEntryCheck {

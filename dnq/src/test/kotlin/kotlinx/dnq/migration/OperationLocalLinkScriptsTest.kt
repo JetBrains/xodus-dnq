@@ -72,12 +72,10 @@ class OperationLocalLinkScriptsTest {
         val readOnly = ScalarMigrationScripts(listOf(MigrationScript("read-only") { assertNull(issue("a").linkedRow(project)) }))
         store.open(create = false) {
             val original = candidateRead { selected.acquireOriginal(this) }
-            assertFailsWith<IllegalStateException> {
-                candidateWrite { readOnly.runPending(this, emptyMap(), operationLocalLink = original) }
-            }
-            candidateRead {
-                assertNull(schema.getClass(LABEL))
-                assertEquals(listOf("read-only"), readOnly.pendingIds(this))
+            candidateWrite(commit = false) {
+                readOnly.runPending(this, emptyMap(), operationLocalLink = original)
+                assertNotNull(schema.getClass(LABEL))
+                assertEquals(emptyList(), readOnly.pendingIds(this))
             }
         }
         var saved: MigrationRow? = null
@@ -109,7 +107,7 @@ class OperationLocalLinkScriptsTest {
         val foreign = assertNotNull(saved)
         val stale = ScalarMigrationScripts(listOf(MigrationScript("stale-handle") { issue("a").setLink(project, foreign) }))
         val success = ScalarMigrationScripts(listOf(set, MigrationScript("observe-projects") { assertAssignments() }))
-        val outcome = store.open(create = false) {
+        store.open(create = false) {
             val original = candidateRead {
                 assertNull(schema.getClass(LABEL))
                 assertEquals(listOf("read-only"), readOnly.pendingIds(this))
@@ -121,10 +119,9 @@ class OperationLocalLinkScriptsTest {
             }
             candidateWrite {
                 val tx = activeTransaction
-                val result = assertNotNull(success.runPending(this, emptyMap(), operationLocalLink = original))
+                success.runPending(this, emptyMap(), operationLocalLink = original)
                 assertSame(tx, activeTransaction)
                 assertEquals(emptyList(), success.pendingIds(this))
-                result
             }
         }
 
@@ -140,14 +137,12 @@ class OperationLocalLinkScriptsTest {
             val installed = candidateRead {
                 assertAssignment("a", "p")
                 assertAssignment("b", "p")
-                assertEquals(outcome.evidence, success.readState(this).relationshipReceipt)
-                outcome.verifyPersisted(this)
+                assertEquals(emptyList(), success.pendingIds(this))
                 selected.acquireOriginal(this)
             }
-            candidateWrite { success.clearRelationshipVerification(this, outcome.evidence) }
             candidateWrite {
                 val native = activeTransaction
-                assertNull(mixed.runPending(this, emptyMap(), operationLocalLink = installed))
+                mixed.runPending(this, emptyMap(), operationLocalLink = installed)
                 assertSame(native, activeTransaction)
             }
         }
@@ -158,7 +153,6 @@ class OperationLocalLinkScriptsTest {
                 assertEquals(emptyList(), success.pendingIds(this))
                 val state = mixed.readState(this)
                 assertEquals(emptyList(), state.pendingIds)
-                assertNull(state.relationshipReceipt)
             }
         }
     }

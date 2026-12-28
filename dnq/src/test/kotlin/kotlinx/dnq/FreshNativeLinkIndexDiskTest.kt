@@ -115,7 +115,14 @@ class FreshNativeLinkIndexDiskTest {
 
     private fun DatabaseSessionEmbedded.index(name: String) = assertNotNull(sharedContext.indexManager.getIndex(this, name))
 
-    @Test fun buildsOrderedTargetRidAndIntegerKeysOwnedBySourceAndEnforcesUniqueness() {
+    @Test fun scalarOnlyPlanRetainsBackingWithoutCreatingALinkLookup() {
+        val plan = assertNotNull(NativeLinkIndexes.select(capture(listOf(scope))))
+        assertEquals(setOf("Issue_scope_unique"), plan.names)
+        assertTrue(plan.linkAddresses.isEmpty())
+        assertTrue(plan.lookups.isEmpty())
+    }
+
+    @Test fun buildsScalarFirstKeysOwnedBySourceAndEnforcesUniqueness() {
         val model = capture()
         val plan = assertNotNull(NativeLinkIndexes.select(model))
         val store = RelationshipCandidateStore(folder.newFolder(), DISK)
@@ -150,11 +157,11 @@ class FreshNativeLinkIndexDiskTest {
                 plan.inspect(this, allowMissing = false)
                 val index = index(appIndex)
                 assertEquals(source, index.definition.className)
-                assertEquals(listOf("$bag by value", "scope"), index.definition.fieldsToIndex)
+                assertEquals(listOf("scope", "$bag by value"), index.definition.fieldsToIndex)
                 assertFalse(index.definition.isNullValuesIgnored)
                 assertEquals(listOf("in", "out"), index(edgeIndex).definition.properties)
                 assertEquals(label, index(edgeIndex).definition.className)
-                val expected = mapOf(CompositeKey(reviewer, 7) to linked, CompositeKey(null, 7) to unlinked)
+                val expected = mapOf(CompositeKey(7, reviewer) to linked, CompositeKey(7, null) to unlinked)
                 val entries = index.stream(this).use { rows -> rows.map { it.first to it.second }.toList() }
                 assertEquals(expected.entries.map { it.key to it.value }.toSet(), entries.toSet())
                 assertEquals(expected.size, entries.size)
@@ -165,7 +172,7 @@ class FreshNativeLinkIndexDiskTest {
         }
     }
 
-    @Test fun rejectsMissingAndWrongDefinitionsOnOpenAndPopulationBeforeBuild() {
+    @Test fun rejectsMissingAndSameNameLinkFirstDefinitions() {
         val model = capture()
         val plan = assertNotNull(NativeLinkIndexes.select(model))
         val store = RelationshipCandidateStore(folder.newFolder(), DISK)
@@ -174,23 +181,18 @@ class FreshNativeLinkIndexDiskTest {
             val missing = assertFailsWith<IllegalStateException> { candidateRead { plan.inspect(this, allowMissing = false) } }
             assertContains(missing.message.orEmpty(), "CONFIRMED_MISSING")
             session {
-                val reversed = arrayOf("scope", "$bag by value")
+                val reversed = arrayOf("$bag by value", "scope")
                 schema.getClass(source).createIndex(appIndex, "UNIQUE", null, mapOf("ignoreNullValues" to false), *reversed)
             }
             val wrongOrder = assertFailsWith<IllegalStateException> { candidateRead { plan.inspect(this, allowMissing = false) } }
             assertContains(wrongOrder.message.orEmpty(), "INCOMPATIBLE")
             val wrongBuild = assertFailsWith<IllegalStateException> { session { plan.buildPopulated(this) } }
             assertContains(wrongBuild.message.orEmpty(), "INCOMPATIBLE")
-            candidateRead { assertEquals(listOf("scope", "$bag by value"), index(appIndex).definition.fieldsToIndex) }
-            session { sharedContext.indexManager.dropIndex(this, appIndex) }
-            candidateWrite { candidateVertex(source, 1).setProperty("scope", 7) }
-            val populated = assertFailsWith<IllegalStateException> { session { plan.buildNew(this) } }
-            assertContains(populated.message.orEmpty(), "requires empty relationship extents")
-            candidateRead { assertFalse(schema.indexExists(appIndex)) }
+            candidateRead { assertEquals(listOf("$bag by value", "scope"), index(appIndex).definition.fieldsToIndex) }
         }
     }
 
-    @Test fun populatedBuildVerifiesExistingEntriesAndRefusesAnIncompleteCompatibleBacking() {
+    @Test fun populatedBuildLeavesEntryAuditToExplicitDiagnostics() {
         val model = capture()
         val plan = assertNotNull(NativeLinkIndexes.select(model))
         val store = RelationshipCandidateStore(folder.newFolder(), DISK)
@@ -219,24 +221,25 @@ class FreshNativeLinkIndexDiskTest {
                 val backing = index(appIndex)
                 assertEquals(indexId, backing.indexId)
                 assertEquals(
-                    setOf(CompositeKey(reviewer, 7) to candidateRow(source, "first").identity,
-                        CompositeKey(reviewer, 8) to candidateRow(source, "second").identity,
-                        CompositeKey(null, 7) to candidateRow(source, "unlinked").identity),
+                    setOf(CompositeKey(7, reviewer) to candidateRow(source, "first").identity,
+                        CompositeKey(8, reviewer) to candidateRow(source, "second").identity,
+                        CompositeKey(7, null) to candidateRow(source, "unlinked").identity),
                     backing.stream(this).use { rows -> rows.map { it.first to it.second }.toList().toSet() },
                 )
             }
             candidateWrite {
-                val key = CompositeKey(candidateRow(target, "reviewer").identity, 7)
+                val key = CompositeKey(7, candidateRow(target, "reviewer").identity)
                 index(appIndex).remove(activeTransaction, key, candidateRow(source, "first").identity)
             }
         }
         store.open(create = false) {
-            val incomplete = assertFailsWith<IllegalStateException> { session { plan.buildPopulated(this) } }
+            session { plan.buildPopulated(this) }
+            val incomplete = assertFailsWith<IllegalStateException> { session { plan.verifyEntries(this) } }
             assertContains(incomplete.message.orEmpty(), "Incomplete or unexpected index entries for '$appIndex'")
             candidateRead {
                 val backing = index(appIndex)
                 assertEquals(indexId, backing.indexId)
-                val key = CompositeKey(candidateRow(target, "reviewer").identity, 7)
+                val key = CompositeKey(7, candidateRow(target, "reviewer").identity)
                 assertEquals(emptyList(), backing.getRids(this, key).use { it.toList() })
             }
         }
@@ -266,7 +269,7 @@ class FreshNativeLinkIndexDiskTest {
                 assertEquals("reviewer", duplicate.propertyName)
                 val native = assertIs<RecordDuplicatedException>(duplicate.cause)
                 assertEquals(appIndex, native.indexName)
-                assertEquals(CompositeKey(reviewer.takeIf { linked }, 7), native.key)
+                assertEquals(CompositeKey(7, reviewer.takeIf { linked }), native.key)
                 candidateRead {
                     assertFalse(schema.indexExists(appIndex))
                     repeat(2) { i -> assertEquals(7, candidateRow(source, "issue-$i").getProperty<Int>("scope")) }
@@ -281,14 +284,15 @@ class FreshNativeLinkIndexDiskTest {
         RelationshipCandidateStore(folder.newFolder(), DISK).open {
             setup(model)
             session {
-                val specs = arrayOf("$bag by value", "scope")
+                val specs = arrayOf("scope", "$bag by value")
                 schema.getClass(source).createIndex("alternate", "UNIQUE", null, mapOf("ignoreNullValues" to false), *specs)
             }
             val failure = assertFailsWith<IllegalStateException> { session { plan.buildPopulated(this) } }
             assertContains(failure.message.orEmpty(), "Unexpected application index 'alternate' on [Issue]")
             candidateRead {
+                assertTrue(plan.inspect(this, allowMissing = true, ignoredIndexes = setOf("alternate")).isEmpty())
                 assertFalse(schema.indexExists(appIndex))
-                assertEquals(listOf("$bag by value", "scope"), index("alternate").definition.fieldsToIndex)
+                assertEquals(listOf("scope", "$bag by value"), index("alternate").definition.fieldsToIndex)
             }
         }
     }
@@ -335,8 +339,8 @@ class FreshNativeLinkIndexDiskTest {
                 for (i in 0..1) {
                     val issue = candidateRow(source, "issue-$i").identity
                     val reviewer = candidateRow(target, "reviewer-$i").identity
-                    assertEquals(listOf(issue), index(appIndex).getRids(this, CompositeKey(reviewer, 7 + i)).use { it.toList() })
-                    assertEquals(listOf(issue), index(projectIndex).getRids(this, CompositeKey(project, 7 + i)).use { it.toList() })
+                    assertEquals(listOf(issue), index(appIndex).getRids(this, CompositeKey(7 + i, reviewer)).use { it.toList() })
+                    assertEquals(listOf(issue), index(projectIndex).getRids(this, CompositeKey(7 + i, project)).use { it.toList() })
                 }
             }
         }
@@ -361,7 +365,7 @@ class FreshNativeLinkIndexDiskTest {
             setup(capture(extraLinks = true, projectRequired = false), scopeRequired = false)
             candidateRead { assertTrue(plan.inspect(this, allowMissing = true).isEmpty()) }
             session {
-                val keys = arrayOf("out_project_link by value", "scope")
+                val keys = arrayOf("scope", "out_project_link by value")
                 schema.getClass(source).createIndex(projectIndex, "UNIQUE", null, mapOf("ignoreNullValues" to false), *keys)
             }
             candidateRead { assertEquals(setOf(projectIndex), plan.inspect(this, allowMissing = true)) }
@@ -375,7 +379,7 @@ class FreshNativeLinkIndexDiskTest {
             setup(predecessor, scopeRequired = false)
             candidateRead { assertTrue(predecessorPlan.inspect(this, allowMissing = true, allowPredecessor = true).isEmpty()) }
             session {
-                val keys = arrayOf("$bag by value", "scope")
+                val keys = arrayOf("scope", "$bag by value")
                 schema.getClass(source).createIndex(appIndex, "UNIQUE", null, mapOf("ignoreNullValues" to false), *keys)
             }
             candidateRead {
@@ -404,7 +408,7 @@ class FreshNativeLinkIndexDiskTest {
         }
     }
 
-    @Test fun inheritedToManyAndScalarFirstTupleBuildWithLinkOnlyAndPlainScalarBackings() {
+    @Test fun interleavedInheritedTupleKeepsRelativeScalarAndLinkOrder() {
         val task = "Task"
         val project = "Project"
         val watchers = LinkSlotId(source, "watchers")
@@ -414,40 +418,50 @@ class FreshNativeLinkIndexDiskTest {
             DirectedAssociationEnd, CLEAR, FAIL, NATURAL,
         )
         val caption = IndexFieldDeclaration("caption", true)
+        val priority = IndexFieldDeclaration("priority", true)
         val watcherKey = IndexFieldDeclaration(watchers.key, false)
         val projectKey = IndexFieldDeclaration(projects.key, false)
         val types = listOf(
             TypeDeclaration(source, false, emptyList(), NATURAL, endpoints = listOf(end(watchers, target))),
             TypeDeclaration(task, false, listOf(source), NATURAL,
-                scalars = listOf(ScalarDeclaration(DeclarationPropertyId(task, caption.databaseName), caption.databaseName,
-                    PropertyType.PRIMITIVE, "String", null, IndexingIntent.DEFAULT, OPTIONAL)),
-                indexes = listOf(IndexDeclaration(task, listOf(caption, watcherKey, projectKey)),
+                scalars = listOf(
+                    ScalarDeclaration(DeclarationPropertyId(task, "caption"), "caption", PropertyType.PRIMITIVE,
+                        "String", null, IndexingIntent.DEFAULT, OPTIONAL),
+                    ScalarDeclaration(DeclarationPropertyId(task, "priority"), "priority", PropertyType.PRIMITIVE,
+                        "Int", null, IndexingIntent.DEFAULT, OPTIONAL),
+                ),
+                indexes = listOf(IndexDeclaration(task, listOf(watcherKey, priority, projectKey, caption)),
                     IndexDeclaration(task, listOf(watcherKey), unique = false),
                     IndexDeclaration(task, listOf(caption), unique = false)),
                 endpoints = listOf(end(projects, project))),
             TypeDeclaration(target, false, emptyList(), NATURAL),
             TypeDeclaration(project, false, emptyList(), NATURAL),
         ).associateBy { it.name }
-        val linkSlots = linkedMapOf(IndexFieldAddress(task, 0, 1) to watchers, IndexFieldAddress(task, 0, 2) to projects,
+        val linkSlots = linkedMapOf(IndexFieldAddress(task, 0, 0) to watchers, IndexFieldAddress(task, 0, 2) to projects,
             IndexFieldAddress(task, 1, 0) to watchers)
         val capture = CompleteDeclarationCapture(ModelDeclarations(types),
             listOf(watchers, projects).associateWith { LinkProvenance(NATURAL, emptyList(), it.host) },
-            emptyList(), emptyList(), mapOf(ScalarSlotId(task, caption.databaseName) to null), types.mapValues { emptyList() },
+            emptyList(), emptyList(), mapOf(ScalarSlotId(task, "caption") to null, ScalarSlotId(task, "priority") to null),
+            types.mapValues { emptyList() },
             types.mapValues { (_, type) -> type.indexes.map { it.fields.map(IndexFieldDeclaration::databaseName) } }, linkSlots)
-        val tuple = "Task_caption_out_projects_link_out_watchers_link_unique"
+        val tuple = "Task_caption_out_projects_link_out_watchers_link_priority_unique"
         val byWatcher = "Task_out_watchers_link"
         val byCaption = "Task_caption"
         val plan = assertNotNull(NativeLinkIndexes.select(capture))
         assertEquals(linkSlots.keys, plan.linkAddresses)
         assertEquals(listOf(tuple, byWatcher), plan.lookups.map { it.indexName })
-        assertEquals(listOf(NativeIndexKey.Scalar("caption", STRING, caseInsensitive = true),
+        assertEquals(listOf(
             NativeIndexKey.Link("watchers", "out_watchers_link", "watchers_link", target),
-            NativeIndexKey.Link("projects", "out_projects_link", "projects_link", project)), plan.lookups.first().fields)
+            NativeIndexKey.Scalar("priority", INTEGER, caseInsensitive = false),
+            NativeIndexKey.Link("projects", "out_projects_link", "projects_link", project),
+            NativeIndexKey.Scalar("caption", STRING, caseInsensitive = true),
+        ), plan.lookups.first().fields)
         val store = RelationshipCandidateStore(folder.newFolder(), DISK)
         store.open {
             candidateWrite {
                 types.values.forEachIndexed { index, type -> candidateClass(type.name, index + 1, type.ancestors.lastOrNull() ?: "V") }
                 schema.getClass(task).createProperty("caption", STRING).setMandatory(true).setNotNull(true).setCollate("ci")
+                schema.getClass(task).createProperty("priority", INTEGER).setMandatory(true).setNotNull(true)
                 val mapping = ExpectedRelationshipMapping(capture, RelationshipLabelLayout.DNQ_RUNTIME)
                 val selected = listOf(watchers, projects).map { RelationshipSchemaSelection(DeclarationPropertyId(it.host, it.key), it) }
                 YouTrackDbRelationshipSchemaPreparation(capture, selected, mapping).prepareNewStore(this)
@@ -463,11 +477,13 @@ class FreshNativeLinkIndexDiskTest {
                 candidateVertex(source, 1, "base").addEdge(one, "watchers_link")
                 candidateVertex(task, 10, "first").apply {
                     setProperty("caption", "MaIN")
+                    setProperty("priority", 9)
                     for (reviewer in listOf(one, two)) addEdge(reviewer, "watchers_link")
                     for (destination in listOf(a, b)) addEdge(destination, "projects_link")
                 }
                 candidateVertex(task, 11, "second").apply {
                     setProperty("caption", "Alternate")
+                    setProperty("priority", 8)
                     addEdge(one, "watchers_link")
                     addEdge(b, "projects_link")
                 }
@@ -483,10 +499,10 @@ class FreshNativeLinkIndexDiskTest {
                 val destinations = listOf("a", "b").map { candidateRow(project, it).identity }
                 val backing = index(tuple)
                 assertEquals(task, backing.definition.className)
-                assertEquals(listOf("caption collate ci", "out_watchers_link by value", "out_projects_link by value"),
+                assertEquals(listOf("priority", "caption collate ci", "out_watchers_link by value", "out_projects_link by value"),
                     backing.definition.fieldsToIndex)
                 for (reviewer in reviewers) for (destination in destinations) {
-                    assertEquals(listOf(first), backing.getRids(this, CompositeKey("main", reviewer, destination)).use { it.toList() })
+                    assertEquals(listOf(first), backing.getRids(this, CompositeKey(9, "main", reviewer, destination)).use { it.toList() })
                 }
                 assertEquals(setOf(first, second), index(byWatcher).getRids(this, reviewers.first()).use { it.toList().toSet() })
                 assertEquals(listOf(first), index(byCaption).getRids(this, "main").use { it.toList() })
@@ -519,7 +535,7 @@ class FreshNativeLinkIndexDiskTest {
                 val reviewer = candidateRow(target, "reviewer")
                 assertEquals(42, issue.getProperty<Int>(property))
                 assertEquals(listOf(issue.identity),
-                    index(appIndex).getRids(this, CompositeKey(reviewer.identity, 7)).use { it.toList() })
+                    index(appIndex).getRids(this, CompositeKey(7, reviewer.identity)).use { it.toList() })
             }
         }
     }

@@ -78,8 +78,9 @@ class DeclarationIndexPhaseTest {
     }, { snapshot -> assertSame(capture, snapshot); proof }, setOf("KeepHelper"))
 
     @Test
-    fun buildsSelectedPopulatedIndexesThenRechecksAllAfterRollbackCommitAndReopen() {
+    fun buildsSelectedPopulatedIndexesWithoutAuditingMembershipOnBuildOrReopen() {
         val ids = create()
+        proof.forbidMembershipRead = true
         val before = session {
             withTx { assertBagStates(ids) }
             phase.build(this, prep, emptySet())
@@ -179,7 +180,7 @@ class DeclarationIndexPhaseTest {
     }
 
     @Test
-    fun retainedIncompleteRegistrationBlocksCreationAndReuseEvenOnReopen() {
+    fun retainedIncompleteEntriesRequireAnExplicitAuditOnReopen() {
         val ids = create()
         val kept = session {
             phase.build(this, prep, emptySet())
@@ -190,17 +191,17 @@ class DeclarationIndexPhaseTest {
             indexIds(prep)
         }
         session {
-            val error = assertFailsWith<IllegalStateException> { phase.build(this, deferred, prep) }
+            phase.verify(this, prep)
+            val error = assertFailsWith<IllegalStateException> { phase.verifyEntries(this, prep) }
             assertContains(error.message.orEmpty(), "missingCount=1, unexpectedCount=1")
             assertFalse(schema.indexExists(mixed))
-            assertFailsWith<IllegalStateException> { phase.build(this, prep, emptySet()) }
             assertEquals(kept, indexIds(prep))
             assertEquals(ids, rows())
         }
     }
 
     @Test
-    fun missingPreparationFailedProofAndUncertainPostBuildReadNeverAuthorizeReplacement() {
+    fun missingPreparationAndIncompleteBindingRefuseCreation() {
         create()
         session {
             assertFailsWith<IllegalStateException> { phase.build(this, deferred, prep) }
@@ -209,27 +210,30 @@ class DeclarationIndexPhaseTest {
             withTx { assertFailsWith<IllegalStateException> { phase.build(this, prep, emptySet()) } }
             proof.omitEmpty = true
             assertFailsWith<IllegalStateException> { phase.build(this, setOf(scalar), emptySet()) }
-            proof.omitEmpty = false
+            assertTrue(all.none { schema.indexExists(it) })
+        }
+    }
+
+    @Test
+    fun explicitAuditRefusesIncompleteMembershipAndCallerViewMutation() {
+        create()
+        session {
+            phase.build(this, all, emptySet())
+            val kept = indexIds(all)
             proof.omitOccurrence = true
-            assertFailsWith<IllegalStateException> { phase.build(this, all, emptySet()) }
+            assertFailsWith<IllegalStateException> { phase.verifyEntries(this, all) }
             proof.omitOccurrence = false
             proof.mutate = true
-            assertFailsWith<IllegalStateException> { phase.build(this, prep, emptySet()) }
+            assertFailsWith<IllegalStateException> { phase.verifyEntries(this, prep) }
             assertFalse("mutation" in rows())
             proof.mutate = false
             proof.changeSchema = true
-            val changed = assertFailsWith<IllegalStateException> { phase.build(this, prep, emptySet()) }
+            val changed = assertFailsWith<IllegalStateException> { phase.verifyEntries(this, prep) }
             assertContains(changed.message.orEmpty(), "unmodified committed view")
             proof.changeSchema = false
             withTx { assertNull(schema.getClass("Empty").getProperty("pending")) }
-            assertTrue(all.none { schema.indexExists(it) })
-            proof.failAfterCreate = true
-            val error = assertFailsWith<IllegalStateException> { phase.build(this, prep, emptySet()) }
-            assertContains(error.message.orEmpty(), "unavailable after create")
-            val kept = indexIds(prep)
-            proof.failAfterCreate = false
-            phase.build(this, prep, emptySet())
-            assertEquals(kept, indexIds(prep))
+            phase.verifyEntries(this, all)
+            assertEquals(kept, indexIds(all))
         }
     }
 
@@ -248,7 +252,7 @@ class DeclarationIndexPhaseTest {
     }
 
     @Test
-    fun priorFailedUniqueRegistrationIsNeitherReusedNorCleanedAsOurAttempt() {
+    fun explicitAuditReportsAnIncompletePriorFailedUniqueRegistrationWithoutCleaningIt() {
         val ids = create(duplicate = true)
         val before = session {
             assertFailsWith<RecordDuplicatedException> {
@@ -258,33 +262,11 @@ class DeclarationIndexPhaseTest {
             indexIds(setOf(mixed))
         }
         session {
-            val failure = assertFailsWith<IllegalStateException> { phase.build(this, all, emptySet()) }
+            val failure = assertFailsWith<IllegalStateException> { phase.verifyEntries(this, setOf(mixed)) }
             assertContains(failure.message.orEmpty(), "missingCount=")
             assertFalse(schema.indexExists(scalar))
             assertEquals(before, indexIds(setOf(mixed)))
             assertEquals(ids, rows())
-        }
-    }
-
-    @Test
-    fun wrongStoredSecondaryBlocksBeforeAnySelectedWrite() = wrongStoredPair(primary = false)
-
-    @Test
-    fun wrongStoredPrimaryBlocksEvenWithTheRightTarget() = wrongStoredPair(primary = true)
-
-    private fun wrongStoredPair(primary: Boolean) {
-        val ids = create()
-        session {
-            withTx {
-                val owner = activeTransaction.loadVertex(ids.getValue("child")) as EntityImpl
-                val other = activeTransaction.loadVertex(ids.getValue("parent")) as EntityImpl
-                val edge = (if (primary) other else owner).rawBag("out_Remote")!!.iterator().next().primaryRid()
-                val target = ids.getValue(if (primary) "b" else "c")
-                owner.setPropertyInternal("out_Remote", LinkBag(this).apply { add(edge, target) })
-            }
-            val error = assertFailsWith<IllegalStateException> { phase.build(this, prep, emptySet()) }
-            assertContains(error.message.orEmpty(), "Wrong stored pair")
-            assertTrue(all.none { schema.indexExists(it) })
         }
     }
 
@@ -332,7 +314,7 @@ class DeclarationIndexPhaseTest {
         var omitOccurrence = false
         var mutate = false
         var changeSchema = false
-        var failAfterCreate = false
+        var forbidMembershipRead = false
         private var view: Any? = null
 
         override fun readVerified(session: DatabaseSessionEmbedded, requests: Map<IndexFieldAddress, NativeLinkBindingRequest>)
@@ -359,10 +341,9 @@ class DeclarationIndexPhaseTest {
         override fun readMembership(
             session: DatabaseSessionEmbedded,
             requests: Map<IndexFieldAddress, VerifiedNativeLinkBinding>,
-            requireEmpty: Boolean,
         ): CheckedIndexMembership {
             check(view === session.activeTransaction)
-            if (failAfterCreate && session.schema.indexExists(solo)) error("unavailable after create")
+            check(!forbidMembershipRead) { "Unexpected membership audit in a metadata-only phase" }
             val origin = CommittedIndexView(session)
             val inventory = YouTrackDbRelationshipEvidenceReader().read(session)
             val sources = inventory.vertices.groupBy { it.concrete }

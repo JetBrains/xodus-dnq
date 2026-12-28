@@ -49,7 +49,6 @@ import org.junit.Rule
 import org.junit.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.fail
 
@@ -110,7 +109,6 @@ class HistoricalIssueMoveScriptTest {
                 assertPair(moveTarget = "P")
                 val state = scripts.readState(this)
                 assertEquals(pending, state.pendingIds)
-                assertNull(state.relationshipReceipt)
             }
         }
 
@@ -133,11 +131,10 @@ class HistoricalIssueMoveScriptTest {
         store.open(create = false) {
             candidateWrite(commit = false) {
                 val tx = activeTransaction
-                assertNull(scripts.runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this)))
+                scripts.runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this))
                 assertSame(tx, activeTransaction)
                 val state = scripts.readState(this)
                 assertEquals(emptyList(), state.pendingIds)
-                assertNull(state.relationshipReceipt)
             }
         }
         assertEquals(pending + pending, entered)
@@ -145,7 +142,7 @@ class HistoricalIssueMoveScriptTest {
 
         store.open(create = false) {
             candidateWrite {
-                assertNull(scripts.runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this)))
+                scripts.runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this))
             }
         }
         assertEquals(pending + pending + pending, entered)
@@ -156,30 +153,9 @@ class HistoricalIssueMoveScriptTest {
                 assertPair(moveTarget = "Q")
                 val state = scripts.readState(this)
                 assertEquals(emptyList(), state.pendingIds)
-                assertNull(state.relationshipReceipt)
             }
             candidateWrite {
-                assertNull(replayProbe.runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this)))
-            }
-        }
-    }
-
-    @Test
-    fun rejectsMalformedReceiptStorageWithoutRunningScripts() {
-        val store = RelationshipCandidateStore(disk.newFolder(), DISK)
-        val scripts = ScalarMigrationScripts(listOf(MigrationScript(MOVE) { fail("Script entered with malformed receipt") }))
-        store.open { candidateWrite { ScalarMigrationScripts(emptyList()).initializeNewDatabase(this) } }
-        for (invalid in listOf(42, " ", "x".repeat(ExistingRelationshipMove.MAX_RECEIPT_LENGTH + 1))) {
-            store.open(create = false) {
-                candidateWrite {
-                    activeTransaction.query("select from ${ScalarMigrationScripts.HISTORY_CLASS}").use { rows ->
-                        rows.entityStream().iterator().asSequence().single().setProperty("pendingRelationshipReceipt", invalid)
-                    }
-                }
-            }
-            store.open(create = false) {
-                candidateRead { assertFailsWith<IllegalStateException> { scripts.readState(this) } }
-                candidateWrite { assertFailsWith<IllegalStateException> { scripts.runPending(this, emptyMap()) } }
+                replayProbe.runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this))
             }
         }
     }

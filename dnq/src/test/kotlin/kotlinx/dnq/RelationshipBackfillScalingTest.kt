@@ -16,6 +16,7 @@
 package kotlinx.dnq
 
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass.INDEX_TYPE.UNIQUE
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_n
@@ -101,17 +102,74 @@ class RelationshipBackfillScalingTest {
                 operations.finish()
                 val elapsedMs = (System.nanoTime() - started) / 1_000_000
                 verifyMemberships(shape, sources, targets, sourceIds, targetIds)
-                println("R14 scenario=${shape.label} N=$size operations=${work.operations} dirtyChecks=${work.dirtyChecks} " +
-                    "bagPairs=${work.bagPairs} absenceRows=${work.absenceRows} absenceOpens=${work.absenceOpens} " +
-                    "peerVisits=${work.peerVisits} elapsedMs=$elapsedMs")
-                // The native overlay and touched bags may be traversed in full, but not once per edit.
-                assertTrue(work.operations <= 8L * size, "Repeated transaction overlay scans")
-                assertEquals(0L, work.dirtyChecks, "The owned writer polled unrelated dirty records")
+                println("R14 scenario=${shape.label} N=$size operations=${work.operations} " +
+                    "bagPairs=${work.bagPairs} peerVisits=${work.peerVisits} elapsedMs=$elapsedMs")
                 assertTrue(work.bagPairs <= 12L * size, "Repeated membership scans")
                 assertTrue(work.peerVisits <= 8L * size, "Repeated planning over existing peers")
             }
             candidateRead {
                 for (edge in groups.footprint.edgeLabels) assertNull(schema.getClass(edge))
+            }
+        }
+    }
+
+    @Test
+    fun installedReciprocalMoveDoesNotEnumerateHighFanoutOrUnrelatedEdges() {
+        for (size in listOf(8, 256)) {
+            val groups = ExistingRelationshipMove.selectOperationLocalGroups(capture(Shape.ReciprocalShared))
+            val parent = bidirectional(optionalOne("Source", "parent"), zeroOrMany("Target", "children")).forward
+            RelationshipCandidateStore(folder.newFolder()).open {
+                candidateWrite {
+                    candidateClass("Source", 1)
+                    candidateClass("Target", 2)
+                    groups.prepareNewStore(this)
+                    for (label in groups.footprint.edgeLabels) {
+                        schema.getClass(label).createIndex("${label}_in_out_unique", UNIQUE, "in", "out")
+                    }
+                }
+                candidateWrite {
+                    val former = candidateVertex("Target", 1, "former")
+                    val destination = candidateVertex("Target", 2, "destination")
+                    val unrelated = candidateVertex("Target", 3, "unrelated")
+                    fun connect(source: VertexEntityImpl, target: VertexEntityImpl) {
+                        source.addEdge(target, "parent_link")
+                        target.addEdge(source, "children_link")
+                    }
+                    connect(candidateVertex("Source", 1, "moving"), former)
+                    for ((i, target) in listOf(former, destination, unrelated).withIndex()) {
+                        repeat(size) { offset -> connect(candidateVertex("Source", 2L + i * size + offset), target) }
+                    }
+                }
+                val scope = candidateRead { groups.acquireOriginal(this) }
+                candidateWrite {
+                    val source = candidateRow("Source", "moving")
+                    val target = candidateRow("Target", "destination")
+                    repeat(size) { candidateVertex("Source", 3L * size + 2 + it).setProperty("ordinary", it) }
+                    val work = RelationshipWork()
+                    val op = scope.open(this, work)
+                    op.setLink(parent.owner, parent.name, parent.target, source, target, parent.definition)
+                    op.finish()
+                    assertEquals(4L, work.operations, "One removal and addition in each direction")
+                    assertTrue(work.bagPairs in 1L..16L, "Move consumed ${work.bagPairs} BAG pairs at fanout $size")
+                    assertTrue(work.peerVisits <= 16L, "Move visited ${work.peerVisits} peers at fanout $size")
+                }
+                candidateRead {
+                    val moving = candidateRow("Source", "moving")
+                    val destination = candidateRow("Target", "destination")
+                    val forward = moving.bag("out_parent_link")!!.iterator().asSequence().single()
+                    val reverse = moving.bag("in_children_link")!!.iterator().asSequence().single()
+                    assertEquals(destination.identity, forward.secondaryRid())
+                    assertEquals(destination.identity, reverse.secondaryRid())
+                    for ((marker, expectedSize) in listOf("former" to size, "destination" to size + 1, "unrelated" to size)) {
+                        val target = candidateRow("Target", marker)
+                        for ((field, edge) in listOf("in_parent_link" to forward, "out_children_link" to reverse)) {
+                            val members = target.bag(field)!!.iterator().asSequence().toList()
+                            assertEquals(expectedSize, members.size)
+                            assertEquals(if (marker == "destination") listOf(edge.primaryRid()) else emptyList(),
+                                members.filter { it.secondaryRid() == moving.identity }.map { it.primaryRid() })
+                        }
+                    }
+                }
             }
         }
     }

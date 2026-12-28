@@ -17,28 +17,21 @@ package kotlinx.dnq.util
 
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 
-/** Transaction-local changes only. Added RIDs can still be temporary. */
-internal class RelationshipEditReceipt(
-    val removals: List<BoundRelationshipEdge>, val additions: List<BoundRelationshipEdge>,
-    val parentChanges: List<ParentChange>
-)
-
-/**
- * The caller owns the writable transaction, bookkeeping and commit. If native
- * application fails the caller must abort the transaction; no partial receipt or retry is valid.
- */
+/** Apply only the planned edit. Any native failure requires the caller to abort its transaction. */
 internal class YouTrackDbRelationshipWriter(private val session: DatabaseSessionEmbedded) {
-    fun apply(plan: YouTrackDbRelationshipEditPlan): RelationshipEditReceipt {
+    fun apply(plan: YouTrackDbRelationshipEditPlan) {
         plan.claim(session)
         val tx = session.activeTransaction
         // Vacate both ends of a singleton before installing either replacement. The final bounds
         // have already been checked on the complete plan, including any displaced partners.
-        for (edge in plan.removals) tx.loadEdge(edge.rid).delete()
-        val added = buildList(plan.additions.size) {
-            for ((source, target, binding) in plan.additions) {
-                val edge = source.addEdge(target, binding.expected.label)
-                add(BoundRelationshipEdge(source, target, binding, edge.identity))
-            }
+        for (edge in plan.removals) {
+            tx.loadEdge(edge.rid).delete()
+            plan.recordRemoval(edge)
+        }
+        for (addition in plan.additions) {
+            val (source, target, binding) = addition
+            val edge = source.addEdge(target, binding.expected.label)
+            plan.recordAddition(addition, edge.identity)
         }
         for ((child, _, after) in plan.parentChanges) {
             if (after == null) {
@@ -49,6 +42,5 @@ internal class YouTrackDbRelationshipWriter(private val session: DatabaseSession
                 child.setProperty(CHILD_TO_PARENT_FIELD, after.childToParent)
             }
         }
-        return RelationshipEditReceipt(plan.removals, added, plan.parentChanges)
     }
 }

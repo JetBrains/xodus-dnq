@@ -249,6 +249,45 @@ class PhysicalIndexBuildTest {
     private val preparationIndexes = setOf("Item_bucket")
     private val deferredIndexes = setOf("Item_key_unique")
 
+    @Test
+    fun phaseDoesNotEnumerateExistingOrNewIndexesAndNotifiesOnlyBeforeMissingCreates() = db.withSession { s ->
+        val plan = s.preparePhaseSchema()
+        s.withTx {
+            s.activeTransaction.newVertex("Item").apply {
+                setProperty("bucket", 1)
+                setProperty("key", 7)
+            }
+        }
+        s.buildPhysicalIndexPhase(plan, preparationIndexes, emptySet())
+        val manager = s.sharedContext.indexManager
+        val kept = s.withTx { assertNotNull(manager.getIndex(s, preparationIndexes.single())).indexId }
+        val creates = mutableListOf<String>()
+        var resolutions = 0
+        fun resolve(): List<BoundPhaseIndex> {
+            resolutions++
+            return plan.map { BoundPhaseIndex(it, null) }
+        }
+        mockkObject(YouTrackDbRelationshipEvidenceReader.Companion) {
+            every { YouTrackDbRelationshipEvidenceReader.openNativeExtent(s, any()) } throws
+                AssertionError("Normal phase opened a DNQ source audit for Item")
+            s.buildVerifiedIndexPhase(deferredIndexes, preparationIndexes, { resolve() },
+                beforeCreate = { name ->
+                    assertFalse(s.isTxActive)
+                    assertFalse(s.schema.indexExists(name))
+                    creates.add(name)
+                }) { _, failure -> failure }
+            s.buildVerifiedIndexPhase(deferredIndexes, preparationIndexes, { resolve() },
+                beforeCreate = { error("Already installed: $it") }) { _, failure -> failure }
+        }
+        assertEquals(deferredIndexes.toList(), creates)
+        assertEquals(2, resolutions) // One metadata resolution per invocation, never during post-DDL checks.
+        s.withTx {
+            assertEquals(kept, assertNotNull(manager.getIndex(s, preparationIndexes.single())).indexId)
+            val built = assertNotNull(manager.getIndex(s, deferredIndexes.single()))
+            assertEquals(1L, built.getRids(s, 7).use { it.count() })
+        }
+    }
+
     private fun DatabaseSessionEmbedded.preparePhaseSchema(): List<PhysicalIndexDefinition> {
         withTx {
             val item = schema.createVertexClass("Item")
@@ -264,7 +303,7 @@ class PhysicalIndexBuildTest {
     }
 
     @Test
-    fun failedCleanupReadPreservesDuplicateAndBlocksReuseOfThePartialRegistration() = db.withSession { s ->
+    fun failedCleanupReadPreservesDuplicateAndLeavesThePartialRegistrationForRecovery(): Unit = db.withSession { s ->
         val plan = s.preparePhaseSchema()
         s.withTx {
             repeat(2) { s.activeTransaction.newVertex("Item").setProperty("key", 7) }
@@ -272,7 +311,7 @@ class PhysicalIndexBuildTest {
         val name = deferredIndexes.single()
         val manager = s.sharedContext.indexManager
         fun build() = s.buildVerifiedIndexPhase(deferredIndexes, emptySet(), {
-            BoundIndexPhase(plan.map { BoundPhaseIndex(it, null) }) { VerifiedIndexMembership(CommittedIndexView(s), emptyMap()) }
+            plan.map { BoundPhaseIndex(it, null) }
         }) { _, failure -> failure }
 
         // Fail the pre-drop read of the failed registration, not preflight or the populated fill.
@@ -289,10 +328,7 @@ class PhysicalIndexBuildTest {
             assertEquals(7, primary.key)
             assertSame(cleanup, primary.suppressed.single())
         }
-        val retained = s.withTx { assertNotNull(manager.getIndex(s, name)).indexId }
-        val rejection = assertFailsWith<IllegalStateException> { build() }
-        assertTrue(rejection.message.orEmpty().contains("missingCount="))
-        s.withTx { assertEquals(retained, assertNotNull(manager.getIndex(s, name)).indexId) }
+        s.withTx { assertNotNull(manager.getIndex(s, name)) }
     }
 
     @Test

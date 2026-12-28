@@ -65,6 +65,16 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
     fun retainedIntermediates(): List<IntermediateScalarPlan> =
         intermediates.map { IntermediateScalarPlan(it.field, IntermediateScalarNeed.RETAIN) }
 
+    /**
+     * Nontransactional creation can leave a registered but incomplete index. Track only the
+     * current build, never script effects. The next build supersedes a successful predecessor.
+     */
+    fun markIndexBuild(session: DatabaseSessionEmbedded, name: String?) {
+        val record = session.readHistory(writable = true)
+        if (name == null) record.removeProperty<String>(BUILDING_INDEX)
+        else record.setProperty(BUILDING_INDEX, name)
+    }
+
     /** Call only with proof that the runner exclusively created this exact database. */
     fun initializeNewDatabase(session: DatabaseSessionEmbedded) {
         session.requireHistoryTransaction(writable = true)
@@ -80,12 +90,20 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
 
     data class HistoryState(
         val pendingIds: List<String>,
-        val relationshipReceipt: String?,
         val intermediates: List<IntermediateScalarPlan>,
     )
 
     fun readState(session: DatabaseSessionEmbedded): HistoryState {
         val record = session.readHistory()
+        val build = record.rawEntries.firstOrNull { it.key == BUILDING_INDEX && it.value.exists() }
+        if (build != null) {
+            val name = build.value.value
+            check(name is String && name.isNotBlank()) { "Invalid index build marker" }
+            // No registration: the build never started or its failed registration was removed.
+            check(!session.schema.indexExists(name) && session.sharedContext.indexManager.getIndex(session, name) == null) {
+                "Unconfirmed index build '$name': resolve the registration before opening the database"
+            }
+        }
         val completed = record.completedIds()
         val plan = intermediates.map {
             val need = when {
@@ -96,17 +114,10 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
             IntermediateScalarPlan(it.field, need)
         }
         val pendingIds = catalog.mapNotNull { script -> script.id.takeUnless { it in completed } }
-        return HistoryState(pendingIds, record.relationshipReceipt(), plan)
+        return HistoryState(pendingIds, plan)
     }
 
     fun pendingIds(session: DatabaseSessionEmbedded): List<String> = readState(session).pendingIds
-
-    /** Call only after B's affected-end verification succeeds in a fresh committed read. */
-    fun clearRelationshipVerification(session: DatabaseSessionEmbedded, expectedReceipt: String) {
-        val record = session.readHistory(writable = true)
-        check(record.relationshipReceipt() == expectedReceipt) { "Pending relationship receipt changed before clearing" }
-        record.removeProperty<String>(RELATIONSHIP_RECEIPT)
-    }
 
     /** On any failure the runner must abort the entire attempt, including prior script edits. */
     fun runPending(
@@ -115,20 +126,17 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
         reportFailure: (String) -> Unit = {},
         operationLocalLink: ExistingRelationshipMove.OperationLocalScope? = null,
         requiredFields: Map<String, Set<String>> = emptyMap(),
-    ): ExistingRelationshipMove.Outcome? {
+    ) {
         val record = session.readHistory(writable = true)
-        check(record.relationshipReceipt() == null) { "An existing relationship receipt must be verified before running migrations" }
         val completed = record.completedIds()
         val pending = catalog.filterNot { it.id in completed }
-        if (pending.isEmpty() && !operationLocalLink.requiresFinish()) return null
-        val outcome = HistoricalScriptEngine().run(
+        if (pending.isEmpty() && !operationLocalLink.requiresFinish()) return
+        HistoricalScriptEngine().run(
             session, writableFields, pending, intermediates.map { it.field }, operationLocalLink, requiredFields,
         ) {
             reportFailure(pending[it - 1].id)
         }
-        if (outcome != null) record.setProperty(RELATIONSHIP_RECEIPT, requireReceipt(outcome.evidence))
         for (script in pending) completed.add(script.id)
-        return outcome
     }
 
     private fun DatabaseSessionEmbedded.readHistory(writable: Boolean = false): EntityImpl {
@@ -163,18 +171,6 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
         return ids
     }
 
-    private fun EntityImpl.relationshipReceipt(): String? {
-        val entry = rawEntries.firstOrNull { it.key == RELATIONSHIP_RECEIPT && it.value.exists() } ?: return null
-        return requireReceipt(entry.value.value)
-    }
-
-    private fun requireReceipt(receipt: Any?): String {
-        check(receipt is String && receipt.length <= ExistingRelationshipMove.MAX_RECEIPT_LENGTH && receipt.isNotBlank()) {
-            "Invalid pending relationship receipt"
-        }
-        return receipt
-    }
-
     private fun DatabaseSessionEmbedded.requireHistoryTransaction(writable: Boolean) {
         val tx = activeTransaction
         check(tx.status == TXSTATUS.BEGUN && effectiveReadAtomicOperation === tx.atomicOperation && hooks.isEmpty()) {
@@ -186,6 +182,6 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
     companion object {
         const val HISTORY_CLASS = "DnqMigrationHistory"
         private const val COMPLETED = "completedIds"
-        private const val RELATIONSHIP_RECEIPT = "pendingRelationshipReceipt"
+        private const val BUILDING_INDEX = "buildingIndex"
     }
 }

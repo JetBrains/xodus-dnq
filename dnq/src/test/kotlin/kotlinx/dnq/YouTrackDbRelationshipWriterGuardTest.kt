@@ -74,7 +74,7 @@ class YouTrackDbRelationshipWriterGuardTest {
         }
     }
 
-    @Test fun repeatedTargetsRemoveExactlyTheirOwnOccurrencesAndNativeFailureEscapesToCaller() {
+    @Test fun targetedRemovalPreservesTheOtherEdgeAndNativeFailureEscapesToCaller() {
         val store = RelationshipCandidateStore(folder.newFolder(), DISK)
         store.open {
             candidateWrite {
@@ -82,17 +82,16 @@ class YouTrackDbRelationshipWriterGuardTest {
                 val source = candidateVertex("Derived", 1, "source")
                 val first = candidateVertex("Target", 1, "first")
                 val keep = candidateVertex("Target", 2, "keep")
-                for ((i, target) in listOf(first, keep, first).withIndex()) {
-                    source.addEdge(target, EDGE).setProperty("marker", "e$i")
-                }
+                source.addEdge(first, EDGE)
+                source.addEdge(keep, EDGE).setProperty("marker", "retained")
             }
             candidateWrite {
                 val source = candidateRow("Derived", "source")
                 val first = candidateRow("Target", "first")
-                val removed = setOf(candidateRecord(EDGE, "e0").identity, candidateRecord(EDGE, "e2").identity)
+                val retained = candidateRecord(EDGE, "retained").identity
                 val view = YouTrackDbBoundRelationshipView.prepare(this, capture, relationships, setOf(address))
-                val changes = YouTrackDbRelationshipWriter(this).apply(YouTrackDbRelationshipEditPlan.remove(view, source, slot, first))
-                assertEquals(removed, changes.removals.map { it.rid }.toSet())
+                YouTrackDbRelationshipWriter(this).apply(YouTrackDbRelationshipEditPlan.remove(view, source, slot, first))
+                assertEquals(retained, view.outgoing(source, slot).single().rid)
                 assertEquals(listOf(2L), view.targets(source, slot).map { it.localId })
             }
             candidateRead {

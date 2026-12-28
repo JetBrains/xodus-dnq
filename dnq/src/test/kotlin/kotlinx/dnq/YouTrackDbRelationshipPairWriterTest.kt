@@ -94,21 +94,11 @@ class YouTrackDbRelationshipPairWriterTest {
                 val old = candidateRow("Target", "old")
                 val replacement = candidateRow("Target", "replacement")
                 val view = YouTrackDbBoundRelationshipView.prepare(this, capture, selections, setOf(address))
-                val receipt = YouTrackDbRelationshipWriter(this).apply(
-                    YouTrackDbRelationshipEditPlan.set(view, first, ownerSlot, replacement))
-                assertEquals(setOf(
-                    Triple(first.identity, old.identity, "Owner__link_link"),
-                    Triple(old.identity, first.identity, "Target__back_link"),
-                    Triple(other.identity, replacement.identity, "Owner__link_link"),
-                    Triple(replacement.identity, other.identity, "Target__back_link")),
-                    receipt.removals.map { Triple(it.source.identity, it.target.identity, it.binding.expected.label) }.toSet())
-                assertEquals(4, receipt.removals.size)
-                assertEquals(setOf(
-                    Triple(first.identity, replacement.identity, "Owner__link_link"),
-                    Triple(replacement.identity, first.identity, "Target__back_link")),
-                    receipt.additions.map { Triple(it.source.identity, it.target.identity, it.binding.expected.label) }.toSet())
-                assertEquals(2, receipt.additions.size)
-                assertTrue(receipt.parentChanges.isEmpty())
+                YouTrackDbRelationshipWriter(this).apply(YouTrackDbRelationshipEditPlan.set(view, first, ownerSlot, replacement))
+                assertTrue(view.targets(other, ownerSlot).isEmpty())
+                assertTrue(view.targets(old, backSlot).isEmpty())
+                assertEquals(listOf(replacement.identity), view.targets(first, ownerSlot).map { it.asOId() })
+                assertEquals(listOf(first.identity), view.targets(replacement, backSlot).map { it.asOId() })
             }
         }
         store.open(create = false) {
@@ -164,13 +154,8 @@ class YouTrackDbRelationshipPairWriterTest {
             candidateWrite {
                 val next = candidateRow("Parent", "new")
                 val child = candidateRow("Child", "child")
-                val receipt = YouTrackDbRelationshipWriter(this).apply(YouTrackDbRelationshipEditPlan.add(
+                YouTrackDbRelationshipWriter(this).apply(YouTrackDbRelationshipEditPlan.add(
                     YouTrackDbBoundRelationshipView.prepare(this, capture, selections), next, LinkSlotId("Parent", "beta"), child))
-                assertEquals(2, receipt.removals.size)
-                assertEquals(setOf("Parent__alpha_link", "Child__alphaParent_link"), receipt.removals.map { it.binding.expected.label }.toSet())
-                assertEquals(setOf("Parent__beta_link", "Child__betaParent_link"), receipt.additions.map { it.binding.expected.label }.toSet())
-                assertEquals(listOf(ParentChange(child, ParentLinks("alpha", "alphaParent"),
-                    ParentLinks("beta", "betaParent"))), receipt.parentChanges)
             }
         }
         store.open(create = false) {
@@ -185,11 +170,8 @@ class YouTrackDbRelationshipPairWriterTest {
             }
             candidateWrite {
                 val child = candidateRow("Child", "child")
-                val receipt = YouTrackDbRelationshipWriter(this).apply(YouTrackDbRelationshipEditPlan.clear(
+                YouTrackDbRelationshipWriter(this).apply(YouTrackDbRelationshipEditPlan.clear(
                     YouTrackDbBoundRelationshipView.prepare(this, capture, selections), child, LinkSlotId("Child", "betaParent")))
-                assertEquals(2, receipt.removals.size)
-                assertTrue(receipt.additions.isEmpty())
-                assertEquals(listOf(ParentChange(child, ParentLinks("beta", "betaParent"), null)), receipt.parentChanges)
             }
         }
         store.open(create = false) {

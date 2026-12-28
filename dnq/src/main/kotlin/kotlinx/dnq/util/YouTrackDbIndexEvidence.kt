@@ -134,10 +134,10 @@ internal class YouTrackDbIndexEvidence(
         return NativeLinkBindingEvidence.Complete(verified)
     }
 
+    /** Independent relationship reconstruction, only for the explicit index integrity diagnostic. */
     override fun readMembership(
         session: DatabaseSessionEmbedded,
         requests: Map<IndexFieldAddress, VerifiedNativeLinkBinding>,
-        requireEmpty: Boolean,
     ): CheckedIndexMembership {
         val origin = CommittedIndexView(session)
         val slots = requests.values.mapTo(linkedSetOf()) { it.slot }
@@ -145,11 +145,6 @@ internal class YouTrackDbIndexEvidence(
         // One batch checks both stored IDs in both directions against independently enumerated
         // endpoints. A link can cover more classes than its index (for example a sibling).
         val inventory = YouTrackDbRelationshipMembership(capture, selected, mapping).verify(session).inventory
-        if (requireEmpty) {
-            check(inventory.vertices.isEmpty() && inventory.edges.isEmpty()) {
-                "Fresh native application index build requires empty relationship extents"
-            }
-        }
         val bags = mutableMapOf<IndexBagField, MutableMap<RID, VerifiedIndexBag>>()
         val labels = hashSetOf<String>()
         for ((address, binding) in requests) {

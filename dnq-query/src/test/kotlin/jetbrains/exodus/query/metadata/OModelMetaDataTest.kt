@@ -339,7 +339,7 @@ class OModelMetaDataTest : OTestMixin {
         youTrackDb.withTxSession { session ->
             val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, name))
             assertEquals("Child", index.definition.className)
-            assertEquals(listOf("out_owner_link by value", "code"), index.definition.fieldsToIndex)
+            assertEquals(listOf("code", "out_owner_link by value"), index.definition.fieldsToIndex)
         }
         val targetId = youTrackDb.withStoreTx { tx ->
             val target = tx.newEntity("Target")

@@ -15,29 +15,19 @@
  */
 package kotlinx.dnq.migration
 
-import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import jetbrains.exodus.query.metadata.ExpectedStoredScalarClass
-import jetbrains.exodus.query.metadata.MigrationSlot
 import kotlinx.dnq.util.ExpectedScalarClass
 
 /** Physical flags apply to a whole declaring class. A logical requirement may cover only a subtree. */
 internal class ScalarRequirementPlan(
     storage: Map<String, ExpectedStoredScalarClass>,
     declarations: Map<String, ExpectedScalarClass>,
-    validateScopedRequirements: Boolean,
 ) {
-    companion object {
-        val EMPTY = ScalarRequirementPlan(emptyMap(), emptyMap(), false)
-    }
-
-    /** Fields checked on script writes unless a full final check of their extent is already due. */
+    /** Target requirements for changed script writes, including subtree-only and newly tightened slots. */
     val onWrite: Map<String, Set<String>>
-    /** Additional checks on exact concrete extents, never on every row of the declaring class. */
-    val byExtent: Map<String, Map<MigrationSlot, PropertyType>>
 
     init {
         val writes = mutableMapOf<String, MutableSet<String>>()
-        val extents = mutableMapOf<String, MutableMap<MigrationSlot, PropertyType>>()
         for ((context, type) in storage) {
             val logical = declarations[context]?.lookups
             for ((name, field) in type.lookups) {
@@ -50,15 +40,10 @@ internal class ScalarRequirementPlan(
                     check(slot.owner == owner.declaringClass && slot.name == owner.databaseName && field.type == owner.type) {
                         "Different logical and stored owners for $context.$name"
                     }
-                    if (validateScopedRequirements) {
-                        extents.getOrPut(context) { mutableMapOf() }[slot] = owner.type
-                        continue
-                    }
                 }
                 writes.getOrPut(context) { mutableSetOf() }.add(name)
             }
         }
         onWrite = writes
-        byExtent = extents
     }
 }

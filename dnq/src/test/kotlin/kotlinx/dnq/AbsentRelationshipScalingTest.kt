@@ -34,11 +34,10 @@ import kotlinx.dnq.util.bag
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
-import kotlin.test.assertContains
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class AbsentRelationshipScalingTest {
     @Rule @JvmField val folder = TemporaryFolder()
@@ -52,14 +51,14 @@ class AbsentRelationshipScalingTest {
     )))
 
     @Test
-    fun measuresAbsentReadsAndFirstWriteOrRefusedFinish() {
+    fun absentReadsAndLayoutCreationStayLocalWithOrWithoutAnAssignment() {
         val sizes = System.getenv("DNQ_BACKFILL_SIZES")?.split(',')?.map { it.trim().toInt() } ?: listOf(100, 200, 400)
         for (size in sizes) {
             require(size > 0) { "DNQ_BACKFILL_SIZES must contain positive row counts" }
             RelationshipCandidateStore(folder.newFolder(), MEMORY).open {
                 candidateWrite { seed(size) }
                 fun attempt(lastMatch: Boolean) {
-                    candidateWrite {
+                    candidateWrite(commit = lastMatch) {
                         val work = RelationshipWork()
                         val ops = groups.acquireOriginal(this).open(this, work)
                         var reads = 0
@@ -73,26 +72,30 @@ class AbsentRelationshipScalingTest {
                             }
                         }
                         assertEquals(size, reads)
-                        val readRows = work.absenceRows
-                        val readOpens = work.absenceOpens
-                        assertEquals(0L, readRows, "Absent reads enumerated endpoint rows")
-                        assertEquals(0L, readOpens, "Absent reads reopened endpoint extents")
-                        try {
-                            if (lastMatch) {
-                                ops.setLink(ISSUE, NAME, PROJECT, assertNotNull(last), candidateRow(PROJECT, "p$size"),
-                                    projectLink.definition)
-                            }
-                            ops.finish()
-                            assertEquals(2L * size, work.absenceRows, "First write should check each endpoint once")
-                        } finally {
-                            val scenario = if (lastMatch) "last-match" else "no-match"
-                            println("R15 scenario=$scenario N=$size afterReadsRows=$readRows afterReadsOpens=$readOpens " +
-                                "afterFinishRows=${work.absenceRows} afterFinishOpens=${work.absenceOpens}")
+                        assertEquals(0L, work.bagPairs, "Absent reads opened existing BAGs")
+                        assertEquals(0L, work.peerVisits, "Absent reads inspected peer memberships")
+                        assertAbsent()
+                        val source = assertNotNull(last)
+                        if (lastMatch) {
+                            ops.setLink(ISSUE, NAME, PROJECT, source, candidateRow(PROJECT, "p$size"),
+                                projectLink.definition)
+                        }
+                        ops.finish()
+                        assertEquals(if (lastMatch) 1L else 0L, work.operations)
+                        assertNotNull(schema.getClass(LABEL))
+                        val scenario = if (lastMatch) "last-match" else "no-match"
+                        println("R15 scenario=$scenario N=$size bagPairs=${work.bagPairs} peerVisits=${work.peerVisits}")
+                        if (lastMatch) {
+                            assertTrue(work.bagPairs <= 8 && work.peerVisits <= 8, "Unexpected work for one assignment")
+                        } else {
+                            assertEquals(0L, work.bagPairs)
+                            assertEquals(0L, work.peerVisits)
+                            assertNull(source.bag("out_$LABEL"))
                         }
                     }
                 }
 
-                assertContains(assertFailsWith<IllegalStateException> { attempt(lastMatch = false) }.message.orEmpty(), LABEL)
+                attempt(lastMatch = false)
                 candidateRead { assertAbsent() }
                 attempt(lastMatch = true)
                 candidateRead {
@@ -105,30 +108,6 @@ class AbsentRelationshipScalingTest {
                     assertEquals(out.primaryRid(), incoming.primaryRid())
                 }
             }
-        }
-    }
-
-    @Test
-    fun strayUndeclaredFieldOnAnotherTargetRefusesTheFirstWriteBeforeDdl() {
-        val stray = "IN_PROJECT_LINK"
-        RelationshipCandidateStore(folder.newFolder(), MEMORY).open {
-            candidateWrite { seed(2) }
-            candidateWrite { candidateRow(PROJECT, "p2").setPropertyInternal(stray, "stray") }
-            candidateWrite(commit = false) {
-                val source = candidateRow(ISSUE, "i1")
-                val target = candidateRow(PROJECT, "p1")
-                val extra = candidateRow(PROJECT, "p2")
-                assertEquals("stray", extra.rawEntries.single { it.key == stray }.value.value)
-                val ops = groups.acquireOriginal(this).open(this, RelationshipWork())
-                assertNull(ops.linkedRow(ISSUE, NAME, PROJECT, source, projectLink.definition))
-                val failure = assertFailsWith<IllegalStateException> {
-                    ops.setLink(ISSUE, NAME, PROJECT, source, target, projectLink.definition)
-                }
-                assertContains(failure.message.orEmpty(), stray, ignoreCase = true)
-                assertNull(txSchemaState)
-                assertAbsent()
-            }
-            candidateRead { assertAbsent() }
         }
     }
 

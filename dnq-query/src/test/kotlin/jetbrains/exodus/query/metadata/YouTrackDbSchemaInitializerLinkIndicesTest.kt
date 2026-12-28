@@ -40,7 +40,7 @@ class YouTrackDbSchemaInitializerLinkIndicesTest {
         fun start() = preparedYTDBModel(youTrackDb.provider) {
             entity("Base") {
                 property("code", "int")
-                index(IndexedField("code", true), IndexedField("right", false), IndexedField("left", false))
+                index(IndexedField("right", false), IndexedField("code", true), IndexedField("left", false))
             }
             entity("Leaf", "Base")
             entity("Target")

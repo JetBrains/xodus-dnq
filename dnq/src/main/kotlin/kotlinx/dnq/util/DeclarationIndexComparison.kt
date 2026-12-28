@@ -17,15 +17,19 @@ package kotlinx.dnq.util
 
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import jetbrains.exodus.database.exceptions.UniqueIndexViolationException
-import jetbrains.exodus.query.metadata.BoundIndexPhase
+import jetbrains.exodus.entitystore.youtrackdb.scalarFirstNativeIndexKeys
+import jetbrains.exodus.entitystore.youtrackdb.withTx
 import jetbrains.exodus.query.metadata.BoundPhaseIndex
 import jetbrains.exodus.query.metadata.CommittedIndexView
 import jetbrains.exodus.query.metadata.IndexDefinitionCheck
+import jetbrains.exodus.query.metadata.IndexEntrySource
 import jetbrains.exodus.query.metadata.ModelIndexDefinition
 import jetbrains.exodus.query.metadata.NativeIndexComponent
 import jetbrains.exodus.query.metadata.NativeIndexDefinition
+import jetbrains.exodus.query.metadata.NativeIndexEntryCheck
 import jetbrains.exodus.query.metadata.NativeIndexScopeCheck
 import jetbrains.exodus.query.metadata.PhysicalIndexDefinition
+import jetbrains.exodus.query.metadata.PhysicalIndexStatus.COMPATIBLE
 import jetbrains.exodus.query.metadata.PhysicalIndexStatus.INCOMPATIBLE
 import jetbrains.exodus.query.metadata.PhysicalIndexStatus.UNVERIFIABLE
 import jetbrains.exodus.query.metadata.PhysicalIndexView
@@ -34,6 +38,7 @@ import jetbrains.exodus.query.metadata.buildVerifiedIndexPhase
 import jetbrains.exodus.query.metadata.inPhysicalIndexView
 import jetbrains.exodus.query.metadata.legacyIndexName
 import jetbrains.exodus.query.metadata.lowerIndexDefinitionsForComparison
+import jetbrains.exodus.query.metadata.readIndexSources
 import jetbrains.exodus.query.metadata.rejection
 import java.util.Collections
 import java.util.concurrent.CancellationException
@@ -79,15 +84,13 @@ internal fun interface NativeLinkBindingReader {
 }
 
 /**
- * The binding provider verifies the writer and installed storage for the exact captured declaration.
- * In the same transaction, verify both stored bag IDs against independent edge endpoints for every
- * requested occurrence and class. Include every source with no edges, even when its bag is absent.
+ * Provides metadata binding for builds, and independent membership only for explicit diagnostics.
+ * Diagnostic evidence includes every requested source, even when its bag is absent.
  */
 internal interface NativeIndexPhaseEvidence : NativeLinkBindingReader {
     fun readMembership(
         session: DatabaseSessionEmbedded,
         requests: Map<IndexFieldAddress, VerifiedNativeLinkBinding>,
-        requireEmpty: Boolean,
     ): CheckedIndexMembership
 }
 
@@ -105,7 +108,7 @@ internal class DeclarationIndexPhases(
     private val expected: NativeLinkIndexAdapter,
     private val reader: NativeIndexPhaseEvidence,
     private val separatelyManagedNames: Set<String>,
-    private val inspectCatalog: ((DatabaseSessionEmbedded, PhysicalIndexView) -> Unit)? = null,
+    private val inspectCatalog: ((DatabaseSessionEmbedded, PhysicalIndexView, Set<String>) -> Unit)? = null,
 ) {
     constructor(
         capture: CompleteDeclarationCapture,
@@ -138,12 +141,13 @@ internal class DeclarationIndexPhases(
         session: DatabaseSessionEmbedded,
         selected: Set<String>,
         requiredInstalled: Set<String>,
-        requireEmpty: Boolean = false,
+        ignoredIndexes: Set<String> = emptySet(),
+        beforeCreate: (String) -> Unit = {},
     ) {
         session.buildVerifiedIndexPhase(selected, requiredInstalled, { view ->
-            inspectCatalog?.invoke(session, view)
-            DeclarationIndexComparison(session, view, modeled).phase(plan, expected, reader, separatelyManagedNames, requireEmpty)
-        }) { declaration, failure ->
+            inspectCatalog?.invoke(session, view, ignoredIndexes)
+            DeclarationIndexComparison(session, view, modeled).phase(plan, expected, reader, separatelyManagedNames)
+        }, beforeCreate) { declaration, failure ->
             val fields = declaration.fields.map { it.field.databaseName }
             UniqueIndexViolationException(declaration.owner, fields.first(),
                 "Duplicate key for ${declaration.owner} $fields: ${failure.key}").apply { initCause(failure) }
@@ -151,6 +155,22 @@ internal class DeclarationIndexPhases(
     }
 
     fun verify(session: DatabaseSessionEmbedded, due: Set<String>) = build(session, emptySet(), due)
+
+    /** Explicit integrity diagnostic. Never use as a readiness or build prerequisite. */
+    fun verifyEntries(session: DatabaseSessionEmbedded, due: Set<String>) {
+        check(!session.isTxActive) { "Index entry verification requires a fresh committed view" }
+        if (due.isEmpty()) return
+        session.withTx {
+            session.inPhysicalIndexView({ throw it.rejection("catalog") }) { view ->
+                inspectCatalog?.invoke(session, view, emptySet())
+                val comparison = DeclarationIndexComparison(session, view, modeled)
+                val indexes = comparison.phase(plan, expected, reader, separatelyManagedNames)
+                    .filter { it.name in due }
+                require(indexes.size == due.size) { "Unknown entry verification names: ${due - indexes.map { it.name }.toSet()}" }
+                comparison.verifyEntries(indexes, reader)
+            }
+        }
+    }
 }
 
 /** Definition evidence only, not a phase build plan or proof of its entries. */
@@ -216,33 +236,55 @@ private class DeclarationIndexComparison(
     fun phase(
         plan: DeclarationIndexPlan,
         expectedLinks: NativeLinkIndexAdapter,
-        reader: NativeIndexPhaseEvidence,
+        reader: NativeLinkBindingReader,
         reserved: Set<String>,
-        requireEmpty: Boolean,
-    ): BoundIndexPhase {
+    ): List<BoundPhaseIndex> {
         resolve(plan, expectedLinks, reader, reserved)
-        val indexes = candidates.map { candidate ->
+        return candidates.map { candidate ->
             candidate.failure?.let { throw it.rejection(candidate.name ?: candidate.modeled.backing.owner) }
             BoundPhaseIndex(candidate.modeled, candidate.native)
         }
-        return BoundIndexPhase(indexes) { due ->
-            val requests = buildMap {
-                for (index in indexes) {
-                    if (index.name !in due || index.native == null) continue
-                    for (request in index.modeled.coverage) for ((position, field) in request.request.fields.withIndex()) {
-                        if (field.field.isProperty) continue
-                        val address = request.linkAddress(position)
-                        put(address, bindings.getValue(address))
-                    }
+    }
+
+    fun verifyEntries(indexes: List<BoundPhaseIndex>, reader: NativeIndexPhaseEvidence) {
+        val origin = CommittedIndexView(session)
+        val sources = indexes.map { index ->
+            val result = index.compare(view)
+            if (result.status != COMPATIBLE) throw result.rejection(index.name)
+            val backing = index.modeled.backing
+            val classes = when (val scope = view.nativeSourceScope(backing.owner, emptySet())) {
+                is NativeIndexScopeCheck.Resolved -> scope.sourceClasses
+                is NativeIndexScopeCheck.Rejected -> throw scope.check.rejection(index.name)
+            }
+            val fields = index.native?.components ?: backing.fields.map { NativeIndexComponent.Scalar(it) }
+            IndexEntrySource(index.name, classes, fields, backing.includesNulls)
+        }
+        val requests = buildMap {
+            for (index in indexes) {
+                if (index.native == null) continue
+                for (request in index.modeled.coverage) for ((position, field) in request.request.fields.withIndex()) {
+                    if (field.field.isProperty) continue
+                    val address = request.linkAddress(position)
+                    put(address, bindings.getValue(address))
                 }
             }
-            if (requests.isEmpty()) VerifiedIndexMembership(CommittedIndexView(session), emptyMap())
-            else {
-                val proof = reader.readMembership(session, requests, requireEmpty)
-                check(proof.checked == requests) { "Incomplete or different membership coverage for ${requests.keys}" }
-                proof.membership
+        }
+        val membership = if (requests.isEmpty()) VerifiedIndexMembership(origin, emptyMap())
+        else {
+            val proof = reader.readMembership(session, requests)
+            check(proof.checked == requests) { "Incomplete or different membership coverage for ${requests.keys}" }
+            proof.membership
+        }
+        origin.requireCurrent(session)
+        for ((name, entries) in session.readIndexSources(sources, membership)) {
+            when (val check = view.compareEntries(name, entries)) {
+                NativeIndexEntryCheck.Verified -> Unit
+                is NativeIndexEntryCheck.DefinitionRejected -> throw check.check.rejection(name)
+                is NativeIndexEntryCheck.Unreadable -> throw IllegalStateException("Cannot verify '$name'", check.cause)
+                is NativeIndexEntryCheck.Different -> error("Incomplete or unexpected index entries for '$name': $check")
             }
         }
+        origin.requireCurrent(session)
     }
 
     fun compare(
@@ -390,7 +432,8 @@ private class DeclarationIndexComparison(
     }
 
     private fun lowerNative(index: Candidate, fields: List<ExpectedNativeIndexField>) {
-        val components = fields.map {
+        // Only physical lowering reorders fields; binding and duplicate attribution use declaration order.
+        val components = fields.scalarFirstNativeIndexKeys { it is ExpectedNativeIndexField.Scalar }.map {
             when (it) {
                 is ExpectedNativeIndexField.Scalar -> NativeIndexComponent.Scalar(it.field)
                 is ExpectedNativeIndexField.Link -> with(it.binding) {

@@ -40,7 +40,6 @@ import org.junit.Rule
 import org.junit.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.fail
 
@@ -103,11 +102,10 @@ class HistoricalDirectedMembershipScriptTest {
             candidateWrite {
                 val tx = activeTransaction
                 val catalog = ScalarMigrationScripts(scripts)
-                assertNull(catalog.runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this)))
+                catalog.runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this))
                 assertSame(tx, activeTransaction)
                 val state = catalog.readState(this)
                 assertEquals(emptyList(), state.pendingIds)
-                assertNull(state.relationshipReceipt)
                 if (abort != null) throw abort
             }
         }
@@ -118,7 +116,6 @@ class HistoricalDirectedMembershipScriptTest {
                 assertPhysicalBags(expected)
                 val state = full.readState(this)
                 assertEquals(pending, state.pendingIds)
-                assertNull(state.relationshipReceipt)
             }
         }
 
@@ -141,7 +138,7 @@ class HistoricalDirectedMembershipScriptTest {
 
         store.open(create = false) {
             val replay = ScalarMigrationScripts(allIds.map { id -> MigrationScript(id) { fail("Script $id replayed") } })
-            candidateWrite { assertNull(replay.runPending(this, emptyMap())) }
+            candidateWrite { replay.runPending(this, emptyMap()) }
         }
     }
 

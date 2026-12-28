@@ -43,6 +43,7 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.localE
 import jetbrains.exodus.entitystore.youtrackdb.createClassIdSequenceIfAbsent
 import jetbrains.exodus.entitystore.youtrackdb.createLocalEntityIdSequenceIfAbsent
 import jetbrains.exodus.entitystore.youtrackdb.createSequencesIfAbsent
+import jetbrains.exodus.entitystore.youtrackdb.scalarFirstNativeIndexKeys
 import jetbrains.exodus.entitystore.youtrackdb.setClassIdIfAbsent
 import mu.KotlinLogging
 import java.util.Locale
@@ -458,12 +459,14 @@ private fun EntityMetaData.getIndicesContainingLink(
     }
 }
 
+internal fun IndexField.nativeIndexPropertyName(): String =
+    if (isProperty) name else Vertex.getEdgeLinkFieldName(Direction.OUT, YTDBVertexEntity.edgeClassName(name))
+
 /** Lowers a modeled link index without consulting schema or assuming its associations exist yet. */
 internal fun Index.deferredNativeLinkIndex(owner: String = checkNotNull(ownerEntityType)): DeferredIndex {
     val properties = LinkedHashSet<String>()
-    val specifications = fields.map { field ->
-        val property = if (field.isProperty) field.name else
-            Vertex.getEdgeLinkFieldName(Direction.OUT, YTDBVertexEntity.edgeClassName(field.name))
+    val specifications = fields.scalarFirstNativeIndexKeys { it.isProperty }.map { field ->
+        val property = field.nativeIndexPropertyName()
         check(properties.add(property)) { "Repeated native index field $owner.$property" }
         if (field.isProperty) property else "$property by value"
     }

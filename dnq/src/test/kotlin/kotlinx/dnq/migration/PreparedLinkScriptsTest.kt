@@ -64,7 +64,7 @@ class PreparedLinkScriptsTest {
         store.open(create = false) {
             candidateRead { assertNull(schema.getClass(LABEL)) }
             candidateWrite {
-                assertNull(scripts.runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this)))
+                scripts.runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this))
             }
         }
         store.open(create = false) {
@@ -102,7 +102,7 @@ class PreparedLinkScriptsTest {
             caught = assertFails { issue("a").linkedRow(other) }
         }
         val scripts = ScalarMigrationScripts(listOf(assign, observe))
-        val outcome = store.open(create = false) {
+        store.open(create = false) {
             val failure = assertFails {
                 candidateWrite {
                     ScalarMigrationScripts(listOf(assign, wrongDescriptor)).runPending(this, emptyMap(),
@@ -116,7 +116,6 @@ class PreparedLinkScriptsTest {
                 assertNull(schema.getClass(LABEL))
                 val state = scripts.readState(this)
                 assertEquals(listOf(ASSIGN, OBSERVE), state.pendingIds)
-                assertNull(state.relationshipReceipt)
             }
             assertFailsWith<IllegalArgumentException> {
                 candidateWrite {
@@ -125,18 +124,15 @@ class PreparedLinkScriptsTest {
             }
             candidateWrite {
                 val tx = activeTransaction
-                val result = assertNotNull(scripts.runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this)))
+                scripts.runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this))
                 assertSame(tx, activeTransaction)
-                result
             }
         }
         store.open(create = false) {
             candidateRead {
                 val state = scripts.readState(this)
                 assertEquals(emptyList(), state.pendingIds)
-                assertEquals(outcome.evidence, state.relationshipReceipt)
                 assertEquals(2, assertNotNull(candidateRow(project.target, "p").bag("in_$LABEL")).iterator().asSequence().count())
-                outcome.verifyPersisted(this)
             }
         }
     }

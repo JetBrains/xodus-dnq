@@ -31,6 +31,7 @@ import jetbrains.exodus.query.metadata.IndexingIntent
 import jetbrains.exodus.query.metadata.applyIndices
 import jetbrains.exodus.query.metadata.applySchema
 import jetbrains.exodus.query.metadata.legacyIndexName
+import jetbrains.exodus.query.metadata.withTx
 import kotlinx.dnq.util.CompleteDeclarationCapture
 import kotlinx.dnq.util.ExistingRelationshipMove
 import kotlinx.dnq.util.IndexFieldAddress
@@ -45,6 +46,7 @@ internal class ScalarMigrationRunner(
     capture: CompleteDeclarationCapture,
     private val scripts: ScalarMigrationScripts,
     mode: DiskStartupMode,
+    private val cleanup: MigrationCleanupPolicy = MigrationCleanupPolicy(),
 ) {
     private val indexes = NativeLinkIndexes.select(capture)
     val runtimeDeclarations = capture
@@ -72,117 +74,127 @@ internal class ScalarMigrationRunner(
     } else null
 
     private data class Preflight(
-        val state: ScalarMigrationScripts.HistoryState,
+        val pending: Boolean,
         val scalars: ScalarSchemaMigration,
-        val groups: ExistingRelationshipMove.OperationLocalGroups,
         val links: ExistingRelationshipMove.OperationLocalScope,
+        val indexes: IndexChanges,
     )
 
-    internal class Committed(
-        val scalars: ScalarSchemaMigration,
-        val outcome: ExistingRelationshipMove.Outcome?,
-        val changedLayout: ExistingRelationshipMove.OperationLocalGroups?,
-    )
+    /** Only obsolete indexes are dropped. Client and surviving indexes remain live through scripts. */
+    private data class IndexChanges(
+        val installed: Set<String>,
+        val obsolete: Set<String>,
+        val client: Set<String>,
+        val build: NativeLinkIndexes?,
+    ) {
+        fun removeObsolete(target: DiskMigrationTarget) {
+            if (obsolete.isNotEmpty()) target.withSession { session ->
+                for (name in obsolete) session.sharedContext.indexManager.dropIndex(session, name)
+            }
+        }
+
+        fun buildMissing(target: DiskMigrationTarget, scripts: ScalarMigrationScripts) {
+            if (build == null) return
+            target.withSession { session ->
+                // Confirm each nontransactional fill before advancing the marker to the next
+                // name. A later failure must not invalidate earlier successful backings.
+                build.buildPopulated(session, client) { name ->
+                    session.withTx { scripts.markIndexBuild(it, name) }
+                }
+                session.withTx { scripts.markIndexBuild(it, null) }
+            }
+        }
+    }
 
     fun prepareForRuntime(target: DiskMigrationTarget) {
         if (target.exclusivelyCreated) {
             initialize(target)
-            verifyReadinessHistory(target)
             return
         }
-        val committed = commitMigration(target)
-        val outcome = committed.outcome
-        target.inTransaction(writable = false) { session ->
-            val state = readHistory(target, session)
-            check(state.pendingIds.isEmpty() && state.relationshipReceipt == outcome?.evidence) {
-                "${target.description}: migration completion did not persist"
-            }
-            committed.changedLayout?.let { verifyFinalRelationships(session, it) }
-            committed.scalars.verifyPersisted(session)
-            outcome?.verifyPersisted(session)
-        }
-        if (outcome != null) {
-            clearReceipt(target, outcome.evidence)
-            verifyReadinessHistory(target)
-        }
-        // Never start a populated build inside the script transaction, including during recovery.
-        if (mayBuild && indexes != null) target.withSession(indexes::buildPopulated)
-    }
-
-    private fun verifyReadinessHistory(target: DiskMigrationTarget) {
-        target.inTransaction(writable = false) { session ->
-            val state = readHistory(target, session)
-            check(state.pendingIds.isEmpty() && state.relationshipReceipt == null) {
-                "${target.description}: migration readiness did not persist"
-            }
-        }
+        val plan = target.inTransaction(writable = false) { preflight(target, it) }
+        commitMigration(target, plan)
+        // Scripts, their IDs and final constraints committed together. Only external DDL remains.
+        if (plan.scalars.needsCleanup) target.withSession(plan.scalars::cleanup)
+        plan.indexes.buildMissing(target, scripts)
     }
 
     /** The target model and the installed schema determine preparation, never a script declaration. */
     private fun preflight(target: DiskMigrationTarget, session: DatabaseSessionEmbedded): Preflight {
         val state = readHistory(target, session)
-        val receipt = state.relationshipReceipt
         val pending = state.pendingIds.isNotEmpty()
-        val current = inspectIndexes(session, allowMissing = mayBuild, allowPredecessor = true)
+        val changes = planIndexes(session)
+        val current = if (changes.installed.isEmpty()) groups
+            else ExistingRelationshipMove.selectOperationLocalGroups(storage, changes.installed)
         val links = current.acquireOriginal(session)
-        check(!links.hasAbsent || pending && receipt == null) {
-            "${target.description}: missing current relationship storage"
-        }
+        check(!links.hasAbsent || pending) { "${target.description}: missing current relationship storage" }
         verifyRuntimeBackings(session, links.installedFootprint)
         val scalars = ScalarSchemaMigration.preflight(
             storage, session, current.footprint, state.intermediates,
             storedRelationship = links.installedFootprint,
-            // Explicit migration checks constraints not represented by storage flags even if the
-            // index already exists. Ordinary opens only need the rules for pending script writes.
-            declarations = runtimeDeclarations.takeIf { pending || mayBuild && indexes != null },
-            validateScopedRequirements = mayBuild,
+            declarations = runtimeDeclarations.takeIf { pending },
+            cleanup = cleanup, allowCleanup = mayBuild, ignoredIndexes = changes.obsolete,
         )
-        if (receipt != null) {
-            check(!links.needsRelaxation && !links.needsFinalization && (!current.isOperationLocalReceipt(receipt) || !pending)) {
-                "${target.description}: finish the committed relationship migration before changing its schema"
-            }
-            verifyReceipt(target, session, current, links.receiptBinding, receipt)
-        }
-        return Preflight(state, scalars, current, links)
+        return Preflight(pending, scalars, links, changes)
     }
 
-    /** Commit script effects, final constraints and IDs together, before fresh readiness and any index build. */
-    internal fun commitMigration(target: DiskMigrationTarget): Committed {
-        val (state, scalars, current, links) = target.inTransaction(writable = false) { preflight(target, it) }
-        state.relationshipReceipt?.let { clearReceipt(target, it) }
+    /**
+     * Application indexes have canonical names over declared vertex properties. Never infer
+     * ownership by splitting names on underscores, or drop an unknown or internal backing.
+     */
+    private fun planIndexes(session: DatabaseSessionEmbedded): IndexChanges {
+        val planned = indexes?.names.orEmpty()
+        val obsolete = linkedSetOf<String>()
+        val clients = linkedSetOf<String>()
+        for (index in session.sharedContext.indexManager.getIndexes(session)) {
+            val definition = index.definition ?: continue
+            val owner = definition.className ?: continue
+            if (owner !in entityNames || index.name in planned) continue
+            val fields = definition.properties
+            if (fields.singleOrNull() == LOCAL_ID && index.name == legacyIndexName(owner, fields, false)) continue
+            val cls = checkNotNull(session.schema.getClass(owner))
+            val client = fields.any { field ->
+                val property = checkNotNull(cls.getProperty(field)?.takeIf { it.name == field }) {
+                    "Unknown field $owner.$field in index '${index.name}'"
+                }
+                cleanup.isClientProperty(property.ownerClass.name, field)
+            }
+            if (client) {
+                clients.add(index.name)
+                continue
+            }
+            check(fields.isNotEmpty() && definition.isAutomatic && LOCAL_ID !in fields &&
+                index.type in APPLICATION_INDEX_TYPES && !index.isRebuilding &&
+                index.name == legacyIndexName(owner, fields, index.isUnique) &&
+                planned.none { index.name.equals(it, ignoreCase = true) }
+            ) { "Unexpected application index '${index.name}' on [$owner]" }
+            obsolete.add(index.name)
+        }
+        check(mayBuild || obsolete.isEmpty()) { "Obsolete application indexes $obsolete require MIGRATE_EXISTING" }
+        val ignored = if (obsolete.isEmpty()) clients else obsolete + clients
+        val existing = indexes?.inspect(session, allowMissing = mayBuild, allowPredecessor = true,
+            ignoredIndexes = ignored).orEmpty()
+        val installed = if (ignored.isEmpty()) existing else existing + ignored
+        return IndexChanges(installed, obsolete, clients, indexes?.takeIf { existing.size < planned.size })
+    }
+
+    /** Separates the transactional boundary from post-commit DDL for interruption tests. */
+    internal fun commitMigration(target: DiskMigrationTarget) =
+        commitMigration(target, target.inTransaction(writable = false) { preflight(target, it) })
+
+    private fun commitMigration(target: DiskMigrationTarget, plan: Preflight) {
+        val (pending, scalars, links, changes) = plan
+        changes.removeObsolete(target)
         if (scalars.needsPreparation) target.inTransaction(writable = true, operation = scalars::prepare)
-        val runScripts = state.pendingIds.isNotEmpty() || links.requiresFinish()
+        val runScripts = pending || links.requiresFinish()
         val relax = links.needsRelaxation || scalars.needsRelaxation
-        val outcome = if (relax || runScripts || scalars.needsFinalization) {
+        if (relax || runScripts || scalars.needsFinalization) {
             target.inTransaction(writable = true) { session ->
                 if (relax) links.prepareWriter(session, if (scalars.needsRelaxation) scalars::relaxSchema else null)
-                val result = if (runScripts) {
-                    scripts.runPending(session, scalars.writableFields, operationLocalLink = links,
-                        requiredFields = scalars.requirements.onWrite)
-                } else null
+                if (runScripts) scripts.runPending(session, scalars.writableFields, operationLocalLink = links,
+                    requiredFields = scalars.requirements.onWrite)
                 scalars.finalizeSchema(session)
-                result
             }
-        } else null
-        return Committed(scalars, outcome, current.takeIf { links.needsRelaxation || links.requiresFinish() })
-    }
-
-    /** Only independently verified physical indexes may participate in relationship writes. */
-    private fun inspectIndexes(
-        session: DatabaseSessionEmbedded, allowMissing: Boolean, allowPredecessor: Boolean = false,
-    ): ExistingRelationshipMove.OperationLocalGroups {
-        val installed = indexes?.inspect(session, allowMissing, allowPredecessor).orEmpty()
-        return if (installed.isEmpty()) groups else ExistingRelationshipMove.selectOperationLocalGroups(storage, installed)
-    }
-
-    private fun verifyFinalRelationships(
-        session: DatabaseSessionEmbedded, current: ExistingRelationshipMove.OperationLocalGroups,
-    ) {
-        val installed = current.acquireOriginal(session)
-        check(!installed.hasAbsent && !installed.needsFinalization && !installed.needsRelaxation) {
-            "Relationship schema did not reach its target"
         }
-        verifyRuntimeBackings(session, installed.installedFootprint)
     }
 
     /** Called only after every requested backing is ready. */
@@ -196,29 +208,6 @@ internal class ScalarMigrationRunner(
         } catch (failure: RuntimeException) {
             throw IllegalStateException("${target.description}: ${failure.message}", failure)
         }
-
-    private fun verifyReceipt(
-        target: DiskMigrationTarget,
-        session: DatabaseSessionEmbedded,
-        current: ExistingRelationshipMove.OperationLocalGroups,
-        installed: ExistingRelationshipMove.Installed?,
-        receipt: String,
-    ) {
-        try {
-            when {
-                current.isOperationLocalReceipt(receipt) -> current.verifyOperationLocalReceipt(session, receipt)
-                else -> checkNotNull(installed) {
-                    "${target.description}: relationship verification requires the installed binding"
-                }.verifyPersistedOutcome(session, receipt)
-            }
-        } catch (failure: RuntimeException) {
-            throw IllegalStateException("${target.description}: persisted relationship verification failed: ${failure.message}", failure)
-        }
-    }
-
-    private fun clearReceipt(target: DiskMigrationTarget, receipt: String) {
-        target.inTransaction(writable = true) { session -> scripts.clearRelationshipVerification(session, receipt) }
-    }
 
     private fun initialize(target: DiskMigrationTarget) {
         val model = checkNotNull(bootstrap) { "XD-1293: missing plan for exclusively created database" }
@@ -237,13 +226,7 @@ internal class ScalarMigrationRunner(
             session.applyIndices(indices + edgeIndices(groups.footprint.edgeLabels))
         }
         indexes?.let { target.withSession(it::buildNew) }
-        target.inTransaction(writable = false) { session ->
-            verifyFinalRelationships(session, inspectIndexes(session, allowMissing = false))
-            ScalarSchemaMigration.preflight(
-                storage, session, groups.footprint, retainedIntermediates, requireUnchanged = true,
-            )
-        }
-        // Do not mark origin until committed schema and runtime backings are verified.
+        // A failed initialization must not leave a database marked as ready.
         target.inTransaction(writable = true, operation = scripts::initializeNewDatabase)
     }
 
@@ -286,6 +269,7 @@ internal class ScalarMigrationRunner(
     }
 
     private companion object {
+        val APPLICATION_INDEX_TYPES = setOf(SchemaClass.INDEX_TYPE.UNIQUE.name, SchemaClass.INDEX_TYPE.NOTUNIQUE.name)
         val EDGE_FIELDS = listOf(Edge.DIRECTION_IN, Edge.DIRECTION_OUT)
         val EDGE_KEYS = EDGE_FIELDS.toSet()
     }

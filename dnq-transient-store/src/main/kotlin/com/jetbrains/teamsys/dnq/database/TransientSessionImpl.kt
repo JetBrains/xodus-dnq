@@ -361,7 +361,7 @@ class TransientSessionImpl(
                 if (exception is RecordDuplicatedException) {
                     val native = (persistentStore as? YTDBPersistentEntityStore)?.admittedNativeLinkIndex(exception.indexName)
                     val typeName = native?.sourceClass ?: exception.indexName.substringBefore('_')
-                    val fieldName = native?.fields?.first()?.name ?: run {
+                    val fieldName = native?.firstDeclaredField ?: run {
                         val key = exception.indexName.substringAfter('_').removeSuffix("_unique")
                         // A single property may itself contain underscores.
                         store.modelMetaData?.getEntityMetaData(typeName)?.getPropertyMetaData(key)?.name
