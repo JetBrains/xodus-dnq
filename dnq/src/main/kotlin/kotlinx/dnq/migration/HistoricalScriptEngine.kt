@@ -18,6 +18,7 @@ package kotlinx.dnq.migration
 import com.jetbrains.teamsys.dnq.database.ConstraintsUtil.isEmptyPrimitiveProperty
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
+import com.jetbrains.youtrackdb.internal.core.id.RecordId
 import com.jetbrains.youtrackdb.internal.core.iterator.RecordIteratorCollection
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaClassInternal
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared
@@ -28,6 +29,7 @@ import com.jetbrains.youtrackdb.internal.core.query.collection.embedded.Embedded
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityEntry
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
+import com.jetbrains.youtrackdb.internal.core.storage.PhysicalPosition
 import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransaction.TXSTATUS
 import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransactionImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_CUSTOM_PROPERTY_NAME
@@ -261,12 +263,21 @@ internal class HistoricalScriptEngine(
 
         override fun rows(type: String, includeDescendants: Boolean): Scan = read {
             object : Scan {
-                override fun count() = pass(type, includeDescendants).size
+                override fun count(): Int = read {
+                    val cls = session.schema.getClass(type) ?: return@read 0
+                    var count = 0
+                    visit(cls, includeDescendants) { count++ }
+                    count
+                }
+
                 override fun iterator(): Iterator<Row> {
-                    val rows = pass(type, includeDescendants).iterator()
+                    checkActive()
+                    val cls = session.schema.getClass(type)
+                    val rows = if (cls == null) emptyList<EntityImpl>().iterator()
+                        else pass(collections(cls, includeDescendants))
                     return object : Iterator<Row> {
                         override fun hasNext() = read { rows.hasNext() }
-                        override fun next() = read { rows.next() }
+                        override fun next() = read { NativeRow(rows.next()) }
                     }
                 }
             }
@@ -288,20 +299,49 @@ internal class HistoricalScriptEngine(
         private fun inspectIdentities(cls: SchemaClass, high: Long) {
             val seen = mutableSetOf<Long>()
             visit(cls, includeDescendants = false) { row ->
-                val id = row.field(LOCAL_ID)?.value
+                val id = row.rawValue(LOCAL_ID)
                 check(row.schemaClassName == cls.name && id is Long && id in 0..high && seen.add(id)) {
                     "Invalid stored identity or unsafe counter: ${cls.name}.$LOCAL_ID"
                 }
             }
         }
 
-        private fun pass(type: String, includeDescendants: Boolean): List<Row> = buildList {
-            checkActive()
-            val cls = session.schema.getClass(type) ?: return@buildList
-            visit(cls, includeDescendants) { add(NativeRow(it)) }
+        /**
+         * Iterable has no close contract: first(), break and abandoned iterators must not keep an
+         * engine cursor open. Page only physical positions and resolve each row in the caller's
+         * transaction so interleaved writes remain visible. New RIDs are allocated downwards;
+         * freeze the first pending RID per collection when this pass starts, not on first pull.
+         */
+        private fun pass(ids: IntArray): Iterator<EntityImpl> {
+            val pending = if (native.recordOperationsCount == 0) null else Array(ids.size) { i ->
+                val id = ids[i]
+                if (id == SchemaShared.ABSTRACT_COLLECTION_ID) null
+                else native.getNextRidInCollection(RecordId(id, Long.MIN_VALUE), 0)
+            }
+            return iterator {
+                for ((i, id) in ids.withIndex()) {
+                    if (id == SchemaShared.ABSTRACT_COLLECTION_ID) continue
+                    // Native collection order is ascending RID: pending negative positions first.
+                    var temporary = pending?.get(i)
+                    while (temporary != null) {
+                        yield(native.loadVertex(temporary) as EntityImpl)
+                        temporary = native.getNextRidInCollection(temporary, 0)
+                    }
+                    if (SchemaShared.isProvisionalCollectionId(id)) continue
+                    var page = session.storage.ceilingPhysicalPositions(session, id, PhysicalPosition(0L), SCAN_PAGE_SIZE)
+                    while (page.isNotEmpty()) {
+                        for (position in page) {
+                            val rid = RecordId(id, position.collectionPosition)
+                            val row = native.loadVertexOrNull(rid) ?: continue
+                            yield(row as EntityImpl)
+                        }
+                        page = session.storage.higherPhysicalPositions(session, id, page.last(), SCAN_PAGE_SIZE)
+                    }
+                }
+            }
         }
 
-        private inline fun visit(cls: SchemaClass, includeDescendants: Boolean, action: (EntityImpl) -> Unit) {
+        private fun collections(cls: SchemaClass, includeDescendants: Boolean): IntArray {
             val type = cls.name
             val classId = cls.getCustom(CLASS_ID_CUSTOM_PROPERTY_NAME)?.toIntOrNull()
             check(cls is SchemaClassInternal && cls.isVertexType && classId != null && classId >= 0) {
@@ -310,8 +350,11 @@ internal class HistoricalScriptEngine(
             check(cls.isAbstract || cls.collectionIds.any { it != SchemaShared.ABSTRACT_COLLECTION_ID }) {
                 "No collections for $type"
             }
-            val ids = if (includeDescendants) cls.polymorphicCollectionIds else cls.collectionIds
-            for (id in ids) {
+            return if (includeDescendants) cls.polymorphicCollectionIds else cls.collectionIds
+        }
+
+        private inline fun visit(cls: SchemaClass, includeDescendants: Boolean, action: (EntityImpl) -> Unit) {
+            for (id in collections(cls, includeDescendants)) {
                 if (id == SchemaShared.ABSTRACT_COLLECTION_ID) continue
                 RecordIteratorCollection<EntityImpl>(session, id, true).use { cursor ->
                     while (cursor.hasNext()) action(cursor.next())
@@ -497,11 +540,11 @@ internal class HistoricalScriptEngine(
             private fun vertex() = checkNotNull(row as? VertexEntityImpl) { "Relationship endpoint is not a vertex" }
 
             override val localId: Long get() = read {
-                row.field(LOCAL_ID)?.value as? Long ?: error("No stored DNQ local identity")
+                row.rawValue(LOCAL_ID) as? Long ?: error("No stored DNQ local identity")
             }
 
-            private fun logical(name: String): EntityEntry? {
-                if (reserved(name)) return null
+            // Staged values are always non-null: clearing a field retires its temporary slot.
+            private fun stagedValue(name: String): Any? {
                 // A reference retained from a successful run can still read in this transaction.
                 val owner = executingRun.get()?.takeIf {
                     it.session === session && it.native === native && it.id == id && it.operation === operation
@@ -510,17 +553,20 @@ internal class HistoricalScriptEngine(
                 val shape = owner.pending[row.identity]?.get(name)
                 val slot = TEMP + name
                 if (shape == null) {
-                    check(!row.rawContainsProperty(slot) || row.field(slot) == null) { "Unowned temporary value: $name" }
-                    return row.field(name)
+                    check(!row.hasProperty(slot)) { "Unowned temporary value: $name" }
+                    return null
                 }
-                val entry = row.field(slot)
-                check(entry?.value != null) { "Missing temporary value: $name" }
-                return entry
+                return checkNotNull(row.rawValue(slot)) { "Missing temporary value: $name" }
             }
+
+            private fun visible(name: String) = !reserved(name) && !EntityImpl.isSystemProperty(name)
+
+            private fun logicalValue(name: String): Any? =
+                if (visible(name)) stagedValue(name) ?: row.rawValue(name) else null
 
             override fun has(name: String) = read {
                 requireOrdinaryAccess(name)
-                logical(name) != null
+                visible(name) && (stagedValue(name) != null || row.hasProperty(name))
             }
             override fun text(name: String): String? = value(name, String::class)
 
@@ -534,16 +580,16 @@ internal class HistoricalScriptEngine(
             override fun <T : Any> value(name: String, type: KClass<T>): T? = read {
                 requireOrdinaryAccess(name)
                 scalarType(type)
-                checkedValue(name, type, logical(name)?.value)
+                checkedValue(name, type, logicalValue(name))
             }
 
             override fun <T : Any> requireIntermediate(field: MigrationIntermediateScalar<T>): T =
                 intermediate(field, activeScript?.consumes) {
-                    val entry = checkNotNull(row.field(field.name)?.takeIf { it.value != null }) {
+                    val value = checkNotNull(row.rawValue(field.name)) {
                         "Missing required intermediate scalar: ${field.owner}.${field.name}"
                     }
-                    checkStored(field.name, ValueType(field.type), entry)
-                    field.type.javaObjectType.cast(entry.value)
+                    checkStored(field.name, ValueType(field.type), value, row.getPropertyTypeInternal(field.name)?.publicPropertyType)
+                    field.type.javaObjectType.cast(value)
                 }
 
             override fun <T : Any> writeIntermediate(field: MigrationIntermediateScalar<T>, value: T) =
@@ -581,7 +627,7 @@ internal class HistoricalScriptEngine(
             override fun <T : Any> values(name: String, type: KClass<T>): Set<T> = read {
                 requireOrdinaryAccess(name)
                 val nativeType = scalarType(type)
-                val stored = logical(name)?.value
+                val stored = logicalValue(name)
                 val values = snapshot(name, type, stored)
                 if (stored != null && values.isEmpty()) {
                     val storedType = checkNotNull(row.schemaClassName)
@@ -608,7 +654,7 @@ internal class HistoricalScriptEngine(
                 val shape = ValueType(type)
                 val slot = if (intermediate) {
                     // The exact destination declaration was resolved before scripts began.
-                    checkedValue(name, type, row.field(name)?.value)
+                    checkedValue(name, type, row.rawValue(name))
                     name
                 } else destination(name, shape)
                 val next = writableValue(name, type, value)
@@ -641,7 +687,7 @@ internal class HistoricalScriptEngine(
             }
 
             private fun clear(name: String) = mutate {
-                if (row.field(name) != null) remove(name)
+                if (row.hasProperty(name)) remove(name)
                 retire(name)
             }
 
@@ -699,7 +745,7 @@ internal class HistoricalScriptEngine(
                     throw invalidate(IllegalArgumentException(unapproved))
                 }
                 require(writableFields[type]?.contains(name) == true && isApplicationName(name) &&
-                    row.field(blobHashProperty(name)) == null && row.field(blobSizeProperty(name)) == null
+                    !row.hasProperty(blobHashProperty(name)) && !row.hasProperty(blobSizeProperty(name))
                 ) { unapproved }
             }
 
@@ -709,7 +755,7 @@ internal class HistoricalScriptEngine(
                 val cls = storedClass(type)
                 val declarations = declarations(cls, name).toList()
                 val target = targets[type]?.get(name)
-                val ordinary = row.field(name)?.value
+                val ordinary = row.rawValue(name)
                 if (target == null) {
                     val compatible = if (declarations.isEmpty()) {
                         !cls.isStrictMode && undeclaredFields[type]?.get(name) == shape
@@ -722,7 +768,7 @@ internal class HistoricalScriptEngine(
                     return name
                 }
 
-                logical(name)
+                stagedValue(name)
                 if (declarations.isEmpty()) {
                     require(!cls.isStrictMode) { "Strict class: $type" }
                     if (ordinary != null) requireOrdinary(name, ordinary)
@@ -760,6 +806,7 @@ internal class HistoricalScriptEngine(
     companion object {
         private val executingRun = ThreadLocal<Run>()
         private const val TEMP = "_dnqTemp_"
+        private const val SCAN_PAGE_SIZE = 64
 
         private fun reserved(name: String) =
             name.startsWith(TEMP, true) || name.startsWith("_$TEMP", true)
@@ -769,10 +816,12 @@ internal class HistoricalScriptEngine(
                 .flatMap { it.declaredProperties.asSequence() }
                 .filter { it.name.equals(name, ignoreCase = true) }
 
-        private fun checkStored(name: String, shape: ValueType, entry: EntityEntry) {
-            val value = entry.value
+        private fun checkStored(name: String, shape: ValueType, entry: EntityEntry) =
+            checkStored(name, shape, entry.value, entry.type?.publicPropertyType)
+
+        private fun checkStored(name: String, shape: ValueType, value: Any?, type: PropertyType?) {
             val kind = if (shape.set) PropertyType.EMBEDDEDSET else scalarType(shape.scalar)
-            check(entry.type?.publicPropertyType == kind) { "Wrong stored type: $name, expected $kind" }
+            check(type == kind) { "Wrong stored type: $name, expected $kind" }
             if (shape.set) {
                 check(value is EmbeddedSet<*> && value.all { it?.javaClass == shape.scalar.javaObjectType }) {
                     "Wrong stored set type: $name"
@@ -833,11 +882,8 @@ internal class HistoricalScriptEngine(
                 IGNORED_SUFFIXES.none { lower.endsWith(it.lowercase()) }
         }
 
-        private fun EntityImpl.field(name: String): EntityEntry? {
-            if (name !in getPropertyNamesInternal(true, false)) return null
-            return rawEntries.firstOrNull { it.key == name && it.value.exists() }?.value
-                ?: error("Raw entry missing for present field: $name")
-        }
+        // Unlike getPropertyAndType, this exact lookup leaves linked values as stored RIDs.
+        private fun EntityImpl.rawValue(name: String): Any? = getPropertyInternal<Any>(name, false)
     }
 }
 

@@ -21,6 +21,7 @@ import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraph
+import com.jetbrains.youtrackdb.internal.core.iterator.RecordIteratorCollection
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.query.collection.embedded.EmbeddedSet
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
@@ -273,6 +274,38 @@ class HistoricalScriptEngineTest {
         assertExact(expected, session.snapshot())
         tx.commit()
         expected
+    }
+
+    @Test
+    fun readsAndWritesBothEndsOfAWideHistoricalRowWithoutResolvingLinks() = trial(ordinary = true) { _, tx, session, baseline ->
+        val nativeRow = session.activeTransaction.query("select from $CHILD").use {
+            it.vertexStream().findFirst().orElseThrow() as EntityImpl
+        }
+        repeat(96) { nativeRow.setProperty("wide$it", "value $it") }
+        val fields = setOf("wide0", "wide95")
+        val engine = HistoricalScriptEngine(undeclaredFields = mapOf(CHILD to fields.associateWith { ValueType(String::class) }))
+        engine.run(tx, mapOf(CHILD to fields), listOf({
+            val row = rows(CHILD).single()
+            assertEquals("value 0", row.text("wide0"))
+            assertEquals("value 95", row.text("wide95"))
+            assertFalse(row.has("Wide95"))
+            assertFalse(row.has("@rid"))
+            assertNull(row.text("@rid"))
+            val loads = session.stats.loadedRecords
+            assertTrue(row.has("largeText"))
+            assertFailsWith<IllegalArgumentException> { row.text("largeText") }
+            assertEquals(loads, session.stats.loadedRecords)
+            row.writeText("wide0", "first")
+            row.writeText("wide95", null)
+            assertFalse(row.has("wide95"))
+            row.writeText("wide95", "last")
+            assertEquals("first", row.text("wide0"))
+            assertEquals("last", row.text("wide95"))
+        }), ::unexpectedFailure)
+        assertEquals("first", nativeRow.getProperty<String>("wide0"))
+        assertEquals("last", nativeRow.getProperty<String>("wide95"))
+        tx.abort()
+        baseline
     }
 
     @Test
@@ -1331,6 +1364,7 @@ class HistoricalScriptEngineTest {
             assertEquals(before.size, scan.count())
             // The fixture changes membership through the native transaction, outside the engine.
             session.seedRow(CHILD, 4L, "new", "")
+            assertEquals(before, handles.iterator.asSequence().map { it.localId }.sorted().toList())
             val after = scan.map { it.localId }.sorted()
             assertEquals(listOf(1L, 2L, 4L), after)
             assertEquals(3, scan.count())
@@ -1338,6 +1372,19 @@ class HistoricalScriptEngineTest {
             val exact = rows(BASE, includeDescendants = false)
             assertEquals(1, exact.count())
             assertEquals(listOf(1L), exact.map { it.localId })
+
+            val child = rows(CHILD, includeDescendants = false)
+            session.seedRow(CHILD, 5L, "second", "")
+            fun nativeOrder() = session.schema.getClass(CHILD).collectionIds.flatMap { id ->
+                RecordIteratorCollection<EntityImpl>(session, id, true).use { cursor ->
+                    cursor.asSequence().map { it.getProperty<Long>(LOCAL) }.toList()
+                }
+            }
+            val initial = nativeOrder()
+            val saved = child.iterator()
+            session.seedRow(CHILD, 6L, "later", "")
+            assertEquals(initial, saved.asSequence().map { it.localId }.toList())
+            assertEquals(nativeOrder(), child.map { it.localId })
         }), ::unexpectedFailure)
         tx.revert()
         assertSame(session, tx.activeYtdbSession())
