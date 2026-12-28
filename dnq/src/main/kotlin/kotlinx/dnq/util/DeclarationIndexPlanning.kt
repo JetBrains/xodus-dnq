@@ -26,7 +26,9 @@ import java.util.Collections
 
 internal class DeclarationIndexPlan(
     val model: ModelIndexPlan,
-    val indexLinkSlots: Map<IndexFieldAddress, LinkSlotId>
+    val indexLinkSlots: Map<IndexFieldAddress, LinkSlotId>,
+    /** Kotlin scalar keys whose declaring class must enforce a physical requirement. */
+    val requiredScalarKeys: Map<String, Set<String>>,
 ) {
     /** Supply candidate names only. A candidate does not verify an installed link binding. */
     fun lowerPhysicalIndexes(
@@ -78,11 +80,8 @@ internal fun planDeclarationIndexes(
             if (slot != null && slot.host == host && slot.key == key) slots[address] = slot
         }
     }
-    return DeclarationIndexPlan(planModelIndexes(modelTypes, autoIndex), Collections.unmodifiableMap(slots))
+    return DeclarationIndexPlan(planModelIndexes(modelTypes, autoIndex), Collections.unmodifiableMap(slots), requiredKeysByOwner)
 }
-
-internal fun TypeDeclaration.requiredScalarKeys(indexKeys: List<List<String>>): Set<String> =
-    requiredScalarKeys(name, scalars, indexes, indexKeys)
 
 // Only the declaring class contributes requiredness for its stored scalar.
 private fun requiredScalarKeys(

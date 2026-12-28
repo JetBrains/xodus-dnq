@@ -121,8 +121,23 @@ internal class RelationshipPlan private constructor(
     ): RelationshipScope = RelationshipScope.prepare(this, session, admittedIndexes, work)
 
     companion object {
-        fun create(capture: CompleteDeclarationCapture, admittedIndexes: Set<String> = emptySet()): RelationshipPlan {
-            val mapping = ExpectedRelationshipMapping(capture, RelationshipLabelLayout.DNQ_RUNTIME)
+        fun create(capture: CompleteDeclarationCapture, admittedIndexes: Set<String> = emptySet()): RelationshipPlan =
+            create(capture, ExpectedRelationshipMapping(capture, RelationshipLabelLayout.DNQ_RUNTIME), admittedIndexes)
+
+        /** The native plan has consumed the declaration claims, not proved any installed index yet. */
+        fun createForMigration(
+            capture: CompleteDeclarationCapture, projection: ExpectedRelationshipTarget, indexes: NativeLinkIndexes?,
+        ): RelationshipPlan {
+            require(capture.indexLinkSlots.keys == indexes?.linkAddresses.orEmpty()) { "Incomplete native index selection" }
+            val relationshipTarget = if (indexes != null && projection.indexFields.isNotEmpty())
+                projection.copy(indexFields = emptyMap()) else projection
+            return create(capture, ExpectedRelationshipMapping(relationshipTarget), emptySet(), indexes != null)
+        }
+
+        private fun create(
+            capture: CompleteDeclarationCapture, mapping: ExpectedRelationshipMapping, admittedIndexes: Set<String>,
+            indexesPlanned: Boolean = false,
+        ): RelationshipPlan {
             val types = capture.declarations.types
             val contexts = mutableMapOf<String, MutableSet<String>>()
             val remaining = linkedMapOf<LinkSlotId, ExpectedRelationshipBinding>()
@@ -153,7 +168,9 @@ internal class RelationshipPlan private constructor(
             }
             for (type in types.values) {
                 require(type.name.lowercase() !in labels && type.scalars.none { it.databaseName.lowercase() in bagNames } &&
-                    type.indexes.none { index -> index.fields.any { !it.isProperty || it.databaseName.lowercase() in bagNames } }
+                    type.indexes.none { index ->
+                        index.fields.any { if (it.isProperty) it.databaseName.lowercase() in bagNames else !indexesPlanned }
+                    }
                 ) { "Competing stock directed relationship declaration on ${type.name}" }
             }
             val groups = buildList {

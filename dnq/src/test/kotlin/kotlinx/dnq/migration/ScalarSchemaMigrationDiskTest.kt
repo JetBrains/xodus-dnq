@@ -67,8 +67,9 @@ class ScalarSchemaMigrationDiskTest {
 
     @Test
     fun commitsCompatibleFieldsAndEnforcesRequiredFieldAfterReopen() = withPreparationHierarchy {
-        val target = capture()
-        val v1 = target.onlyLabel()
+        val capture = capture()
+        val target = MigrationSchemaPlan(capture)
+        val v1 = MigrationSchemaPlan(capture.onlyLabel())
         val params = databaseParams()
         open(params, create = true) { session ->
             session.seed()
@@ -115,7 +116,7 @@ class ScalarSchemaMigrationDiskTest {
     @Test
     fun relaxesOnlyTheModeledSlotAndRollsBackOnAbort() = withPreparationHierarchy {
         val capture = capture()
-        val target = capture.copy(declarations = capture.declarations.copy(types = capture.declarations.types.mapValues { (_, cls) ->
+        val changed = capture.copy(declarations = capture.declarations.copy(types = capture.declarations.types.mapValues { (_, cls) ->
             cls.copy(scalars = cls.scalars.map {
                 when (it.databaseName) {
                     "label" -> it.copy(requirement = DeclarationRequirement.OPTIONAL)
@@ -124,6 +125,7 @@ class ScalarSchemaMigrationDiskTest {
                 }
             })
         }))
+        val target = MigrationSchemaPlan(changed)
         val params = databaseParams()
         fun DatabaseSessionEmbedded.flags(field: String) = schema.getClass("ChildLedger").getProperty(field).let {
             it.isMandatory to it.isNotNull
@@ -139,7 +141,7 @@ class ScalarSchemaMigrationDiskTest {
             }
             session.read {
                 val before = session.stats.loadedRecords
-                val onlyRelax = ScalarSchemaMigration.preflight(target.keepingScalars("label", "memo"), session)
+                val onlyRelax = ScalarSchemaMigration.preflight(MigrationSchemaPlan(changed.keepingScalars("label", "memo")), session)
                 assertTrue(onlyRelax.needsRelaxation)
                 assertFalse(onlyRelax.needsPreparation || onlyRelax.needsFinalization)
                 assertEquals(before, session.stats.loadedRecords)
@@ -215,7 +217,7 @@ class ScalarSchemaMigrationDiskTest {
 
     @Test
     fun historicalRetentionCannotAuthorizeWeakeningAnInstalledRequirement() = withPreparationHierarchy {
-        val target = capture().keepingScalars("memo")
+        val target = MigrationSchemaPlan(capture().keepingScalars("memo"))
         val historical = listOf(IntermediateScalarPlan(
             MigrationIntermediateScalar("Ledger", "label", String::class), IntermediateScalarNeed.RETAIN
         ))
@@ -235,12 +237,12 @@ class ScalarSchemaMigrationDiskTest {
 
     @Test
     fun tightensNativeFlagsWithoutValidatingUntouchedDescendantStrings() = withPreparationHierarchy {
-        val target = capture()
+        val target = MigrationSchemaPlan(capture())
         val params = databaseParams()
         open(params, create = true) { session ->
             session.seed()
             val plan = session.read { ScalarSchemaMigration.preflight(target, session) }
-            assertEquals(setOf("label", "reference"), plan.requirements.onWrite.getValue("ChildLedger"))
+            assertEquals(setOf("label", "reference"), target.requiredFields.getValue("ChildLedger"))
             session.withTx(plan::prepare)
             session.withTx {
                 for (row in session.rows()) row.setProperty("reference", if (row.label() == "parent") "PARENT" else "")
@@ -257,7 +259,7 @@ class ScalarSchemaMigrationDiskTest {
 
     @Test
     fun rejectsTypeDriftButLeavesRawNameReuseToNativePreparation() = withPreparationHierarchy {
-        val target = capture()
+        val target = MigrationSchemaPlan(capture())
         val params = databaseParams()
         open(params, create = true) { session ->
             session.seed()
@@ -296,7 +298,7 @@ class ScalarSchemaMigrationDiskTest {
 
     @Test
     fun obsoleteDeclarationsAreRelaxedThenOptionallyDroppedWithoutErasingValues() = withPreparationHierarchy {
-        val target = capture().onlyLabel()
+        val target = MigrationSchemaPlan(capture().onlyLabel())
         for (remove in listOf(false, true)) {
             val params = databaseParams()
             val policy = MigrationCleanupPolicy(removeObsoleteScalarDeclarations = remove,
@@ -356,8 +358,8 @@ class ScalarSchemaMigrationDiskTest {
     @Test
     fun directAndSteppedRoutesKeepTheIntermediateAndFinalizeTheSameRequiredField() = withPreparationHierarchy {
         val target = capture()
-        val v2 = target.keepingScalars("label", "memo")
-        val v3 = target.keepingScalars("label", "reference")
+        val v2 = MigrationSchemaPlan(target.keepingScalars("label", "memo"))
+        val v3 = MigrationSchemaPlan(target.keepingScalars("label", "reference"))
         val field = MigrationIntermediateScalar("Ledger", "memo", String::class)
         val produce = listOf(IntermediateScalarPlan(field, IntermediateScalarNeed.PRODUCE))
         val consume = listOf(IntermediateScalarPlan(field, IntermediateScalarNeed.CONSUME))
@@ -412,11 +414,10 @@ class ScalarSchemaMigrationDiskTest {
 
     @Test
     fun retentionOnlyOnFreshTargetDoesNotPrepareAnIntermediateField() = withPreparationHierarchy {
-        val v3 = capture().keepingScalars("label", "reference")
         val retain = listOf(IntermediateScalarPlan(
             MigrationIntermediateScalar("Ledger", "memo", String::class), IntermediateScalarNeed.RETAIN
         ))
-        ScalarSchemaMigration.validateTarget(v3, historical = retain)
+        val v3 = MigrationSchemaPlan(capture().keepingScalars("label", "reference"), retain)
         val params = databaseParams()
         open(params, create = true) { session ->
             session.seed()
@@ -446,7 +447,7 @@ class ScalarSchemaMigrationDiskTest {
 
     @Test
     fun childOwnedMemoCannotServeAsAnInheritedIntermediate() = withPreparationHierarchy {
-        val target = capture().onlyLabel()
+        val target = MigrationSchemaPlan(capture().onlyLabel())
         val memo = MigrationIntermediateScalar("Ledger", "memo", String::class)
         open(databaseParams(), create = true) { session ->
             session.seed()
@@ -470,7 +471,7 @@ class ScalarSchemaMigrationDiskTest {
     fun validatesHistoricalDeclarationsWithoutScanningUndeclaredValues() = withPreparationHierarchy {
         val target = capture()
         val v2 = target.keepingScalars("label", "memo")
-        val v3 = target.keepingScalars("label", "reference")
+        val v3 = MigrationSchemaPlan(target.keepingScalars("label", "reference"))
         val field = MigrationIntermediateScalar("Ledger", "memo", String::class)
         fun plan(need: IntermediateScalarNeed) = listOf(IntermediateScalarPlan(field, need))
         fun incompatible(name: String) = listOf(IntermediateScalarPlan(
@@ -478,7 +479,7 @@ class ScalarSchemaMigrationDiskTest {
         ))
         for (name in listOf("memo", "Memo")) {
             assertFailsWith<IllegalStateException> {
-                ScalarSchemaMigration.validateTarget(v2, historical = incompatible(name))
+                MigrationSchemaPlan(v2, historical = incompatible(name))
             }
         }
         val params = databaseParams()
@@ -519,7 +520,7 @@ class ScalarSchemaMigrationDiskTest {
     @Test
     fun preservesOneOrBothRetainedTypedRelationshipsWithoutReadingRows() = withPreparationHierarchy {
         XdModel.registerNode(Observer)
-        val target = capture().onlyLabel()
+        val target = MigrationSchemaPlan(capture().onlyLabel())
         val params = databaseParams()
         val project = RelationshipFootprint(setOf("project_link"),
             mapOf("ChildLedger" to setOf("out_project_link"), "Observer" to setOf("in_project_link")))
@@ -564,7 +565,7 @@ class ScalarSchemaMigrationDiskTest {
     @Test
     fun refusesPartialAndMandatoryRetainedLayoutsBeforePreparingScalars() = withPreparationHierarchy {
         XdModel.registerNode(Observer)
-        val desired = capture().keepingScalars("label", "reference")
+        val desired = MigrationSchemaPlan(capture().keepingScalars("label", "reference"))
         val params = databaseParams()
         open(params, create = true) { session ->
             session.seed()
@@ -615,7 +616,7 @@ class ScalarSchemaMigrationDiskTest {
         }
     }.also { assertEquals(1, it.size) }
 
-    private fun DatabaseSessionEmbedded.assertRefusal(target: CompleteDeclarationCapture, message: String) = read {
+    private fun DatabaseSessionEmbedded.assertRefusal(target: MigrationSchemaPlan, message: String) = read {
         val failure = assertFailsWith<IllegalStateException> { ScalarSchemaMigration.preflight(target, this) }
         assertTrue(failure.message.orEmpty().contains(message), failure.toString())
     }

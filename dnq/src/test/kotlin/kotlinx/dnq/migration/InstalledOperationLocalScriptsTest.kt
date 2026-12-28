@@ -77,8 +77,8 @@ class InstalledOperationLocalScriptsTest {
     fun omittedInstalledLinkAndIntermediateScalarShareTheWriter() = withPreparationHierarchy {
         XdModel.registerNode(Issue)
         XdModel.registerNode(Project)
-        val desired = XdModel.captureModelDeclarations()
-        val groups = RelationshipPlan.create(desired)
+        val desired = MigrationSchemaPlan(XdModel.captureModelDeclarations())
+        val groups = desired.relationships
         val seedLink = RelationshipPlan.create(installed)
         val store = RelationshipCandidateStore(disk.newFolder(), DISK)
         store.open {

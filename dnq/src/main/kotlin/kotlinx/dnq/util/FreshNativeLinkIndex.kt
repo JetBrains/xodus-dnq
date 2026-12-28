@@ -202,15 +202,17 @@ internal class NativeLinkIndexes private constructor(
     }
 
     companion object {
-        fun select(capture: CompleteDeclarationCapture): NativeLinkIndexes? {
+        fun select(
+            capture: CompleteDeclarationCapture,
+            plan: DeclarationIndexPlan = capture.planIndexes(autoIndex = false),
+            projection: ExpectedRelationshipTarget = capture.expectedRelationshipTarget(RelationshipLabelLayout.DNQ_RUNTIME),
+        ): NativeLinkIndexes? {
             val types = capture.declarations.types
-            val plan = capture.planIndexes(autoIndex = false)
             require(plan.indexLinkSlots == capture.indexLinkSlots) { "Missing or ambiguous ordered native index links" }
             require(plan.model.coverage.count { it.declaredIndexPosition != null } == types.values.sumOf { it.indexes.size }) {
                 "Incomplete application index declaration plan"
             }
             if (plan.model.required.isEmpty()) return null
-            val projection = capture.expectedRelationshipTarget(RelationshipLabelLayout.DNQ_RUNTIME)
             val mapping = ExpectedRelationshipMapping(projection)
             val adapter = ExpectedNativeLinkIndexAdapter(projection)
             val coverage = IdentityHashMap<ModelIndexDefinition, MutableList<ModelIndexCoverage>>()

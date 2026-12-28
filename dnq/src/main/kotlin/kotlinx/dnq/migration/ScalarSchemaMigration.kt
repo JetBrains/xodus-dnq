@@ -41,10 +41,7 @@ import jetbrains.exodus.query.metadata.compareYouTrackDbStoredScalars
 import jetbrains.exodus.query.metadata.expectedYouTrackDbScalarLimits
 import jetbrains.exodus.query.metadata.youTrackDbEngineSchemaClasses
 import jetbrains.exodus.query.metadata.youTrackDbStoredScalarSchema
-import kotlinx.dnq.util.CompleteDeclarationCapture
 import kotlinx.dnq.util.RelationshipFootprint
-import kotlinx.dnq.util.expectedScalarOwnership
-import kotlinx.dnq.util.toStoredScalarTarget
 
 /**
  * Borrowed-transaction primitives for an initialized, exclusively held DNQ database. The runner
@@ -55,7 +52,6 @@ import kotlinx.dnq.util.toStoredScalarTarget
 internal class ScalarSchemaMigration private constructor(
     private val original: Comparison,
     val writableFields: Map<String, Set<String>>,
-    val requirements: ScalarRequirementPlan,
 ) {
     private data class HistoricalSlot(val type: PropertyType, val need: IntermediateScalarNeed, val modeled: Boolean)
     private data class StorageTarget(
@@ -157,11 +153,11 @@ internal class ScalarSchemaMigration private constructor(
     companion object {
         /** CREATE_ONLY callers use the same declaration gate before opening any storage. */
         fun validateTarget(
-            target: CompleteDeclarationCapture,
-            relationship: RelationshipFootprint? = null,
-            historical: List<IntermediateScalarPlan> = emptyList(),
+            target: Map<String, ExpectedStoredScalarClass>,
+            historical: List<IntermediateScalarPlan>,
         ) {
-            projectHistorical(projectTarget(target, relationship), historical)
+            validateClasses(target)
+            projectHistorical(target, historical)
         }
 
         /**
@@ -170,15 +166,15 @@ internal class ScalarSchemaMigration private constructor(
          * Full binding follows the commit, when the engine exposes the new hierarchy.
          */
         fun checkClassExtension(
-            target: CompleteDeclarationCapture,
+            target: MigrationSchemaPlan,
             session: DatabaseSessionEmbedded,
-            relationships: RelationshipFootprint,
             historical: List<IntermediateScalarPlan>,
             cleanup: MigrationCleanupPolicy,
             obsoleteIndexes: Set<String>,
             additions: Set<String>,
         ) {
-            val desired = projectHistorical(projectTarget(target, relationships), historical)
+            val relationships = target.relationships.footprint
+            val desired = projectHistorical(target.scalars, historical)
             for ((slot, field) in desired.historical) {
                 check(slot.owner !in additions || field.need != IntermediateScalarNeed.CONSUME) {
                     "Missing required historical scalar: ${slot.owner}.${slot.name}"
@@ -190,23 +186,18 @@ internal class ScalarSchemaMigration private constructor(
 
         /** Compare against a clean installed snapshot before schema, scripts or history can write. */
         fun preflight(
-            target: CompleteDeclarationCapture,
+            target: MigrationSchemaPlan,
             session: DatabaseSessionEmbedded,
-            relationship: RelationshipFootprint? = null,
             historical: List<IntermediateScalarPlan> = emptyList(),
+            relationship: RelationshipFootprint? = target.relationships.footprint,
             storedRelationship: RelationshipFootprint? = relationship,
-            requireUnchanged: Boolean = false,
-            declarations: CompleteDeclarationCapture? = null,
             cleanup: MigrationCleanupPolicy = MigrationCleanupPolicy(),
             allowCleanup: Boolean = false,
             ignoredIndexes: Set<String> = emptySet(),
         ): ScalarSchemaMigration {
             session.checkCleanView()
-            val desired = projectHistorical(projectTarget(target, relationship), historical)
+            val desired = projectHistorical(target.scalars, historical)
             val original = compare(session, desired, relationship, storedRelationship, cleanup, allowCleanup, ignoredIndexes)
-            check(!requireUnchanged || original.changes.isEmpty() && original.obsolete.isEmpty()) {
-                "Relationship addition requires unchanged scalar declarations"
-            }
             val schema = session.schema
             val writable = buildMap {
                 for ((name, cls) in desired.classes) {
@@ -218,11 +209,7 @@ internal class ScalarSchemaMigration private constructor(
                     })
                 }
             }
-            val requirements = ScalarRequirementPlan(
-                desired.classes,
-                if (declarations == null || declarations === target) emptyMap() else declarations.expectedScalarOwnership(),
-            )
-            return ScalarSchemaMigration(original, writable, requirements)
+            return ScalarSchemaMigration(original, writable)
         }
 
         private const val HISTORY_CLASS = "DnqMigrationHistory"
@@ -244,16 +231,7 @@ internal class ScalarSchemaMigration private constructor(
             PropertyType.DOUBLE to ScalarType(setOf("double"), Double::class.javaObjectType),
         )
 
-        private fun projectTarget(
-            capture: CompleteDeclarationCapture, relationship: RelationshipFootprint?,
-        ): Map<String, ExpectedStoredScalarClass> {
-            check(relationship != null || capture.links.isEmpty() &&
-                capture.declarations.types.values.none { it.endpoints.isNotEmpty() }
-            ) { "Relationship declarations require an eligible existing relationship" }
-            check(capture.declarations.types.values.none { it.indexes.isNotEmpty() } &&
-                capture.indexKeys.values.all { it.isEmpty() } && capture.inheritedScalarIndexes.values.all { it.isEmpty() }
-            ) { "Application index declarations are outside scalar migration" }
-            val target = capture.expectedScalarOwnership().toStoredScalarTarget()
+        private fun validateClasses(target: Map<String, ExpectedStoredScalarClass>) {
             val names = hashSetOf<String>()
             val requiredBySlot = hashMapOf<MigrationSlot, Boolean>()
             for ((context, cls) in target) {
@@ -269,10 +247,9 @@ internal class ScalarSchemaMigration private constructor(
                     val declaration = expected.selected?.limits?.declaration
                     val logicalType = declaration?.primitiveTypeName?.lowercase()
                     check(expected.gaps.isEmpty() && !expected.conditionalRequiredCandidate &&
-                        expected.indexInputs.isEmpty() && required == expected.notNull &&
+                        required == expected.notNull &&
                         declaration?.kind == ModelPropertyType.PRIMITIVE && declaration.customType == null &&
                         declaration.parameters.isNullOrEmpty() && declaration.constraints.isEmpty() &&
-                        declaration.indexingIntent != IndexingIntent.FORCE_ON &&
                         logicalType != null && scalarTypes[type]?.logicalNames?.contains(logicalType) == true &&
                         scalarNames.add(name.lowercase()) && allowedScalarName(name)
                     ) { "Unsupported or unproved scalar declaration: $path (${expected.gaps})" }
@@ -280,7 +257,6 @@ internal class ScalarSchemaMigration private constructor(
                     check(existing == null || existing == required) { "Conflicting scalar requirements for $slot" }
                 }
             }
-            return target
         }
 
         private fun allowedScalarName(name: String): Boolean =

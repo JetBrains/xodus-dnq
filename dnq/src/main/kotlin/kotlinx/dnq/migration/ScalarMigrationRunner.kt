@@ -25,23 +25,17 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME as LOCAL_ID
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.localEntityIdSequenceName
 import jetbrains.exodus.entitystore.youtrackdb.requireClassId
-import jetbrains.exodus.query.metadata.DeclarationRequirement
 import jetbrains.exodus.query.metadata.DeferredIndex
-import jetbrains.exodus.query.metadata.IndexingIntent
 import jetbrains.exodus.query.metadata.TypeDeclaration
 import jetbrains.exodus.query.metadata.applyIndices
 import jetbrains.exodus.query.metadata.applySchema
 import jetbrains.exodus.query.metadata.legacyIndexName
 import jetbrains.exodus.query.metadata.withTx
 import kotlinx.dnq.util.CompleteDeclarationCapture
-import kotlinx.dnq.util.RelationshipPlan
-import kotlinx.dnq.util.RelationshipScope
-import kotlinx.dnq.util.IndexFieldAddress
-import kotlinx.dnq.util.LinkValidator
 import kotlinx.dnq.util.NativeLinkIndexes
 import kotlinx.dnq.util.RelationshipFootprint
-import kotlinx.dnq.util.prepareRuntimeModel
-import kotlinx.dnq.util.requiredScalarKeys
+import kotlinx.dnq.util.RelationshipScope
+import kotlinx.dnq.util.prepareMigrationBootstrap
 
 /** Owns all migration transactions. The target and launcher custody outlive this runner. */
 internal class ScalarMigrationRunner(
@@ -50,29 +44,14 @@ internal class ScalarMigrationRunner(
     mode: DiskStartupMode,
     private val cleanup: MigrationCleanupPolicy = MigrationCleanupPolicy(),
 ) {
-    private val indexes = NativeLinkIndexes.select(capture)
-    val runtimeDeclarations = capture
-    private val storage = indexes?.let { capture.withoutNativeIndexes(it.linkAddresses) } ?: capture
-    private val entityNames = storage.declarations.types.keys
+    private val schema = MigrationSchemaPlan(capture, scripts.retainedIntermediates())
+    private val indexes get() = schema.indexes
+    private val relationships get() = schema.relationships
+    private val types = capture.declarations.types
+    private val entityNames = types.keys
     private val mayBuild = mode == DiskStartupMode.MIGRATE_EXISTING
-    private val relationships = RelationshipPlan.create(storage)
-    private val retainedIntermediates = scripts.retainedIntermediates()
-
-    init {
-        // Creation validates the same names in prepareRuntimeModel. Existing stores skip that
-        // bootstrap, so check the captured ends before opening the database or running scripts.
-        if (mode != DiskStartupMode.CREATE_ONLY && storage.links.isNotEmpty()) {
-            val validator = LinkValidator()
-            for (type in storage.declarations.types.values) {
-                for (end in type.endpoints) validator.oneMore(type.name, end)
-            }
-            validator.validate()
-        }
-        ScalarSchemaMigration.validateTarget(storage, relationships.footprint, retainedIntermediates)
-    }
-
     private val bootstrap = if (mode == DiskStartupMode.CREATE_ONLY) {
-        storage.prepareRuntimeModel(includeAssociations = false)
+        schema.scalars.prepareMigrationBootstrap()
     } else null
 
     private sealed interface Preparation
@@ -138,7 +117,7 @@ internal class ScalarMigrationRunner(
             val additions = inspectEntityClasses(session)
             val extra = extraIndexes(session)
             if (additions.isEmpty()) return@inTransaction preflight(session, history, extra)
-            ScalarSchemaMigration.checkClassExtension(storage, session, relationships.footprint, history.intermediates,
+            ScalarSchemaMigration.checkClassExtension(schema, session, history.intermediates,
                 cleanup, extra.obsolete, additions.mapTo(hashSetOf()) { it.name })
             ClassAdditions(additions, history, extra)
         }
@@ -160,9 +139,7 @@ internal class ScalarMigrationRunner(
         val links = relationships.acquireOriginal(session, admittedIndexes = changes.installed)
         verifyEdgeIndexes(session, links.installedFootprint)
         val scalars = ScalarSchemaMigration.preflight(
-            storage, session, relationships.footprint, state.intermediates,
-            storedRelationship = links.installedFootprint,
-            declarations = runtimeDeclarations.takeIf { pending },
+            schema, session, state.intermediates, storedRelationship = links.installedFootprint,
             cleanup = cleanup, allowCleanup = mayBuild, ignoredIndexes = changes.obsolete,
         )
         return Preflight(pending, scalars, links, changes)
@@ -231,7 +208,7 @@ internal class ScalarMigrationRunner(
             if (relax) links.prepareWriter(session, if (scalars.needsRelaxation) scalars::relaxSchema else null)
             if (pending) {
                 scripts.runPending(session, scalars.writableFields, operationLocalLink = links,
-                    requiredFields = scalars.requirements.onWrite)
+                    requiredFields = schema.requiredFields)
             } else if (finishLinks) {
                 // Model-only additions use the same writer without running or recording a script.
                 links.open(session).finish()
@@ -282,7 +259,7 @@ internal class ScalarMigrationRunner(
         check(sequences.getSequence(CLASS_ID_SEQUENCE_NAME) != null) { "XD-1293: missing DNQ class ID sequence" }
         val classIds = HashSet<Int>(entityNames.size)
         val missing = mutableListOf<TypeDeclaration>()
-        for ((name, type) in storage.declarations.types) {
+        for ((name, type) in types) {
             val cls = session.schema.getClass(name)
             if (cls == null) {
                 check(mayBuild) { "XD-1293: missing DNQ class $name requires MIGRATE_EXISTING" }
@@ -328,26 +305,6 @@ internal class ScalarMigrationRunner(
         val EDGE_FIELDS = listOf(Edge.DIRECTION_IN, Edge.DIRECTION_OUT)
         val EDGE_KEYS = EDGE_FIELDS.toSet()
     }
-}
-
-/** The physical plan owns all application indexes. Bootstrap only their fields, with the same nullability. */
-private fun CompleteDeclarationCapture.withoutNativeIndexes(addresses: Set<IndexFieldAddress>): CompleteDeclarationCapture {
-    require(indexLinkSlots.keys == addresses) { "Incomplete native index selection" }
-    val types = declarations.types.mapValues { (name, type) ->
-        val required = type.requiredScalarKeys(indexKeys.getValue(name))
-        val scalars = type.scalars.map { scalar ->
-            val requirement = if (scalar.property.kotlinName in required) DeclarationRequirement.REQUIRED else scalar.requirement
-            if (requirement == scalar.requirement && scalar.indexingIntent != IndexingIntent.FORCE_ON) scalar
-            else scalar.copy(requirement = requirement, autoIndexed = false)
-        }
-        type.copy(indexes = emptyList(), scalars = scalars)
-    }
-    return copy(
-        declarations = declarations.copy(types = types),
-        indexKeys = indexKeys.mapValues { emptyList() },
-        inheritedScalarIndexes = inheritedScalarIndexes.mapValues { emptyList() },
-        indexLinkSlots = emptyMap(),
-    )
 }
 
 private fun <T> DiskMigrationTarget.inTransaction(writable: Boolean, operation: (DatabaseSessionEmbedded) -> T): T =

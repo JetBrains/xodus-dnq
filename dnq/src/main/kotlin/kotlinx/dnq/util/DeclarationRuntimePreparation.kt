@@ -21,7 +21,7 @@ import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.CASCADE
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.CLEAR
 
 /** Prepares a fresh detached graph from completed, current declaration capture. */
-internal fun CompleteDeclarationCapture.prepareRuntimeModel(includeAssociations: Boolean = true): ModelMetaDataImpl {
+internal fun CompleteDeclarationCapture.prepareRuntimeModel(): ModelMetaDataImpl {
     val contexts = DeclarationSchemaContexts(this)
     contexts.requireClosedClasses()
     val validator = LinkValidator()
@@ -46,7 +46,6 @@ internal fun CompleteDeclarationCapture.prepareRuntimeModel(includeAssociations:
                     ownIndexes = context.ownIndexes.mapTo(LinkedHashSet(), IndexDeclaration::toRuntimeIndex)
                 })
             }
-            if (!includeAssociations) return@buildModel
             for ((_, first, second, selectingKind) in contexts.associations) {
                 val source = first.declaration
                 val target = second?.declaration
@@ -66,6 +65,28 @@ internal fun CompleteDeclarationCapture.prepareRuntimeModel(includeAssociations:
         }
     }
 }
+
+/** Bootstrap only the validated physical scalar target. Indexes and relationships have their own phases. */
+internal fun Map<String, ExpectedStoredScalarClass>.prepareMigrationBootstrap(): ModelMetaDataImpl =
+    ModelMetaDataImpl().apply {
+        buildModel {
+            for ((name, cls) in this@prepareMigrationBootstrap) {
+                addEntityMetaData(EntityMetaDataImpl().apply {
+                    type = name
+                    superType = cls.ancestors.lastOrNull()
+                    isAbstract = cls.abstract
+                    val required = linkedSetOf<String>()
+                    propertiesMetaData = cls.lookups.map { (key, lookup) ->
+                        if (lookup.mandatory == true) required.add(key)
+                        checkNotNull(lookup.selected).limits.declaration.toSimplePropertyMetaData().apply {
+                            indexingIntent = IndexingIntent.FORCE_OFF
+                        }
+                    }
+                    requiredProperties = required
+                })
+            }
+        }
+    }
 
 internal fun IndexDeclaration.toRuntimeIndex(): IndexImpl = IndexImpl().also { index ->
     index.ownerEntityType = owner

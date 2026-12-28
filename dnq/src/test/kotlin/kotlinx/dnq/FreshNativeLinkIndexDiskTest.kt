@@ -37,6 +37,7 @@ import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.FAIL
 import jetbrains.exodus.query.metadata.DeclarationRequirement.OPTIONAL
 import jetbrains.exodus.query.metadata.DeclarationRequirement.REQUIRED
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
+import kotlinx.dnq.migration.MigrationSchemaPlan
 import kotlinx.dnq.util.*
 import org.junit.Rule
 import org.junit.Test
@@ -61,6 +62,7 @@ class FreshNativeLinkIndexDiskTest {
         extraLinks: Boolean = false,
         projectIndexed: Boolean = extraLinks,
         projectRequired: Boolean = true,
+        scopeRequirement: DeclarationRequirement = REQUIRED,
     ): CompleteDeclarationCapture {
         fun end(name: String, target: String, required: Boolean = false) =
             EndpointDeclaration(DeclarationPropertyId(source, name), name, name, target, null, null,
@@ -78,7 +80,7 @@ class FreshNativeLinkIndexDiskTest {
         }
         val types = (listOf(TypeDeclaration(source, false, emptyList(), NATURAL,
             scalars = listOf(ScalarDeclaration(DeclarationPropertyId(source, "scope"), "scope", PropertyType.PRIMITIVE,
-                "Int", null, IndexingIntent.DEFAULT, REQUIRED)), indexes = indexes, endpoints = ends)) +
+                "Int", null, IndexingIntent.DEFAULT, scopeRequirement)), indexes = indexes, endpoints = ends)) +
             ends.map { it.oppositeType }.distinct().map { TypeDeclaration(it, false, emptyList(), NATURAL) }).associateBy { it.name }
         val slots = ends.associate { LinkSlotId(source, it.databaseName) to LinkProvenance(NATURAL, emptyList(), source) }
         val addresses = buildMap {
@@ -122,9 +124,27 @@ class FreshNativeLinkIndexDiskTest {
         assertTrue(plan.lookups.isEmpty())
     }
 
+    @Test fun migrationPlanKeepsTheOriginalCaptureAndRequiresEveryIndexClaim() {
+        val model = capture(extraLinks = true, scopeRequirement = OPTIONAL)
+        assertFailsWith<IllegalArgumentException> { RelationshipPlan.create(model) }
+
+        val migration = MigrationSchemaPlan(model)
+        val indexes = assertNotNull(migration.indexes)
+        val owner = migration.scalars.getValue(source).lookups.getValue("scope")
+        assertEquals(OPTIONAL, owner.selected?.limits?.declaration?.requirement)
+        assertEquals(true, owner.mandatory)
+        assertEquals(setOf("scope"), migration.requiredFields.getValue(source))
+        assertEquals(setOf(appIndex, projectIndex), indexes.names)
+        assertEquals(model.indexLinkSlots.keys, indexes.linkAddresses)
+        assertEquals(setOf(label, "project_link", "observer_link"), migration.relationships.footprint.edgeLabels)
+        val incomplete = model.copy(indexLinkSlots = model.indexLinkSlots - IndexFieldAddress(source, 0, 0))
+        assertFailsWith<IllegalArgumentException> { MigrationSchemaPlan(incomplete) }
+    }
+
     @Test fun buildsScalarFirstKeysOwnedBySourceAndEnforcesUniqueness() {
         val model = capture()
-        val plan = assertNotNull(NativeLinkIndexes.select(model))
+        val migration = MigrationSchemaPlan(model)
+        val plan = assertNotNull(migration.indexes)
         val store = RelationshipCandidateStore(folder.newFolder(), DISK)
         val identities = store.open {
             setup(model)
@@ -154,7 +174,11 @@ class FreshNativeLinkIndexDiskTest {
         store.open(create = false) {
             val (reviewer, linked, unlinked) = identities
             candidateRead {
-                plan.inspect(this, allowMissing = false)
+                val installed = plan.inspect(this, allowMissing = false)
+                val unadmitted = assertFailsWith<IllegalStateException> { migration.relationships.acquireOriginal(this) }
+                assertContains(unadmitted.message.orEmpty(), "Unexpected directed relationship index [$appIndex]")
+                val original = migration.relationships.acquireOriginal(this, admittedIndexes = installed)
+                assertEquals(migration.relationships.footprint, original.installedFootprint)
                 val index = index(appIndex)
                 assertEquals(source, index.definition.className)
                 assertEquals(listOf("scope", "$bag by value"), index.definition.fieldsToIndex)

@@ -77,7 +77,7 @@ class DeclarationIndexDefinitionComparisonTest {
         ModelIndexCoverage(EXPLICIT, scalar, scalar, declaredIndexPosition = 1),
         ModelIndexCoverage(EXPLICIT, later, later, declaredIndexPosition = 4)
     )), mapOf(mixedField to slot, sharedField to slot, laterField to laterSlot,
-        IndexFieldAddress("Sub", 0, 0) to LinkSlotId("S", "scalarDecoy")))
+        IndexFieldAddress("Sub", 0, 0) to LinkSlotId("S", "scalarDecoy")), emptyMap())
 
     private val expectedField = ExpectedNativeLinkField("S", "out_S__local_link", "S__local_link", "Z")
     private val expected = NativeLinkIndexAdapter {
@@ -162,7 +162,7 @@ class DeclarationIndexDefinitionComparisonTest {
         val edgeAddress = IndexFieldAddress("S__local_link", 0, 0)
         val invalidOwner = DeclarationIndexPlan(ModelIndexPlan(listOf(edgeIndex), listOf(
             ModelIndexCoverage(EXPLICIT, edgeIndex, edgeIndex, declaredIndexPosition = 0)
-        )), mapOf(edgeAddress to slot))
+        )), mapOf(edgeAddress to slot), emptyMap())
         val incompatibleOwner = compareDeclarationIndexDefinitions(invalidOwner, NativeLinkIndexAdapter {
             NativeLinkIndexResult.Complete(mapOf(edgeAddress to expectedField))
         }, reader(), emptySet()).single()
@@ -171,7 +171,7 @@ class DeclarationIndexDefinitionComparisonTest {
         val collisionBackings = listOf(scalar, scalar.copy(), ModelIndexDefinition("Sub", listOf(code), unique = false))
         val collision = DeclarationIndexPlan(ModelIndexPlan(collisionBackings, collisionBackings.mapIndexed { i, backing ->
             ModelIndexCoverage(EXPLICIT, backing, backing, declaredIndexPosition = i)
-        }), emptyMap())
+        }), emptyMap(), emptyMap())
         val collisionChecks = compareDeclarationIndexDefinitions(collision, expected, reader(), emptySet())
         assertEquals(listOf("Sub_rank", "Sub_rank", "Sub_code"), collisionChecks.map { it.name })
         assertEquals(listOf(INCOMPATIBLE, INCOMPATIBLE, CONFIRMED_MISSING), collisionChecks.map { it.check.status })

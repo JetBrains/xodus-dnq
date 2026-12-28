@@ -31,7 +31,6 @@ import kotlinx.dnq.util.expectedScalarOwnership
 import kotlinx.dnq.util.planIndexes
 import kotlinx.dnq.util.planLiveDeclarationIndexes
 import kotlinx.dnq.util.prepareRuntimeModel
-import kotlinx.dnq.util.requiredScalarKeys
 import org.junit.Test
 import kotlin.reflect.KProperty1
 import kotlin.test.assertEquals
@@ -102,12 +101,12 @@ class LinkCompositeDeclarationTest {
             IndexFieldAddress("Child", 2, 0) to LinkSlotId("Child", "reviewer"),
         )
         assertEquals(slots, capture.indexLinkSlots)
-        assertEquals(setOf("uniqueCode"), type.requiredScalarKeys(keys))
         val scalarLookups = capture.expectedScalarOwnership().getValue("Child").lookups
         assertFalse(scalarLookups.getValue("child_scope").requirements.mandatory)
         assertFalse(scalarLookups.getValue("code_db").requirements.mandatory)
         assertTrue(scalarLookups.getValue("unique_code").requirements.mandatory)
         val plan = capture.planIndexes(autoIndex = false)
+        assertEquals(setOf("uniqueCode"), plan.requiredScalarKeys.getValue("Child"))
         assertEquals(slots, plan.indexLinkSlots)
         val planned = plan.model.coverage.filter { it.request.owner == "Child" }.sortedBy { it.declaredIndexPosition }
         assertEquals(listOf(true, false, false), planned.map { it.request.unique })

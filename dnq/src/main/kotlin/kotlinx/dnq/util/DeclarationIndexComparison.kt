@@ -130,7 +130,7 @@ internal class DeclarationIndexPhases(
         val ready = if (notReady.isEmpty()) plan else DeclarationIndexPlan(
             plan.model.copy(required = plan.model.required.filterNot { it in notReady },
                 coverage = plan.model.coverage.filterNot { it.backing in notReady }),
-            plan.indexLinkSlots,
+            plan.indexLinkSlots, plan.requiredScalarKeys,
         )
         val indexes = if (notReady.isEmpty()) modeled else modeled.filterNot { it.backing in notReady }
         return DeclarationIndexComparison(session, view, indexes)

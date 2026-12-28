@@ -259,7 +259,7 @@ class NativeLinkIndexPlanningTest {
         requests: List<ModelIndexCoverage>,
         slots: Map<IndexFieldAddress, LinkSlotId>,
         backings: List<ModelIndexDefinition> = listOf(requests.first().backing)
-    ) = DeclarationIndexPlan(ModelIndexPlan(backings, requests), slots)
+    ) = DeclarationIndexPlan(ModelIndexPlan(backings, requests), slots, emptyMap())
 
     private class RecordingAdapter(private val result: NativeLinkIndexResult) : NativeLinkIndexAdapter {
         val calls = mutableListOf<List<Pair<IndexFieldAddress, LinkSlotId>>>()

@@ -15,12 +15,21 @@
  */
 package kotlinx.dnq
 
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType as StoredType
 import jetbrains.exodus.entitystore.Entity
+import jetbrains.exodus.query.metadata.DeclarationPropertyId
+import jetbrains.exodus.query.metadata.DeclarationRequirement
+import jetbrains.exodus.query.metadata.ExpectedStoredScalarClass
+import jetbrains.exodus.query.metadata.ExpectedStoredScalarLookup
 import jetbrains.exodus.query.metadata.IndexingIntent
 import jetbrains.exodus.query.metadata.IndexingIntent.*
+import jetbrains.exodus.query.metadata.MigrationSlot
 import jetbrains.exodus.query.metadata.ModelMetaDataImpl
 import jetbrains.exodus.query.metadata.PropertyType
+import jetbrains.exodus.query.metadata.ScalarDeclaration
+import jetbrains.exodus.query.metadata.ScalarRegistration
 import jetbrains.exodus.query.metadata.SimplePropertyMetaDataImpl
+import jetbrains.exodus.query.metadata.expectedYouTrackDbScalarLimits
 import kotlinx.dnq.simple.*
 import kotlinx.dnq.util.DeclarationFactKind.Companion.INDEXING_INTENT
 import kotlinx.dnq.util.DeclarationFact
@@ -29,12 +38,41 @@ import kotlinx.dnq.util.XdPropertyCachedProvider
 import kotlinx.dnq.util.addEntityMetaData
 import kotlinx.dnq.util.captureModelDeclarations
 import kotlinx.dnq.util.captureTypeDeclaration
+import kotlinx.dnq.util.prepareMigrationBootstrap
 import kotlinx.dnq.util.prepareRuntimeModel
 import org.junit.Test
 import kotlin.reflect.KProperty
 import kotlin.test.*
 
 class IndexingIntentTest {
+    @Test
+    fun migrationBootstrapUsesPhysicalRequirementsWithoutApplicationIndexIntent() {
+        val declaration = ScalarDeclaration(
+            DeclarationPropertyId("Root", "logicalCode"), "storedCode", PropertyType.PRIMITIVE, "String",
+            null, FORCE_ON, DeclarationRequirement.OPTIONAL,
+        )
+        val selected = ScalarRegistration("Root", "logicalCode", declaration.expectedYouTrackDbScalarLimits())
+        val lookup = ExpectedStoredScalarLookup(
+            MigrationSlot("Root", "storedCode"), StoredType.STRING, selected, listOf(selected),
+            mandatory = true, notNull = true,
+        )
+        val fields = mapOf("storedCode" to lookup)
+        val bootstrap = mapOf(
+            "Root" to ExpectedStoredScalarClass(emptyList(), emptyList(), fields, abstract = true),
+            "Leaf" to ExpectedStoredScalarClass(listOf("Root"), listOf("Root"), fields),
+        ).prepareMigrationBootstrap().prepare()
+
+        assertTrue(bootstrap.getValue("Root").isAbstract)
+        val leaf = bootstrap.getValue("Leaf")
+        assertEquals("Root", leaf.superType)
+        assertEquals(setOf("storedCode"), leaf.requiredProperties)
+        assertNull(leaf.getPropertyMetaData("logicalCode"))
+        val property = leaf.getPropertyMetaData("storedCode") as SimplePropertyMetaDataImpl
+        assertEquals("String", property.primitiveTypeName)
+        assertFalse(property.isAutoIndexed)
+        assertEquals(FORCE_ON, declaration.indexingIntent)
+    }
+
     @Suppress("DEPRECATION_ERROR")
     class Factories(entity: Entity) : XdEntity(entity) {
         companion object : XdNaturalEntityType<Factories>("IndexingIntentFactories")

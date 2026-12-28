@@ -120,7 +120,7 @@ object StaticStoreContainer : StoreContainer {
                     // Entity-type initialization can use the normal store on this thread only.
                     initializingMigratedStore.set(runtime)
                     try {
-                        initMigratedMetaData(XdModel.hierarchy, runtime, runner.runtimeDeclarations)
+                        initMigratedMetaData(XdModel.hierarchy, runtime, capture)
                     } finally {
                         initializingMigratedStore.remove()
                     }
