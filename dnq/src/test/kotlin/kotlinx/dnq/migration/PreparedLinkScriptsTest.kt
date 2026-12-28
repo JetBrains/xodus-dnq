@@ -98,8 +98,10 @@ class PreparedLinkScriptsTest {
         var caught: Throwable? = null
         val wrongDescriptor = MigrationScript(OBSERVE) {
             assertAssignments()
-            val other = directed(optionalOne(project.owner, "different"), project.target)
-            caught = assertFails { issue("a").linkedRow(other) }
+            val absent = directed(optionalOne(project.owner, "different"), project.target)
+            assertNull(issue("a").linkedRow(absent))
+            val wrongTarget = directed(optionalOne(project.owner, project.name), project.owner)
+            caught = assertFails { issue("a").linkedRow(wrongTarget) }
         }
         val scripts = ScalarMigrationScripts(listOf(assign, observe))
         store.open(create = false) {

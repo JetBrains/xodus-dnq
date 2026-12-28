@@ -113,12 +113,20 @@ class HistoricalReviewerScriptsTest {
         val groups = RelationshipPlan.create(retained)
         val unbound = ScalarMigrationScripts(listOf(MigrationScript("unbound") { issue().linkedRow(reviewer) }))
         val operations: List<MigrationRows.() -> Unit> = listOf(
-            { issue().linkedRow(directed(optionalOne(ISSUE, "different"), REVIEWER)) },
+            { issue().linkedRow(directed(optionalOne(ISSUE, reviewer.name), ISSUE)) },
             { rows(REVIEWER).first().linkedRow(reviewer) },
             { issue().setLink(reviewer, issue()) },
         )
         store.open(create = false) {
             assertFailsWith<IllegalStateException> { candidateWrite { unbound.runPending(this, emptyMap()) } }
+            val read = MigrationScript("read-absent") {
+                assertNull(issue().linkedRow(directed(optionalOne(ISSUE, "different"), REVIEWER)))
+                assertEquals("old", issue().linkedRow(reviewer)?.requireText("marker"))
+            }
+            candidateWrite {
+                ScalarMigrationScripts(listOf(read)).runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this))
+            }
+            candidateRead { assertNull(schema.getClass("different_link")) }
             for ((index, operation) in operations.withIndex()) {
                 var caught: Throwable? = null
                 val scripts = ScalarMigrationScripts(listOf(MigrationScript("wrong-operation-$index") {
