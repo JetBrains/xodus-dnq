@@ -28,6 +28,7 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBEntity
 import jetbrains.exodus.entitystore.youtrackdb.YTDBPersistentEntityStore
 import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransaction
 import jetbrains.exodus.env.ReadonlyTransactionException
+import jetbrains.exodus.query.metadata.declaredUniqueIndexAttribution
 import mu.KLogging
 import java.util.*
 
@@ -359,21 +360,8 @@ class TransientSessionImpl(
                     replayChanges()
                 }
                 if (exception is RecordDuplicatedException) {
-                    val native = (persistentStore as? YTDBPersistentEntityStore)?.admittedNativeLinkIndex(exception.indexName)
-                    val typeName = native?.sourceClass ?: exception.indexName.substringBefore('_')
-                    val fieldName = native?.firstDeclaredField ?: run {
-                        val key = exception.indexName.substringAfter('_').removeSuffix("_unique")
-                        // A single property may itself contain underscores.
-                        store.modelMetaData?.getEntityMetaData(typeName)?.getPropertyMetaData(key)?.name
-                            ?: key.substringBefore('_')
-                    }
-                    val detailMessage = exception.message
-                    val cause = UniqueIndexViolationException(
-                        typeName,
-                        fieldName,
-                        detailMessage ?: ""
-                    )
-                    throw ConstraintsValidationException(cause)
+                    val (type, field) = uniqueIndexAttribution(exception.indexName)
+                    throw ConstraintsValidationException(UniqueIndexViolationException(type, field, exception.message.orEmpty()))
                 }
 
                 throw exception
@@ -382,6 +370,22 @@ class TransientSessionImpl(
         } finally {
             flushing = false
         }
+    }
+
+    private fun uniqueIndexAttribution(indexName: String): Pair<String, String> {
+        val native = (persistentStore as? YTDBPersistentEntityStore)?.admittedNativeLinkIndex(indexName)
+        if (native != null) return native.sourceClass to native.firstDeclaredField
+
+        // Model metadata is assembled even if opening a matching schema skips application
+        // (and therefore never publishes native lookup registrations).
+        val model = store.modelMetaData
+        model?.declaredUniqueIndexAttribution(indexName)?.let { return it }
+
+        // Keep best-effort reporting for unmanaged engine indexes.
+        val type = indexName.substringBefore('_')
+        val key = indexName.substringAfter('_').removeSuffix("_unique")
+        val field = model?.getEntityMetaData(type)?.getPropertyMetaData(key)?.name ?: key.substringBefore('_')
+        return type to field
     }
 
     override fun commit(): Boolean {

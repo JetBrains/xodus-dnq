@@ -153,6 +153,24 @@ internal class IndicesCreator(
 internal fun legacyIndexName(owner: String, keys: Collection<String>, unique: Boolean): String =
     "${owner}_${keys.sorted().joinToString("_")}${if (unique) "_unique" else ""}".replace(' ', '_')
 
+/** Resolve a failed backing without assuming its lossy name encodes field boundaries or order. */
+internal fun ModelMetaData.declaredUniqueIndexAttribution(indexName: String): Pair<String, String>? {
+    var match: Pair<String, String>? = null
+    for (owner in entitiesMetaData) {
+        val type = owner.type
+        if (indexName.getOrNull(type.length) != '_' || !indexName.startsWith(type.replace(' ', '_'))) continue
+        for (index in owner.ownIndexes) {
+            if (!index.isUnique) continue
+            val fields = index.fields
+            if (legacyIndexName(type, fields.map { it.nativeIndexPropertyName() }, unique = true) != indexName) continue
+            val attribution = type to fields.first().name
+            if (match != null && match != attribution) return null
+            match = attribution
+        }
+    }
+    return match
+}
+
 internal data class DeferredIndex(
     val ownerVertexName: String,
     val indexName: String,

@@ -7,3 +7,8 @@ dependencies {
     implementation project(':dnq-query')
     implementation project(':dnq-utils')
 }
+
+// Duplicate reporting uses the same internal physical index names as schema creation.
+tasks.named('compileKotlin') {
+    friendPaths.from(project(':dnq-query').tasks.named('jar').flatMap { it.archiveFile })
+}
