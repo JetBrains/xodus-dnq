@@ -281,6 +281,41 @@ class NativeLinkIndexLookupTest {
     }
 
     @Test
+    fun nonUniqueIterationDefaultsToTheSameTraversalAsPositionalReads() {
+        // Leave the override absent during schema setup, lookup admission and the default read.
+        System.clearProperty(directLink)
+        withNonUniqueBucket { store, target, ids ->
+            store.computeInReadonlyTransaction { tx ->
+                val condition = nonUniqueQuery(tx, target)
+                val query = filter(store, condition)
+                assertRoutes(null) {
+                    val before = GremlinQueryCollector.snapshot()
+                    val iterated = query.idsWhere { true }
+                    assertTrue(GremlinQueryCollector.countSince(before) { !it.startsWith("NativeLinkIndex(") } > 0,
+                        "Default multi-hit iteration must execute Gremlin")
+                    assertEquals(ids, iterated.toSet())
+                    assertEquals(ids.size, iterated.size)
+                    assertEquals(iterated.first(), query.first?.id)
+                    assertEquals(iterated.last(), query.last?.id)
+                    assertEquals(iterated.take(2), query.take(2).idsWhere { true })
+                    assertEquals(iterated.drop(1).take(2), query.skip(1).take(2).idsWhere { true })
+                }
+
+                System.setProperty(directLink, "true")
+                try {
+                    assertRoutes(nonUnique.indexName) {
+                        val native = filter(store, condition).idsWhere { true }
+                        assertEquals(ids, native.toSet())
+                        assertEquals(ids.size, native.size)
+                    }
+                } finally {
+                    System.clearProperty(directLink)
+                }
+            }
+        }
+    }
+
+    @Test
     fun nonUniqueFirstPullReadsOneRidAndDisposalDoesNotDrainTheBucket() = withNonUniqueBucket { store, target, ids ->
         store.computeInTransaction { tx ->
             val condition = nonUniqueQuery(tx, target)

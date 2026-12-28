@@ -342,6 +342,13 @@ var isFemale by xdNullableBooleanProp()
 ```
 
 #### String
+
+**Upgrading:** Recompile applications, libraries and plugins that call `xdStringProp` or
+`xdRequiredStringProp` if they were built against the old `indexed: Boolean` signature.
+The new `indexed: Boolean?` parameter distinguishes the default indexing policy from an
+explicit `true` or `false`. Its JVM signature changed even for calls that omit `indexed`.
+Replacing the DNQ JAR alone can cause `NoSuchMethodError`, even without schema migration.
+
 ##### xdStringProp --- optional string property
 - Property type: `String?`.
 - If its value is not defined in database the property returns `null`.
