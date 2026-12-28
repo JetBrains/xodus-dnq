@@ -3517,7 +3517,7 @@ class InheritedIndexSchemaTest {
                 insertScalar(it, scalarValues(1, false, "Beta"), 1)
                 insertScalar(it, scalarValues(2, true, "Gamma") + ("intKey" to 1), 2)
                 it.withTx { tx ->
-                    val plan = tx.planIndexCreation(tx.applySchema(store.modelMetaData, true))
+                    val plan = tx.planIndexCreation(tx.applySchema(checkNotNull(store.modelMetaData), true))
                     listOf(true to plan.transactional, false to plan.nonTransactional).map { (transactional, bucket) ->
                         transactional to bucket.values.flatten().map { it.indexName }.filterNot { it in omissions }
                     }

@@ -35,7 +35,8 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.IGNORE
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME as LOCAL_ID
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.blobHashProperty
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.blobSizeProperty
-import kotlinx.dnq.util.ExistingRelationshipMove
+import kotlinx.dnq.util.RelationshipOperations
+import kotlinx.dnq.util.RelationshipScope
 import kotlin.reflect.KClass
 
 /**
@@ -94,7 +95,7 @@ internal class HistoricalScriptEngine(
         writableFields: Map<String, Set<String>>,
         scripts: List<MigrationScript>,
         intermediates: List<MigrationIntermediateScalar<*>>,
-        operationLocalLink: ExistingRelationshipMove.OperationLocalScope?,
+        operationLocalLink: RelationshipScope?,
         requiredFields: Map<String, Set<String>>,
         reportFailure: (position: Int) -> Unit,
     ) = run(
@@ -108,11 +109,11 @@ internal class HistoricalScriptEngine(
         reportFailure: (position: Int) -> Unit,
         owner: YTDBStoreTransactionImpl?,
         intermediates: List<MigrationIntermediateScalar<*>>,
-        operationLocalLink: ExistingRelationshipMove.OperationLocalScope?,
+        operationLocalLink: RelationshipScope?,
         requiredFields: Map<String, Set<String>>,
         invoke: Run.(S) -> Unit,
     ) {
-        if (scripts.isEmpty() && targets.isEmpty() && !operationLocalLink.requiresFinish()) return
+        if (scripts.isEmpty() && targets.isEmpty() && operationLocalLink?.requiresFinish != true) return
         check(executingRun.get() == null) { "Historical script runs cannot overlap on one thread" }
         val run = Run(
             session, owner, writableFields.mapValues { it.value.toSet() }, undeclaredFields,
@@ -178,11 +179,11 @@ internal class HistoricalScriptEngine(
         creation: HistoricalCreation?,
         private val afterNativeWrite: () -> Unit,
         private val managedFields: Map<String, Map<String, MigrationIntermediateScalar<*>?>>,
-        private val operationLocalLink: ExistingRelationshipMove.OperationLocalScope?,
+        private val operationLocalLink: RelationshipScope?,
         private val requiredFields: Map<String, Set<String>>,
     ) : Scope {
         private val allocation = creation?.Allocation(session, ::checkActive)
-        private var operationLocalOperations: ExistingRelationshipMove.OperationLocalAccess? = null
+        private var operations: RelationshipOperations? = null
         private val native = session.activeTransaction
         private val id = native.id
         private val operation = checkNotNull(native.atomicOperation) { "No writable native transaction" }
@@ -207,7 +208,7 @@ internal class HistoricalScriptEngine(
         }
 
         fun finishRelationships() {
-            if (operationLocalOperations != null || operationLocalLink.requiresFinish()) {
+            if (operations != null || operationLocalLink?.requiresFinish == true) {
                 withRelationship { operationLocalOperations().finish() }
             }
         }
@@ -227,9 +228,9 @@ internal class HistoricalScriptEngine(
             }
         }
 
-        private fun operationLocalOperations(): ExistingRelationshipMove.OperationLocalAccess =
-            operationLocalOperations ?: checkNotNull(operationLocalLink) { "No operation-local relationship in this attempt" }
-                .open(session).also { operationLocalOperations = it }
+        private fun operationLocalOperations(): RelationshipOperations =
+            operations ?: checkNotNull(operationLocalLink) { "No operation-local relationship in this attempt" }
+                .open(session).also { operations = it }
 
         fun checkActive() {
             check(failure == null) { "Historical script run failed" }
@@ -840,5 +841,3 @@ internal class HistoricalScriptEngine(
     }
 }
 
-internal fun ExistingRelationshipMove.OperationLocalScope?.requiresFinish(): Boolean =
-    this != null && (hasAbsent || needsFinalization)

@@ -16,6 +16,11 @@
 package kotlinx.dnq.util
 
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
+import com.jetbrains.youtrackdb.internal.core.index.CompositeKey
+import com.jetbrains.youtrackdb.internal.core.index.Index
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
+import jetbrains.exodus.query.metadata.legacyIndexName
 
 /** Only layout changes made by the operation-local writer are admitted into its endpoint views. */
 internal class OwnedRelationshipSchema(private val session: DatabaseSessionEmbedded) {
@@ -23,6 +28,7 @@ internal class OwnedRelationshipSchema(private val session: DatabaseSessionEmbed
     private val atomic = checkNotNull(tx.atomicOperation)
     private var schemaState = session.txSchemaState
     var work: RelationshipWork? = null
+    val points by lazy(LazyThreadSafetyMode.NONE) { RelationshipPoints(session) }
     var editEpoch = 0L
         private set
 
@@ -51,6 +57,50 @@ internal class OwnedRelationshipSchema(private val session: DatabaseSessionEmbed
         schemaState = checkNotNull(session.txSchemaState) { "Expected transaction-local relationship schema" }
         changed()
         return OwnedNewRelationshipLayout(this, labels)
+    }
+}
+
+/** A physical endpoint-pair lookup, shared by every logical view of the owned transaction. */
+internal class RelationshipPoints(private val session: DatabaseSessionEmbedded) {
+    internal data class Point(val label: String, val source: RID, val target: RID)
+    private val indexes = mutableMapOf<String, Index>()
+    // An indexed read can lag native edits. A null value masks the last deleted pair.
+    private val pending = mutableMapOf<Point, RID?>()
+
+    fun record(label: String, source: RID, target: RID, edge: RID?) {
+        pending[Point(label, source, target)] = edge
+    }
+
+    /** Return false when no stock index exists, so the caller may use its native BAG. */
+    inline fun forEach(label: String, source: RID, target: RID, visit: (RID) -> Unit): Boolean {
+        val index = indexes[label] ?: openStockIndex(label)?.also { indexes[label] = it } ?: return false
+        if (pending.isNotEmpty()) {
+            val point = Point(label, source, target)
+            if (point in pending) {
+                pending[point]?.let { visit(it) }
+                return true
+            }
+        }
+        index.getRids(session, CompositeKey(target, source)).use { rows ->
+            for (rid in rows.iterator()) visit(rid)
+        }
+        return true
+    }
+
+    private fun openStockIndex(label: String): Index? {
+        val name = legacyIndexName(label, edgeKeys, unique = true)
+        val index = session.sharedContext.indexManager.getIndex(session, name) ?: return null
+        val definition = index.definition
+        check(index.name == name && index.type == "UNIQUE" && definition?.className == label &&
+            definition.properties == edgeKeys && definition.fieldsToIndex == edgeKeys &&
+            definition.types.size == edgeKeys.size && definition.types.all { it == PropertyTypeInternal.LINK }) {
+            "Unexpected relationship point index [$name]"
+        }
+        return index
+    }
+
+    private companion object {
+        val edgeKeys = listOf("in", "out")
     }
 }
 

@@ -15,48 +15,112 @@
  */
 package kotlinx.dnq.util
 
+import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.edgeClassName
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.CLEAR
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.FAIL
 import jetbrains.exodus.query.metadata.DeclarationPropertyId
 import jetbrains.exodus.query.metadata.EndpointDeclaration
+import jetbrains.exodus.query.metadata.ModelDeclarations
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
+import jetbrains.exodus.query.metadata.TypeDeclaration
 import kotlinx.dnq.migration.ScriptRelationship
 import kotlinx.dnq.migration.ScriptRelationshipEnd
+import java.util.TreeMap
 
-/**
- * Give the existing writer a view of just the script's relationship, retaining real class ancestry.
- * The stored names are local slot keys, not recovered Kotlin declarations. This projection neither
- * changes the final model nor proves the existence of either physical direction.
- */
-internal fun CompleteDeclarationCapture.forScriptRelationship(definition: ScriptRelationship): CompleteDeclarationCapture {
-    val (forward, target, reverse) = definition
-    require(forward.owner != target && declarations.types[forward.owner]?.registrationCategory == NATURAL &&
-        declarations.types[target]?.registrationCategory == NATURAL) {
-        "Expected two distinct modeled endpoint classes for ${forward.owner}.${forward.name} -> $target"
+/** Index model topology once for the operation-local writer, not once per historical descriptor. */
+internal class ScriptRelationshipProjection(capture: CompleteDeclarationCapture) {
+    private val types = capture.declarations.types
+    private val hierarchyTypes = hashMapOf<String, TypeDeclaration>()
+    private val descendants = buildMap<String, MutableList<String>> {
+        for ((name, type) in types) for (ancestor in type.ancestors) {
+            getOrPut(ancestor) { arrayListOf() }.add(name)
+        }
     }
-    fun ScriptRelationshipEnd.id() = DeclarationPropertyId(owner, name)
-    fun ScriptRelationshipEnd.endpoint(destination: String, opposite: ScriptRelationshipEnd?) = EndpointDeclaration(
-        id(), name, null, destination, opposite?.id(), null, cardinality, definition.role(this), CLEAR, FAIL, NATURAL,
-    )
+    private val nativeClassNames = TreeMap<String, Int>(String.CASE_INSENSITIVE_ORDER).apply {
+        for (name in types.keys) {
+            val native = nativeClassName(name)
+            put(native, (get(native) ?: 0) + 1)
+        }
+    }
+    private val scalarBagNames = sortedSetOf(String.CASE_INSENSITIVE_ORDER)
+    private val aggregationRoleOwners = hashSetOf<String>()
 
-    val types = declarations.types.mapValues { (owner, type) ->
-        val ends = when (owner) {
-            forward.owner -> listOf(forward.endpoint(target, reverse))
-            target -> if (reverse != null) listOf(reverse.endpoint(forward.owner, forward)) else emptyList()
-            else -> emptyList()
+    init {
+        // Keep only the scalar facts needed to reject names reserved by a relationship.
+        for ((owner, type) in capture.declarations.types) for (scalar in type.scalars) {
+            val name = scalar.databaseName
+            if (name.startsWith("out_", ignoreCase = true) || name.startsWith("in_", ignoreCase = true)) {
+                scalarBagNames.add(name)
+            }
+            if (name.equals(PARENT_TO_CHILD_FIELD, ignoreCase = true) ||
+                name.equals(CHILD_TO_PARENT_FIELD, ignoreCase = true)
+            ) aggregationRoleOwners.add(owner)
         }
-        if (ends.isEmpty() && type.endpoints.isEmpty() && type.indexes.isEmpty()) type
-        else type.copy(endpoints = ends, indexes = emptyList())
     }
-    val slots = buildMap {
-        fun include(end: ScriptRelationshipEnd) {
-            put(LinkSlotId(end.owner, end.name), LinkProvenance(NATURAL, emptyList(), end.owner))
+
+    /** Synthetic stored-name declarations are not evidence that either direction is installed. */
+    fun forScriptRelationship(definition: ScriptRelationship): CompleteDeclarationCapture {
+        val (forward, target, reverse) = definition
+        require(!forward.owner.equals(target, ignoreCase = true) && types[forward.owner]?.registrationCategory == NATURAL &&
+            types[target]?.registrationCategory == NATURAL) {
+            "Expected two distinct modeled endpoint classes for ${forward.owner}.${forward.name} -> $target"
         }
-        include(forward)
-        if (reverse != null) include(reverse)
+        val forwardLabel = edgeClassName(forward.name)
+        val reverseLabel = reverse?.let { edgeClassName(it.name) }
+        require(reverseLabel == null || !forwardLabel.equals(reverseLabel, ignoreCase = true)) {
+            "Competing script relationship labels [$forwardLabel] and [$reverseLabel]"
+        }
+        checkLabel(forwardLabel)
+        if (reverseLabel != null) checkLabel(reverseLabel)
+
+        val related = linkedSetOf(forward.owner, target).apply {
+            addAll(descendants[forward.owner].orEmpty())
+            addAll(descendants[target].orEmpty())
+        }
+        val slice = linkedMapOf<String, TypeDeclaration>()
+        for (name in related) {
+            val type = getType(name)
+            for (ancestor in type.ancestors) slice.getOrPut(ancestor) { getType(ancestor) }
+            slice[name] = type
+        }
+        if (definition.aggregation) {
+            require(slice.keys.none { it in aggregationRoleOwners }) {
+                "Aggregation role fields are reserved on the script relationship hierarchy"
+            }
+        }
+
+        fun ScriptRelationshipEnd.id() = DeclarationPropertyId(owner, name)
+        fun ScriptRelationshipEnd.endpoint(destination: String, opposite: ScriptRelationshipEnd?) = EndpointDeclaration(
+            id(), name, null, destination, opposite?.id(), null, cardinality, definition.role(this), CLEAR, FAIL, NATURAL,
+        )
+        val slots = buildMap {
+            fun include(end: ScriptRelationshipEnd, destination: String, opposite: ScriptRelationshipEnd?) {
+                val type = slice.getValue(end.owner)
+                slice[end.owner] = type.copy(endpoints = listOf(end.endpoint(destination, opposite)))
+                put(LinkSlotId(end.owner, end.name), LinkProvenance(NATURAL, emptyList(), end.owner))
+            }
+            include(forward, target, reverse)
+            if (reverse != null) include(reverse, forward.owner, forward)
+        }
+        return CompleteDeclarationCapture(
+            ModelDeclarations(slice), slots, extensionVisits = emptyList(), pluginClasses = emptyList(),
+            scalarInstallers = emptyMap(), inheritedScalarIndexes = emptyMap(), indexKeys = emptyMap(),
+        )
     }
-    return copy(
-        declarations = declarations.copy(types = types), links = slots, extensionVisits = emptyList(),
-        indexKeys = emptyMap(), indexLinkSlots = emptyMap(), inheritedScalarIndexes = emptyMap(),
-    )
+
+    private fun getType(name: String): TypeDeclaration = hierarchyTypes.getOrPut(name) {
+        val type = requireNotNull(types[name]) { "Missing modeled script relationship class [$name]" }
+        require(type.name == name && nativeClassNames[nativeClassName(name)] == 1) {
+            "Competing modeled script relationship class [$name]"
+        }
+        TypeDeclaration(type.name, type.isAbstract, type.ancestors, type.registrationCategory)
+    }
+
+    private fun checkLabel(label: String) {
+        require(label !in nativeClassNames && "out_$label" !in scalarBagNames && "in_$label" !in scalarBagNames) {
+            "Competing modeled class or scalar field for script relationship label [$label]"
+        }
+    }
+
+    private fun nativeClassName(name: String) = name.replace('/', '_')
 }

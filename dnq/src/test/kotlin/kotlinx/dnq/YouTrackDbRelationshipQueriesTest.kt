@@ -126,7 +126,7 @@ class YouTrackDbRelationshipQueriesTest {
             candidateRead {
                 assertCandidateGraph(capture, selections, *committed)
                 val query = YouTrackDbRelationshipQueries(
-                    YouTrackDbBoundRelationshipView.prepare(this, capture, selections))
+                    YouTrackDbBoundRelationshipView.prepare(this, capture, selections), capture, selections)
                 val base = candidateRow("Base", "base")
                 val both = candidateRow("Child", "both")
                 val first = candidateRow("Target", "first")
@@ -153,8 +153,9 @@ class YouTrackDbRelationshipQueriesTest {
                 val all = listOf(id("base"), id("both"), id("override"), id("inherited"), id("other"))
                 assertEquals(all, query.reverse(first, "db_link").map { it.asOId() })
                 assertEquals(all, query.reverse(first, "db_link", polymorphic = false).map { it.asOId() })
+                val subset = selections.dropLast(1)
                 val relevant = YouTrackDbRelationshipQueries(
-                    YouTrackDbBoundRelationshipView.prepare(this, capture, selections.dropLast(1)))
+                    YouTrackDbBoundRelationshipView.prepare(this, capture, subset), capture, subset)
                 assertEquals(all, relevant.reverse(first, "db_link").map { it.asOId() })
                 assertFailsWith<IllegalStateException> { relevant.reverse(unrelated, "db_link") }
                 assertFailsWith<IllegalStateException> { query.reverse(first, "db_link", "Child") }
@@ -176,7 +177,7 @@ class YouTrackDbRelationshipQueriesTest {
                 val source = candidateRow("Child", "inherited")
                 val second = candidateRow("Target", "second")
                 val view = YouTrackDbBoundRelationshipView.prepare(this, capture, selections)
-                val query = YouTrackDbRelationshipQueries(view)
+                val query = YouTrackDbRelationshipQueries(view, capture, selections)
                 assertEquals(emptyList(), query.forward(source, extra))
                 YouTrackDbRelationshipWriter(this).apply(
                     YouTrackDbRelationshipEditPlan.add(view, source, inherited, second))
@@ -187,7 +188,7 @@ class YouTrackDbRelationshipQueriesTest {
             candidateRead {
                 assertCandidateGraph(capture, selections, *committed)
                 val query = YouTrackDbRelationshipQueries(
-                    YouTrackDbBoundRelationshipView.prepare(this, capture, selections))
+                    YouTrackDbBoundRelationshipView.prepare(this, capture, selections), capture, selections)
                 assertEquals(listOf(id("first")),
                     query.forward(candidateRow("Child", "inherited"), inherited).map { it.asOId() })
             }
@@ -203,7 +204,7 @@ class YouTrackDbRelationshipQueriesTest {
             candidateRead {
                 assertCandidateGraph(capture, selections, *committed, added)
                 val query = YouTrackDbRelationshipQueries(
-                    YouTrackDbBoundRelationshipView.prepare(this, capture, selections))
+                    YouTrackDbBoundRelationshipView.prepare(this, capture, selections), capture, selections)
                 assertEquals(listOf(id("second"), id("first")),
                     query.forward(candidateRow("Child", "inherited"), inherited).map { it.asOId() })
                 assertEquals(listOf(id("base"), id("inherited")),

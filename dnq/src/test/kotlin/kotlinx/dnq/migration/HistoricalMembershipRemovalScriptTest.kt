@@ -33,7 +33,7 @@ import kotlinx.dnq.candidateRead
 import kotlinx.dnq.candidateRow
 import kotlinx.dnq.candidateVertex
 import kotlinx.dnq.candidateWrite
-import kotlinx.dnq.util.ExistingRelationshipMove
+import kotlinx.dnq.util.RelationshipPlan
 import kotlinx.dnq.util.ExpectedRelationshipMapping
 import kotlinx.dnq.util.LinkSlotId
 import kotlinx.dnq.util.RelationshipLabelLayout.DNQ_RUNTIME
@@ -64,7 +64,7 @@ class HistoricalMembershipRemovalScriptTest {
 
     @Test
     fun laterScriptReadsBothEndsAndCallerAbortRestoresRemovalAndHistory() {
-        val groups = ExistingRelationshipMove.selectOperationLocalGroups(capture)
+        val groups = RelationshipPlan.create(capture)
         val store = RelationshipCandidateStore(disk.newFolder(), DISK)
         store.open {
             candidateWrite {

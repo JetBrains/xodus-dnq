@@ -43,8 +43,8 @@ import kotlinx.dnq.query.filter
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.store.container.StaticStoreContainer
 import kotlinx.dnq.util.CHILD_TO_PARENT_FIELD
-import kotlinx.dnq.util.ExistingRelationshipMove
 import kotlinx.dnq.util.PARENT_TO_CHILD_FIELD
+import kotlinx.dnq.util.RelationshipPlan
 import kotlinx.dnq.util.captureMigrationDeclarations
 import kotlinx.dnq.xdBooleanProp
 import kotlinx.dnq.xdChildren0_N
@@ -1139,10 +1139,12 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
-    fun r29PairedWriteThenDirectedReadWorksSteppedButRollsBackOnDirectUpgrade() = isolated {
+    fun r29PairedWriteThenDirectedReadAgreesAcrossDirectAndSteppedUpgrades() = isolated {
         seedApprovals("direct")
         seedApprovals("stepped")
         val entered = mutableListOf<String>()
+        val abort = IllegalStateException("R29 abort after copying the pending paired assignment")
+        var fail = true
         val assign = MigrationScript("assign-bob") {
             entered += "assign"
             val (approver, issue) = bidirectional(optionalOne("Issue", "approver"), optionalOne("Approver", "issue"))
@@ -1155,65 +1157,167 @@ class ScalarMigrationStartupTest {
         val copy = MigrationScript("populate-approver-name") {
             entered += "copy"
             val approver = directed(optionalOne("Issue", "approver"), "Approver")
-            for (issue in rows("Issue")) {
-                issue.writeText("approverName", issue.linkedRow(approver)?.requireText("name"))
+            val observed = rows("Issue").associate { issue ->
+                val name = issue.linkedRow(approver)?.requireText("name")
+                issue.writeText("approverName", name)
+                issue.requireText("name") to name
             }
+            assertEquals(mapOf("42" to "Bob", "43" to null), observed)
+            if (fail) throw abort
         }
         val catalog = listOf(assign, copy)
         start(OPEN_EXISTING, listOf(assign), "stepped") {}
         install(ApprovalSummaryIssue, DirectedApprover)
-        repeat(2) {
-            start(OPEN_EXISTING, catalog, "stepped") { store ->
+        val expected = mapOf("42" to "Bob", "43" to null)
+        val reverse = mapOf("Alice" to null, "Bob" to "42")
+        for (database in listOf("direct", "stepped")) {
+            assertSame(abort, rejectStart(OPEN_EXISTING, catalog, database))
+            val direct = database == "direct"
+            assertR29Stored(database, catalog, if (direct) listOf(assign.id, copy.id) else listOf(copy.id),
+                if (direct) mapOf("42" to "Alice", "43" to "Bob") else expected,
+                if (direct) mapOf("Alice" to "42", "Bob" to "43") else reverse)
+            readDisk(database) { session ->
+                session.activeTransaction.query("select approverName from Issue").use { rows ->
+                    assertTrue(rows.toList().all { it.getProperty<String>("approverName") == null })
+                }
+            }
+        }
+        assertEquals(listOf("assign", "assign", "copy", "copy"), entered)
+        fail = false
+        for (database in listOf("direct", "stepped")) repeat(2) {
+            start(OPEN_EXISTING, catalog, database) { store ->
                 store.transactional(readonly = true) {
                     val issues = ApprovalSummaryIssue.all().toList()
-                    val expected = mapOf("42" to "Bob", "43" to null)
                     assertEquals(expected, issues.associate { it.name to it.approver?.name })
                     assertEquals(expected, issues.associate { it.name to it.approverName })
                 }
             }
+            assertR29Stored(database, catalog, emptyList(), expected, reverse)
         }
-        assertEquals(listOf("assign", "copy"), entered)
-        entered.clear()
-        assertR29ConflictAndRollback(catalog)
-        assertEquals(listOf("assign", "copy"), entered)
+        assertEquals(listOf("assign", "assign", "copy", "copy", "assign", "copy", "copy"), entered)
     }
 
     @Test
-    fun r29DirectedReadThenRetainedPairWriteConflictsEvenWithoutAnEarlierWrite() = isolated {
-        seedApprovals("direct")
-        install(ApprovalSummaryIssue, DirectedApprover)
-        var observed: String? = null
+    fun r29DirectedReadBeforePairedWriteAgreesAcrossDirectAndSteppedUpgrades() = isolated {
+        for (database in listOf("direct", "stepped")) seedApprovals(database)
+        val abort = IllegalStateException("R29 abort after a paired write following a directed read")
+        var fail = true
+        val observations = mutableListOf<String>()
+        var assignments = 0
         val read = MigrationScript("read-current-approver") {
             val approver = directed(optionalOne("Issue", "approver"), "Approver")
             val issue = rows("Issue").single { it.requireText("name") == "42" }
-            observed = issue.linkedRow(approver)?.requireText("name")
+            observations += checkNotNull(issue.linkedRow(approver)).requireText("name")
         }
         val assign = MigrationScript("assign-through-retained-pair") {
-            val (approver, _) = bidirectional(optionalOne("Issue", "approver"), optionalOne("Approver", "issue"))
+            val (approver, issue) = bidirectional(optionalOne("Issue", "approver"), optionalOne("Approver", "issue"))
             val bob = rows("Approver").single { it.requireText("name") == "Bob" }
             rows("Issue").single { it.requireText("name") == "42" }.setLink(approver, bob)
+            assertEquals("42", bob.linkedRow(issue)?.requireText("name"))
+            assignments++
+            if (fail) throw abort
         }
-        assertR29ConflictAndRollback(listOf(read, assign))
-        assertEquals("Alice", observed)
-    }
-
-    // Characterize the open R29 defect, not a requirement to forbid these two descriptors.
-    private fun assertR29ConflictAndRollback(catalog: List<MigrationScript>) {
-        val failure = rejectStart(OPEN_EXISTING, catalog, "direct")
-        assertTrue(generateSequence(failure) { it.cause }.any {
-            it is IllegalStateException && it.message == "Conflicting active relationship writer for [approver_link]"
-        }, failure.toString())
-        readDisk("direct") { session ->
-            assertEquals(catalog.map { it.id }, ScalarMigrationScripts(catalog).pendingIds(session))
-            fun assignments(type: String, edge: String) = session.activeTransaction.query("select from $type").use { rows ->
-                rows.vertexStream().iterator().asSequence().associate { source ->
-                    val target = source.getVertices(Direction.OUT, edge).single()
-                    assertNotNull(source.getProperty<String>("name")) to assertNotNull(target.getProperty<String>("name"))
+        val catalog = listOf(read, assign)
+        install(DirectedApprovalIssue, DirectedApprover)
+        start(OPEN_EXISTING, listOf(read), "stepped") {}
+        install(ApprovalSummaryIssue, DirectedApprover)
+        for (database in listOf("direct", "stepped")) {
+            assertSame(abort, rejectStart(OPEN_EXISTING, catalog, database))
+            assertR29Stored(database, catalog, if (database == "direct") listOf(read.id, assign.id) else listOf(assign.id),
+                mapOf("42" to "Alice", "43" to "Bob"), mapOf("Alice" to "42", "Bob" to "43"))
+        }
+        fail = false
+        val expected = mapOf("42" to "Bob", "43" to null)
+        for (database in listOf("direct", "stepped")) repeat(2) {
+            start(OPEN_EXISTING, catalog, database) { store ->
+                store.transactional(readonly = true) {
+                    assertEquals(expected, ApprovalSummaryIssue.all().toList().associate { it.name to it.approver?.name })
                 }
             }
-            assertEquals(mapOf("42" to "Alice", "43" to "Bob"), assignments("Issue", "approver_link"))
-            assertEquals(mapOf("Alice" to "42", "Bob" to "43"), assignments("Approver", "issue_link"))
+            assertR29Stored(database, catalog, emptyList(), expected, mapOf("Alice" to null, "Bob" to "42"))
         }
+        assertEquals(listOf("Alice", "Alice", "Alice"), observations)
+        assertEquals(4, assignments)
+    }
+
+    @Test
+    fun r29CurrentDirectedWriteKeepsTheOldInverseAndLaterPairedWriteRefusesConflict() = isolated {
+        for (database in listOf("direct", "stepped")) seedApprovals(database)
+        var pairedWrites = 0
+        var directedWrites = 0
+        val pair = MigrationScript("assign-bob-through-retained-pair") {
+            val relation = bidirectional(optionalOne("Issue", "approver"), optionalOne("Approver", "issue"))
+            val first = rows("Issue").single { it.requireText("name") == "42" }
+            val bob = rows("Approver").single { it.requireText("name") == "Bob" }
+            first.setLink(relation.forward, bob)
+            assertEquals("42", bob.linkedRow(relation.reverse)?.requireText("name"))
+            pairedWrites++
+        }
+        val directWrite = MigrationScript("assign-alice-through-current-link") {
+            val approver = directed(optionalOne("Issue", "approver"), "Approver")
+            val first = rows("Issue").single { it.requireText("name") == "42" }
+            val alice = rows("Approver").single { it.requireText("name") == "Alice" }
+            assertEquals("Bob", first.linkedRow(approver)?.requireText("name"))
+            first.setLink(approver, alice)
+            assertEquals("Alice", first.linkedRow(approver)?.requireText("name"))
+            directedWrites++
+        }
+        val catalog = listOf(pair, directWrite)
+        start(OPEN_EXISTING, listOf(pair), "stepped") {}
+        install(ApprovalSummaryIssue, DirectedApprover)
+        val expected = mapOf("42" to "Alice", "43" to null)
+        val retained = mapOf("Alice" to null, "Bob" to "42")
+        var attempted = 0
+        var returned = false
+        val conflicting = MigrationScript("reject-conflicting-retained-pair") {
+            val (approver, _) = bidirectional(optionalOne("Issue", "approver"), optionalOne("Approver", "issue"))
+            val first = rows("Issue").single { it.requireText("name") == "42" }
+            first.writeText("approverName", "must roll back")
+            val bob = rows("Approver").single { it.requireText("name") == "Bob" }
+            attempted++
+            first.setLink(approver, bob)
+            returned = true
+        }
+        for (database in listOf("direct", "stepped")) {
+            start(OPEN_EXISTING, catalog, database) {}
+            assertR29Stored(database, catalog, emptyList(), expected, retained)
+            val later = catalog + conflicting
+            rejectStart(OPEN_EXISTING, later, database)
+            assertFalse(returned)
+            assertR29Stored(database, later, listOf(conflicting.id), expected, retained)
+            start(OPEN_EXISTING, catalog, database) { store ->
+                store.transactional(readonly = true) {
+                    val issues = ApprovalSummaryIssue.all().toList()
+                    assertEquals(expected, issues.associate { it.name to it.approver?.name })
+                    assertTrue(issues.all { it.approverName == null })
+                }
+            }
+            assertR29Stored(database, later, listOf(conflicting.id), expected, retained)
+        }
+        assertEquals(2, pairedWrites)
+        assertEquals(2, directedWrites)
+        assertEquals(2, attempted)
+    }
+
+    private fun assertR29Stored(
+        database: String, catalog: List<MigrationScript>, pending: List<String>,
+        forward: Map<String, String?>, reverse: Map<String, String?>,
+    ) = readDisk(database) { session ->
+        assertEquals(pending, ScalarMigrationScripts(catalog).pendingIds(session))
+        session.activeTransaction.query("select from DnqMigrationHistory").use { rows ->
+            val history = rows.entityStream().iterator().asSequence().single() as EntityImpl
+            assertEquals(catalog.map { it.id }.toSet() - pending.toSet(),
+                assertNotNull(history.getEmbeddedSet<String>("completedIds")).toSet())
+        }
+        fun assignments(type: String, edge: String) = session.activeTransaction.query("select from $type").use { rows ->
+            rows.vertexStream().iterator().asSequence().associate { source ->
+                val targets = source.getVertices(Direction.OUT, edge).toList()
+                assertTrue(targets.size <= 1, "Multiple targets for $type.$edge")
+                assertNotNull(source.getProperty<String>("name")) to targets.singleOrNull()?.getProperty<String>("name")
+            }
+        }
+        assertEquals(forward, assignments("Issue", "approver_link"))
+        assertEquals(reverse, assignments("Approver", "issue_link"))
     }
 
     @Test
@@ -4424,7 +4528,7 @@ class ScalarMigrationStartupTest {
         val capture = XdModel.captureMigrationDeclarations()
         withDiskMigrationTarget(base, cold, USER, PASSWORD, OPEN_EXISTING, assurances) { target ->
             val scope = target.withSession { session ->
-                session.read { ExistingRelationshipMove.selectOperationLocalGroups(capture).acquireOriginal(session) }
+                session.read { RelationshipPlan.create(capture).acquireOriginal(session) }
             }
             target.withSession { session ->
                 val tx = session.begin()
@@ -4589,7 +4693,7 @@ class ScalarMigrationStartupTest {
             issue.setLink(relation.forward, right)
         })
         val scripts = ScalarMigrationScripts(catalog)
-        val groups = ExistingRelationshipMove.selectOperationLocalGroups(XdModel.captureMigrationDeclarations())
+        val groups = RelationshipPlan.create(XdModel.captureMigrationDeclarations())
 
         // Commit without opening services, as an interruption before readiness would leave it.
         withDiskMigrationTarget(base, NAME, USER, PASSWORD, OPEN_EXISTING, assurances) { target ->

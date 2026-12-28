@@ -35,7 +35,7 @@ import kotlinx.dnq.candidateRead
 import kotlinx.dnq.candidateRow
 import kotlinx.dnq.candidateVertex
 import kotlinx.dnq.candidateWrite
-import kotlinx.dnq.util.ExistingRelationshipMove
+import kotlinx.dnq.util.RelationshipPlan
 import kotlinx.dnq.util.bag
 import org.junit.Rule
 import org.junit.Test
@@ -61,7 +61,7 @@ class HistoricalReviewerScriptsTest {
     @Test
     fun laterScriptReadsMovedHistoricalReviewerAndCallerRollsBackOnFailure() {
         val store = store()
-        val groups = ExistingRelationshipMove.selectOperationLocalGroups(retained)
+        val groups = RelationshipPlan.create(retained)
         val move = MigrationScript("move-reviewer") {
             issue().setLink(reviewer, rows(REVIEWER).single { it.requireText("marker") == "new" })
         }
@@ -110,7 +110,7 @@ class HistoricalReviewerScriptsTest {
     @Test
     fun historicalAccessNeedsAnExactTypedDescriptorAndValidOperands() {
         val store = store()
-        val groups = ExistingRelationshipMove.selectOperationLocalGroups(retained)
+        val groups = RelationshipPlan.create(retained)
         val unbound = ScalarMigrationScripts(listOf(MigrationScript("unbound") { issue().linkedRow(reviewer) }))
         val operations: List<MigrationRows.() -> Unit> = listOf(
             { issue().linkedRow(directed(optionalOne(ISSUE, "different"), REVIEWER)) },
@@ -145,7 +145,7 @@ class HistoricalReviewerScriptsTest {
         val store = store(installLink = false, initial = ScalarMigrationScripts(listOf(skipped)))
         val later = MigrationScript("unrelated") { issue().writeText(REVIEWER_NAME, "ordinary scalar") }
         val scripts = ScalarMigrationScripts(listOf(skipped, later))
-        val groups = ExistingRelationshipMove.selectOperationLocalGroups(retained)
+        val groups = RelationshipPlan.create(retained)
         store.open(create = false) {
             candidateRead { assertEquals(listOf("unrelated"), scripts.pendingIds(this)) }
             candidateWrite {
@@ -167,7 +167,7 @@ class HistoricalReviewerScriptsTest {
                     candidateClass(ISSUE, 1)
                     candidateClass(REVIEWER, 2)
                     schema.getClass(ISSUE).createProperty(REVIEWER_NAME, PropertyType.STRING)
-                    if (installLink) ExistingRelationshipMove.selectOperationLocalGroups(current).prepareNewStore(this)
+                    if (installLink) RelationshipPlan.create(current).prepareNewStore(this)
                     initial.initializeNewDatabase(this)
                 }
                 if (installLink) candidateWrite {

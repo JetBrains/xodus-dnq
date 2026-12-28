@@ -44,14 +44,11 @@ import kotlinx.dnq.migration.historicalDisk
 import kotlinx.dnq.query.XdMutableQuery
 import kotlinx.dnq.util.CHILD_TO_PARENT_FIELD
 import kotlinx.dnq.util.CompleteDeclarationCapture
-import kotlinx.dnq.util.ExistingRelationshipMove
 import kotlinx.dnq.util.LinkProvenance
 import kotlinx.dnq.util.LinkSlotId
 import kotlinx.dnq.util.PARENT_TO_CHILD_FIELD
-import kotlinx.dnq.util.RelationshipLabelLayout
-import kotlinx.dnq.util.RelationshipLabelLayout.DNQ_RUNTIME
-import kotlinx.dnq.util.RelationshipLabelLayout.HISTORICAL_QUALIFIED
 import kotlinx.dnq.util.RelationshipFootprint
+import kotlinx.dnq.util.RelationshipPlan
 import kotlinx.dnq.util.bag
 import kotlinx.dnq.util.captureMigrationDeclarations
 import org.junit.Rule
@@ -74,16 +71,15 @@ class ExistingRelationshipMoveDiskTest {
             if (extraType != null) add(TypeDeclaration(extraType, false, emptyList(), NATURAL))
         })
     private val capture = capture()
-    private val selection = assertNotNull(ExistingRelationshipMove.select(capture))
-    private val forward = "Issue__project_link"
-    private val back = "Project__issues_link"
+    private val forward = "project_link"
+    private val back = "issues_link"
 
     @Test
     fun runtimeSelectionRejectsCaseSanitizerAndEntityClassCollisions() {
         val collisions = listOf(capture("owner", "OWNER"), capture("owner/group", "owner_group"),
             capture(extraType = "PROJECT_LINK"))
         for (declared in collisions) {
-            assertFailsWith<IllegalArgumentException> { ExistingRelationshipMove.select(declared, DNQ_RUNTIME) }
+            assertFailsWith<IllegalArgumentException> { RelationshipPlan.create(declared) }
         }
     }
 
@@ -91,7 +87,7 @@ class ExistingRelationshipMoveDiskTest {
     fun moveReadsOwnWritesAndPreservesBothRolesOnAbortAndReopen() {
         val outLabel = "project_link"
         val inLabel = "issues_link"
-        val selected = ExistingRelationshipMove.selectOperationLocalGroups(capture)
+        val selected = RelationshipPlan.create(capture)
         assertEquals(setOf(outLabel, inLabel), selected.footprint.edgeLabels)
         val params = params()
         val ids = open(params, create = true) {
@@ -114,11 +110,7 @@ class ExistingRelationshipMoveDiskTest {
         }
         fun DatabaseSessionEmbedded.snapshot() = snapshot(ids, outLabel, inLabel)
         val before = open(params) {
-            val otherLayout = assertNotNull(ExistingRelationshipMove.select(capture, HISTORICAL_QUALIFIED))
-            val (scope, original) = read {
-                assertFailsWith<IllegalStateException> { otherLayout.acquireOriginal(this) }
-                selected.acquireOriginal(this) to snapshot()
-            }
+            val (scope, original) = read { selected.acquireOriginal(this) to snapshot() }
             for (commit in listOf(false, true)) {
                 val tx = begin()
                 val (issue, oldMember, newMember, _, oldProject) = ids.map { load(it) }
@@ -171,25 +163,11 @@ class ExistingRelationshipMoveDiskTest {
             TypeDeclaration(targetType, false, emptyList(), NATURAL),
         ))
         val declared = capture(cardinality)
-        val modeled = if (useHistoricalIntent) {
-            assertFailsWith<IllegalArgumentException> {
-                ExistingRelationshipMove.selectHistoricalDirected(declared, "Issue", name.uppercase(), targetType)
-            }
-            ExistingRelationshipMove.selectHistoricalDirected(declared, "Issue", name, targetType).also {
-                assertFalse(it.historicalOnly)
-            }
-        } else assertNotNull(ExistingRelationshipMove.select(declared, DNQ_RUNTIME))
-        val retained = if (useHistoricalIntent) {
-            ExistingRelationshipMove.selectHistoricalDirected(captureWithoutReviewer(), "Issue", name, targetType).also {
-                assertTrue(it.historicalOnly)
-            }
-        } else modeled
-        val historical = assertNotNull(ExistingRelationshipMove.select(declared))
-        val mismatched = assertNotNull(ExistingRelationshipMove.select(capture(if (required) _0_1 else _1), DNQ_RUNTIME))
+        val modeled = RelationshipPlan.create(declared)
+        val groups = if (useHistoricalIntent) RelationshipPlan.create(captureWithoutReviewer()) else modeled
         val edgeLabel = "${name}_link"
-        assertEquals(setOf(edgeLabel), retained.edgeLabels)
-        assertEquals(setOf("Issue__${name}_link"), historical.edgeLabels)
-        assertEquals(mapOf("Issue" to setOf("out_$edgeLabel"), targetType to setOf("in_$edgeLabel")), retained.vertexFields)
+        assertEquals(RelationshipFootprint(setOf(edgeLabel),
+            mapOf("Issue" to setOf("out_$edgeLabel"), targetType to setOf("in_$edgeLabel"))), modeled.footprint)
 
         fun DatabaseSessionEmbedded.assertBounds() {
             val installed = schema.getClass("Issue").getProperty("out_$edgeLabel")
@@ -206,16 +184,6 @@ class ExistingRelationshipMoveDiskTest {
             modeled.prepareNewStore(this)
             init.commit()
 
-            if (useHistoricalIntent) {
-                read {
-                    assertContains(assertFailsWith<IllegalStateException> { retained.acquireOriginalOrAbsent(this) }
-                        .message.orEmpty(), "Missing stock historical relationship index")
-                }
-            }
-            val backing = begin()
-            schema.getClass(edgeLabel).createIndex("${edgeLabel}_in_out_unique", INDEX_TYPE.UNIQUE, "in", "out")
-            backing.commit()
-
             val tx = begin()
             assertBounds()
             val rows = (0..4).map { index ->
@@ -227,11 +195,20 @@ class ExistingRelationshipMoveDiskTest {
             rows[1].addEdge(rows[3], edgeLabel)
             rows[2].addEdge(rows[4], edgeLabel)
             tx.commit()
-            rows.map { it.identity.key() }
+            val ids = rows.map { it.identity.key() }
+            if (useHistoricalIntent) read(writable = true) {
+                val operations = groups.acquireOriginal(this).open(this)
+                val issue = load(ids[0])
+                assertContains(assertFailsWith<IllegalStateException> {
+                    operations.linkedRow("Issue", name, targetType, issue)
+                }.message.orEmpty(), "${edgeLabel}_in_out_unique")
+            }
+            // The edge class is populated: use the same nontransactional build as migration.
+            schema.getClass(edgeLabel).createIndex("${edgeLabel}_in_out_unique", INDEX_TYPE.UNIQUE, "in", "out")
+            ids
         }
 
         fun DatabaseSessionEmbedded.snapshotDirected() = snapshotDirected(ids, edgeLabel)
-        val groups = ExistingRelationshipMove.selectOperationLocalGroups(if (useHistoricalIntent) captureWithoutReviewer() else declared)
 
         fun assertMoved(before: List<Map<Physical, Physical>>, after: List<Map<Physical, Physical>>) {
             val moved = ids[0]
@@ -245,17 +222,15 @@ class ExistingRelationshipMoveDiskTest {
         }
 
         val original = open(params) {
-            val (scope, before) = read {
-                assertFailsWith<IllegalStateException> { historical.acquireOriginal(this) }
-                assertContains(assertFailsWith<IllegalStateException> { mismatched.acquireOriginal(this) }
-                    .message.orEmpty(), "Incompatible outgoing bounds")
-                groups.acquireOriginal(this) to snapshotDirected()
-            }
+            val (scope, before) = read { groups.acquireOriginal(this) to snapshotDirected() }
             fun attempt(commit: Boolean) {
                 val tx = begin()
                 val issue = load(ids[0])
                 val oldTarget = load(ids[3])
                 val newTarget = load(ids[4])
+                if (useHistoricalIntent) {
+                    assertFails { scope.open(this).linkedRow("Issue", name.uppercase(), targetType, issue) }
+                }
                 val operations = scope.open(this)
                 assertSame(oldTarget, operations.linkedRow("Issue", name, targetType, issue))
                 assertFailsWith<IllegalArgumentException> { operations.linkedRow("Issue", name, targetType, oldTarget) }
@@ -287,9 +262,12 @@ class ExistingRelationshipMoveDiskTest {
             }
             if (useHistoricalIntent) {
                 schema.getClass(edgeLabel).createIndex("competingReviewerOut", INDEX_TYPE.NOTUNIQUE, "out")
-                read {
-                    assertContains(assertFailsWith<IllegalStateException> { retained.acquireOriginalOrAbsent(this) }
-                        .message.orEmpty(), "Unexpected historical relationship index")
+                read(writable = true) {
+                    val operations = groups.acquireOriginal(this).open(this)
+                    val issue = load(ids[0])
+                    assertContains(assertFailsWith<IllegalStateException> {
+                        operations.linkedRow("Issue", name, targetType, issue)
+                    }.message.orEmpty(), "competingReviewerOut")
                 }
             }
         }
@@ -302,29 +280,35 @@ class ExistingRelationshipMoveDiskTest {
 
     @Test
     fun absentHistoricalReviewerGrantsNoAccessAndRefusesAPartialFootprint() {
-        val retained = ExistingRelationshipMove.selectHistoricalDirected(captureWithoutReviewer(), "Issue", "reviewer", "Reviewer")
+        val plan = RelationshipPlan.create(captureWithoutReviewer())
         val params = params()
-        open(params, create = true) {
+        val issueId = open(params, create = true) {
             val init = begin()
             schema.createVertexClass("Issue")
             schema.createVertexClass("Reviewer")
-            assertFailsWith<IllegalStateException> { retained.prepareNewStore(this) }
+            val issue = newVertex("Issue")
             init.commit()
+            issue.identity.key()
+        }
+        fun DatabaseSessionEmbedded.assertRefused() {
+            val issue = load(issueId)
+            val operations = plan.acquireOriginal(this).open(this)
+            assertContains(assertFails {
+                operations.linkedRow("Issue", "reviewer", "Reviewer", issue)
+            }.message.orEmpty(), "reviewer", ignoreCase = true)
+            assertNull(schema.getClass("reviewer_link"))
+            assertNull(schema.getClass("Issue").getProperty("out_reviewer_link"))
         }
         open(params) {
-            read {
-                assertNull(retained.acquireOriginalOrAbsent(this))
-                assertFailsWith<IllegalStateException> { retained.acquireOriginal(this) }
-                assertNull(schema.getClass("reviewer_link"))
-            }
+            read(writable = true) { assertRefused() }
             val partial = begin()
             schema.getClass("Reviewer").createProperty("in_reviewer_link", LINKBAG)
             partial.commit()
         }
         open(params) {
-            read {
-                assertContains(assertFailsWith<IllegalStateException> { retained.acquireOriginalOrAbsent(this) }
-                    .message.orEmpty(), "Unexpected historical field [Reviewer.in_reviewer_link]")
+            read(writable = true) {
+                assertRefused()
+                assertNotNull(schema.getClass("Reviewer").getProperty("in_reviewer_link"))
             }
         }
     }
@@ -346,7 +330,7 @@ class ExistingRelationshipMoveDiskTest {
     @Test
     fun independentStockBindingsRejectWrongTargetsAndPreserveUneditedLinks() = withPreparationHierarchy {
         XdModel.registerNodes(Issue, Reviewer, Project)
-        val modeled = ExistingRelationshipMove.selectOperationLocalGroups(XdModel.captureMigrationDeclarations())
+        val modeled = RelationshipPlan.create(XdModel.captureMigrationDeclarations())
         val footprint = RelationshipFootprint(setOf("reviewer_link", "project_link"), mapOf(
             "Issue" to setOf("out_reviewer_link", "out_project_link"),
             "Reviewer" to setOf("in_reviewer_link"),
@@ -429,7 +413,7 @@ class ExistingRelationshipMoveDiskTest {
                     DirectedAssociationEnd, CLEAR, FAIL, NATURAL))),
             TypeDeclaration("Watcher", false, emptyList(), NATURAL),
         ))
-        val directed = ExistingRelationshipMove.selectOperationLocalGroups(declared)
+        val directed = RelationshipPlan.create(declared)
         val label = "watchers_link"
         assertEquals(setOf(label), directed.footprint.edgeLabels)
         val params = params()
@@ -530,8 +514,7 @@ class ExistingRelationshipMoveDiskTest {
                     UndirectedAssociationEnd, CLEAR, FAIL, NATURAL))),
         )
         val declared = candidateCapture(types)
-        val removal = ExistingRelationshipMove.selectOperationLocalGroups(declared)
-        val historical = assertNotNull(ExistingRelationshipMove.select(declared))
+        val removal = RelationshipPlan.create(declared)
         val forwardLabel = "watchers_link"
         val backLabel = "watchedIssues_link"
         assertEquals(setOf(forwardLabel, backLabel), removal.footprint.edgeLabels)
@@ -563,10 +546,7 @@ class ExistingRelationshipMoveDiskTest {
         }
 
         val expected = open(params) {
-            val (scope, original) = read {
-                assertFailsWith<IllegalStateException> { historical.acquireOriginal(this) }
-                removal.acquireOriginal(this) to memberships()
-            }
+            val (scope, original) = read { removal.acquireOriginal(this) to memberships() }
             val after = original.mapIndexed { index, bags ->
                 when (index) {
                     0 -> Bags(bags.outgoing - ids[2], bags.incoming - ids[2])
@@ -598,7 +578,7 @@ class ExistingRelationshipMoveDiskTest {
             after
         }
 
-        val rebound = ExistingRelationshipMove.selectOperationLocalGroups(candidateCapture(types.reversed()))
+        val rebound = RelationshipPlan.create(candidateCapture(types.reversed()))
         fun assertAdded(actual: List<Bags>) {
             val from = ids[1]
             val to = ids[3]
@@ -666,7 +646,7 @@ class ExistingRelationshipMoveDiskTest {
                 EndpointDeclaration(issue, "issue", null, "Issue", approver, null, _0_1,
                     UndirectedAssociationEnd, CLEAR, FAIL, NATURAL))),
         )
-        val selected = ExistingRelationshipMove.selectOperationLocalGroups(candidateCapture(types))
+        val selected = RelationshipPlan.create(candidateCapture(types))
         val forwardLabel = "approver_link"
         val backLabel = "issue_link"
         assertEquals(setOf(forwardLabel, backLabel), selected.footprint.edgeLabels)
@@ -742,7 +722,7 @@ class ExistingRelationshipMoveDiskTest {
 
         open(params) {
             read {
-                val rebound = ExistingRelationshipMove.selectOperationLocalGroups(candidateCapture(types.reversed()))
+                val rebound = RelationshipPlan.create(candidateCapture(types.reversed()))
                 assertReplaced(original, memberships())
                 assertFalse(rebound.acquireOriginal(this).hasAbsent)
             }
@@ -764,7 +744,7 @@ class ExistingRelationshipMoveDiskTest {
         XdModel.registerNode(Document)
         XdModel.registerNode(Folder)
         val capture = XdModel.captureMigrationDeclarations()
-        val local = ExistingRelationshipMove.selectOperationLocalGroups(capture)
+        val local = RelationshipPlan.create(capture)
         val forwardLabel = "folder_link"
         val backLabel = "documents_link"
         assertEquals(setOf(forwardLabel, backLabel), local.footprint.edgeLabels)
@@ -885,10 +865,10 @@ class ExistingRelationshipMoveDiskTest {
     @Test
     fun tightensProjectBoundsWithoutRequiringCoverageOfUntouchedIssuesOnDisk() = withPreparationHierarchy {
         XdModel.registerNodes(BackfillIssue, Project)
-        val optional = ExistingRelationshipMove.selectOperationLocalGroups(XdModel.captureMigrationDeclarations())
+        val optional = RelationshipPlan.create(XdModel.captureMigrationDeclarations())
         XdModel.hierarchy.remove("Issue")
         XdModel.registerNode(RequiredProjectIssue)
-        val required = ExistingRelationshipMove.selectOperationLocalGroups(XdModel.captureMigrationDeclarations())
+        val required = RelationshipPlan.create(XdModel.captureMigrationDeclarations())
         val params = params()
         val ids = open(params, create = true) {
             val init = begin()
@@ -965,8 +945,8 @@ class ExistingRelationshipMoveDiskTest {
             }),
             TypeDeclaration("Project", false, emptyList(), NATURAL),
         ))
-        val before = ExistingRelationshipMove.selectOperationLocalGroups(capture("reviewer" to _0_1))
-        val desired = ExistingRelationshipMove.selectOperationLocalGroups(capture(
+        val before = RelationshipPlan.create(capture("reviewer" to _0_1))
+        val desired = RelationshipPlan.create(capture(
             "reviewer" to _0_1, "project" to _1, "alternate" to _1,
         ))
         val params = params()
@@ -1050,7 +1030,7 @@ class ExistingRelationshipMoveDiskTest {
             }),
             TypeDeclaration("Project", false, emptyList(), NATURAL),
         ))
-        val groups = ExistingRelationshipMove.selectOperationLocalGroups(capture)
+        val groups = RelationshipPlan.create(capture)
         val params = params()
         open(params, create = true) {
             val init = begin()
@@ -1091,8 +1071,8 @@ class ExistingRelationshipMoveDiskTest {
                 }),
             TypeDeclaration("Project", false, emptyList(), NATURAL),
         ))
-        val before = ExistingRelationshipMove.selectOperationLocalGroups(capture(_1))
-        val desired = ExistingRelationshipMove.selectOperationLocalGroups(capture(_0_1))
+        val before = RelationshipPlan.create(capture(_1))
+        val desired = RelationshipPlan.create(capture(_0_1))
         val params = params()
         val ids = open(params, create = true) {
             val init = begin()
@@ -1198,13 +1178,13 @@ class ExistingRelationshipMoveDiskTest {
     fun exactAdmittedByValueBackingTracksTypedDiskEdits() = withPreparationHierarchy {
         XdModel.registerNodes(BackfillIssue, Project)
         val capture = XdModel.captureMigrationDeclarations()
-        val plain = ExistingRelationshipMove.selectOperationLocalGroups(capture)
+        val plain = RelationshipPlan.create(capture)
         val name = "Issue_projectScope"
-        val admitted = ExistingRelationshipMove.selectOperationLocalGroups(capture, setOf(name))
+        val admitted = RelationshipPlan.create(capture, setOf(name))
         val requiredCapture = capture.copy(declarations = ModelDeclarations(capture.declarations.types.mapValues { (_, type) ->
             type.copy(endpoints = type.endpoints.map { it.copy(cardinality = _1) })
         }))
-        val required = ExistingRelationshipMove.selectOperationLocalGroups(requiredCapture, setOf(name))
+        val required = RelationshipPlan.create(requiredCapture, setOf(name))
         val params = params()
         val ids = open(params, create = true) {
             val init = begin()
@@ -1239,7 +1219,7 @@ class ExistingRelationshipMoveDiskTest {
 
         open(params) {
             val scope = read {
-                for (groups in listOf(plain, ExistingRelationshipMove.selectOperationLocalGroups(capture, setOf(name.lowercase())))) {
+                for (groups in listOf(plain, RelationshipPlan.create(capture, setOf(name.lowercase())))) {
                     assertContains(assertFailsWith<IllegalStateException> { groups.acquireOriginal(this) }.message.orEmpty(), name)
                 }
                 assertEquals(listOf(ids[0]), lookup(ids[1], 1))
@@ -1293,7 +1273,7 @@ class ExistingRelationshipMoveDiskTest {
             val wrong = "Project_incomingScope"
             schema.getClass("Project").createIndex(wrong, INDEX_TYPE.UNIQUE, "scope", "in_project_link by value")
             read {
-                val evenIfNamed = ExistingRelationshipMove.selectOperationLocalGroups(capture, setOf(name, wrong))
+                val evenIfNamed = RelationshipPlan.create(capture, setOf(name, wrong))
                 assertContains(assertFailsWith<IllegalStateException> { evenIfNamed.acquireOriginal(this) }.message.orEmpty(), wrong)
             }
         }
@@ -1305,7 +1285,7 @@ class ExistingRelationshipMoveDiskTest {
             DeclarationPropertyId(owner, "assignee"), name, name, "User", null, null,
             bounds, DirectedAssociationEnd, CLEAR, FAIL, NATURAL,
         )
-        fun groups(bounds: AssociationEndCardinality) = ExistingRelationshipMove.selectOperationLocalGroups(
+        fun groups(bounds: AssociationEndCardinality) = RelationshipPlan.create(
             candidateCapture(listOf(
                 TypeDeclaration("Task", true, emptyList(), NATURAL, endpoints = listOf(end("Task", "assignee", bounds))),
                 TypeDeclaration("Feature", false, listOf("Task"), NATURAL),
@@ -1413,10 +1393,10 @@ class ExistingRelationshipMoveDiskTest {
             }),
             links = capture.links + (LinkSlotId(child, "conflict") to LinkProvenance(NATURAL, emptyList(), child)),
         )
-        assertFailsWith<IllegalArgumentException> { ExistingRelationshipMove.selectOperationLocalGroups(competing) }
+        assertFailsWith<IllegalArgumentException> { RelationshipPlan.create(competing) }
         val composite = "native_scope_observed_picked"
         val unique = "native_picked"
-        val admitted = ExistingRelationshipMove.selectOperationLocalGroups(capture, setOf(composite, unique))
+        val admitted = RelationshipPlan.create(capture, setOf(composite, unique))
         val params = params()
         val ids = open(params, create = true) {
             val init = begin()
@@ -1459,7 +1439,7 @@ class ExistingRelationshipMoveDiskTest {
 
         open(params) {
             val scope = read {
-                val partial = ExistingRelationshipMove.selectOperationLocalGroups(capture, setOf(unique))
+                val partial = RelationshipPlan.create(capture, setOf(unique))
                 assertContains(assertFailsWith<IllegalStateException> { partial.acquireOriginal(this) }.message.orEmpty(), composite)
                 assertEquals(listOf(ids[0]), lookup(composite, compositeKey(2, 2)))
                 admitted.acquireOriginal(this)
@@ -1519,7 +1499,7 @@ class ExistingRelationshipMoveDiskTest {
                     UndirectedAssociationEnd, CLEAR, FAIL, NATURAL),
             )),
         ))
-        val groups = ExistingRelationshipMove.selectOperationLocalGroups(capture)
+        val groups = RelationshipPlan.create(capture)
         val params = params()
         val ids = open(params, create = true) {
             val graph = begin()
@@ -1577,7 +1557,7 @@ class ExistingRelationshipMoveDiskTest {
     @Test
     fun operationLocalFirstSetCreatesAndPopulatesOnlyItsOwnedDiskLayout() = withPreparationHierarchy {
         XdModel.registerNodes(BackfillIssue, Project)
-        val selected = ExistingRelationshipMove.selectOperationLocalGroups(XdModel.captureMigrationDeclarations())
+        val selected = RelationshipPlan.create(XdModel.captureMigrationDeclarations())
         val params = params()
         val ids = open(params, create = true) {
             val init = begin()
@@ -1669,9 +1649,9 @@ class ExistingRelationshipMoveDiskTest {
             }),
             TypeDeclaration("Project", false, emptyList(), NATURAL),
         ))
-        val original = ExistingRelationshipMove.selectOperationLocalGroups(capture(4))
+        val original = RelationshipPlan.create(capture(4))
         val current = capture(3)
-        val modeled = ExistingRelationshipMove.selectOperationLocalGroups(current)
+        val modeled = RelationshipPlan.create(current)
         val params = params()
         val ids = open(params, create = true) {
             val init = begin()
@@ -1759,7 +1739,7 @@ class ExistingRelationshipMoveDiskTest {
                 requireMembers("formerProject", 4, null)
                 assertEquals(baseline.getValue("unusedProject"), members("unusedProject"))
                 assertEquals("edited before the first local lookup", load(ids[0]).getProperty<String>("scalarMarker"))
-                ExistingRelationshipMove.selectOperationLocalGroups(capture(0)).acquireOriginal(this)
+                RelationshipPlan.create(capture(0)).acquireOriginal(this)
             }
             val tx = begin()
             val op = noCurrent.open(this)
@@ -1796,8 +1776,8 @@ class ExistingRelationshipMoveDiskTest {
             ))
         }
 
-        val before = ExistingRelationshipMove.selectOperationLocalGroups(capture(upgrade = false))
-        val desired = ExistingRelationshipMove.selectOperationLocalGroups(capture(upgrade = true))
+        val before = RelationshipPlan.create(capture(upgrade = false))
+        val desired = RelationshipPlan.create(capture(upgrade = true))
         val params = params()
         val ids = open(params, create = true) {
             val init = begin()
@@ -1919,8 +1899,8 @@ class ExistingRelationshipMoveDiskTest {
         }
         open(params) {
             read {
-                val failure = assertFailsWith<IllegalStateException> { selection.acquireOriginal(this) }
-                assertContains(failure.message.orEmpty(), "UNRESOLVED expected [Project]")
+                val failure = assertFailsWith<IllegalStateException> { RelationshipPlan.create(capture).acquireOriginal(this) }
+                assertContains(failure.message.orEmpty(), "$forward.in")
                 assertEquals(0, activeTransaction.recordOperationsCount)
                 assertNull(schema.getClass(forward).getProperty("in").linkedClass)
             }
@@ -1974,8 +1954,8 @@ class ExistingRelationshipMoveDiskTest {
 
     private fun RID.key() = Physical(collectionId, collectionPosition)
 
-    private inline fun <T> DatabaseSessionEmbedded.read(block: () -> T): T {
-        beginReadOnly()
+    private inline fun <T> DatabaseSessionEmbedded.read(writable: Boolean = false, block: () -> T): T {
+        if (writable) begin() else beginReadOnly()
         try {
             return block()
         } finally {

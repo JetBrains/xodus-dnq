@@ -34,7 +34,7 @@ import kotlinx.dnq.candidateRead
 import kotlinx.dnq.candidateRow
 import kotlinx.dnq.candidateVertex
 import kotlinx.dnq.candidateWrite
-import kotlinx.dnq.util.ExistingRelationshipMove
+import kotlinx.dnq.util.RelationshipPlan
 import kotlinx.dnq.util.bag
 import org.junit.Rule
 import org.junit.Test
@@ -56,7 +56,7 @@ class HistoricalDirectedMembershipScriptTest {
 
     @Test
     fun laterScriptsReadSeparateDirectedEditsAndFailedAttemptsLeaveNoHistory() {
-        val groups = ExistingRelationshipMove.selectOperationLocalGroups(capture)
+        val groups = RelationshipPlan.create(capture)
         val store = RelationshipCandidateStore(disk.newFolder(), DISK)
         store.open {
             candidateWrite {

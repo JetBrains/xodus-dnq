@@ -28,7 +28,7 @@ import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
 import jetbrains.exodus.query.metadata.TypeDeclaration
 import kotlinx.dnq.migration.directed
 import kotlinx.dnq.migration.optionalOne
-import kotlinx.dnq.util.ExistingRelationshipMove
+import kotlinx.dnq.util.RelationshipPlan
 import kotlinx.dnq.util.RelationshipWork
 import kotlinx.dnq.util.bag
 import org.junit.Rule
@@ -43,7 +43,7 @@ class AbsentRelationshipScalingTest {
     @Rule @JvmField val folder = TemporaryFolder()
 
     private val projectLink = directed(optionalOne(ISSUE, NAME), PROJECT)
-    private val groups = ExistingRelationshipMove.selectOperationLocalGroups(candidateCapture(listOf(
+    private val groups = RelationshipPlan.create(candidateCapture(listOf(
         TypeDeclaration(ISSUE, false, emptyList(), NATURAL, endpoints = listOf(
             EndpointDeclaration(DeclarationPropertyId(ISSUE, NAME), NAME, null, PROJECT, null, null,
                 _0_1, DirectedAssociationEnd, CLEAR, FAIL, NATURAL))),

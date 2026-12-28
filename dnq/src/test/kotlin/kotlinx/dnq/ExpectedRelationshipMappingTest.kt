@@ -20,6 +20,8 @@ import jetbrains.exodus.query.metadata.AssociationEndCardinality.*
 import jetbrains.exodus.query.metadata.AssociationEndType.*
 import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.*
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
+import kotlinx.dnq.migration.ScriptRelationship
+import kotlinx.dnq.migration.ScriptRelationshipEnd
 import kotlinx.dnq.util.*
 import kotlinx.dnq.util.LinkStorageRole.*
 import org.junit.Test
@@ -29,6 +31,50 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ExpectedRelationshipMappingTest {
+    @Test
+    fun scriptProjectionKeepsOnlyClosedEndpointHierarchiesAndSyntheticEnds() {
+        val model = capture(
+            vertex("Root", endpoint("Root", "current")), vertex("Source", ancestors = listOf("Root")),
+            vertex("Child", ancestors = listOf("Root", "Source")), vertex("Sibling", ancestors = listOf("Root")),
+            vertex("Target"), vertex("TargetChild", ancestors = listOf("Target")), vertex("Independent"),
+        )
+        val projector = ScriptRelationshipProjection(model)
+        val forward = ScriptRelationshipEnd("Source", "historic", _0_1)
+        val reverse = ScriptRelationshipEnd("Target", "previousSources", _0_n)
+        val projection = projector.forScriptRelationship(ScriptRelationship(forward, "Target", reverse))
+        assertEquals(setOf("Root", "Source", "Child", "Target", "TargetChild"), projection.declarations.types.keys)
+        assertEquals(emptyList(), projection.declarations.types.getValue("Root").endpoints)
+
+        val mapping = ExpectedRelationshipMapping(projection, RelationshipLabelLayout.DNQ_RUNTIME)
+        val selected = mapping.select(DeclarationPropertyId("Source", "historic"), LinkSlotId("Source", "historic"))
+        val opposite = mapping.select(
+            DeclarationPropertyId("Target", "previousSources"), LinkSlotId("Target", "previousSources"),
+        )
+        assertEquals(setOf("Source", "Child"), selected.use.effectiveSources)
+        assertEquals(setOf("Target", "TargetChild"), opposite.use.effectiveSources)
+        assertEquals(opposite.use.end.declaration.property, selected.use.end.declaration.oppositeProperty)
+
+        val directed = projector.forScriptRelationship(ScriptRelationship(forward, "Target"))
+        assertEquals(emptyList(), directed.declarations.types.getValue("Target").endpoints)
+        assertEquals(setOf(LinkSlotId("Source", "historic")), directed.links.keys)
+    }
+
+    @Test
+    fun scriptProjectionRejectsNativeNameCollisionsOutsideTheSlice() {
+        val source = vertex("Source")
+        val target = vertex("Target")
+        val descriptor = ScriptRelationship(ScriptRelationshipEnd("Source", "old/name", _0_1), "Target")
+        val unrelatedOwner = vertex("Other").copy(scalars = listOf(
+            ScalarDeclaration(DeclarationPropertyId("Other", "legacy"), "IN_OLD_NAME_LINK", PropertyType.PRIMITIVE,
+                "String", null, IndexingIntent.FORCE_OFF, DeclarationRequirement.OPTIONAL),
+        ))
+        for (unrelated in listOf(vertex("OLD/NAME_LINK"), unrelatedOwner, vertex("source"))) {
+            assertFailsWith<IllegalArgumentException> {
+                ScriptRelationshipProjection(capture(source, target, unrelated)).forScriptRelationship(descriptor)
+            }
+        }
+    }
+
     @Test
     fun inheritanceAndSameNameOverrideRequireTheExactDeclarationAndSlot() {
         for (overridden in listOf(false, true)) {

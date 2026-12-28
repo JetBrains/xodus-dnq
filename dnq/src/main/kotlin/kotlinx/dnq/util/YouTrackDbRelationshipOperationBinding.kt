@@ -39,7 +39,7 @@ internal sealed interface RelationshipOperationCheck {
     ) : RelationshipOperationCheck
 }
 
-/** Inactive schema-only preflight for an operation. Neither entry changes the caller's transaction. */
+/** Inactive schema-only preflight for an operation. Does not change the caller's transaction. */
 internal class YouTrackDbRelationshipOperationBinding(
     capture: CompleteDeclarationCapture,
     private val mapping: ExpectedRelationshipMapping = ExpectedRelationshipMapping(capture),
@@ -49,36 +49,19 @@ internal class YouTrackDbRelationshipOperationBinding(
     private val types = capture.declarations.types
     private val reader = YouTrackDbRelationshipEvidenceReader()
 
-    fun bindByName(
-        session: DatabaseSessionEmbedded, name: String, source: String, target: String? = null
-    ): RelationshipOperationCheck {
-        val type = types[source]?.takeIf { it.registrationCategory == NATURAL }
-            ?: return Rejected(UNVERIFIABLE, null, source, "No captured source class [$source]")
-        var selected: RelationshipSchemaSelection? = null
-        for (host in type.ancestors + source) {
-            val declaration = types[host]
-                ?: return Rejected(UNVERIFIABLE, null, source, "Missing captured ancestor [$host]")
-            for (end in declaration.endpoints) if (end.databaseName == name) {
-                val slot = LinkSlotId(host, end.property.kotlinName)
-                if (selected != null) {
-                    return Rejected(CONFLICT, slot, source, "Ambiguous name [$source.$name]: ${selected.slot} and $slot")
-                }
-                selected = RelationshipSchemaSelection(end.property, slot)
-            }
-        }
-        return bind(session, selected ?: return Rejected(UNVERIFIABLE, null, source, "No captured link [$source.$name]"),
-            source, target)
-    }
-
+    /** [facts], if supplied, must come from the caller's current undisturbed metadata view. */
     fun bind(
-        session: DatabaseSessionEmbedded, selection: RelationshipSchemaSelection, source: String, target: String? = null
+        session: DatabaseSessionEmbedded,
+        selection: RelationshipSchemaSelection,
+        source: String,
+        target: String? = null,
+        facts: SchemaFacts? = null,
     ): RelationshipOperationCheck {
         val (declaration, slot) = selection
         fun reject(failure: RelationshipBindingFailure, reason: String, context: String = source) =
             Rejected(failure, slot, context, reason)
         val canonical = types[slot.host]?.endpoints?.singleOrNull { it.property.kotlinName == slot.key }?.property
-            ?: mapping.historicalIntent?.takeIf { it == selection }?.declaration
-            ?: return reject(UNVERIFIABLE, "No current declaration or selected historical intent at $slot")
+            ?: return reject(UNVERIFIABLE, "No captured declaration at $slot")
         if (declaration != canonical) return reject(CONFLICT, "Declaration $declaration does not match $canonical at $slot")
         val binding = try {
             mapping.select(declaration, slot)
@@ -113,11 +96,13 @@ internal class YouTrackDbRelationshipOperationBinding(
                 else -> binding.label
             })
         }
-        val fields = mutableMapOf<String, MutableSet<String>>()
-        for ((context, field) in checks) fields.getOrPut(context) { hashSetOf() }.add(field.name)
-        val facts = reader.readSchemaFields(session, fields, binding.label)
-        checkInstalled(facts, binding, source, targetContext, checks)?.let { return it }
-        val installedTarget = checkNotNull(facts.classes.getValue(binding.label).declared.getValue("in").linkedClass)
+        val installed = facts ?: run {
+            val fields = mutableMapOf<String, MutableSet<String>>()
+            for ((context, field) in checks) fields.getOrPut(context) { hashSetOf() }.add(field.name)
+            reader.readSchemaFields(session, fields, binding.label)
+        }
+        checkInstalled(installed, binding, source, targetContext, checks)?.let { return it }
+        val installedTarget = checkNotNull(installed.classes.getValue(binding.label).declared.getValue("in").linkedClass)
         return Prepared(binding, source, targetContext, outgoing, incoming, installedTarget)
     }
 

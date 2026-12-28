@@ -1,0 +1,225 @@
+/**
+ * Copyright 2006 - 2026 JetBrains s.r.o.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package kotlinx.dnq.util
+
+import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+import jetbrains.exodus.query.metadata.AssociationEndCardinality
+import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_n
+import jetbrains.exodus.query.metadata.AssociationEndCardinality._1
+import jetbrains.exodus.query.metadata.AssociationEndType.ChildEnd
+import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
+import jetbrains.exodus.query.metadata.AssociationEndType.ParentEnd
+import jetbrains.exodus.query.metadata.AssociationEndType.UndirectedAssociationEnd
+import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
+import kotlinx.dnq.migration.ScriptRelationship
+import kotlinx.dnq.migration.ScriptRelationshipEnd
+import kotlinx.dnq.util.LinkStorageRole.INCOMING
+import kotlinx.dnq.util.LinkStorageRole.OUTGOING
+
+internal data class RelationshipFootprint(
+    val edgeLabels: Set<String>,
+    val vertexFields: Map<String, Set<String>>,
+)
+
+internal data class StoredLink(val owner: String, val name: String, val target: String)
+
+internal fun ExpectedRelationshipBinding.storedLink() = StoredLink(use.source, use.end.declaration.databaseName, use.target)
+
+/** A model or local script definition, independent of any database session. */
+internal class RelationshipGroup(
+    val capture: CompleteDeclarationCapture,
+    val mapping: ExpectedRelationshipMapping,
+    val primary: ExpectedRelationshipBinding,
+    val reciprocal: ExpectedRelationshipBinding?,
+    val vertexContexts: Map<String, Set<String>>,
+) {
+    val directions = listOfNotNull(primary, reciprocal)
+    val selections = directions.map { RelationshipSchemaSelection(it.use.end.declaration.property, it.use.end.slot) }
+    val edgeLabels = directions.mapTo(linkedSetOf()) { it.label }
+    val storage = directions.flatMap { it.edge.storage }
+    val bags = storage.filter { it.role == OUTGOING || it.role == INCOMING }
+    val fields = buildMap<String, MutableSet<String>> {
+        for (field in storage) for (context in vertexContexts[field.owner] ?: setOf(field.owner)) {
+            getOrPut(context) { linkedSetOf() }.add(field.name)
+        }
+    }
+    val ownership = if (primary.use.end.declaration.endType == ChildEnd) {
+        ParentLinks(checkNotNull(reciprocal).use.end.declaration.databaseName, primary.use.end.declaration.databaseName)
+    } else null
+    val directedSingleton = reciprocal == null && !primary.use.end.declaration.cardinality.isMultiple
+    val exactStockDirected = directedSingleton && primary.use.end.declaration.run {
+        databaseNameOverride == null && property.kotlinName == databaseName
+    } && vertexContexts.all { (owner, contexts) ->
+        val type = capture.declarations.types.getValue(owner)
+        contexts.size == 1 && type.ancestors.isEmpty() && !type.isAbstract
+    }
+
+    /** The writer may temporarily use an optional outgoing property during a required transition. */
+    fun withBounds(cardinality: AssociationEndCardinality): RelationshipGroup {
+        check(directedSingleton)
+        val use = primary.use
+        val end = use.end.copy(declaration = use.end.declaration.copy(cardinality = cardinality))
+        val adjusted = use.copy(end = end)
+        val edge = primary.edge.copy(uses = listOf(adjusted), storage = adjusted.requirements(primary.label))
+        val projection = ExpectedRelationshipTarget(mapOf(primary.label to edge), emptyList(), emptyList(), emptyMap())
+        val variant = ExpectedRelationshipMapping(projection)
+        return RelationshipGroup(capture, variant, variant.select(end.declaration.property, end.slot), null, vertexContexts)
+    }
+
+    fun matches(definition: ScriptRelationship): Boolean {
+        fun matchesEnd(end: ScriptRelationshipEnd, target: String) = directions.any {
+            val declaration = it.use.end.declaration
+            it.use.source == end.owner && it.use.target == target && declaration.databaseName == end.name &&
+                declaration.cardinality == end.cardinality && declaration.endType == definition.role(end)
+        }
+        val reverse = definition.reverse
+        return (reverse == null) == (reciprocal == null) && matchesEnd(definition.forward, definition.target) &&
+            (reverse == null || matchesEnd(reverse, definition.forward.owner))
+    }
+
+    /** A pair can describe one retained inverse, never turn two current independent links into a pair. */
+    fun extendsDirectedEnd(current: RelationshipGroup): Boolean {
+        if (reciprocal == null || current.reciprocal != null) return false
+        val active = current.primary
+        return directions.any { end ->
+            end.label == active.label && end.storedLink() == active.storedLink() &&
+                end.use.effectiveSources == active.use.effectiveSources && end.edge.storage == active.edge.storage
+        }
+    }
+}
+
+/** One ordered set of physical directions and their logical groupings for this capture. */
+internal class RelationshipPlan private constructor(
+    val capture: CompleteDeclarationCapture,
+    val mapping: ExpectedRelationshipMapping,
+    val groups: List<RelationshipGroup>,
+    private val admittedIndexes: Set<String>,
+) {
+    val footprint = footprint(groups)
+
+    fun prepareNewStore(session: DatabaseSessionEmbedded) {
+        if (groups.isNotEmpty()) {
+            YouTrackDbRelationshipSchemaPreparation(capture, groups.flatMap { it.selections }, mapping).prepareNewStore(session)
+        }
+    }
+
+    fun acquireOriginal(
+        session: DatabaseSessionEmbedded, work: RelationshipWork? = null, admittedIndexes: Set<String> = this.admittedIndexes,
+    ): RelationshipScope = RelationshipScope.prepare(this, session, admittedIndexes, work)
+
+    companion object {
+        fun create(capture: CompleteDeclarationCapture, admittedIndexes: Set<String> = emptySet()): RelationshipPlan {
+            val mapping = ExpectedRelationshipMapping(capture, RelationshipLabelLayout.DNQ_RUNTIME)
+            val types = capture.declarations.types
+            val contexts = mutableMapOf<String, MutableSet<String>>()
+            val remaining = linkedMapOf<LinkSlotId, ExpectedRelationshipBinding>()
+            val labels = hashSetOf<String>()
+            val bagNames = hashSetOf<String>()
+            for (type in types.values) {
+                if (type.registrationCategory == NATURAL) {
+                    for (owner in type.ancestors + type.name) contexts.getOrPut(owner) { linkedSetOf() }.add(type.name)
+                }
+                for (end in type.endpoints) {
+                    val slot = LinkSlotId(type.name, end.property.kotlinName)
+                    val origin = capture.links[slot]
+                    require(end.registrationCategory == NATURAL && end.installedExtension == null &&
+                        end.property.owner == type.name && origin?.declaringType == type.name &&
+                        origin.delegateTargetCategory == NATURAL && origin.installedPluginOrdinals.isEmpty()) {
+                        "Unsupported relationship origin for $slot"
+                    }
+                    val binding = mapping.select(end.property, slot)
+                    require(binding.edge.uses.size == 1 && remaining.put(slot, binding) == null &&
+                        labels.add(binding.label.lowercase())) { "Competing declared relationship label [${binding.label}]" }
+                    for (field in binding.edge.storage) {
+                        if (field.role == OUTGOING || field.role == INCOMING) bagNames.add(field.name.lowercase())
+                    }
+                }
+            }
+            require(capture.links.keys == remaining.keys && mapping.indexFields.isEmpty()) {
+                "Unsupported existing relationship binding"
+            }
+            for (type in types.values) {
+                require(type.name.lowercase() !in labels && type.scalars.none { it.databaseName.lowercase() in bagNames } &&
+                    type.indexes.none { index -> index.fields.any { !it.isProperty || it.databaseName.lowercase() in bagNames } }
+                ) { "Competing stock directed relationship declaration on ${type.name}" }
+            }
+            val groups = buildList {
+                while (remaining.isNotEmpty()) {
+                    val first = remaining.entries.first().value
+                    remaining.remove(first.use.end.slot)
+                    val second = first.use.end.declaration.oppositeProperty?.let { other ->
+                        requireNotNull(remaining.remove(LinkSlotId(other.owner, other.kotlinName))) {
+                            "Missing or competing reciprocal declaration for ${first.use.end.slot}"
+                        }
+                    }
+                    val forward = first.use.end.declaration
+                    val source = first.use.source
+                    val target = first.use.target
+                    require(!source.equals(target, ignoreCase = true) && source in contexts && target in contexts) {
+                        "Unsupported relationship endpoints [$source, $target]"
+                    }
+                    val owners = mapOf(source to contexts.getValue(source), target to contexts.getValue(target))
+                    if (second == null) {
+                        require(forward.endType == DirectedAssociationEnd && forward.oppositeDatabaseNameOverride == null) {
+                            "Expected a directed link without a declared inverse"
+                        }
+                        add(RelationshipGroup(capture, mapping, first, null, owners))
+                    } else {
+                        val child = second.use.end.declaration.endType == ChildEnd
+                        val primary = if (child) second else first
+                        val reciprocal = if (child) first else second
+                        checkPair(capture, primary, reciprocal)
+                        add(RelationshipGroup(capture, mapping, primary, reciprocal, owners))
+                    }
+                }
+            }
+            return RelationshipPlan(capture, mapping, groups, admittedIndexes.toSet())
+        }
+
+        private fun checkPair(
+            capture: CompleteDeclarationCapture, primary: ExpectedRelationshipBinding, reciprocal: ExpectedRelationshipBinding,
+        ) {
+            val forward = primary.use.end.declaration
+            val reverse = reciprocal.use.end.declaration
+            val aggregation = forward.endType == ChildEnd && forward.cardinality == _1 &&
+                reverse.endType == ParentEnd && reverse.cardinality == _0_n
+            val ordinary = forward.endType == UndirectedAssociationEnd && reverse.endType == UndirectedAssociationEnd
+            require((aggregation || ordinary) && primary.use.target == reciprocal.use.source &&
+                reciprocal.use.target == primary.use.source && forward.oppositeProperty == reverse.property &&
+                reverse.oppositeProperty == forward.property) { "Unsupported reciprocal relationship binding" }
+            if (!aggregation) return
+            require((forward.oppositeDatabaseNameOverride == null || forward.oppositeDatabaseNameOverride == reverse.databaseName) &&
+                (reverse.oppositeDatabaseNameOverride == null || reverse.oppositeDatabaseNameOverride == forward.databaseName)) {
+                "Conflicting aggregation role names"
+            }
+            for (binding in listOf(primary, reciprocal)) {
+                require(capture.declarations.types.getValue(binding.use.source).scalars.none { scalar ->
+                    scalar.databaseName.equals(PARENT_TO_CHILD_FIELD, ignoreCase = true) ||
+                        scalar.databaseName.equals(CHILD_TO_PARENT_FIELD, ignoreCase = true)
+                }) { "Aggregation role fields are reserved on [${binding.use.source}]" }
+            }
+        }
+
+        fun footprint(groups: Iterable<RelationshipGroup>) = RelationshipFootprint(
+            groups.flatMapTo(linkedSetOf()) { it.edgeLabels },
+            buildMap<String, MutableSet<String>> {
+                for (group in groups) for ((context, fields) in group.fields) {
+                    if (context !in group.edgeLabels) getOrPut(context) { linkedSetOf() }.addAll(fields)
+                }
+            },
+        )
+    }
+}

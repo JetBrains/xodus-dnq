@@ -1,0 +1,263 @@
+/**
+ * Copyright 2006 - 2026 JetBrains s.r.o.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package kotlinx.dnq.migration
+
+import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+import com.jetbrains.youtrackdb.internal.core.db.record.record.Direction
+import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
+import jetbrains.exodus.entitystore.Entity
+import kotlinx.dnq.XdEntity
+import kotlinx.dnq.XdNaturalEntityType
+import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
+import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
+import kotlinx.dnq.query.XdMutableQuery
+import kotlinx.dnq.query.toList
+import kotlinx.dnq.util.CHILD_TO_PARENT_FIELD
+import kotlinx.dnq.util.PARENT_TO_CHILD_FIELD
+import kotlinx.dnq.xdChildren0_N
+import kotlinx.dnq.xdLink0_1
+import kotlinx.dnq.xdLink0_N
+import kotlinx.dnq.xdLink1
+import kotlinx.dnq.xdParent
+import kotlinx.dnq.xdRequiredStringProp
+import org.junit.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
+    @Test
+    fun sharesPendingMembershipsAcrossPairedAndCurrentDirectedViews() = isolated {
+        install(PairedBoard, PairedCard)
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                val owner = PairedBoard.new { code = "board" }
+                PairedCard.new { code = "seeded"; board = owner }
+                PairedCard.new { code = "floating" }
+            }
+        }
+        install(DirectedBoard, UnpairedCard)
+        val current = directed(zeroOrMany("OverlapBoard", "cards"), "OverlapCard")
+        val (paired, inverse) = bidirectional(zeroOrMany("OverlapBoard", "cards"), optionalOne("OverlapCard", "board"))
+        val runs = mutableListOf<String>()
+        val add = MigrationScript("paired-add") {
+            runs += "paired-add"
+            val board = row("OverlapBoard", "board")
+            val floating = row("OverlapCard", "floating")
+            board.addLink(paired, floating)
+            assertEquals("board", floating.linkedRow(inverse)?.requireText("code"))
+        }
+        val mix = MigrationScript("mix-membership-views") {
+            runs += "mix-membership-views"
+            val board = row("OverlapBoard", "board")
+            val seeded = row("OverlapCard", "seeded")
+            val floating = row("OverlapCard", "floating")
+            fun assertBoth(vararg names: String) {
+                assertEquals(names.sorted(), board.codes(current))
+                assertEquals(names.sorted(), board.codes(paired))
+            }
+
+            assertBoth("floating", "seeded") // Includes the prior script's pending creation.
+            board.addLink(current, floating)
+            assertBoth("floating", "seeded") // The same membership is not duplicated.
+            board.removeLink(current, seeded)
+            assertEquals(listOf("floating"), board.codes(current))
+            // The retained inverse is intentionally stale until the current direction is restored.
+            board.addLink(current, seeded)
+            assertBoth("floating", "seeded")
+
+            board.removeLink(paired, floating)
+            assertBoth("seeded")
+            assertNull(floating.linkedRow(inverse))
+            board.addLink(current, floating)
+            assertEquals(listOf("floating", "seeded"), board.codes(current))
+        }
+        val catalog = listOf(add, mix)
+        fun reopen() = start(OPEN_EXISTING, catalog) { store ->
+            store.transactional(readonly = true) {
+                assertEquals(listOf("floating", "seeded"), DirectedBoard.all().toList().single().cards.toList().map { it.code }.sorted())
+            }
+        }
+        reopen()
+        val before = readDisk { session ->
+            session.memberships("OverlapBoard", "cards_link") to session.memberships("OverlapCard", "board_link")
+        }
+        assertEquals(mapOf("board" to listOf("floating", "seeded")) to
+            mapOf("floating" to emptyList(), "seeded" to listOf("board")), before)
+
+        var attempted = false
+        var returned = false
+        val bad = MigrationScript("inconsistent-historical-pair") {
+            runs += "inconsistent-historical-pair"
+            val board = row("OverlapBoard", "board")
+            val seeded = row("OverlapCard", "seeded")
+            board.removeLink(current, seeded)
+            assertEquals(listOf("floating"), board.codes(current))
+            attempted = true
+            board.codes(paired)
+            returned = true
+        }
+        val failedCatalog = catalog + bad
+        rejectStart(OPEN_EXISTING, failedCatalog)
+        assertTrue(attempted && !returned, "The later inconsistent pair must be rejected at use")
+        readDisk { session ->
+            assertEquals(listOf(bad.id), ScalarMigrationScripts(failedCatalog).pendingIds(session))
+            assertEquals(before, session.memberships("OverlapBoard", "cards_link") to session.memberships("OverlapCard", "board_link"))
+        }
+        var readingEmptyInverse = false
+        val orphan = MigrationScript("reject-orphan-on-empty-inverse") {
+            val floating = row("OverlapCard", "floating")
+            readingEmptyInverse = true
+            floating.linkedRow(inverse)
+            returned = true
+        }
+        rejectStart(OPEN_EXISTING, catalog + orphan)
+        assertTrue(readingEmptyInverse && !returned)
+        reopen()
+        assertEquals(listOf(add.id, mix.id, bad.id), runs)
+    }
+
+    @Test
+    fun movesRetainedAggregationThroughPairWhileReadingCurrentDirectedEnd() = isolated {
+        install(PairedFolder, PairedDocument)
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                val left = PairedFolder.new { code = "left" }
+                PairedFolder.new { code = "right" }
+                PairedDocument.new { code = "document"; folder = left }
+            }
+        }
+        install(CurrentFolder, DirectedDocument)
+        val current = directed(requiredOne("OverlapDocument", "folder"), "OverlapFolder")
+        val (parent, children) = aggregation(requiredOne("OverlapDocument", "folder"), zeroOrMany("OverlapFolder", "documents"))
+        var moves = 0
+        val move = MigrationScript("move-retained-document") {
+            moves++
+            val document = row("OverlapDocument", "document")
+            val left = row("OverlapFolder", "left")
+            val right = row("OverlapFolder", "right")
+            assertEquals("left", document.linkedRow(current)?.requireText("code"))
+            assertEquals(listOf("document"), left.codes(children))
+            document.setLink(parent, right)
+            assertEquals("right", document.linkedRow(current)?.requireText("code"))
+            assertEquals("right", document.linkedRow(parent)?.requireText("code"))
+            assertEquals(emptyList(), left.codes(children))
+            assertEquals(listOf("document"), right.codes(children))
+        }
+        fun reopen() = start(OPEN_EXISTING, listOf(move)) { store ->
+            store.transactional(readonly = true) {
+                assertEquals("right", DirectedDocument.all().toList().single().folder.code)
+            }
+        }
+        reopen()
+        assertAggregationOnDisk()
+
+        var attempted = false
+        var returned = false
+        val bad = MigrationScript("wrong-aggregation-roles") {
+            val document = row("OverlapDocument", "document")
+            document.setLink(parent, row("OverlapFolder", "left"))
+            assertEquals("left", document.linkedRow(current)?.requireText("code"))
+            // Same endpoint names and cardinalities do not make an ordinary pair an aggregation.
+            val (wrong, _) = bidirectional(requiredOne("OverlapDocument", "folder"), zeroOrMany("OverlapFolder", "documents"))
+            attempted = true
+            document.setLink(wrong, row("OverlapFolder", "right"))
+            returned = true
+        }
+        val failedCatalog = listOf(move, bad)
+        rejectStart(OPEN_EXISTING, failedCatalog)
+        assertTrue(attempted && !returned, "The conflicting aggregation roles must be rejected at use")
+        readDisk { session ->
+            assertEquals(listOf(bad.id), ScalarMigrationScripts(failedCatalog).pendingIds(session))
+        }
+        assertAggregationOnDisk()
+        reopen()
+        assertEquals(1, moves)
+    }
+
+    private fun assertAggregationOnDisk() = readDisk { session ->
+        assertEquals(mapOf("document" to listOf("right")), session.memberships("OverlapDocument", "folder_link"))
+        assertEquals(mapOf("left" to emptyList(), "right" to listOf("document")), session.memberships("OverlapFolder", "documents_link"))
+        val roles = session.activeTransaction.query("select from OverlapDocument").use { rows ->
+            val document = rows.entityStream().iterator().asSequence().single() as EntityImpl
+            document.rawEntries.filter {
+                (it.key == CHILD_TO_PARENT_FIELD || it.key == PARENT_TO_CHILD_FIELD) && it.value.exists()
+            }.associate { it.key to it.value.value }
+        }
+        assertEquals(mapOf(CHILD_TO_PARENT_FIELD to "folder", PARENT_TO_CHILD_FIELD to "documents"), roles)
+    }
+
+    private fun MigrationRows.row(type: String, code: String) = rows(type).single { it.requireText("code") == code }
+
+    private fun MigrationRow.codes(link: MigrationLink<MigrationLink.Kind.Many>): List<String> =
+        linkedRows(link).map { it.requireText("code") }.sorted()
+
+    private fun DatabaseSessionEmbedded.memberships(type: String, edge: String): Map<String, List<String>> =
+        activeTransaction.query("select from $type").use { rows ->
+            rows.vertexStream().iterator().asSequence().associate { source ->
+                assertNotNull(source.getProperty<String>("code")) to source.getVertices(Direction.OUT, edge).map {
+                    assertNotNull(it.getProperty<String>("code"))
+                }.sorted()
+            }
+        }
+
+    class PairedBoard(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<PairedBoard>("OverlapBoard")
+        var code by xdRequiredStringProp(indexed = false)
+        val cards: XdMutableQuery<PairedCard> by xdLink0_N(PairedCard::board)
+    }
+
+    class PairedCard(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<PairedCard>("OverlapCard")
+        var code by xdRequiredStringProp(indexed = false)
+        var board: PairedBoard? by xdLink0_1(PairedBoard::cards)
+    }
+
+    class DirectedBoard(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<DirectedBoard>("OverlapBoard")
+        var code by xdRequiredStringProp(indexed = false)
+        val cards: XdMutableQuery<UnpairedCard> by xdLink0_N(UnpairedCard)
+    }
+
+    class UnpairedCard(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<UnpairedCard>("OverlapCard")
+        var code by xdRequiredStringProp(indexed = false)
+    }
+
+    class PairedFolder(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<PairedFolder>("OverlapFolder")
+        var code by xdRequiredStringProp(indexed = false)
+        val documents: XdMutableQuery<PairedDocument> by xdChildren0_N(PairedDocument::folder)
+    }
+
+    class PairedDocument(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<PairedDocument>("OverlapDocument")
+        var code by xdRequiredStringProp(indexed = false)
+        var folder: PairedFolder by xdParent(PairedFolder::documents)
+    }
+
+    class CurrentFolder(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<CurrentFolder>("OverlapFolder")
+        var code by xdRequiredStringProp(indexed = false)
+    }
+
+    class DirectedDocument(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<DirectedDocument>("OverlapDocument")
+        var code by xdRequiredStringProp(indexed = false)
+        var folder: CurrentFolder by xdLink1(CurrentFolder)
+    }
+}

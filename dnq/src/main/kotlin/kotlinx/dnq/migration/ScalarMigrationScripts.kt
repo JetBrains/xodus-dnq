@@ -22,7 +22,7 @@ import com.jetbrains.youtrackdb.internal.core.query.collection.embedded.Embedded
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransaction.TXSTATUS
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_CUSTOM_PROPERTY_NAME
-import kotlinx.dnq.util.ExistingRelationshipMove
+import kotlinx.dnq.util.RelationshipScope
 
 /**
  * Validate the catalog before opening the database. All operations borrow the runner's
@@ -124,13 +124,13 @@ internal class ScalarMigrationScripts(scripts: List<MigrationScript>) {
         session: DatabaseSessionEmbedded,
         writableFields: Map<String, Set<String>>,
         reportFailure: (String) -> Unit = {},
-        operationLocalLink: ExistingRelationshipMove.OperationLocalScope? = null,
+        operationLocalLink: RelationshipScope? = null,
         requiredFields: Map<String, Set<String>> = emptyMap(),
     ) {
         val record = session.readHistory(writable = true)
         val completed = record.completedIds()
         val pending = catalog.filterNot { it.id in completed }
-        if (pending.isEmpty() && !operationLocalLink.requiresFinish()) return
+        if (pending.isEmpty() && operationLocalLink?.requiresFinish != true) return
         HistoricalScriptEngine().run(
             session, writableFields, pending, intermediates.map { it.field }, operationLocalLink, requiredFields,
         ) {

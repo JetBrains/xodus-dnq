@@ -111,7 +111,7 @@ class RelationshipMemberSelectionTest {
                     CandidateEdge("MemberBase__Same/Name_link", leaf.identity, base),
                     CandidateEdge("MemberChild__Same/Name_link", leaf.identity, child))
                 val query = YouTrackDbRelationshipQueries(
-                    YouTrackDbBoundRelationshipView.prepare(this, batch.capture, selections))
+                    YouTrackDbBoundRelationshipView.prepare(this, batch.capture, selections), batch.capture, selections)
                 assertEquals(listOf(base, child, child), ends.map { query.forward(leaf, it.slot).single().asOId() })
                 assertFailsWith<IllegalStateException> { query.forward(leaf, "Same/Name") }
             }

@@ -30,19 +30,14 @@ import jetbrains.exodus.query.metadata.legacyIndexName
 import kotlinx.dnq.util.RelationshipFootprint
 
 /** Catalog evidence for leaving storage alone. Neither a model declaration nor a relationship binding. */
-internal data class RetainedRelationshipSchema(
-    val edges: Map<String, EdgeLayout>,
+internal class RetainedRelationshipSchema private constructor(
+    val edges: Set<String>,
     val vertexFields: Map<String, Set<String>>,
 ) {
-    data class EdgeLayout(
-        val source: String, val target: String, val collections: Set<Int>,
-        val outgoingMin: String?, val outgoingMax: String?,
-    )
-
     companion object {
         private val edgeSuffix = edgeClassName("")
         private val endpoints = listOf(Edge.DIRECTION_IN, Edge.DIRECTION_OUT)
-        private val empty = RetainedRelationshipSchema(emptyMap(), emptyMap())
+        private val empty = RetainedRelationshipSchema(emptySet(), emptyMap())
 
         private data class Bag(val owner: String, val name: String, val label: String, val outgoing: Boolean)
 
@@ -71,7 +66,7 @@ internal data class RetainedRelationshipSchema(
             val labels = hashSetOf<String>()
             val bags = linkedMapOf<String, Bag>()
             val indexes = linkedMapOf<String, String>()
-            val layouts = linkedMapOf<String, EdgeLayout>()
+            val edgeNames = linkedSetOf<String>()
             for (edge in candidates) {
                 val label = edge.name
                 val stem = label.removeSuffix(edgeSuffix)
@@ -99,13 +94,13 @@ internal data class RetainedRelationshipSchema(
                     }
                 }
                 indexes[legacyIndexName(label, endpoints, unique = true).lowercase()] = label
-                layouts[label] = EdgeLayout(source, destination, edge.collectionIds.toSet(), null, null)
+                edgeNames.add(label)
             }
 
             val observed = hashSetOf<Bag>()
             for (cls in schema.classes) {
                 val labelKey = cls.name.lowercase()
-                check(labelKey !in labels || cls.name in layouts) { "Competing retained relationship edge [${cls.name}]" }
+                check(labelKey !in labels || cls.name in edgeNames) { "Competing retained relationship edge [${cls.name}]" }
                 for (field in cls.declaredProperties) {
                     val key = field.name.lowercase()
                     val bag = bags[key]
@@ -116,8 +111,6 @@ internal data class RetainedRelationshipSchema(
                             (field.max == null || field.max == "1") else field.min == null && field.max == null) &&
                         observed.add(bag)
                     ) { "Incompatible or competing retained relationship field [${cls.name}.${field.name}]" }
-                    if (bag.outgoing) layouts[bag.label] = layouts.getValue(bag.label)
-                        .copy(outgoingMin = field.min, outgoingMax = field.max)
                 }
             }
             check(observed.size == bags.size) { "Missing retained relationship BAGs: ${bags.values - observed}" }
@@ -139,7 +132,7 @@ internal data class RetainedRelationshipSchema(
                     definition.types.all { it == PropertyTypeInternal.LINK } && seenIndexes.add(label)
                 ) { "Incompatible or interfering retained relationship index [${index.name}]" }
             }
-            check(seenIndexes == layouts.keys) { "Missing retained relationship index for ${layouts.keys - seenIndexes}" }
+            check(seenIndexes == edgeNames) { "Missing retained relationship index for ${edgeNames - seenIndexes}" }
 
             val effective = buildMap {
                 for (cls in stored.classes) {
@@ -157,7 +150,7 @@ internal data class RetainedRelationshipSchema(
                     if (fields.isNotEmpty()) put(cls.name, fields)
                 }
             }
-            return RetainedRelationshipSchema(layouts, effective)
+            return RetainedRelationshipSchema(edgeNames, effective)
         }
 
         private fun SchemaProperty.plain() = linkedType == null && !isReadonly && !isMandatory && !isNotNull &&

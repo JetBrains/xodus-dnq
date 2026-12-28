@@ -31,7 +31,7 @@ import kotlinx.dnq.candidateRead
 import kotlinx.dnq.candidateRow
 import kotlinx.dnq.candidateVertex
 import kotlinx.dnq.candidateWrite
-import kotlinx.dnq.util.ExistingRelationshipMove
+import kotlinx.dnq.util.RelationshipPlan
 import kotlinx.dnq.util.bag
 import org.junit.Rule
 import org.junit.Test
@@ -56,7 +56,7 @@ class PreparedLinkScriptsTest {
 
     @Test
     fun emptySourceInstallsTheCurrentLayoutAtCompletionWithoutATypedCall() {
-        val groups = ExistingRelationshipMove.selectOperationLocalGroups(capture)
+        val groups = RelationshipPlan.create(capture)
         val store = store(emptySource = true)
         val scripts = ScalarMigrationScripts(listOf(MigrationScript("empty-owner") {
             assertTrue(rows(project.owner).none())
@@ -79,7 +79,7 @@ class PreparedLinkScriptsTest {
 
     @Test
     fun firstUseAssignsExistingIssuesAndCaughtRefusalRestoresAbsence() {
-        val groups = ExistingRelationshipMove.selectOperationLocalGroups(capture)
+        val groups = RelationshipPlan.create(capture)
         val store = store()
         var oldHandle: MigrationRow? = null
         val assign = MigrationScript(ASSIGN) {

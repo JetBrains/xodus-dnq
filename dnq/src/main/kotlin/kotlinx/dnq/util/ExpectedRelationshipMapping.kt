@@ -15,15 +15,8 @@
  */
 package kotlinx.dnq.util
 
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.edgeClassName
-import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
-import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
-import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.CLEAR
-import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.FAIL
 import jetbrains.exodus.query.metadata.DeclarationPropertyId
-import jetbrains.exodus.query.metadata.EndpointDeclaration
-import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
 import kotlinx.dnq.util.LinkProjectionStatus.CONFLICT
 import kotlinx.dnq.util.LinkProjectionStatus.RESOLVED
 import kotlinx.dnq.util.LinkProjectionStatus.UNRESOLVED
@@ -37,28 +30,7 @@ internal class ExpectedRelationshipBinding(
 )
 
 /** Inactive view over the existing projection. Callers must already know the declaration and slot. */
-internal class ExpectedRelationshipMapping private constructor(
-    private val projection: ExpectedRelationshipTarget,
-    val historicalIntent: RelationshipSchemaSelection?,
-) {
-    constructor(projection: ExpectedRelationshipTarget) : this(projection, null)
-
-    companion object {
-        /** A script intent key, never inserted into current capture and never evidence of installation. */
-        fun historicalDirected(owner: String, name: String, target: String): ExpectedRelationshipMapping {
-            val property = DeclarationPropertyId(owner, name)
-            val slot = LinkSlotId(owner, name)
-            val declaration = EndpointDeclaration(property, name, null, target, null, null, _0_1,
-                DirectedAssociationEnd, CLEAR, FAIL, NATURAL)
-            val label = edgeClassName(name)
-            val use = ExpectedLinkUse(slot, SelectedEnd(slot, declaration), null, target, setOf(owner), label)
-            val edge = ExpectedLinkEdge("E", listOf(use), RESOLVED, use.requirements(label))
-            return ExpectedRelationshipMapping(
-                ExpectedRelationshipTarget(mapOf(label to edge), emptyList(), emptyList(), emptyMap()),
-                RelationshipSchemaSelection(property, slot),
-            )
-        }
-    }
+internal class ExpectedRelationshipMapping(private val projection: ExpectedRelationshipTarget) {
     constructor(
         capture: CompleteDeclarationCapture,
         layout: RelationshipLabelLayout = RelationshipLabelLayout.HISTORICAL_QUALIFIED,

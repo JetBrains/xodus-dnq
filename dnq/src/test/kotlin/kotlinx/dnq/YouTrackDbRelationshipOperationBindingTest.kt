@@ -50,14 +50,14 @@ class YouTrackDbRelationshipOperationBindingTest {
                     inherited.incoming.name, inherited.targetVertexClass))
             assertEquals("TargetChild", inherited.targetContext)
             assertEquals("Child__Shared_link", assertIs<Prepared>(binder.bind(this, child, "Child")).expected.label)
-            assertEquals("Base__Shared_link", assertIs<Prepared>(binder.bindByName(this, "Shared", "Base")).expected.label)
-            rejected(binder.bindByName(this, "Shared", "Child"), CONFLICT, "Ambiguous name")
-            rejected(binder.bindByName(this, "shared", "Base"), UNVERIFIABLE, "No captured link")
+            assertEquals("Base__Shared_link", assertIs<Prepared>(binder.bindByName(this, "Shared", "Base", capture)).expected.label)
+            rejected(binder.bindByName(this, "Shared", "Child", capture), CONFLICT, "Ambiguous name")
+            rejected(binder.bindByName(this, "shared", "Base", capture), UNVERIFIABLE, "No captured link")
             rejected(binder.bind(this, child.copy(declaration = base.declaration), "Child"), CONFLICT, "does not match")
-            val unresolved = YouTrackDbRelationshipOperationBinding(capture.copy(links = capture.links +
-                (child.slot to LinkProvenance(NATURAL, emptyList()))))
+            val unresolvedCapture = capture.copy(links = capture.links + (child.slot to LinkProvenance(NATURAL, emptyList())))
+            val unresolved = YouTrackDbRelationshipOperationBinding(unresolvedCapture)
             rejected(unresolved.bind(this, child, "Child"), UNVERIFIABLE, "UNRESOLVED")
-            rejected(unresolved.bindByName(this, "Shared", "Child"), CONFLICT, "Ambiguous name")
+            rejected(unresolved.bindByName(this, "Shared", "Child", unresolvedCapture), CONFLICT, "Ambiguous name")
         }
         write { schema.getClass("Base").getProperty("out_Base__Shared_link").setMax("2") }
         observe { rejected(binder.bind(this, base, "Child"), CONFLICT, "Incompatible outgoing bounds") }
@@ -67,9 +67,10 @@ class YouTrackDbRelationshipOperationBindingTest {
     fun keepsTheRegisteredHostAndExactSpellingOfAnExtension() = withStore {
         val extension = RelationshipSchemaSelection(DeclarationPropertyId("PluginFile", "extension"),
             LinkSlotId("Installed", "extension"))
-        val binder = YouTrackDbRelationshipOperationBinding(capture(listOf(vertex("Origin"),
+        val model = capture(listOf(vertex("Origin"),
             vertex("Installed", ends = listOf(end(extension, "Country/Region"))), vertex("Target")),
-            origins = mapOf(extension.slot to "Origin")))
+            origins = mapOf(extension.slot to "Origin"))
+        val binder = YouTrackDbRelationshipOperationBinding(model)
         write {
             schema.createVertexClass("Installed")
             schema.createVertexClass("Target")
@@ -77,13 +78,13 @@ class YouTrackDbRelationshipOperationBindingTest {
                 "in_Origin__Country/Region_link"))
         }
         observe {
-            val selected = assertIs<Prepared>(binder.bindByName(this, "Country/Region", "Installed"))
+            val selected = assertIs<Prepared>(binder.bindByName(this, "Country/Region", "Installed", model))
             assertEquals(extension.declaration, selected.expected.use.end.declaration.property)
             assertEquals(extension.slot, selected.expected.use.end.slot)
             assertEquals("Origin__Country/Region_link", selected.expected.label)
             assertEquals("Installed", selected.outgoing.owner)
             assertEquals("Origin", selected.expected.use.provenance?.declaringType)
-            rejected(binder.bindByName(this, "Country_Region", "Installed"), UNVERIFIABLE, "No captured link")
+            rejected(binder.bindByName(this, "Country_Region", "Installed", model), UNVERIFIABLE, "No captured link")
         }
     }
 

@@ -34,7 +34,8 @@ import jetbrains.exodus.query.metadata.applySchema
 import jetbrains.exodus.query.metadata.legacyIndexName
 import jetbrains.exodus.query.metadata.withTx
 import kotlinx.dnq.util.CompleteDeclarationCapture
-import kotlinx.dnq.util.ExistingRelationshipMove
+import kotlinx.dnq.util.RelationshipPlan
+import kotlinx.dnq.util.RelationshipScope
 import kotlinx.dnq.util.IndexFieldAddress
 import kotlinx.dnq.util.LinkValidator
 import kotlinx.dnq.util.NativeLinkIndexes
@@ -54,7 +55,7 @@ internal class ScalarMigrationRunner(
     private val storage = indexes?.let { capture.withoutNativeIndexes(it.linkAddresses) } ?: capture
     private val entityNames = storage.declarations.types.keys
     private val mayBuild = mode == DiskStartupMode.MIGRATE_EXISTING
-    private val groups = ExistingRelationshipMove.selectOperationLocalGroups(storage)
+    private val relationships = RelationshipPlan.create(storage)
     private val retainedIntermediates = scripts.retainedIntermediates()
 
     init {
@@ -67,7 +68,7 @@ internal class ScalarMigrationRunner(
             }
             validator.validate()
         }
-        ScalarSchemaMigration.validateTarget(storage, groups.footprint, retainedIntermediates)
+        ScalarSchemaMigration.validateTarget(storage, relationships.footprint, retainedIntermediates)
     }
 
     private val bootstrap = if (mode == DiskStartupMode.CREATE_ONLY) {
@@ -85,7 +86,7 @@ internal class ScalarMigrationRunner(
     private data class Preflight(
         val pending: Boolean,
         val scalars: ScalarSchemaMigration,
-        val links: ExistingRelationshipMove.OperationLocalScope,
+        val links: RelationshipScope,
         val indexes: IndexChanges,
     ) : Preparation
 
@@ -137,7 +138,7 @@ internal class ScalarMigrationRunner(
             val additions = inspectEntityClasses(session)
             val extra = extraIndexes(session)
             if (additions.isEmpty()) return@inTransaction preflight(session, history, extra)
-            ScalarSchemaMigration.checkClassExtension(storage, session, groups.footprint, history.intermediates,
+            ScalarSchemaMigration.checkClassExtension(storage, session, relationships.footprint, history.intermediates,
                 cleanup, extra.obsolete, additions.mapTo(hashSetOf()) { it.name })
             ClassAdditions(additions, history, extra)
         }
@@ -156,12 +157,10 @@ internal class ScalarMigrationRunner(
     ): Preflight {
         val pending = state.pendingIds.isNotEmpty()
         val changes = planIndexes(session, extra)
-        val current = if (changes.installed.isEmpty()) groups
-            else ExistingRelationshipMove.selectOperationLocalGroups(storage, changes.installed)
-        val links = current.acquireOriginal(session)
+        val links = relationships.acquireOriginal(session, admittedIndexes = changes.installed)
         verifyEdgeIndexes(session, links.installedFootprint)
         val scalars = ScalarSchemaMigration.preflight(
-            storage, session, current.footprint, state.intermediates,
+            storage, session, relationships.footprint, state.intermediates,
             storedRelationship = links.installedFootprint,
             declarations = runtimeDeclarations.takeIf { pending },
             cleanup = cleanup, allowCleanup = mayBuild, ignoredIndexes = changes.obsolete,
@@ -225,7 +224,7 @@ internal class ScalarMigrationRunner(
         val (pending, scalars, links, changes) = plan
         changes.removeObsolete(target)
         if (scalars.needsPreparation) target.inTransaction(writable = true, operation = scalars::prepare)
-        val finishLinks = links.requiresFinish()
+        val finishLinks = links.requiresFinish
         val relax = links.needsRelaxation || scalars.needsRelaxation
         if (!relax && !pending && !finishLinks && !scalars.needsFinalization) return
         target.inTransaction(writable = true) { session ->
@@ -263,11 +262,11 @@ internal class ScalarMigrationRunner(
                 "XD-1293: unsupported application index requested during bootstrap"
             }
             // Normal DNQ's untyped link setup does not establish exact endpoint referents.
-            groups.prepareNewStore(session)
+            relationships.prepareNewStore(session)
             result.indices
         }
         target.inTransaction(writable = true) { session ->
-            session.applyIndices(indices + edgeIndices(groups.footprint.edgeLabels))
+            session.applyIndices(indices + edgeIndices(relationships.footprint.edgeLabels))
         }
         indexes?.let { target.withSession(it::buildNew) }
         // A failed initialization must not leave a database marked as ready.

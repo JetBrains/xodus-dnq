@@ -70,14 +70,14 @@ class YouTrackDbBoundRelationshipViewTest {
             val base = candidateVertex("Base", 4)
             base.addEdge(target, EDGE)
             val view = view()
-            assertEquals(listOf(4L), view.sources(target, slot, "Base").map { it.localId })
-            assertEquals(listOf(7L), view.sources(target, slot, "Child").map { it.localId })
+            assertEquals(listOf(4L), view.sources(target, slot, "Base", capture).map { it.localId })
+            assertEquals(listOf(7L), view.sources(target, slot, "Child", capture).map { it.localId })
             val first = candidateVertex("SubTarget", 12)
             val second = candidateVertex("Target", 1)
             val temporary = source.addEdge(first, EDGE)
             source.addEdge(second, EDGE)
             assertEquals(listOf("3-12", "4-1", "4-5"), view.targets(source, slot).map { it.toString() })
-            assertEquals(listOf(source.identity), view.sources(first, slot, "Child").map { it.asOId() })
+            assertEquals(listOf(source.identity), view.sources(first, slot, "Child", capture).map { it.asOId() })
             for (limit in 0..4) assertEquals(minOf(3, limit), view.countUpTo(source, slot, limit))
             assertFailsWith<IllegalArgumentException> { view.countUpTo(source, slot, -1) }
             temporary.delete()
@@ -85,7 +85,7 @@ class YouTrackDbBoundRelationshipViewTest {
             val persisted = view.outgoing(source, slot).single { it.rid.isPersistent }
             activeTransaction.loadEdge(persisted.rid).delete()
             assertEquals(listOf(second.identity), view.targets(source, slot).map { it.asOId() })
-            assertEquals(emptyList(), view.sources(target, slot, "Child"))
+            assertEquals(emptyList(), view.sources(target, slot, "Child", capture))
             view
         }
         candidateRead {
@@ -111,7 +111,7 @@ class YouTrackDbBoundRelationshipViewTest {
             assertFailsWith<IllegalStateException> { plan.claim(this) }
             repeated.delete()
             assertEquals(listOf(5L), view.targets(source, slot).map { it.localId })
-            assertEquals(listOf(7L), view.sources(target, slot, "Child").map { it.localId })
+            assertEquals(listOf(7L), view.sources(target, slot, "Child", capture).map { it.localId })
         }
     }
 
@@ -142,7 +142,7 @@ class YouTrackDbBoundRelationshipViewTest {
                 repeat(3) { step ->
                     empty.setProperty("step", step)
                     assertEquals(listOf(target.identity), view.targets(source, slot).map { it.asOId() })
-                    assertEquals(listOf(source.identity), view.sources(target, slot, "Child").map { it.asOId() })
+                    assertEquals(listOf(source.identity), view.sources(target, slot, "Child", capture).map { it.asOId() })
                     assertTrue(view.targets(empty, slot).isEmpty())
                 }
                 assertTrue(work.bagPairs in 6L..12L, "Fixed-degree reads consumed ${work.bagPairs} BAG pairs with $amount unrelated edges")

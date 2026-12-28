@@ -13,11 +13,11 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+
 package kotlinx.dnq.util
 
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
-import jetbrains.exodus.query.metadata.AssociationEndCardinality.*
 import jetbrains.exodus.query.metadata.DeclarationPropertyId
 import jetbrains.exodus.query.metadata.YouTrackDbMigrationComparison
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.*
@@ -41,55 +41,11 @@ internal data class RelationshipClaim(
     val requirements: List<ExpectedLinkStorage>, val resolved: Boolean
 )
 
-internal enum class LinkFinding {
-    UNRESOLVED, MISSING, EXTRA, BASE, PAYLOAD, OWNER, TYPE, REFERENT, MINIMUM, MAXIMUM, MANDATORY, NOT_NULL
-}
 internal data class LinkDiagnostic(
     val finding: LinkFinding, val context: String, val field: String?, val role: LinkStorageRole?,
     val expected: String? = null, val observed: String? = null, val row: Physical? = null
 )
 internal data class LinkConflict(val owner: String, val field: String?, val claims: List<RelationshipClaim>)
-internal enum class FieldOwnership { DECLARED, INHERITED, SHADOWED, UNDECLARED, UNKNOWN }
-internal data class LinkFieldCheck(
-    val requirement: ExpectedLinkStorage, val context: String, val property: Property?, val ownership: FieldOwnership
-)
-
-internal fun installedRelationshipField(
-    classes: Map<String, ClassFact>, req: ExpectedLinkStorage, context: String, lineage: Set<String>
-): LinkFieldCheck {
-    val cls = classes[context]
-    val prop = cls?.effective?.get(req.name)
-    val local = cls?.declared?.get(req.name)
-    val ownership = when {
-        cls == null || prop == null && local != null -> FieldOwnership.UNKNOWN
-        prop == null -> FieldOwnership.UNDECLARED
-        classes[prop.owner]?.declared?.get(req.name) != prop ||
-            prop.owner !in lineage || local != null && local != prop -> FieldOwnership.UNKNOWN
-        prop.owner == context && lineage.any {
-            it != context && classes[it]?.declared?.containsKey(req.name) == true
-        } -> FieldOwnership.SHADOWED
-        prop.owner == context -> FieldOwnership.DECLARED
-        else -> FieldOwnership.INHERITED
-    }
-    return LinkFieldCheck(req, context, prop, ownership)
-}
-
-internal val LinkStorageRole.propertyType: PropertyType
-    get() = if (kind == LinkStorageKind.LINK) PropertyType.LINK else PropertyType.LINKBAG
-
-internal inline fun compareLinkPropertyShape(
-    req: ExpectedLinkStorage, prop: Property, report: (LinkFinding, String?, String?) -> Unit
-) {
-    val type = req.role.propertyType
-    if (prop.type != type) report(LinkFinding.TYPE, type.name, prop.type.name)
-    if (prop.linkedType != null) report(LinkFinding.TYPE, "linked class", prop.linkedType.name)
-    if (prop.linkedClass == null || req.referent == null) report(LinkFinding.UNRESOLVED, req.referent, prop.linkedClass)
-    else if (prop.linkedClass != req.referent) report(LinkFinding.REFERENT, req.referent, prop.linkedClass)
-}
-
-internal val AssociationEndCardinality.requiresLink get() = this == _1 || this == _1_n
-internal val AssociationEndCardinality.minimumLinks get() = if (requiresLink) "1" else "0"
-internal val AssociationEndCardinality.maximumLinks get() = if (isMultiple) null else "1"
 
 internal data class RawLinkField(
     val requirement: ExpectedLinkStorage, val vertex: Physical, val field: LiveField?
@@ -105,7 +61,10 @@ internal data class YouTrackDbRelationshipComparison(
     val outgoingLimits: List<LinkDiagnostic> // No findings here does not establish overall agreement.
 )
 
-/** [closedSources] names model owners whose projected applicable source classes are complete. */
+/**
+ * Standalone diagnostics over an explicitly supplied evidence view, not a startup check.
+ * [closedSources] names model owners whose projected applicable source classes are complete.
+ */
 internal fun compareYouTrackDbRelationships(
     scalar: YouTrackDbMigrationComparison, target: ExpectedRelationshipTarget, modelClasses: Set<String>,
     closedSources: Set<String>, view: RelationshipView

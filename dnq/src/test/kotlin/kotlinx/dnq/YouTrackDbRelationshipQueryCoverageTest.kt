@@ -210,8 +210,8 @@ class YouTrackDbRelationshipQueryCoverageTest {
         candidateRead {
             val target = candidateRow("Target", "target")
             val view = YouTrackDbBoundRelationshipView.prepare(this, capture, selected)
-            assertEquals(2, view.sources(target, base.slot, "Base").map { it.asOId() }.distinct().size)
-            assertFailsWith<IllegalStateException> { YouTrackDbRelationshipQueries(view).reverse(target, name) }
+            assertEquals(2, view.sources(target, base.slot, "Base", capture).map { it.asOId() }.distinct().size)
+            assertFailsWith<IllegalStateException> { YouTrackDbRelationshipQueries(view, capture, selected).reverse(target, name) }
         }
     }
 
@@ -242,7 +242,7 @@ class YouTrackDbRelationshipQueryCoverageTest {
         RelationshipCandidateStore(folder.newFolder()).open(block = block)
 
     private fun DatabaseSessionEmbedded.queries(capture: CompleteDeclarationCapture, selected: List<RelationshipSchemaSelection>) =
-        YouTrackDbRelationshipQueries(YouTrackDbBoundRelationshipView.prepare(this, capture, selected))
+        YouTrackDbRelationshipQueries(YouTrackDbBoundRelationshipView.prepare(this, capture, selected), capture, selected)
 
     private fun selection(owner: String) = RelationshipSchemaSelection(
         DeclarationPropertyId(owner, name), LinkSlotId(owner, name))

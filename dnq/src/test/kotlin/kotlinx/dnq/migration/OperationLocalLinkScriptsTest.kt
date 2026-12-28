@@ -33,7 +33,7 @@ import kotlinx.dnq.candidateRead
 import kotlinx.dnq.candidateRow
 import kotlinx.dnq.candidateVertex
 import kotlinx.dnq.candidateWrite
-import kotlinx.dnq.util.ExistingRelationshipMove
+import kotlinx.dnq.util.RelationshipPlan
 import kotlinx.dnq.util.bag
 import org.junit.Rule
 import org.junit.Test
@@ -56,7 +56,7 @@ class OperationLocalLinkScriptsTest {
 
     @Test
     fun ordinaryScriptsObservePendingAssignmentsAndComposeBothTypedForms() {
-        val selected = ExistingRelationshipMove.selectOperationLocalGroups(capture)
+        val selected = RelationshipPlan.create(capture)
         val store = RelationshipCandidateStore(disk.newFolder(), DISK)
         store.open {
             candidateWrite {

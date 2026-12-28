@@ -16,6 +16,8 @@
 package kotlinx.dnq
 
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.INTEGER
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass.INDEX_TYPE.NOTUNIQUE
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass.INDEX_TYPE.UNIQUE
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
@@ -40,14 +42,15 @@ import kotlinx.dnq.migration.requiredOne
 import kotlinx.dnq.migration.zeroOrMany
 import kotlinx.dnq.util.CHILD_TO_PARENT_FIELD
 import kotlinx.dnq.util.CompleteDeclarationCapture
-import kotlinx.dnq.util.ExistingRelationshipMove
 import kotlinx.dnq.util.PARENT_TO_CHILD_FIELD
+import kotlinx.dnq.util.RelationshipPlan
 import kotlinx.dnq.util.RelationshipWork
 import kotlinx.dnq.util.bag
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -69,7 +72,7 @@ class RelationshipBackfillScalingTest {
     }
 
     private fun measure(shape: Shape, size: Int) {
-        val groups = ExistingRelationshipMove.selectOperationLocalGroups(capture(shape))
+        val groups = RelationshipPlan.create(capture(shape))
         val parent = when {
             shape.aggregate -> aggregation(requiredOne("Source", "parent"), zeroOrMany("Target", "children")).forward
             shape.reciprocal -> bidirectional(optionalOne("Source", "parent"), zeroOrMany("Target", "children")).forward
@@ -116,7 +119,7 @@ class RelationshipBackfillScalingTest {
     @Test
     fun installedReciprocalMoveDoesNotEnumerateHighFanoutOrUnrelatedEdges() {
         for (size in listOf(8, 256)) {
-            val groups = ExistingRelationshipMove.selectOperationLocalGroups(capture(Shape.ReciprocalShared))
+            val groups = RelationshipPlan.create(capture(Shape.ReciprocalShared))
             val parent = bidirectional(optionalOne("Source", "parent"), zeroOrMany("Target", "children")).forward
             RelationshipCandidateStore(folder.newFolder()).open {
                 candidateWrite {
@@ -170,6 +173,84 @@ class RelationshipBackfillScalingTest {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    @Test
+    fun catalogVisitsEveryClassAndIndexOnceAcrossManyGroups() {
+        val linkCount = 24
+        val unrelatedCount = 32
+        val links = List(linkCount) { index ->
+            val name = "project$index"
+            EndpointDeclaration(DeclarationPropertyId("Issue", name), name, null, "Project", null, null,
+                _0_1, DirectedAssociationEnd, CLEAR, FAIL, NATURAL)
+        }
+        val plan = RelationshipPlan.create(candidateCapture(listOf(
+            TypeDeclaration("Issue", false, emptyList(), NATURAL, endpoints = links),
+            TypeDeclaration("Project", false, emptyList(), NATURAL),
+        )))
+        RelationshipCandidateStore(folder.newFolder()).open {
+            candidateWrite {
+                candidateClass("Issue", 1)
+                candidateClass("Project", 2)
+                plan.prepareNewStore(this)
+                repeat(unrelatedCount) { index ->
+                    schema.createVertexClass("Unrelated$index").createProperty("number", INTEGER)
+                }
+            }
+            candidateWrite {
+                for (label in plan.footprint.edgeLabels) {
+                    schema.getClass(label).createIndex("${label}_in_out_unique", UNIQUE, "in", "out")
+                }
+                repeat(unrelatedCount) { index ->
+                    schema.getClass("Unrelated$index").createIndex("unrelated_$index", NOTUNIQUE, "number")
+                }
+            }
+            candidateRead {
+                val classes = schema.classes.size
+                val indexes = sharedContext.indexManager.getIndexes(this).size
+                val work = RelationshipWork()
+                val scope = plan.acquireOriginal(this, work)
+                assertFalse(scope.hasAbsent)
+                assertEquals(plan.footprint, scope.installedFootprint)
+                assertEquals(classes, work.catalogClasses)
+                assertEquals(indexes, work.catalogIndexes)
+            }
+        }
+    }
+
+    @Test
+    fun currentReciprocalCollectionReadsRequestedBagWithoutInverseProbes() {
+        val size = 192
+        val plan = RelationshipPlan.create(capture(Shape.ReciprocalShared))
+        val children = bidirectional(optionalOne("Source", "parent"), zeroOrMany("Target", "children")).reverse
+        RelationshipCandidateStore(folder.newFolder()).open {
+            candidateWrite {
+                candidateClass("Source", 1)
+                candidateClass("Target", 2)
+                plan.prepareNewStore(this)
+            }
+            candidateWrite {
+                val parent = candidateVertex("Target", 1, "parent")
+                val other = candidateVertex("Target", 2)
+                for ((i, target) in listOf(parent, other).withIndex()) {
+                    repeat(size) { offset ->
+                        val source = candidateVertex("Source", 1L + i * size + offset)
+                        source.addEdge(target, "parent_link")
+                        target.addEdge(source, "children_link")
+                    }
+                }
+            }
+            candidateWrite(commit = false) {
+                val work = RelationshipWork()
+                val operations = plan.acquireOriginal(this).open(this, work)
+                val result = operations.linkedRows(children.owner, children.name, children.target,
+                    candidateRow("Target", "parent"), children.definition)
+                assertEquals((1L..size.toLong()).toList(),
+                    result.map { requireNotNull(it.getProperty<Long>("localEntityId")) }.sorted())
+                assertEquals(size.toLong(), work.bagPairs)
+                assertEquals(0L, work.peerVisits)
             }
         }
     }

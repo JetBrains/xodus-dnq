@@ -114,6 +114,30 @@ internal class YouTrackDbRelationshipEvidenceReader(
         return schemaSnapshot(schemaClasses(session.schema))
     }
 
+    /**
+     * Full metadata for shared preflight. Use the same exact-name effective lookup as [readSchemaFields],
+     * and retain declaration rosters for every class. [visit] must only observe metadata.
+     */
+    fun readCatalogSchema(
+        session: DatabaseSessionEmbedded,
+        visit: (SchemaClass, ClassFact) -> Unit,
+    ): SchemaFacts {
+        check(session.activeTransaction.isActive) { "Relationship schema evidence requires an active transaction" }
+        checkInterrupted()
+        val classes = linkedMapOf<String, ClassFact>()
+        val abstractClasses = linkedSetOf<String>()
+        for (cls in session.schema.classes) {
+            checkInterrupted()
+            val name = cls.name
+            val fact = classFact(cls, wanted = null, allDeclarations = true, exactLookup = true)
+            check(classes.putIfAbsent(name, fact) == null) { "Duplicate class in relationship schema inventory" }
+            if (cls.isAbstract) abstractClasses.add(name)
+            visit(cls, fact)
+        }
+        checkInterrupted()
+        return SchemaFacts(classes, abstractClasses)
+    }
+
     /** Read only requested fields on exact classes and their ancestors, plus the edge's declaration roster. */
     fun readSchemaFields(session: DatabaseSessionEmbedded, fields: Map<String, Set<String>>, edge: String): SchemaFacts {
         check(session.activeTransaction.isActive) { "Relationship schema evidence requires an active transaction" }
@@ -249,22 +273,27 @@ internal class YouTrackDbRelationshipEvidenceReader(
     ): Map<String, ClassFact> = classes.mapValues { (name, cls) ->
         checkInterrupted()
         val wanted = fields?.getValue(name)
-        ClassFact(
-            cls.superClassesNames.toList(),
-            buildMap {
-                for (prop in cls.declaredProperties) {
-                    if (wanted == null || name == edge || prop.name in wanted) put(prop.name, prop.copyFact())
-                }
-            },
-            if (wanted == null) cls.propertiesMap.keys.associateWith { checkNotNull(cls.getProperty(it)).copyFact() }
-            else buildMap {
-                for (field in wanted) {
-                    val prop = cls.getProperty(field)
-                    if (prop?.name == field) put(field, prop.copyFact())
-                }
-            }
-        )
+        classFact(cls, wanted, allDeclarations = wanted == null || name == edge, exactLookup = wanted != null)
     }
+
+    private fun classFact(
+        cls: SchemaClass, wanted: Set<String>?, allDeclarations: Boolean, exactLookup: Boolean,
+    ): ClassFact = ClassFact(
+        cls.superClassesNames.toList(),
+        buildMap {
+            for (prop in cls.declaredProperties) {
+                val name = prop.name
+                if (allDeclarations || name in wanted.orEmpty()) put(name, prop.copyFact())
+            }
+        },
+        buildMap {
+            for (name in wanted ?: cls.propertiesMap.keys) {
+                val prop = cls.getProperty(name)
+                if (!exactLookup) put(name, checkNotNull(prop).copyFact())
+                else if (prop?.name == name) put(name, prop.copyFact())
+            }
+        }
+    )
 
     private inline fun <reified R : EntityImpl, F> scan(
         session: DatabaseSessionEmbedded, extents: Map<String, Set<Int>>, copy: (R, String, Physical) -> F

@@ -29,7 +29,7 @@ import kotlinx.dnq.candidateRead
 import kotlinx.dnq.candidateRow
 import kotlinx.dnq.candidateVertex
 import kotlinx.dnq.candidateWrite
-import kotlinx.dnq.util.ExistingRelationshipMove
+import kotlinx.dnq.util.RelationshipPlan
 import kotlinx.dnq.util.bag
 import kotlinx.dnq.util.captureModelDeclarations
 import kotlinx.dnq.withPreparationHierarchy
@@ -64,7 +64,7 @@ class OperationLocalCollectionScriptsTest {
         XdModel.registerNode(Issue)
         XdModel.registerNode(Watcher)
         XdModel.registerNode(Project)
-        val groups = assertNotNull(ExistingRelationshipMove.selectOperationLocalGroups(XdModel.captureModelDeclarations()))
+        val groups = assertNotNull(RelationshipPlan.create(XdModel.captureModelDeclarations()))
         val watchers = MigrationLinkCollection("Issue", "watchers", "Watcher")
         val project = MigrationHistoricalDirectedLink("Issue", "project", "Project")
         val store = RelationshipCandidateStore(disk.newFolder(), DISK)

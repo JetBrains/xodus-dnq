@@ -38,8 +38,7 @@ import kotlinx.dnq.candidateClass
 import kotlinx.dnq.candidateRead
 import kotlinx.dnq.candidateVertex
 import kotlinx.dnq.candidateWrite
-import kotlinx.dnq.util.ExistingRelationshipMove
-import kotlinx.dnq.util.RelationshipLabelLayout.DNQ_RUNTIME
+import kotlinx.dnq.util.RelationshipPlan
 import kotlinx.dnq.util.bag
 import kotlinx.dnq.util.captureModelDeclarations
 import kotlinx.dnq.withPreparationHierarchy
@@ -79,8 +78,8 @@ class InstalledOperationLocalScriptsTest {
         XdModel.registerNode(Issue)
         XdModel.registerNode(Project)
         val desired = XdModel.captureModelDeclarations()
-        val groups = ExistingRelationshipMove.selectOperationLocalGroups(desired)
-        val seedLink = assertNotNull(ExistingRelationshipMove.select(installed, DNQ_RUNTIME))
+        val groups = RelationshipPlan.create(desired)
+        val seedLink = RelationshipPlan.create(installed)
         val store = RelationshipCandidateStore(disk.newFolder(), DISK)
         store.open {
             candidateWrite {
