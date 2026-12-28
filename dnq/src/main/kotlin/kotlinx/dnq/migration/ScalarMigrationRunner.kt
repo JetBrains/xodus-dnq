@@ -87,12 +87,6 @@ internal class ScalarMigrationRunner(
         val build: NativeLinkIndexes?,
         val missingSets: List<DeferredIndex>,
     ) {
-        fun removeObsolete(target: DiskMigrationTarget) {
-            if (obsolete.isNotEmpty()) target.withSession { session ->
-                for (name in obsolete) session.sharedContext.indexManager.dropIndex(session, name)
-            }
-        }
-
         fun buildMissing(target: DiskMigrationTarget, scripts: ScalarMigrationScripts) {
             if (build == null && missingSets.isEmpty()) return
             target.withSession { session ->
@@ -293,15 +287,18 @@ internal class ScalarMigrationRunner(
 
     private fun commitMigration(target: DiskMigrationTarget, plan: Preflight) {
         val (pending, scalars, links, changes, pairing, retirement) = plan
-        changes.removeObsolete(target)
         if (scalars.needsPreparation) target.inTransaction(writable = true, operation = scalars::prepare)
         val finishLinks = links.requiresFinish
-        val prepare = scalars.needsRelaxation || retirement?.needsWriter == true
-        if (!prepare && !links.needsRelaxation && !pending && !finishLinks && !scalars.needsFinalization && pairing.isEmpty()) return
+        val retired = retirement?.retired.orEmpty()
+        val prepare = links.needsRelaxation || scalars.needsRelaxation || changes.obsolete.isNotEmpty() || retired.isNotEmpty()
+        if (!prepare && retirement?.needsWriter != true && !pending && !finishLinks && !scalars.needsFinalization && pairing.isEmpty()) return
         target.inTransaction(writable = true) { session ->
-            val retired = retirement?.retired.orEmpty()
-            if (links.needsRelaxation || scalars.needsRelaxation || retired.isNotEmpty()) {
-                links.prepareWriter(session, retired, if (scalars.needsRelaxation) scalars::relaxSchema else null)
+            if (prepare) {
+                links.prepareWriter(session, retired) { writer ->
+                    scalars.relaxSchema(writer)
+                    // Retire constraints before the first script but restore them on any writer abort.
+                    for (name in changes.obsolete) writer.sharedContext.indexManager.dropIndex(writer, name)
+                }
             }
             if (pending) {
                 scripts.runPending(session, scalars.writableFields, operationLocalLink = links,

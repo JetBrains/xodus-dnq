@@ -84,14 +84,14 @@ internal class RelationshipScope private constructor(
     /** The scalar and relationship changes must belong to this same writer. */
     fun prepareWriter(
         session: DatabaseSessionEmbedded, retiring: Set<String> = emptySet(),
-        relaxScalars: ((DatabaseSessionEmbedded) -> Unit)? = null,
+        prepareSchema: ((DatabaseSessionEmbedded) -> Unit)? = null,
     ) {
         check(session.storage === storage && preparedSchema == null) { "Wrong target or already prepared relationship writer" }
-        require(needsRelaxation || relaxScalars != null || retiring.isNotEmpty()) { "No schema relaxation requested" }
+        require(needsRelaxation || prepareSchema != null || retiring.isNotEmpty()) { "No schema preparation requested" }
         requireCommitted(session)
         val owned = OwnedRelationshipSchema(session)
-        if (relaxScalars != null) {
-            owned.applyKnownChanges { relaxScalars(session) }
+        if (prepareSchema != null) {
+            owned.applyKnownChanges { prepareSchema(session) }
             requireCommitted(session, owned)
         }
         for (layout in layouts) if (layout.relaxing.isNotEmpty()) {

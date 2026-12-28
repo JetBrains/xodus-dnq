@@ -360,7 +360,7 @@ Modeled links use the declaring type and stored name for their physical edge cla
 
 Removing one end of a pair leaves its old edges on disk. A directed write no longer maintains that inverse. To keep the pair restorable, use a bidirectional descriptor for changes in intermediate scripts. When reactivating a pair, DNQ checks the two existing edge classes for matching assignments **before** running scripts. If the check fails, reconcile the assignments in a release that still uses the directed model. Unchanged pairs do not trigger this scan.
 
-`MIGRATE_EXISTING` authorizes removal of obsolete application indexes before scripts and nontransactional index builds after commit. `OPEN_EXISTING` can run transactional migrations but refuses missing or obsolete application indexes. If a launch stops with an unconfirmed build and its index is still registered, resolve the registration before reopening. Committed scripts are not replayed to repair indexes.
+`MIGRATE_EXISTING` drops obsolete application indexes at the start of the script transaction. A script failure restores the indexes and their uniqueness constraints along with the data. New application indexes are built nontransactionally after commit. `OPEN_EXISTING` can run transactional migrations but refuses missing or obsolete application indexes. If a launch stops with an unconfirmed build and its index is still registered, resolve the registration before reopening. Committed scripts are not replayed to repair indexes.
 
 ### Retire schema or purge obsolete data
 
