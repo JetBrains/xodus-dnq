@@ -40,9 +40,7 @@ internal fun CompleteDeclarationCapture.prepareRuntimeModel(): ModelMetaDataImpl
                     propertiesMetaData = context.effectiveScalars.values.map { it.declaration.toSimplePropertyMetaData() }
                     requiredProperties = LinkedHashSet(context.required)
                     setRequiredIfProperties(LinkedHashSet(context.conditionalRequiredCandidates))
-                    inheritedScalarIndexes = this@prepareRuntimeModel.inheritedScalarIndexes.getValue(name).map { pin ->
-                        InheritedScalarDeclaration(pin.databaseName, pin.slot.host, pin.primitiveTypeName)
-                    }
+                    inheritedScalarIndexes = this@prepareRuntimeModel.runtimeInheritedIndexes(name)
                     ownIndexes = context.ownIndexes.mapTo(LinkedHashSet(), IndexDeclaration::toRuntimeIndex)
                 })
             }
@@ -87,6 +85,12 @@ internal fun Map<String, ExpectedStoredScalarClass>.prepareMigrationBootstrap():
             }
         }
     }
+
+internal fun CompleteDeclarationCapture.runtimeInheritedIndexes(type: String): List<InheritedScalarDeclaration> {
+    val pins = inheritedScalarIndexes.getValue(type)
+    if (pins.isEmpty()) return emptyList()
+    return pins.map { InheritedScalarDeclaration(it.databaseName, it.slot.host, it.primitiveTypeName) }
+}
 
 internal fun IndexDeclaration.toRuntimeIndex(): IndexImpl = IndexImpl().also { index ->
     index.ownerEntityType = owner

@@ -31,6 +31,7 @@ import jetbrains.exodus.database.exceptions.UniqueIndexViolationException
 import jetbrains.exodus.entitystore.Entity
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinQueryCollector
 import kotlinx.dnq.XdEntity
+import kotlinx.dnq.XdInheritedScalarIndexes
 import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
@@ -2703,6 +2704,39 @@ class ScalarMigrationStartupTest {
     }
 
     @Test
+    fun inheritedScalarIndexAndLinkFirstUniqueConstraintKeepTheirOwnScopesOnReopen() = isolated {
+        install(IndexedCodeTask, PinnedCodeBug, Reviewer)
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                val kai = Reviewer.new { name = "Kai" }
+                val sam = Reviewer.new { name = "Sam" }
+                IndexedCodeTask.new { name = "base"; code = "one"; reviewer = kai }
+                PinnedCodeBug.new { name = "first"; code = "one"; reviewer = kai }
+                PinnedCodeBug.new { name = "second"; code = "one"; reviewer = sam }
+            }
+        }
+        start(OPEN_EXISTING) { store ->
+            val failure = assertFailsWith<ConstraintsValidationException> {
+                store.transactional {
+                    val kai = Reviewer.all().toList().single { it.name == "Kai" }
+                    PinnedCodeBug.new { name = "duplicate"; code = "one"; reviewer = kai }
+                }
+            }
+            val duplicate = assertIs<UniqueIndexViolationException>(failure.causes.single())
+            assertEquals("Priority_Bug", duplicate.type)
+            assertEquals("reviewer", duplicate.propertyName)
+        }
+        readDisk { session ->
+            val tasks = namedNativeRids(session, "Task")
+            assertEquals(setOf("base", "first", "second"), tasks.keys)
+            val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, "Priority_Bug_code"))
+            index.getRids(session, "one").use {
+                assertEquals(setOf(tasks.getValue("first"), tasks.getValue("second")), it.toList().toSet())
+            }
+        }
+    }
+
+    @Test
     fun explicitlyPreparesAPopulatedNativeCompositeWithoutProvisioningOnNormalOpen() = isolated(directIndex = true) {
         val nativeName = "Issue_out_reviewer_link_scope_unique"
         install(UnindexedNativeIssue, Reviewer)
@@ -2786,9 +2820,11 @@ class ScalarMigrationStartupTest {
                     NativePeopleSkillIssue.new { name = "beta"; this.person = person; skill = blue; tag = secondTag }.xdId
             }
         }
-        fun assertDuplicate(index: String, edit: () -> Unit) {
+        fun assertDuplicate(index: String, field: String, edit: () -> Unit) {
             val failure = assertFailsWith<ConstraintsValidationException>(block = edit)
             val duplicate = assertIs<UniqueIndexViolationException>(failure.causes.single())
+            assertEquals("Issue", duplicate.type)
+            assertEquals(field, duplicate.propertyName)
             assertTrue(index in duplicate.displayMessage, "$duplicate")
         }
         start(OPEN_EXISTING) { store ->
@@ -2806,7 +2842,7 @@ class ScalarMigrationStartupTest {
                     NativePeopleSkillIssue.filter { it.tag eq tag }.toList().map { it.xdId }
                 }
             }
-            assertDuplicate(pairIndex) {
+            assertDuplicate(pairIndex, "person") {
                 store.transactional {
                     val person = findPerson("person")
                     val red = findSkill("red")
@@ -2814,7 +2850,7 @@ class ScalarMigrationStartupTest {
                     NativePeopleSkillIssue.new { name = "duplicate"; this.person = person; skill = red; tag = spare }
                 }
             }
-            assertDuplicate(tagIndex) {
+            assertDuplicate(tagIndex, "tag") {
                 store.transactional { findIssue("beta").tag = findPerson("first-tag") }
             }
             val rollback = IllegalStateException("rollback two-link key and cleared singleton")
@@ -5160,6 +5196,13 @@ class ScalarMigrationStartupTest {
     open class IndexedCodeBug(entity: Entity) : IndexedCodeTask(entity) {
         companion object : XdNaturalEntityType<IndexedCodeBug>("Bug") {
             override val compositeIndices = listOf(listOf(IndexedCodeBug::code, IndexedCodeBug::reviewer))
+        }
+    }
+
+    class PinnedCodeBug(entity: Entity) : IndexedCodeTask(entity) {
+        companion object : XdNaturalEntityType<PinnedCodeBug>("Priority_Bug"), XdInheritedScalarIndexes<PinnedCodeBug> {
+            override val nonUniqueIndexedProperties = listOf(PinnedCodeBug::code)
+            override val compositeIndices = listOf(listOf(PinnedCodeBug::reviewer, PinnedCodeBug::code))
         }
     }
 

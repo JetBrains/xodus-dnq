@@ -242,17 +242,24 @@ internal fun XdModel.captureModelDeclarations(
     traversal: PluginTraversalFacts? = null, vararg facts: DeclarationFact<*>
 ): CompleteDeclarationCapture = TypeCapture(facts).captureModel(this, traversal)
 
-/** Migration startup reads ordinary composite declarations once, before obtaining any storage. */
+/** Migration startup evaluates index declarations once, before obtaining any storage. */
 internal fun XdModel.captureMigrationDeclarations(): CompleteDeclarationCapture =
-    TypeCapture(migrationCompositeFacts()).captureModel(this, traversal = null, bindRegisteredOpposites = true).also { capture ->
+    TypeCapture(migrationIndexFacts()).captureModel(this, traversal = null, bindRegisteredOpposites = true).also { capture ->
         for (type in capture.declarations.types.values) for (index in type.indexes) {
             if (index.unique) validateLinkComposite(type.name, index.fields, unique = true)
         }
     }
 
-private fun XdModel.migrationCompositeFacts(): Array<DeclarationFact<*>> = buildList {
+private fun XdModel.migrationIndexFacts(): Array<DeclarationFact<*>> = buildList {
+    val inherited by lazy(LazyThreadSafetyMode.NONE) {
+        InheritedScalarBindings(hierarchy.filterValues { it.entityType is XdNaturalEntityType<*> })
+    }
     for (node in hierarchy.values) {
         val type = node.entityType as? XdNaturalEntityType<*> ?: continue
+        if (type is XdInheritedScalarIndexes<*>) {
+            val pins = inherited.resolveIndexFacts(node, type.nonUniqueIndexedProperties)
+            add(DeclarationFactKind.INHERITED_SCALAR_INDEXES.at(node, pins))
+        }
         fun capture(
             getter: String, kind: DeclarationFactKind<ExplicitIndexFacts>, unique: Boolean,
             read: () -> List<List<KProperty1<*, *>>>,

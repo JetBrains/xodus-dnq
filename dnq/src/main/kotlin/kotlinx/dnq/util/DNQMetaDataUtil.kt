@@ -80,8 +80,12 @@ private fun initMetaData(
         val evidenceOwners = if (collect) inheritedEvidenceOwners(naturalNodes) else emptySet()
         naturalNodes.forEach { (entityTypeName, node) ->
             entityStore.registerCustomTypes(node)
-            val references = (node.entityType as? XdInheritedScalarIndexes<*>)?.nonUniqueIndexedProperties.orEmpty()
-            val explicit = if (references.isEmpty()) emptyList() else bindings.resolve(node, references)
+            val explicit = if (migrationCapture != null) {
+                migrationCapture.runtimeInheritedIndexes(entityTypeName)
+            } else {
+                val references = (node.entityType as? XdInheritedScalarIndexes<*>)?.nonUniqueIndexedProperties.orEmpty()
+                if (references.isEmpty()) emptyList() else bindings.resolve(node, references)
+            }
             val parent = node.parentNode?.takeIf { inheritedNonUnique != null && naturalNodes[it.entityType.entityType] === it }
             val grandparent = parent?.parentNode?.takeIf { naturalNodes[it.entityType.entityType] === it }
             modelMetaData.addEntityMetaData(
@@ -503,6 +507,7 @@ internal class InheritedScalarBindings(
     private fun resolvePins(
         node: XdHierarchyNode, references: List<KProperty1<*, *>>
     ): List<ResolvedInheritedScalarIndex> {
+        if (references.isEmpty()) return emptyList()
         val entityClass = enclosingClass(node)
         return references.map { reference ->
             fun invalid(): Nothing = throw IllegalArgumentException(
