@@ -24,7 +24,6 @@ import kotlinx.dnq.XdEntity
 import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.query.toList
-import kotlinx.dnq.store.container.StaticStoreContainer
 import kotlinx.dnq.util.captureMigrationDeclarations
 import kotlinx.dnq.xdLink1
 import kotlinx.dnq.xdRequiredStringProp
@@ -41,10 +40,7 @@ import kotlin.test.assertTrue
 
 class MigrationProcessRecoveryTest : SchemaEvolutionTestBase() {
     class Entry(entity: Entity) : XdEntity(entity) {
-        companion object : XdNaturalEntityType<Entry>("CrashEntry") {
-            var afterCommit: (() -> Unit)? = null
-            override fun initEntityType() { afterCommit?.invoke() }
-        }
+        companion object : XdNaturalEntityType<Entry>("CrashEntry")
         var name by xdRequiredStringProp(indexed = false)
     }
 
@@ -381,39 +377,37 @@ class MigrationProcessRecoveryTest : SchemaEvolutionTestBase() {
             if (point == AFTER_CLASS_PREPARATION) XdModel.registerNodes(Entry, Prepared)
             else if (point == AFTER_FIRST_INDEX || point == AFTER_ALL_INDEXES) XdModel.registerNode(IndexedEntry)
             else XdModel.registerNode(Entry)
-            if (point == AFTER_COMMIT) Entry.afterCommit = { Runtime.getRuntime().halt(AFTER_COMMIT) }
             val script = if (point == AFTER_FIRST_INDEX || point == AFTER_ALL_INDEXES) indexUpdate()
                 else update { if (point == BEFORE_COMMIT) Runtime.getRuntime().halt(BEFORE_COMMIT) }
-            if (point == AFTER_CLASS_PREPARATION || point == AFTER_FIRST_INDEX || point == AFTER_ALL_INDEXES) {
-                val stop = when (point) {
-                    AFTER_CLASS_PREPARATION -> MigrationBoundary.CLASSES_PREPARED
-                    AFTER_FIRST_INDEX -> MigrationBoundary.BEFORE_INDEX
-                    else -> MigrationBoundary.INDEX_BATCH_CREATED
+            withDiskMigrationTarget(
+                Path.of(args[0]), "schema-evolution", "admin", "password", DiskStartupMode.MIGRATE_EXISTING,
+                DiskStartupAssurances(true, true, true),
+            ) { target ->
+                val storage = target.withSession { it.storage }
+                fun haltAfterSync() {
+                    // A halt can discard buffered WAL records even after commit returns.
+                    // Pin the durable state without running normal shutdown or runtime initialization.
+                    storage.synch()
+                    Runtime.getRuntime().halt(point)
                 }
-                withDiskMigrationTarget(
-                    Path.of(args[0]), "schema-evolution", "admin", "password", DiskStartupMode.MIGRATE_EXISTING,
-                    DiskStartupAssurances(true, true, true),
-                ) { target ->
-                    // Pin the durable side of this boundary. Immediately halting after DDL
-                    // can discard buffered WAL records and instead exercise an earlier state.
-                    val storage = target.withSession { it.storage }
-                    var started = 0
-                    ScalarMigrationRunner(
-                        XdModel.captureMigrationDeclarations(), ScalarMigrationScripts(listOf(script)),
-                        DiskStartupMode.MIGRATE_EXISTING,
-                        observe = { boundary, _ ->
-                            if (boundary == stop && (stop != MigrationBoundary.BEFORE_INDEX || ++started == 2)) {
-                                storage.synch()
-                                Runtime.getRuntime().halt(point)
-                            }
-                        },
-                    ).prepareForRuntime(target)
+                var started = 0
+                val runner = ScalarMigrationRunner(
+                    XdModel.captureMigrationDeclarations(), ScalarMigrationScripts(listOf(script)),
+                    DiskStartupMode.MIGRATE_EXISTING,
+                    observe = { boundary, _ ->
+                        when (boundary) {
+                            MigrationBoundary.CLASSES_PREPARED -> if (point == AFTER_CLASS_PREPARATION) haltAfterSync()
+                            MigrationBoundary.BEFORE_INDEX -> if (point == AFTER_FIRST_INDEX && ++started == 2) haltAfterSync()
+                            MigrationBoundary.INDEX_BATCH_CREATED -> if (point == AFTER_ALL_INDEXES) haltAfterSync()
+                        }
+                    },
+                )
+                if (point == BEFORE_COMMIT || point == AFTER_COMMIT) {
+                    runner.commitMigration(target)
+                    if (point == AFTER_COMMIT) haltAfterSync()
+                } else {
+                    runner.prepareForRuntime(target)
                 }
-            } else {
-                StaticStoreContainer.withMigratedDiskStore(
-                    Path.of(args[0]), "schema-evolution", "admin", "password", DiskStartupMode.MIGRATE_EXISTING,
-                    DiskStartupAssurances(true, true, true), listOf(script), autoIndexSimpleProperties = false,
-                ) { error("Unexpected service publication before the requested process stop") }
             }
             error("Unexpected completion before the requested process stop")
         }
