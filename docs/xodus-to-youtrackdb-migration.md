@@ -299,13 +299,85 @@ val report = importXodus(
 
 The target's base directory must already exist and the named database path must be absent. Match the exact existing Xodus store name, not just its environment directory. Use `preflightXodus(source, options, mapPropertyName)` for an advisory source-only report. Inline preflight is off by default and prevents target creation on blockers. It checks mapped names and scalar/set values but does not read all payload bytes, resolve all link targets or prove that application indexes will build.
 
+### Typed renames and replacements
+
+For rules scoped to a concrete source entity type and field kind, use the typed overload instead of `mapPropertyName`:
+
+```kotlin
+import jetbrains.exodus.migrate.*
+
+val mappings = TypedMigrationMappings(
+    names = mapOf(
+        MigrationFieldKey("Issue", MigrationFieldKind.PROPERTY, "oldState") to "state",
+        MigrationFieldKey("Issue", MigrationFieldKind.LINK, "assignedTo") to "assignee",
+        MigrationFieldKey("Issue", MigrationFieldKind.BLOB, "oldBody") to "body",
+    ),
+    strings = mapOf(MigrationStringKey("Issue", "oldState", "waiting") to "pending"),
+)
+val options = XodusImportOptions(preflight = true, validateBlobs = true)
+// For a standalone check instead: preflightXodus(source, mappings, options)
+val report = importXodus(source, target, mappings, scripts = releaseMigrationCatalog, options = options)
+```
+
+Rules are snapshotted. They match exact **original** stored type and field names, without inheritance or chaining.
+A value rule compares the original scalar string before conversion. It never rewrites set members, binary bytes
+or TEXT contents. `BLOB` renames either kind of payload. Map both directions of a renamed pair, including
+the concrete parent and child types for ownership. The importer translates stored ownership hints, not the
+contents of arbitrary string properties. Use the model's stored names, not generated edge class names.
+
+Destinations must exist in the registered model. Unmatched rules have no effect. Two different source properties,
+payloads or links cannot be merged into the same slot on one record. Swapping names is possible if neither final
+slot conflicts. An explicit replacement cannot be hidden behind a blob. `skipObsoleteData` does not permit a
+matched rule to silently discard a value at an unknown destination.
+
+Preflight remains **off by default**, including with typed mappings. It checks mapped row metadata and link
+names without opening blob streams. Copy performs the required checks regardless of preflight or comparison
+settings. With preflight off a late mapping error can leave earlier batches committed, but no usable baseline.
+Do not run both standalone and inline preflight unless two scans are intended.
+
+### Moving from the provider-based typed API
+
+Keep `TypedMigrationMappings` and its rule keys. Replace `launchTypedMigration` and the open-store
+`copyTypedMigration` / `checkTypedMigration` pair with `importXodus` and a `FreshDiskTarget`. Do not open or
+pre-create the target. Checks now run inside the same import before the baseline, not through a handle returned
+to the caller. For automatic discovery use `importXodusIfPresent(source, target, mappings, scripts, options)`;
+only confirmed source absence returns `null` without accessing the target. An incorrect store name or failure
+to read an existing source is not absence. The default batch size is 100 (edge batches count edges), and
+`XodusSource.memoryUsagePercentage` defaults to 50. Set these explicitly to reproduce a different configuration.
+
+### Payload failures and verification
+
+`allowSourceBlobOpenFailure` defaults to `false`. Enable it only if loss of optional payloads is acceptable.
+Only an unavailable source stream at open can be skipped. A required payload, invalid metadata, cancellation,
+failure after opening a stream, length mismatch, corrupt TEXT, missing target when the source opens, or
+different bytes still fail. An empty stream is a present value. A skipped source is tried again during requested
+verification; a recovered stream requires a matching destination even if copy skipped it.
+
+| `validateDataAfterMigration` | `validateBlobs` | Post-copy comparison |
+|---|---|---|
+| `true` | omitted or `true` | Ordinary data and payloads |
+| `true` | `false` | Ordinary data only |
+| `false` | `true` | Payloads only |
+| `false` | omitted or `false` | Neither |
+
+`verifyReciprocalLinks` is independent. Disabling comparison never disables copy-time validation or the final
+schema, index and history checks. The payload comparison reads source bytes in chunks; writing still requires
+one materialized payload, and the engine can materialize target bytes when reading.
+
+Check `report.comparison` (non-blob data), `report.blobComparison` and `report.reciprocalVerification` separately.
+`copiedProperties` and `copiedBlobs` count committed application values, not generated helpers. `verifiedBlobs`
+counts matches. `skippedSourceBlobs` and `skippedVerificationBlobs` count separate acquisition failures.
+An enabled payload comparison with any such skips is `INCOMPLETE`; a disabled one is `SKIPPED`, even if the
+copy had omissions. An explicitly authorized incomplete import can commit a baseline. **Baseline completion
+does not certify complete data.** Inspect the counts and `omissions` before accepting the target.
+
 ### What gets copied
 
 - DNQ commits the modeled classes, fields (including generated fields), and typed links before copying any data. It preserves original entity IDs and saved counters, including reservations beyond the last live row. New model classes receive IDs above the source watermark.
 - `mapPropertyName` must be pure and deterministic. It maps ordinary property names, not types, payload names or links. Colliding outputs and incompatible inputs fail. A same-name blob wins on a payload field; a collision on a scalar field fails. Sets are checked member by member; values that would merge distinct members fail.
 - Binary and TEXT bytes are preserved. Classic Xodus can store empty TEXT as zero bytes; it stays empty, not null. A partial modified-UTF chunk header or body fails, even when comparison is off.
 - Unknown types, values and links fail by default. `skipObsoleteData = true` explicitly permits omissions. It does not excuse known type conflicts, collisions, missing surviving required links or orphaned children. Findings report omission and warning counts by reason and stored name, with bounded example IDs and no raw values.
-- `validateDataAfterMigration` defaults to `true` and compares the mapped copy. `verifyReciprocalLinks` defaults to `false` and independently checks the selected reciprocal relationships. Comparison alone can accept a faithful copy of asymmetric source links. DNQ never fabricates the missing inverse.
+- Comparison defaults to enabled for both ordinary data and payloads. `verifyReciprocalLinks` defaults to `false` and independently checks the selected reciprocal relationships. Comparison alone can accept a faithful copy of asymmetric source links. DNQ never fabricates the missing inverse.
 - Vertex and edge writes commit in bounded batches (default `entitiesPerTransaction = 100`). A completed copy is not ready until final constraints and application indexes are confirmed and the baseline is committed.
 
 ### Baseline and handoff

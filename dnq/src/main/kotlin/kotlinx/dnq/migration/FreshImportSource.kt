@@ -41,13 +41,20 @@ data class FreshImportOptions(
     val verifyReciprocalLinks: Boolean = false,
     val entitiesPerTransaction: Int = 100,
     val autoIndexSimpleProperties: Boolean = YTDBDatabaseParams.defaultAutoIndexSimpleProperties,
+    /** Null follows validateDataAfterMigration, including when copying options with different settings. */
+    val validateBlobs: Boolean? = null,
+    /** Explicitly accept incomplete optional payloads on a qualifying source stream open failure. */
+    val allowSourceBlobOpenFailure: Boolean = false,
 ) {
     init { require(entitiesPerTransaction > 0) { "Import batch size must be positive" } }
 }
 
 data class ImportFinding(val reason: String, val storedName: String, val count: Long, val exampleIds: List<ImportId>)
 data class ImportPreflightReport(val blockers: List<ImportFinding>, val warnings: List<ImportFinding>, val rows: Long)
-enum class ImportCheckStatus { SKIPPED, PASSED, FAILED }
+enum class ImportCheckStatus { SKIPPED, PASSED, INCOMPLETE, FAILED }
+
+/** Select only the source data needed by one traversal; verification never reuses a copy-time stream. */
+enum class ImportRowPass { PREFLIGHT, COPY, VERIFY_FIELDS, VERIFY_BLOBS, VERIFY_ALL }
 
 /** A blocked inline preflight never creates a target. The report contains no source values. */
 class ImportPreflightRejected(val report: ImportPreflightReport) :
@@ -63,11 +70,23 @@ class FreshImportFailed internal constructor(
     val comparison: ImportCheckStatus,
     val reciprocalVerification: ImportCheckStatus,
     val baselineCommitted: Boolean,
-    target: FreshDiskTarget,
+    val blobComparison: ImportCheckStatus,
+    val copiedProperties: Long,
+    val copiedBlobs: Long,
+    val skippedSourceBlobs: Long,
+    val verifiedBlobs: Long,
+    val skippedVerificationBlobs: Long,
     cause: Throwable,
-) : IllegalStateException("Xodus import failed during $phase for ${target.directory}/${target.databaseName}; " +
+) : IllegalStateException("Xodus import failed during $phase; " +
     "committed vertex batches: $vertexBatches ($rowsCommitted rows), edge batches: $edgeBatches ($edgesCommitted edges), " +
-    "baseline confirmed: $baselineCommitted", cause)
+    "baseline confirmed: $baselineCommitted", cause) {
+    /** Source adapters can replace foreign exceptions without losing durable progress or exposing store paths. */
+    fun withSafeCause(cause: Throwable) = FreshImportFailed(
+        phase, rowsCommitted, vertexBatches, edgesCommitted, edgeBatches, comparison, reciprocalVerification,
+        baselineCommitted, blobComparison, copiedProperties, copiedBlobs, skippedSourceBlobs,
+        verifiedBlobs, skippedVerificationBlobs, cause,
+    )
+}
 
 data class FreshImportReport(
     val rows: Long,
@@ -80,6 +99,12 @@ data class FreshImportReport(
     val omissions: List<ImportFinding>,
     val durations: Map<String, Duration>,
     val baselineCommitted: Boolean,
+    val blobComparison: ImportCheckStatus,
+    val copiedProperties: Long,
+    val copiedBlobs: Long,
+    val skippedSourceBlobs: Long,
+    val verifiedBlobs: Long,
+    val skippedVerificationBlobs: Long,
 )
 
 /** An ordinary property mapper cannot claim a generated field. */
@@ -93,7 +118,7 @@ interface FreshImportSource {
     val identity: SourceIdentityMetadata
 
     /** Traverse exact selected types. Consume each batch before closing the source read scope. */
-    fun visitRows(types: Set<String>, batchSize: Int, inspectLinks: Boolean, visit: (List<ImportRow>) -> Unit)
+    fun visitRows(types: Set<String>, batchSize: Int, pass: ImportRowPass, visit: (List<ImportRow>) -> Unit)
 
     /** Save handles only after DNQ's vertex transaction commits. */
     fun recordCommitted(rows: List<ImportRow>, references: List<ImportReference>)
@@ -111,7 +136,8 @@ data class ImportId(val type: String, val typeId: Int, val localId: Long)
 sealed interface ImportReference { val id: ImportId }
 internal data class ImportRecord(override val id: ImportId, val rid: RID) : ImportReference
 
-class ImportPayload(val size: Long?, val open: () -> InputStream)
+/** Null denotes a source-adapter classified open failure, never an empty stream or a read failure. */
+class ImportPayload(val size: Long?, val open: () -> InputStream?)
 
 data class ImportRoleHints(val parentToChild: Any?, val childToParent: Any?)
 
@@ -122,6 +148,10 @@ class ImportRow(
     val payloads: Map<String, ImportPayload>,
     val linkNames: Set<String> = emptySet(),
     val invalidMappedField: String? = null,
+    /** Applied destinations may not silently disappear under skipObsoleteData. */
+    val appliedProperties: Set<String> = emptySet(),
+    val appliedPayloads: Set<String> = emptySet(),
+    val appliedLinks: Set<String> = emptySet(),
 )
 
 class ImportLinkRow(val source: ImportReference, val links: List<ImportLinks>, val hints: ImportRoleHints)
@@ -130,6 +160,7 @@ class ImportLinks(
     val targets: List<ImportReference>,
     val removedTargets: Int = 0,
     val omittedTargets: Int = 0,
+    val applied: Boolean = false,
 )
 
 internal class ImportFindings {

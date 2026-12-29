@@ -90,6 +90,61 @@ class XodusImportOwnershipTest {
         rejectOwnership("hint")
     }
 
+    @Test
+    fun bothRenamedEndsAndConcreteParentRoleHintsSurviveColdReopen() = fixture {
+        seed(current = false)
+        closeSource()
+        val mappings = ownershipRenames()
+        val result = importXodus(source, target, mappings,
+            options = XodusImportOptions(entitiesPerTransaction = 1, autoIndexSimpleProperties = false,
+                verifyReciprocalLinks = true))
+        assertEquals(2L, result.rows)
+        assertEquals(2L, result.edges)
+        withRuntime { store ->
+            store.transactional {
+                val memo = Memo.all().toList().single()
+                val folder = Folder.all().toList().single()
+                assertEquals("items", memo.entity.getProperty(CHILDREN_HINT))
+                assertEquals("container", memo.entity.getProperty(PARENT_HINT))
+                assertEquals(folder, memo.folder)
+                assertNull(memo.archive)
+                assertEquals(memo, folder.current.toList().single())
+                assertTrue(folder.archived.toList().isEmpty())
+                folder.delete()
+            }
+        }
+        withRuntime { store ->
+            store.transactional(readonly = true) {
+                assertTrue(Memo.all().toList().isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun renamingOnlyOneEndCannotReinterpretOriginalOwnershipHints() = fixture {
+        seed(current = false)
+        closeSource()
+        val incomplete = TypedMigrationMappings(names = mapOf(
+            MigrationFieldKey("Memo", MigrationFieldKind.LINK, "oldContainer") to "container"
+        ))
+        val failure = assertFails {
+            importXodus(source, target, incomplete, options = XodusImportOptions(
+                skipObsoleteData = true, preflight = false, validateDataAfterMigration = false,
+                entitiesPerTransaction = 1, autoIndexSimpleProperties = false))
+        }
+        val rejected = kotlin.test.assertIs<kotlinx.dnq.migration.FreshImportFailed>(failure)
+        assertEquals("links", rejected.phase)
+        assertEquals(2L, rejected.rowsCommitted)
+        assertTrue(!rejected.baselineCommitted)
+        assertFails { withRuntime { } }
+        assertSourceRemains()
+    }
+
+    private fun ownershipRenames() = TypedMigrationMappings(names = mapOf(
+        MigrationFieldKey("Memo", MigrationFieldKind.LINK, "oldContainer") to "container",
+        MigrationFieldKey("Folder", MigrationFieldKind.LINK, "pastItems") to "items",
+    ))
+
     private fun fixture(block: ApplicationImportFixture.() -> Unit) = withImportModel(Folder, Document, Memo) {
         ApplicationImportFixture(temporary).use(block)
     }

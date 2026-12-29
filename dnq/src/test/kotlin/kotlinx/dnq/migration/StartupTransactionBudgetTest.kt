@@ -160,7 +160,7 @@ class StartupTransactionBudgetTest {
         private val references = mutableMapOf<ImportId, ImportReference>()
         override val identity = SourceIdentityMetadata(mapOf("BudgetEntry" to 7), 12, mapOf("BudgetEntry" to 9L), emptyMap())
 
-        override fun visitRows(types: Set<String>, batchSize: Int, inspectLinks: Boolean, visit: (List<ImportRow>) -> Unit) {
+        override fun visitRows(types: Set<String>, batchSize: Int, pass: ImportRowPass, visit: (List<ImportRow>) -> Unit) {
             for (batch in rows.chunked(batchSize)) visit(batch)
         }
 

@@ -55,7 +55,54 @@ fun importXodus(
     options: XodusImportOptions = XodusImportOptions(),
     mapPropertyName: (String) -> String = { it },
 ): FreshImportReport {
+    requireLosslessSourcePath(source.directory)
+    requireSeparateImportPaths(source, target)
+    return withXodusSource(source, mapPropertyName, allowSourceBlobOpenFailure = options.allowSourceBlobOpenFailure) { adapter ->
+        importFreshDisk(adapter, target, scripts, options)
+    }
+}
+
+/** Typed mappings are applied by the same schema-first importer; no target provider is borrowed. */
+fun importXodus(
+    source: XodusSource,
+    target: FreshDiskTarget,
+    mappings: TypedMigrationMappings,
+    scripts: List<Migration> = emptyList(),
+    options: XodusImportOptions = XodusImportOptions(),
+): FreshImportReport = typedImportBoundary {
+    importTypedXodus(source, target, mappings, scripts, options)
+}
+
+private fun importTypedXodus(
+    source: XodusSource,
+    target: FreshDiskTarget,
+    mappings: TypedMigrationMappings,
+    scripts: List<Migration>,
+    options: XodusImportOptions,
+): FreshImportReport {
+    requireLosslessSourcePath(source.directory)
+    requireSeparateImportPaths(source, target)
+    return withXodusSource(source, { it }, mappings, options.allowSourceBlobOpenFailure) { adapter ->
+        importFreshDisk(adapter, target, scripts, options)
+    }
+}
+
+/** Unlike strict [importXodus], proven absence returns null without touching the target. */
+fun importXodusIfPresent(
+    source: XodusSource,
+    target: FreshDiskTarget,
+    mappings: TypedMigrationMappings,
+    scripts: List<Migration> = emptyList(),
+    options: XodusImportOptions = XodusImportOptions(),
+): FreshImportReport? = typedImportBoundary {
+    requireLosslessSourcePath(source.directory)
+    if (!hasXodusSourceLogs(source.directory)) null
+    else importTypedXodus(source, target, mappings, scripts, options)
+}
+
+private fun requireSeparateImportPaths(source: XodusSource, target: FreshDiskTarget) {
     val sourcePath = source.directory.toRealPath()
+    requireLosslessSourcePath(sourcePath)
     val targetBase = target.directory.toRealPath()
     val targetPath = targetBase.resolve(target.databaseName).normalize()
     val blobVault = sourcePath.resolve("blobs")
@@ -64,8 +111,21 @@ fun importXodus(
     require(inputs.none { it.startsWith(targetPath) || targetPath.startsWith(it) }) {
         "Xodus source, blob vault and target paths must not overlap"
     }
-    return withXodusSource(source, mapPropertyName) { adapter ->
-        importFreshDisk(adapter, target, scripts, options)
+}
+
+private fun requireLosslessSourcePath(directory: Path) {
+    val absolute = directory.toAbsolutePath()
+    require(absolute.toFile().toPath() == absolute) { "Xodus source path cannot be represented without loss" }
+}
+
+private fun hasXodusSourceLogs(directory: Path): Boolean {
+    if (Files.notExists(directory, LinkOption.NOFOLLOW_LINKS)) return false
+    require(Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) { "Xodus source is not a directory" }
+    return Files.newDirectoryStream(directory) { it.fileName.toString().endsWith(".xd", ignoreCase = true) }.use { logs ->
+        logs.any {
+            require(Files.isRegularFile(it, LinkOption.NOFOLLOW_LINKS)) { "Xodus log is not a regular file" }
+            true
+        }
     }
 }
 
@@ -74,13 +134,28 @@ fun preflightXodus(
     source: XodusSource,
     options: XodusImportOptions = XodusImportOptions(),
     mapPropertyName: (String) -> String = { it },
-): ImportPreflightReport = withXodusSource(source, mapPropertyName) { adapter ->
+): ImportPreflightReport = withXodusSource(source, mapPropertyName,
+    allowSourceBlobOpenFailure = options.allowSourceBlobOpenFailure) { adapter ->
     preflightFreshImport(adapter, options)
+}
+
+/** Typed preflight is advisory, uses the same source projection, and opens no target. */
+fun preflightXodus(
+    source: XodusSource,
+    mappings: TypedMigrationMappings,
+    options: XodusImportOptions = XodusImportOptions(),
+): ImportPreflightReport = typedImportBoundary {
+    requireLosslessSourcePath(source.directory)
+    withXodusSource(source, { it }, mappings, options.allowSourceBlobOpenFailure) { adapter ->
+        preflightFreshImport(adapter, options)
+    }
 }
 
 private fun <T> withXodusSource(
     source: XodusSource,
     mapPropertyName: (String) -> String,
+    mappings: TypedMigrationMappings? = null,
+    allowSourceBlobOpenFailure: Boolean = false,
     action: (XodusToOrientDataMigrator) -> T,
 ): T {
     require(source.storeName.isNotBlank()) { "Xodus store name must not be blank" }
@@ -95,7 +170,8 @@ private fun <T> withXodusSource(
             "Xodus source directory contains no environment log: ${source.directory}"
         }
     }
-    val resources = MigrationResources()
+    requireLosslessSourcePath(source.directory.toRealPath())
+    val resources = MigrationResources(mappings != null)
     var failure: Throwable? = null
     var result: T? = null
     try {
@@ -110,27 +186,35 @@ private fun <T> withXodusSource(
                 require(cipherKey == null) { "Unexpected Xodus cipher key in environment defaults" }
             }
             memoryUsagePercentage = source.memoryUsagePercentage
-        })) { it.close() }
+        }), "source environment close") { it.close() }
         val transaction = environment.beginReadonlyTransaction()
-        try {
+        withMigrationRelease(transaction::abort) {
             require(environment.storeExists("${source.storeName}.entity.types", transaction)) {
                 "Xodus named store is absent: ${source.storeName}"
             }
-        } finally {
-            transaction.abort()
         }
-        val store = resources.own(PersistentEntityStores.newInstance(environment, source.storeName)) { it.close() }
+        val store = resources.own(PersistentEntityStores.newInstance(environment, source.storeName),
+            "source store close") { it.close() }
         store.withReadonlyTx { tx ->
             require(tx.entityTypes.isNotEmpty()) { "Xodus named store has no entity types: ${source.storeName}" }
         }
-        result = action(XodusToOrientDataMigrator(store, mapPropertyName))
+        if (Thread.currentThread().isInterrupted) throw InterruptedException("Xodus import interrupted")
+        result = action(XodusToOrientDataMigrator(store, mapPropertyName,
+            mappings = mappings, allowSourceBlobOpenFailure = allowSourceBlobOpenFailure))
     } catch (problem: Throwable) {
         failure = problem
     }
-    resources.release(failure)?.let {
-        val completed = result as? FreshImportReport
-        if (failure == null && completed?.baselineCommitted == true) throw XodusImportReleaseException(completed, it)
-        throw it
+    val releaseFailure = resources.release(failure)
+    val completed = result as? FreshImportReport
+    if (releaseFailure != null) {
+        if (failure == null && completed?.baselineCommitted == true)
+            throw XodusImportReleaseException(completed, releaseFailure)
+        throw releaseFailure
+    }
+    if (Thread.currentThread().isInterrupted) {
+        val interruption = InterruptedException("Xodus import interrupted after source release")
+        if (completed?.baselineCommitted == true) throw XodusImportReleaseException(completed, interruption)
+        throw interruption
     }
     @Suppress("UNCHECKED_CAST")
     return result as T

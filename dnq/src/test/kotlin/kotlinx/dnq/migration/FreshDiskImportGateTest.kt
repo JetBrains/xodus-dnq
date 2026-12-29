@@ -108,6 +108,85 @@ class FreshDiskImportGateTest : SchemaEvolutionTestBase() {
         assertEquals(1, calls)
     }
 
+    @Test
+    fun blobOnlyVerificationRejectsDifferentBytesAtTheSameLengthAndClosesSource() = isolated {
+        install(Root, Leaf, Target)
+        val closed = mutableListOf<ImportRowPass>()
+        val rows = Rows { pass ->
+            ImportPayload(3) {
+                val data = if (pass == ImportRowPass.COPY) byteArrayOf(1, 2, 3) else byteArrayOf(1, 9, 3)
+                object : java.io.ByteArrayInputStream(data) {
+                    override fun close() { closed += pass; super.close() }
+                }
+            }
+        }
+        val failure = assertFailsWith<FreshImportFailed> {
+            importFreshDisk(rows, request(), emptyList(), options.copy(validateDataAfterMigration = false, validateBlobs = true))
+        }
+        assertEquals(listOf(ImportRowPass.COPY, ImportRowPass.VERIFY_BLOBS), closed)
+        assertEquals(ImportCheckStatus.SKIPPED, failure.comparison)
+        assertEquals(ImportCheckStatus.FAILED, failure.blobComparison)
+        assertEquals(1L, failure.copiedBlobs)
+        assertEquals(0L, failure.verifiedBlobs)
+        assertFalse(failure.baselineCommitted)
+        readDisk { assertNull(it.schema.getClass(ScalarMigrationScripts.HISTORY_CLASS)) }
+    }
+
+    @Test
+    fun aRecoveredSourceStreamStillRequiresTheCommittedTargetPayload() = isolated {
+        install(Root, Leaf, Target)
+        val rows = Rows { pass ->
+            ImportPayload(0) { if (pass == ImportRowPass.COPY) null else byteArrayOf().inputStream() }
+        }
+        val failure = assertFailsWith<FreshImportFailed> {
+            importFreshDisk(rows, request(), emptyList(), options.copy(allowSourceBlobOpenFailure = true))
+        }
+        assertEquals(1L, failure.skippedSourceBlobs)
+        assertEquals(0L, failure.skippedVerificationBlobs)
+        assertEquals(ImportCheckStatus.FAILED, failure.blobComparison)
+        assertTrue("Missing payload" in failure.cause?.message.orEmpty(), "$failure")
+        readDisk { assertNull(it.schema.getClass(ScalarMigrationScripts.HISTORY_CLASS)) }
+    }
+
+    @Test
+    fun nonBlobCheckDoesNotReopenPayloadAndOptInCannotHideAShortRead() = isolated {
+        install(Root, Leaf, Target)
+        val opens = mutableListOf<ImportRowPass>()
+        val source = Rows { pass -> ImportPayload(1) { opens += pass; byteArrayOf(42).inputStream() } }
+        val selected = options.copy(preflight = true, validateBlobs = false, allowSourceBlobOpenFailure = true)
+        val report = importFreshDisk(source, request(), emptyList(), selected)
+        assertEquals(listOf(ImportRowPass.COPY), opens)
+        assertEquals(ImportCheckStatus.PASSED, report.comparison)
+        assertEquals(ImportCheckStatus.SKIPPED, report.blobComparison)
+        val short = Rows { ImportPayload(2) { byteArrayOf(42).inputStream() } }
+        val failure = assertFailsWith<FreshImportFailed> {
+            val other = FreshDiskTarget(folder.root.toPath(), "short", "admin", "password", request().assurances)
+            importFreshDisk(short, other, emptyList(), selected.copy(validateDataAfterMigration = false))
+        }
+        assertEquals("vertices", failure.phase)
+        assertEquals(0L, failure.rowsCommitted)
+        assertEquals(0L, failure.copiedBlobs)
+        assertTrue("Payload length mismatch" in failure.cause?.message.orEmpty())
+    }
+
+    @Test
+    fun blobComparisonChecksCompanionsEvenWhenBytesMatch() = isolated {
+        install(Root, Leaf, Target)
+        val rows = Rows { ImportPayload(1) { byteArrayOf(7).inputStream() } }
+        val failure = assertFailsWith<FreshImportFailed> {
+            importFreshDisk(rows, request(), emptyList(), options) { boundary, target ->
+                if (boundary == FreshImportBoundary.COPY_COMMITTED) target.inTransaction { db ->
+                    db.activeTransaction.query("select from GateLeaf").use {
+                        it.vertexStream().findFirst().orElseThrow().setProperty(blobSizeProperty("binary"), 2L)
+                    }
+                }
+            }
+        }
+        assertEquals(ImportCheckStatus.FAILED, failure.blobComparison)
+        assertTrue("Payload mismatch" in failure.cause?.message.orEmpty())
+        assertFalse(failure.baselineCommitted)
+    }
+
     private fun bindingRefuses(message: String, alter: DatabaseSessionEmbedded.() -> Unit) = isolated {
         install(Root, Leaf, Target)
         val source = Rows()
@@ -134,7 +213,7 @@ class FreshDiskImportGateTest : SchemaEvolutionTestBase() {
     private fun request() = FreshDiskTarget(folder.root.toPath(), "schema-evolution", "admin", "password",
         DiskStartupAssurances(true, true, true))
 
-    private class Rows : FreshImportSource {
+    private class Rows(private val binary: (ImportRowPass) -> ImportPayload? = { null }) : FreshImportSource {
         private val leaf = ImportId("GateLeaf", 0, 0)
         private val target = ImportId("GateTarget", 3, 0)
         private val references = mutableMapOf<ImportId, ImportReference>()
@@ -143,9 +222,10 @@ class FreshDiskImportGateTest : SchemaEvolutionTestBase() {
         override val identity = SourceIdentityMetadata(mapOf(leaf.type to leaf.typeId, target.type to target.typeId),
             4, mapOf(leaf.type to 0L, target.type to 0L), emptyMap())
 
-        override fun visitRows(types: Set<String>, batchSize: Int, inspectLinks: Boolean, visit: (List<ImportRow>) -> Unit) {
+        override fun visitRows(types: Set<String>, batchSize: Int, pass: ImportRowPass, visit: (List<ImportRow>) -> Unit) {
             visited = true
-            visit(listOf(ImportRow(leaf, mapOf("title" to "first"), emptyMap(), setOf("first"))))
+            val payloads = binary(pass)?.let { mapOf("binary" to it) }.orEmpty()
+            visit(listOf(ImportRow(leaf, mapOf("title" to "first"), payloads, setOf("first"))))
             visit(listOf(ImportRow(target, emptyMap(), emptyMap(), setOf("second"))))
         }
 

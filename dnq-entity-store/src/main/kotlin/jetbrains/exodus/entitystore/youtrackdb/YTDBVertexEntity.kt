@@ -317,8 +317,8 @@ open class YTDBVertexEntity(
     override fun getBlobNames(): List<String> {
         requireActiveTx()
         return allPropertyNames()
-            .filter { it.endsWith(BLOB_SIZE_PROPERTY_NAME_SUFFIX) }
-            .map { it.substring(1).substringBefore(BLOB_SIZE_PROPERTY_NAME_SUFFIX) }
+            .filter { it.startsWith('_') && it.length > BLOB_SIZE_PROPERTY_NAME_SUFFIX.length && it.endsWith(BLOB_SIZE_PROPERTY_NAME_SUFFIX) }
+            .map { it.substring(1, it.length - BLOB_SIZE_PROPERTY_NAME_SUFFIX.length) }
             .toList()
     }
 

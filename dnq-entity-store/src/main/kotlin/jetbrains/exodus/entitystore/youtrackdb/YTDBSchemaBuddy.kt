@@ -400,7 +400,10 @@ fun DatabaseSessionEmbedded.createSequencesIfAbsent(sequenceStarts: Map<String, 
     val missing = sequenceStarts.filterKeys { sequences.getSequence(it) == null }
     if (missing.isEmpty()) return
 
-    copy().use { sideSession ->
+    val side = copy()
+    check(side !== this) { "Sequence creation needs a separate session" }
+    side.use { sideSession ->
+        check(!sideSession.isTxActive) { "Sequence creation needs an idle side session" }
         val sideSequences = sideSession.metadata.sequenceLibrary
         try {
             sideSession.withTx {
@@ -421,9 +424,12 @@ fun DatabaseSessionEmbedded.createSequencesIfAbsent(sequenceStarts: Map<String, 
              * batch makes the recovery worth doing explicitly.
              */
             try {
+                // A failed begin/rollback can leave a transaction active. Never publish its
+                // uncommitted view via the shared cache, or use the caller's schema writer.
+                check(!sideSession.isTxActive) { "Sequence cache recovery requires an idle side session" }
                 sideSequences.load()
             } catch (reloadException: Throwable) {
-                e.addSuppressed(reloadException)
+                if (e !== reloadException) e.addSuppressed(reloadException)
             }
             throw e
         }

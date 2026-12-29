@@ -116,6 +116,7 @@ internal fun <T> withDiskMigrationTarget(
     // real base, and never let a symlink or an unrelated directory be treated as a fresh creation.
     val base = baseDirectory.toRealPath()
     require(Files.isDirectory(base)) { "$request requires an existing base directory" }
+    require(Path.of(base.toString()) == base) { "Database base path cannot be represented without loss" }
     val path = base.resolve(name)
     val attributes = path.attributesOrNull()
     val create = attributes == null && (mode == DiskStartupMode.CREATE_ONLY || mode == DiskStartupMode.CREATE_OR_MIGRATE)

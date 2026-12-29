@@ -69,8 +69,13 @@ internal class ImportLinkWriter(private val plan: MigrationSchemaPlan, private v
 
     /** Preflight does not resolve targets or open a target transaction. */
     fun inspect(row: ImportRow, blockers: ImportFindings, warnings: ImportFindings) {
-        for (name in row.linkNames) if (byType[row.id.type]?.containsKey(name) != true) {
-            (if (options.skipObsoleteData) warnings else blockers).add("Unknown link", name, row.id)
+        val ends = byType[row.id.type].orEmpty()
+        for (name in row.linkNames) if (name !in ends) {
+            (if (name in row.appliedLinks || !options.skipObsoleteData) blockers else warnings)
+                .add("Unknown link", name, row.id)
+        }
+        for (name in row.appliedLinks) if (name !in ends && name !in row.linkNames) {
+            blockers.add("Unknown mapped link", name, row.id)
         }
     }
 
@@ -89,7 +94,7 @@ internal class ImportLinkWriter(private val plan: MigrationSchemaPlan, private v
             check(seenNames.add(link.name)) { "Duplicate link name ${source.id} ${link.name}" }
             val end = ends[link.name]
             if (end == null) {
-                check(options.skipObsoleteData) { "Unmapped link ${source.id} ${link.name}" }
+                check(options.skipObsoleteData && !link.applied) { "Unmapped link ${source.id} ${link.name}" }
                 warnings.add("Unknown link", link.name, source.id, 1L + link.targets.size)
                 if (hints.childToParent == link.name) filteredHintedRole = true
                 continue
@@ -108,12 +113,7 @@ internal class ImportLinkWriter(private val plan: MigrationSchemaPlan, private v
             var count = 0
             for (reference in link.targets) {
                 if (!distinct.add(reference.id)) continue
-                val target = record(reference)
-                val targetType = types[target.id.type]
-                check(targetType != null && !targetType.isAbstract &&
-                    (target.id.type == end.binding.use.target || end.binding.use.target in targetType.ancestors)) {
-                    "Invalid target ${target.id} for ${source.id} ${link.name}"
-                }
+                val target = checkedTarget(source, link.name, end, reference)
                 edges.add(EdgeWrite(source, target, end))
                 count++
                 if (end.group.ownership != null && end.binding === end.group.primary) {
@@ -142,6 +142,16 @@ internal class ImportLinkWriter(private val plan: MigrationSchemaPlan, private v
             warnings.add("Filtered ownership hints", source.id.type, source.id)
         }
         return Prepared(edges, if (owner == null) null else RoleWrite(owner.primary, parentToChild!!, childToParent!!))
+    }
+
+    private fun checkedTarget(source: ImportRecord, name: String, end: End, reference: ImportReference): ImportRecord {
+        val target = record(reference)
+        val targetType = types[target.id.type]
+        check(targetType != null && !targetType.isAbstract &&
+            (target.id.type == end.binding.use.target || end.binding.use.target in targetType.ancestors)) {
+            "Invalid target ${target.id} for ${source.id} $name"
+        }
+        return target
     }
 
     /** Batch by actual edges. A zero-edge source still receives every shape and minimum check. */
@@ -209,19 +219,25 @@ internal class ImportLinkWriter(private val plan: MigrationSchemaPlan, private v
                     val vertex = tx.loadVertex(from.rid) as VertexEntityImpl
                     val expected = hashMapOf<String, MutableSet<RID>>()
                     for (link in row.links) {
-                        val end = byType[from.id.type]?.get(link.name) ?: continue
+                        val end = byType[from.id.type]?.get(link.name)
+                        if (end == null) {
+                            check(options.skipObsoleteData && !link.applied) { "Unmapped link ${from.id} ${link.name}" }
+                            continue
+                        }
                         val wanted = expected.getOrPut(end.binding.label) { hashSetOf() }
-                        for (reference in link.targets) wanted.add(record(reference).rid)
+                        for (reference in link.targets) {
+                            wanted.add(checkedTarget(from, link.name, end, reference).rid)
+                        }
                     }
                     var ownership: RelationshipGroup? = null
                     for (end in byType[from.id.type].orEmpty().values) {
                         val label = end.binding.label
-                        val wanted = expected[label].orEmpty()
-                        var actual = 0
+                        val wanted = expected[label]
+                        var actual = 0L
                         val pairs = vertex.bag("out_$label")?.iterator()
                         while (pairs != null && pairs.hasNext()) {
                             val peer = pairs.next().secondaryRid()
-                            check(peer in wanted) { "Unexpected copied edge ${from.id} $label -> $peer" }
+                            check(wanted?.remove(peer) == true) { "Unexpected or duplicate copied edge ${from.id} $label -> $peer" }
                             actual++
                             if (inverses != null && end.group.reciprocal != null && end.binding === end.group.primary) {
                                 val opposite = end.group.reciprocal.label
@@ -229,9 +245,9 @@ internal class ImportLinkWriter(private val plan: MigrationSchemaPlan, private v
                                 session.requireInverse(end.group, index, from.rid, peer)
                             }
                         }
-                        check(actual == wanted.size) { "Link mismatch on ${from.id} $label: $actual vs ${wanted.size}" }
+                        check(wanted.isNullOrEmpty()) { "Missing copied edges on ${from.id} $label: ${wanted?.size}" }
                         if (verifyReciprocal) counts[label] = counts.getOrDefault(label, 0L) + actual
-                        if (actual != 0 && end.group.ownership != null && end.binding === end.group.primary) ownership = end.group
+                        if (actual != 0L && end.group.ownership != null && end.binding === end.group.primary) ownership = end.group
                     }
                     val role = ownership?.ownership
                     check(vertex.getProperty<String>(PARENT_TO_CHILD_FIELD) == role?.parentToChild &&

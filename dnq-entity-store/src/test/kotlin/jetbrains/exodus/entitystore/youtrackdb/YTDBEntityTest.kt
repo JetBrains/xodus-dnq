@@ -547,7 +547,7 @@ class YTDBEntityTest : OTestMixin {
         youTrackDb.withStoreTx {
             issue.setBlob("blob1", ByteArrayInputStream(byteArrayOf(0x01, 0x02, 0x03)))
             issue.setBlob("blob2", ByteArrayInputStream(byteArrayOf(0x04, 0x05, 0x06)))
-            issue.setBlob("blob3", ByteArrayInputStream(byteArrayOf(0x07, 0x08, 0x09)))
+            issue.setBlob("invoice_blob_size_v2", ByteArrayInputStream(byteArrayOf(0x07, 0x08, 0x09)))
             issue.setProperty("version", 99)
         }
 
@@ -555,7 +555,7 @@ class YTDBEntityTest : OTestMixin {
             val blobNames = issue.getBlobNames()
             assertTrue(blobNames.contains("blob1"))
             assertTrue(blobNames.contains("blob2"))
-            assertTrue(blobNames.contains("blob3"))
+            assertTrue(blobNames.contains("invoice_blob_size_v2"))
             assertEquals(3, blobNames.size)
         }
     }

@@ -18,7 +18,7 @@ package kotlinx.dnq.migration
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
-import com.jetbrains.youtrackdb.internal.core.record.impl.RecordBytes
+import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import jetbrains.exodus.query.metadata.PropertyType as ModelPropertyType
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity
 
@@ -94,7 +94,8 @@ internal class ImportScalarWriter(private val plan: MigrationSchemaPlan, private
             if (name in row.payloads) {
                 if (payloadField(row.id.type, name) == null) issue(blockers, "scalar/payload collision", row, name)
                 // The original blob wins only on an actual payload destination.
-            } else if (field(row.id.type, name) == null && !reserved(row.id.type, name) && options.skipObsoleteData) {
+            } else if (field(row.id.type, name) == null && !reserved(row.id.type, name) &&
+                name !in row.appliedProperties && options.skipObsoleteData) {
                 if (warnings != null) issue(warnings, "omitted obsolete scalar", row, name)
             } else inspectValue(row, name, value, field(row.id.type, name), blockers, warnings, converted)
         }
@@ -102,7 +103,7 @@ internal class ImportScalarWriter(private val plan: MigrationSchemaPlan, private
             if (payloadField(row.id.type, name) == null) {
                 val reason = if (field(row.id.type, name) != null || reserved(row.id.type, name))
                     "payload on non-payload destination" else "unknown payload destination"
-                if (reason == "unknown payload destination" && options.skipObsoleteData) {
+                if (reason == "unknown payload destination" && name !in row.appliedPayloads && options.skipObsoleteData) {
                     if (warnings != null) issue(warnings, "omitted obsolete payload", row, name)
                 } else issue(blockers, reason, row, name)
             }
@@ -165,22 +166,13 @@ internal class ImportScalarWriter(private val plan: MigrationSchemaPlan, private
         return converted
     }
 
-    private fun bytes(row: ImportRow, name: String): Pair<ByteArray, Int?> {
-        val payload = checkNotNull(row.payloads[name])
-        val data = try { payload.open().use { it.readAllBytes() } }
-        catch (failure: Exception) { throw IllegalStateException("Unreadable payload ${row.id}.$name", failure) }
-        check(payload.size == null || payload.size == data.size.toLong()) {
-            "Payload length mismatch at ${row.id}.$name"
-        }
-        val hash = if (checkNotNull(payloadField(row.id.type, name)).text) {
-            try { YTDBVertexEntity.hashBlobStringExact(data) }
-            catch (failure: Exception) { throw IllegalStateException("Unreadable TEXT ${row.id}.$name", failure) }
-        } else null
-        return data to hash
-    }
+    private val payloads = ImportPayloads(options.allowSourceBlobOpenFailure, plan.requiredFields)
 
-    fun write(session: DatabaseSessionEmbedded, vertex: Vertex, row: ImportRow, warnings: ImportFindings) {
-        for ((name, value) in prepared(row, warnings)) {
+    fun write(
+        session: DatabaseSessionEmbedded, vertex: Vertex, row: ImportRow, warnings: ImportFindings, batch: ImportValueCounts,
+    ) {
+        val properties = prepared(row, warnings)
+        for ((name, value) in properties) {
             val destination = checkNotNull(field(row.id.type, name))
             if (destination.type == PropertyType.EMBEDDEDSET) {
                 @Suppress("UNCHECKED_CAST")
@@ -190,29 +182,48 @@ internal class ImportScalarWriter(private val plan: MigrationSchemaPlan, private
                 vertex.setProperty(name, if (value is Number) row.values.getValue(name) else value, destination.type)
             }
         }
-        for (name in row.payloads.keys) {
-            if (payloadField(row.id.type, name) == null) continue
-            val (data, hash) = bytes(row, name)
+        batch.properties += properties.size
+        for ((name, source) in row.payloads) {
+            val field = payloadField(row.id.type, name) ?: continue
+            val data = payloads.read(source, row.id, name)
+            if (data == null) {
+                warnings.add("source blob open skipped during copy", name, row.id)
+                batch.skipped++
+                continue
+            }
+            val hash = if (field.text) payloads.textHash(data, row.id, name) else null
             vertex.setProperty(name, session.newBlob(data))
             vertex.setProperty(YTDBVertexEntity.blobSizeProperty(name), data.size.toLong(), PropertyType.LONG)
             if (hash != null) vertex.setProperty(YTDBVertexEntity.blobHashProperty(name), hash, PropertyType.INTEGER)
+            batch.blobs++
         }
     }
 
-    fun compare(session: DatabaseSessionEmbedded, vertex: Vertex, row: ImportRow) {
+    fun compareFields(vertex: VertexEntityImpl, row: ImportRow) {
         for ((name, expected) in prepared(row, null)) {
-            val stored = vertex.getProperty<Any>(name)
-            check(stored == expected) { "Scalar mismatch at ${row.id}.$name" }
+            val type = checkNotNull(field(row.id.type, name)).type
+            check(vertex.checkPropertyAccess(name) &&
+                vertex.getPropertyTypeInternal(name)?.publicPropertyType == type &&
+                vertex.getProperty<Any>(name) == expected) { "Scalar mismatch at ${row.id}.$name" }
         }
-        for (name in row.payloads.keys) {
-            if (payloadField(row.id.type, name) == null) continue
-            val (expected, hash) = bytes(row, name)
-            val blob = vertex.getProperty<RecordBytes>(name)
-            check(blob?.toStream()?.contentEquals(expected) == true &&
-                vertex.getProperty<Long>(YTDBVertexEntity.blobSizeProperty(name)) == expected.size.toLong() &&
-                (hash == null || vertex.getProperty<Int>(YTDBVertexEntity.blobHashProperty(name)) == hash)) {
-                "Payload mismatch at ${row.id}.$name"
+    }
+
+    fun compareBlobs(row: ImportRow, warnings: ImportFindings, checked: ImportValueCounts, load: () -> VertexEntityImpl) {
+        var vertex: VertexEntityImpl? = null
+        for ((name, source) in row.payloads) {
+            val field = payloadField(row.id.type, name) ?: continue
+            val input = payloads.open(source, row.id, name)
+            if (input == null) {
+                warnings.add("source blob open skipped during verification", name, row.id)
+                checked.skipped++
+                continue
             }
+            input.use {
+                val target = vertex ?: load().also { loaded -> vertex = loaded }
+                payloads.verify(it, source.size, row.id, name, field.text, target)
+            }
+            checkImportActive()
+            checked.blobs++
         }
     }
 }
