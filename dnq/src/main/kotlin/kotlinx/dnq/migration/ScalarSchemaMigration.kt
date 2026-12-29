@@ -238,10 +238,10 @@ internal class ScalarSchemaMigration private constructor(
                     put(name, cls.lookups.entries.mapNotNullTo(linkedSetOf()) { (key, lookup) ->
                         val declaration = lookup.selected?.limits?.declaration
                         val history = desired.historical[checkNotNull(lookup.slot)]
+                        // Scripts transform stored values, not live entities. Kotlin validators may
+                        // depend on other fields that later scripts have not yet populated.
                         key.takeIf { lookup.type in scalarTypes && declaration?.kind == ModelPropertyType.PRIMITIVE &&
-                            declaration.customType == null && declaration.constraints.isEmpty() &&
-                            !lookup.conditionalRequiredCandidate &&
-                            (history == null || history.need == IntermediateScalarNeed.PRODUCE) }
+                            declaration.customType == null && (history == null || history.need == IntermediateScalarNeed.PRODUCE) }
                     })
                 }
             }

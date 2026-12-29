@@ -36,6 +36,11 @@ before this naming change; startup does not guess how to split earlier unqualifi
 
 ## Register migrations
 
+`writeText` and `writeValue` use the stored scalar type, even for properties with Kotlin
+validators such as `length`, `min`, `email` or `requireIf`. Scripts do not run those validators.
+Ensure the final data satisfies application rules before the batch completes. Native storage
+constraints, required-field checks and typed intermediate access still apply.
+
 Pass named Kotlin objects directly to `withMigratedDiskStore` using `scripts = listOf(...)`.
 This example uses the same history ID as the display-name demo:
 
