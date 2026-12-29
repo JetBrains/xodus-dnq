@@ -52,8 +52,8 @@ internal class HistoricalScriptFixture(
     private val undeclaredFields = undeclaredFields.mapValues { it.value.toMap() }
     private val requestedTargets = targets.mapValues { it.value.toMap() }
 
-    interface Scope : MigrationRows {
-        override fun rows(type: String, includeDescendants: Boolean): Scan
+    interface Scope : MigrationContext {
+        override fun query(type: String, polymorphic: Boolean): Scan
         override fun create(type: String): Row
     }
 
@@ -61,7 +61,7 @@ internal class HistoricalScriptFixture(
         fun count(): Int
     }
 
-    interface Row : MigrationRow {
+    interface Row : MigrationRecord {
         fun <T : Any> values(name: String, type: KClass<T>): Set<T>
         fun writeValues(name: String, type: KClass<*>, values: Set<*>?)
         fun clearValues(name: String, type: KClass<*>) = writeValues(name, type, null)
@@ -97,8 +97,8 @@ internal class HistoricalScriptFixture(
         private val targets = mutableMapOf<String, MutableMap<String, ValueType>>()
         private val pending = mutableMapOf<RID, MutableSet<String>>()
 
-        override fun rows(type: String, includeDescendants: Boolean): Scan {
-            val scan = run.rows(type, includeDescendants)
+        override fun query(type: String, polymorphic: Boolean): Scan {
+            val scan = run.query(type, polymorphic)
             return object : Scan {
                 override fun count() = scan.count()
                 override fun iterator(): Iterator<Row> {
@@ -125,7 +125,7 @@ internal class HistoricalScriptFixture(
 
         private fun inspectIdentities(cls: SchemaClass, high: Long) {
             val seen = mutableSetOf<Long>()
-            for (handle in run.rows(cls.name, includeDescendants = false)) {
+            for (handle in run.query(cls.name, polymorphic = false)) {
                 val row = handle.row
                 val id = row.rawValue(LOCAL_ID)
                 check(row.schemaClassName == cls.name && id is Long && id in 0..high && seen.add(id)) {
@@ -197,7 +197,7 @@ internal class HistoricalScriptFixture(
                         }
                     }
                 }
-                for (handle in run.rows(type, includeDescendants = false)) {
+                for (handle in run.query(type, polymorphic = false)) {
                     val row = handle.row
                     check(row.schemaClassName == type) { "Unexpected collection member: $type" }
                     for ((key, entry) in row.rawEntries) {
@@ -237,7 +237,7 @@ internal class HistoricalScriptFixture(
                 type == PropertyType.EMBEDDEDSET && linkedType == nativeType && linkedClass == null
             } else type == nativeType
 
-        private inner class FixtureRow(private val native: Run.NativeRow) : Row, MigrationRow by native {
+        private inner class FixtureRow(private val native: Run.NativeRow) : Row, MigrationRecord by native {
             private val row get() = native.row
 
             private fun stagedValue(name: String): Any? {
@@ -252,25 +252,28 @@ internal class HistoricalScriptFixture(
                 (visible(name) && stagedValue(name) != null) || native.has(name)
             }
 
-            override fun text(name: String): String? = value(name, String::class)
+            override fun getString(name: String): String? = get(name, String::class)
 
-            override fun requireText(name: String): String = native.requireText(name) { text(name) }
+            override fun getStringNotNull(name: String) = getNotNull(name, String::class)
 
-            override fun writeText(name: String, value: String?) = writeValue(name, String::class, value)
+            override fun <T : Any> getNotNull(name: String, type: KClass<T>): T =
+                native.required(name, type) { get(name, type) }
 
-            override fun <T : Any> value(name: String, type: KClass<T>): T? = run.read {
+            override fun setString(name: String, value: String?) = set(name, String::class, value)
+
+            override fun <T : Any> get(name: String, type: KClass<T>): T? = run.read {
                 val staged = if (visible(name)) stagedValue(name) else null
-                if (staged == null) native.value(name, type) else {
+                if (staged == null) native.get(name, type) else {
                     scalarType(type)
                     checkedValue(name, type, staged)
                 }
             }
 
-            override fun writeValue(name: String, type: KClass<*>, value: Any?) {
+            override fun set(name: String, type: KClass<*>, value: Any?) {
                 run.checkActive()
                 val owner = checkNotNull(row.schemaClassName)
                 if (targets[owner]?.containsKey(name) != true && undeclaredFields[owner]?.containsKey(name) != true) {
-                    native.writeValue(name, type, value)
+                    native.set(name, type, value)
                     return
                 }
                 native.requireWritable(name)

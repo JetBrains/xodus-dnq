@@ -252,8 +252,8 @@ private fun launchV2(base: Path, repeat: Boolean) {
     val script = MigrationScript(SCRIPT) {
         executions++
         check(!repeat && executions == 1) { "Script '$SCRIPT' executed more than once for the demo" }
-        for (person in rows("Person")) {
-            person.writeText("displayName", "${person.requireText("firstName")} ${person.requireText("lastName")}")
+        for (person in query("Person")) {
+            person.setString("displayName", "${person.getStringNotNull("firstName")} ${person.getStringNotNull("lastName")}")
         }
     }
     withDemoStore(base, DATABASE, OPEN_EXISTING, listOf(script)) { store ->

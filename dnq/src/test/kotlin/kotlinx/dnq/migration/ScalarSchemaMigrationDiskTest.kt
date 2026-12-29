@@ -216,26 +216,6 @@ class ScalarSchemaMigrationDiskTest {
     }
 
     @Test
-    fun historicalRetentionCannotAuthorizeWeakeningAnInstalledRequirement() = withPreparationHierarchy {
-        val target = MigrationSchemaPlan(capture().keepingScalars("memo"))
-        val historical = listOf(IntermediateScalarPlan(
-            MigrationIntermediateScalar("Ledger", "label", String::class), IntermediateScalarNeed.RETAIN
-        ))
-        open(databaseParams(), create = true) { session ->
-            session.seed()
-            session.read {
-                val failure = assertFailsWith<IllegalStateException> {
-                    ScalarSchemaMigration.preflight(target, session, historical = historical)
-                }
-                assertTrue(failure.message.orEmpty().contains("Cannot weaken historical scalar requirement"), failure.toString())
-                val label = session.schema.getClass("Ledger").getProperty("label")
-                assertTrue(label.isMandatory && label.isNotNull)
-                assertNull(session.schema.getClass("Ledger").getProperty("memo"))
-            }
-        }
-    }
-
-    @Test
     fun tightensNativeFlagsWithoutValidatingUntouchedDescendantStrings() = withPreparationHierarchy {
         val target = MigrationSchemaPlan(capture())
         val params = databaseParams()
@@ -356,68 +336,8 @@ class ScalarSchemaMigrationDiskTest {
     }
 
     @Test
-    fun directAndSteppedRoutesKeepTheIntermediateAndFinalizeTheSameRequiredField() = withPreparationHierarchy {
-        val target = capture()
-        val v2 = MigrationSchemaPlan(target.keepingScalars("label", "memo"))
-        val v3 = MigrationSchemaPlan(target.keepingScalars("label", "reference"))
-        val field = MigrationIntermediateScalar("Ledger", "memo", String::class)
-        val produce = listOf(IntermediateScalarPlan(field, IntermediateScalarNeed.PRODUCE))
-        val consume = listOf(IntermediateScalarPlan(field, IntermediateScalarNeed.CONSUME))
-        val retain = listOf(IntermediateScalarPlan(field, IntermediateScalarNeed.RETAIN))
-        for (stepped in listOf(false, true)) {
-            val params = databaseParams()
-            open(params, create = true) { session ->
-                session.seed()
-                if (stepped) {
-                    val plan = session.read { ScalarSchemaMigration.preflight(v2, session, historical = produce) }
-                    assertTrue(plan.needsPreparation)
-                    assertFalse(plan.needsFinalization)
-                    assertEquals(setOf("label", "memo"), plan.writableFields.getValue("ChildLedger"))
-                    session.withTx(plan::prepare)
-                    session.withTx {
-                        for (row in session.rows()) row.setProperty("memo", row.label().uppercase())
-                    }
-                }
-            }
-            open(params) { session ->
-                val upgrade = session.read {
-                    ScalarSchemaMigration.preflight(v3, session, historical = if (stepped) consume else produce)
-                }
-                assertTrue(upgrade.needsPreparation && upgrade.needsFinalization)
-                val writes = upgrade.writableFields.getValue("ChildLedger")
-                assertEquals(if (stepped) setOf("label", "reference") else setOf("label", "reference", "memo"), writes)
-                session.withTx(upgrade::prepare)
-                session.withTx {
-                    session.assertSchema(required = false)
-                    for (row in session.rows()) {
-                        if (!stepped) row.setProperty("memo", row.label().uppercase())
-                        row.setProperty("reference", checkNotNull(row.getProperty<String>("memo")))
-                    }
-                    upgrade.finalizeSchema(session)
-                }
-            }
-            open(params) { session ->
-                session.read {
-                    val loaded = session.stats.loadedRecords
-                    val unchanged = ScalarSchemaMigration.preflight(v3, session, historical = retain, allowCleanup = true)
-                    assertFalse(unchanged.needsPreparation || unchanged.needsFinalization || unchanged.needsCleanup)
-                    assertEquals(setOf("label", "reference"), unchanged.writableFields.getValue("ChildLedger"))
-                    assertEquals(loaded, session.stats.loadedRecords)
-                    session.assertSchema(required = true)
-                    val names = mapOf<String, String?>("parent" to "PARENT", "child" to "CHILD")
-                    assertEquals(names, session.references())
-                    assertEquals(names, session.rows().associate { it.label() to it.getProperty<String>("memo") })
-                }
-            }
-        }
-    }
-
-    @Test
-    fun retentionOnlyOnFreshTargetDoesNotPrepareAnIntermediateField() = withPreparationHierarchy {
-        val retain = listOf(IntermediateScalarPlan(
-            MigrationIntermediateScalar("Ledger", "memo", String::class), IntermediateScalarNeed.RETAIN
-        ))
-        val v3 = MigrationSchemaPlan(capture().keepingScalars("label", "reference"), retain)
+    fun freshTargetDoesNotPrepareHistoricalField() = withPreparationHierarchy {
+        val v3 = MigrationSchemaPlan(capture().keepingScalars("label", "reference"))
         val params = databaseParams()
         open(params, create = true) { session ->
             session.seed()
@@ -431,7 +351,7 @@ class ScalarSchemaMigrationDiskTest {
         open(params) { session ->
             val plan = session.read {
                 val loaded = session.stats.loadedRecords
-                ScalarSchemaMigration.preflight(v3, session, historical = retain).also {
+                ScalarSchemaMigration.preflight(v3, session).also {
                     assertEquals(loaded, session.stats.loadedRecords)
                 }
             }
@@ -441,74 +361,6 @@ class ScalarSchemaMigrationDiskTest {
                 val root = session.schema.getClass("Ledger")
                 assertTrue(root.getProperty("reference").isMandatory)
                 assertNull(root.getProperty("memo"))
-            }
-        }
-    }
-
-    @Test
-    fun childOwnedMemoCannotServeAsAnInheritedIntermediate() = withPreparationHierarchy {
-        val target = MigrationSchemaPlan(capture().onlyLabel())
-        val memo = MigrationIntermediateScalar("Ledger", "memo", String::class)
-        open(databaseParams(), create = true) { session ->
-            session.seed()
-            session.withTx {
-                session.schema.getClass("ChildLedger").createProperty("memo", STRING)
-                session.rows().single { it.label() == "child" }.setProperty("memo", "child value")
-            }
-            session.read {
-                assertFailsWith<IllegalStateException> {
-                    ScalarSchemaMigration.preflight(target, session,
-                        historical = listOf(IntermediateScalarPlan(memo, IntermediateScalarNeed.PRODUCE)))
-                }
-                assertNull(session.schema.getClass("Ledger").getProperty("memo"))
-                assertEquals("ChildLedger", session.schema.getClass("ChildLedger").getProperty("memo").ownerClass.name)
-                assertEquals("child value", session.rows().single { it.label() == "child" }.getProperty<String>("memo"))
-            }
-        }
-    }
-
-    @Test
-    fun validatesHistoricalDeclarationsWithoutScanningUndeclaredValues() = withPreparationHierarchy {
-        val target = capture()
-        val v2 = target.keepingScalars("label", "memo")
-        val v3 = MigrationSchemaPlan(target.keepingScalars("label", "reference"))
-        val field = MigrationIntermediateScalar("Ledger", "memo", String::class)
-        fun plan(need: IntermediateScalarNeed) = listOf(IntermediateScalarPlan(field, need))
-        fun incompatible(name: String) = listOf(IntermediateScalarPlan(
-            MigrationIntermediateScalar("Ledger", name, Int::class), IntermediateScalarNeed.PRODUCE
-        ))
-        for (name in listOf("memo", "Memo")) {
-            assertFailsWith<IllegalStateException> {
-                MigrationSchemaPlan(v2, historical = incompatible(name))
-            }
-        }
-        val params = databaseParams()
-        open(params, create = true) { session ->
-            session.seed()
-            fun rejects(historical: List<IntermediateScalarPlan>, message: String) = session.read {
-                val failure = assertFailsWith<IllegalStateException> {
-                    ScalarSchemaMigration.preflight(v3, session, historical = historical)
-                }
-                assertTrue(failure.message.orEmpty().contains(message), failure.toString())
-                assertNull(session.schema.getClass("Ledger").getProperty("reference"))
-            }
-            rejects(plan(IntermediateScalarNeed.CONSUME), "Missing required historical scalar")
-            session.withTx {
-                session.rows().single { it.label() == "child" }.setProperty("memo", 12)
-            }
-            session.read {
-                val loaded = session.stats.loadedRecords
-                val producer = ScalarSchemaMigration.preflight(v3, session, historical = plan(IntermediateScalarNeed.PRODUCE))
-                assertTrue(producer.needsPreparation)
-                assertEquals(loaded, session.stats.loadedRecords)
-            }
-            session.withTx { session.schema.getClass("Ledger").createProperty("memo", INTEGER) }
-            rejects(plan(IntermediateScalarNeed.CONSUME), "Unsupported scalar change")
-            session.read {
-                val ordinary = ScalarSchemaMigration.preflight(v3, session)
-                assertFalse("memo" in ordinary.writableFields.getValue("ChildLedger"))
-                assertEquals(INTEGER, session.schema.getClass("Ledger").getProperty("memo").type)
-                assertEquals(12, session.rows().single { it.label() == "child" }.getProperty<Int>("memo"))
             }
         }
     }

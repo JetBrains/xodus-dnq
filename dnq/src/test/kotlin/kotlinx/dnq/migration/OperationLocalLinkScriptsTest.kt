@@ -46,7 +46,7 @@ import kotlin.test.assertSame
 class OperationLocalLinkScriptsTest {
     @Rule @JvmField val disk = historicalDisk()
 
-    private val project = directed(link0_1("Issue", "project"), "Project")
+    private val project = link("Issue", "project", "Project")
     private val capture = candidateCapture(listOf(
         TypeDeclaration(project.owner, false, emptyList(), NATURAL, endpoints = listOf(
             EndpointDeclaration(DeclarationPropertyId(project.owner, project.name), project.name, null, project.target,
@@ -69,7 +69,7 @@ class OperationLocalLinkScriptsTest {
                 ScalarMigrationScripts(emptyList()).initializeNewDatabase(this)
             }
         }
-        val readOnly = ScalarMigrationScripts(listOf(MigrationScript("read-only") { assertNull(issue("a").linkedRow(project)) }))
+        val readOnly = ScalarMigrationScripts(listOf(MigrationScript("read-only") { assertNull(issue("a").getLink(project)) }))
         store.open(create = false) {
             val original = candidateRead { selected.acquireOriginal(this) }
             candidateWrite(commit = false) {
@@ -78,22 +78,22 @@ class OperationLocalLinkScriptsTest {
                 assertEquals(emptyList(), readOnly.pendingIds(this))
             }
         }
-        var saved: MigrationRow? = null
+        var saved: MigrationRecord? = null
         val set = MigrationScript("assign-projects") {
-            assertNull(issue("a").linkedRow(project))
+            assertNull(issue("a").getLink(project))
             val p = target("p")
             saved = p
             issue("a").setLink(project, p)
             issue("b").setLink(project, p)
         }
-        fun MigrationRows.assertAssignments() {
-            assertEquals("p", assertNotNull(issue("a").linkedRow(project)).requireText("marker"))
-            assertEquals("p", assertNotNull(issue("b").linkedRow(project)).requireText("marker"))
+        fun MigrationContext.assertAssignments() {
+            assertEquals("p", assertNotNull(issue("a").getLink(project)).getStringNotNull("marker"))
+            assertEquals("p", assertNotNull(issue("b").getLink(project)).getStringNotNull("marker"))
         }
         var caught: Throwable? = null
         val badObserver = MigrationScript("observe-projects") {
             assertAssignments()
-            caught = assertFailsWith<IllegalArgumentException> { issue("a").linkedRow(directed(link1(project.owner, project.name), project.target)) }
+            caught = assertFailsWith<IllegalArgumentException> { issue("a").getLinks(links(project.owner, project.name, project.target)) }
         }
         val invalid = ScalarMigrationScripts(listOf(set, badObserver))
         val rejected = assertFailsWith<IllegalArgumentException> {
@@ -125,13 +125,13 @@ class OperationLocalLinkScriptsTest {
             }
         }
 
-        val definedProject = directed(link0_1(project.owner, project.name), target = project.target)
+        val definedProject = link(project.owner, project.name, project.target)
         val mixed = ScalarMigrationScripts(listOf(MigrationScript("typed-move") {
             assertAssignments()
             val source = issue("a")
             source.setLink(definedProject, target("q"))
-            assertEquals("q", assertNotNull(source.linkedRow(project)).requireText("marker"))
-            assertEquals("p", assertNotNull(issue("b").linkedRow(definedProject)).requireText("marker"))
+            assertEquals("q", assertNotNull(source.getLink(project)).getStringNotNull("marker"))
+            assertEquals("p", assertNotNull(issue("b").getLink(definedProject)).getStringNotNull("marker"))
         }))
         store.open(create = false) {
             val installed = candidateRead {
@@ -157,8 +157,8 @@ class OperationLocalLinkScriptsTest {
         }
     }
 
-    private fun MigrationRows.issue(marker: String) = rows(project.owner).single { it.requireText("marker") == marker }
-    private fun MigrationRows.target(marker: String) = rows(project.target).single { it.requireText("marker") == marker }
+    private fun MigrationContext.issue(marker: String) = query(project.owner).single { it.getStringNotNull("marker") == marker }
+    private fun MigrationContext.target(marker: String) = query(project.target).single { it.getStringNotNull("marker") == marker }
 
     private fun DatabaseSessionEmbedded.assertAssignment(source: String, target: String) {
         val row = candidateRow(project.owner, source)

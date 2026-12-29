@@ -33,7 +33,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class BootstrapEvolutionDiskTest : SchemaEvolutionTestBase() {
-    private val phaseLink = directed(link1("BootstrapTicket", "phase"), "BootstrapPhase")
+    private val phaseLink = link("BootstrapTicket", "phase", "BootstrapPhase")
 
     @Test
     fun scriptsSeePersistedEnumAndSingletonBeforeBootstrapAndSurviveFailedInitialization() = isolated {
@@ -48,14 +48,14 @@ class BootstrapEvolutionDiskTest : SchemaEvolutionTestBase() {
         }
 
         val script = MigrationScript("audit-bootstrap-entities") {
-            val ticket = rows("BootstrapTicket").single()
-            val phase = assertNotNull(ticket.linkedRow(phaseLink))
-            val settings = rows("BootstrapSettings").single()
-            assertEquals(listOf("ACTIVE", "IDLE"), rows("BootstrapPhase")
-                .map { it.requireText(XdEnumEntity.ENUM_CONST_NAME_FIELD) }.sorted())
-            assertEquals("ACTIVE", phase.requireText(XdEnumEntity.ENUM_CONST_NAME_FIELD))
-            assertEquals("seed-settings", settings.requireText("marker"))
-            ticket.writeText("audit", "ACTIVE|seed-settings")
+            val ticket = query("BootstrapTicket").single()
+            val phase = assertNotNull(ticket.getLink(phaseLink))
+            val settings = query("BootstrapSettings").single()
+            assertEquals(listOf("ACTIVE", "IDLE"), query("BootstrapPhase")
+                .map { it.getStringNotNull(XdEnumEntity.ENUM_CONST_NAME_FIELD) }.sorted())
+            assertEquals("ACTIVE", phase.getStringNotNull(XdEnumEntity.ENUM_CONST_NAME_FIELD))
+            assertEquals("seed-settings", settings.getStringNotNull("marker"))
+            ticket.setString("audit", "ACTIVE|seed-settings")
         }
         val catalog = listOf(script)
         install(PhaseV2, SettingsV2, FailingTicket)
@@ -113,16 +113,16 @@ class BootstrapEvolutionDiskTest : SchemaEvolutionTestBase() {
             }
         }
         val remap = MigrationScript("retire-idle-references") {
-            val active = rows("BootstrapPhase").single {
-                it.requireText(XdEnumEntity.ENUM_CONST_NAME_FIELD) == "ACTIVE"
+            val active = query("BootstrapPhase").single {
+                it.getStringNotNull(XdEnumEntity.ENUM_CONST_NAME_FIELD) == "ACTIVE"
             }
-            rows("BootstrapTicket").forEach { ticket ->
-                val old = assertNotNull(ticket.linkedRow(phaseLink))
-                val oldName = old.requireText(XdEnumEntity.ENUM_CONST_NAME_FIELD)
-                ticket.writeText("audit", "$oldName->ACTIVE")
+            query("BootstrapTicket").forEach { ticket ->
+                val old = assertNotNull(ticket.getLink(phaseLink))
+                val oldName = old.getStringNotNull(XdEnumEntity.ENUM_CONST_NAME_FIELD)
+                ticket.setString("audit", "$oldName->ACTIVE")
                 if (oldName == "IDLE") ticket.setLink(phaseLink, active)
-                assertEquals("ACTIVE", assertNotNull(ticket.linkedRow(phaseLink))
-                    .requireText(XdEnumEntity.ENUM_CONST_NAME_FIELD))
+                assertEquals("ACTIVE", assertNotNull(ticket.getLink(phaseLink))
+                    .getStringNotNull(XdEnumEntity.ENUM_CONST_NAME_FIELD))
             }
         }
         val catalog = listOf(remap)
@@ -139,10 +139,10 @@ class BootstrapEvolutionDiskTest : SchemaEvolutionTestBase() {
 
         install(PhaseV3, TicketV3)
         val retire = MigrationScript("delete-retired-enum-constants") {
-            val constants = rows("BootstrapPhase").toList()
+            val constants = query("BootstrapPhase").toList()
             assertEquals(if (stepped) listOf("ACTIVE", "IDLE", "NEW") else listOf("ACTIVE", "IDLE"),
-                constants.map { it.requireText(XdEnumEntity.ENUM_CONST_NAME_FIELD) }.sorted())
-            constants.filter { it.requireText(XdEnumEntity.ENUM_CONST_NAME_FIELD) != "ACTIVE" }
+                constants.map { it.getStringNotNull(XdEnumEntity.ENUM_CONST_NAME_FIELD) }.sorted())
+            constants.filter { it.getStringNotNull(XdEnumEntity.ENUM_CONST_NAME_FIELD) != "ACTIVE" }
                 .forEach { it.delete() }
         }
         val skippedRemap = MigrationScript(remap.id) { error("Retirement remap replayed") }
@@ -177,10 +177,10 @@ class BootstrapEvolutionDiskTest : SchemaEvolutionTestBase() {
         val interrupted = IllegalStateException("interrupted singleton migration")
         var abort = true
         val fill = MigrationScript("populate-singleton-region") {
-            val settings = rows("BootstrapSettings").single()
-            assertEquals("seed-settings", settings.requireText("marker"))
-            settings.writeText("region", "seed-region")
-            assertEquals("seed-region", settings.requireText("region"))
+            val settings = query("BootstrapSettings").single()
+            assertEquals("seed-settings", settings.getStringNotNull("marker"))
+            settings.setString("region", "seed-region")
+            assertEquals("seed-region", settings.getStringNotNull("region"))
             if (abort) throw interrupted
         }
         val catalog = listOf(fill)

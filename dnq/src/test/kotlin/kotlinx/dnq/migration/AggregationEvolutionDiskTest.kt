@@ -36,8 +36,8 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class AggregationEvolutionDiskTest : SchemaEvolutionTestBase() {
-    private fun MigrationRows.named(type: String, code: String): MigrationRow =
-        rows(type).single { it.requireText("code") == code }
+    private fun MigrationContext.named(type: String, code: String): MigrationRecord =
+        query(type).single { it.getStringNotNull("code") == code }
 
     @Test
     fun optionalSingletonDisplacementCanSwapAcrossScriptsAndSurvivesColdReopen() = isolated {
@@ -50,22 +50,22 @@ class AggregationEvolutionDiskTest : SchemaEvolutionTestBase() {
                 RequiredSlotChild.new { code = "b"; owner = right }
             }
         }
-        val (owner, slot) = aggregation(link1("SlotChild", "owner"), link0_1("SlotOwner", "slot"))
+        val (owner, slot) = parent("SlotChild", "owner") opposite child("SlotOwner", "slot")
         var displaced = false
         val move = MigrationScript("displace-optional-slot") {
             val left = named("SlotOwner", "left")
             val a = named("SlotChild", "a")
             val b = named("SlotChild", "b")
             left.setLink(slot, b)
-            assertNull(a.linkedRow(owner), "Displacement is temporarily allowed inside the catalog")
-            assertEquals("left", b.linkedRow(owner)?.requireText("code"))
-            assertEquals("b", left.linkedRow(slot)?.requireText("code"))
+            assertNull(a.getLink(owner), "Displacement is temporarily allowed inside the catalog")
+            assertEquals("left", b.getLink(owner)?.getStringNotNull("code"))
+            assertEquals("b", left.getLink(slot)?.getStringNotNull("code"))
             displaced = true
         }
         val finish = MigrationScript("finish-optional-slot-swap") {
             val right = named("SlotOwner", "right")
             right.setLink(slot, named("SlotChild", "a"))
-            assertEquals("right", named("SlotChild", "a").linkedRow(owner)?.requireText("code"))
+            assertEquals("right", named("SlotChild", "a").getLink(owner)?.getStringNotNull("code"))
         }
         val catalog = listOf(move, finish)
         val failure = rejectStart(OPEN_EXISTING, listOf(move))
@@ -102,27 +102,26 @@ class AggregationEvolutionDiskTest : SchemaEvolutionTestBase() {
                 OptionalBothChild.new { code = "b"; owner = right }
             }
         }
-        val (owner, slot) = aggregation(link0_1("OptionalBothChild", "owner"), link0_1("OptionalBothOwner", "slot"))
-        val (fallbackOwner, fallbackSlot) = aggregation(
-            link0_1("OptionalBothChild", "fallbackOwner"), link0_1("OptionalBothOwner", "fallbackSlot"))
+        val (owner, slot) = parent("OptionalBothChild", "owner") opposite child("OptionalBothOwner", "slot")
+        val (fallbackOwner, fallbackSlot) = parent("OptionalBothChild", "fallbackOwner") opposite child("OptionalBothOwner", "fallbackSlot")
         var displaced = false
         val move = MigrationScript("move-optional-child") {
             val a = named("OptionalBothChild", "a")
             val b = named("OptionalBothChild", "b")
             val left = named("OptionalBothOwner", "left")
             b.setLink(owner, left)
-            assertNull(a.linkedRow(owner))
-            assertNull(a.linkedRow(fallbackOwner))
-            assertEquals("b", left.linkedRow(slot)?.requireText("code"))
+            assertNull(a.getLink(owner))
+            assertNull(a.getLink(fallbackOwner))
+            assertEquals("b", left.getLink(slot)?.getStringNotNull("code"))
             displaced = true
         }
         val repair = MigrationScript("repair-optional-slot") {
             val right = named("OptionalBothOwner", "right")
             val a = named("OptionalBothChild", "a")
             right.setLink(fallbackSlot, a)
-            assertNull(a.linkedRow(owner))
-            assertEquals("right", a.linkedRow(fallbackOwner)?.requireText("code"))
-            assertEquals("a", right.linkedRow(fallbackSlot)?.requireText("code"))
+            assertNull(a.getLink(owner))
+            assertEquals("right", a.getLink(fallbackOwner)?.getStringNotNull("code"))
+            assertEquals("a", right.getLink(fallbackSlot)?.getStringNotNull("code"))
         }
         val catalog = listOf(move, repair)
         rejectStart(OPEN_EXISTING, listOf(move))
@@ -163,20 +162,20 @@ class AggregationEvolutionDiskTest : SchemaEvolutionTestBase() {
                 RequiredSingletonChild.new { code = "b"; owner = right }
             }
         }
-        val (owner, slot) = aggregation(link1("RequiredSingletonChild", "owner"), link1("RequiredSlotOwner", "slot"))
+        val (owner, slot) = parent("RequiredSingletonChild", "owner") opposite child("RequiredSlotOwner", "slot")
         val replace = MigrationScript("replace-required-slot-and-delete-displaced") {
             val left = named("RequiredSlotOwner", "left")
             val right = named("RequiredSlotOwner", "right")
             val a = named("RequiredSingletonChild", "a")
             val b = named("RequiredSingletonChild", "b")
             left.setLink(slot, b)
-            assertNull(a.linkedRow(owner))
-            assertNull(right.linkedRow(slot))
+            assertNull(a.getLink(owner))
+            assertNull(right.getLink(slot))
             a.delete()
             val replacement = create("RequiredSingletonChild")
-            replacement.writeText("code", "replacement")
+            replacement.setString("code", "replacement")
             right.setLink(slot, replacement)
-            assertEquals("right", replacement.linkedRow(owner)?.requireText("code"))
+            assertEquals("right", replacement.getLink(owner)?.getStringNotNull("code"))
         }
         repeat(2) { opening ->
             start(if (opening == 0) MIGRATE_EXISTING else OPEN_EXISTING, listOf(replace)) { store ->
@@ -200,19 +199,17 @@ class AggregationEvolutionDiskTest : SchemaEvolutionTestBase() {
                 MultiChild.new { code = "child"; secondary = left }
             }
         }
-        val (primary, primaryChildren) = aggregation(
-            link0_1("MultiChild", "primary"), link0_N("MultiOwner", "primaryChildren"))
-        val (secondary, secondaryChildren) = aggregation(
-            link0_1("MultiChild", "secondary"), link0_N("MultiOwner", "secondaryChildren"))
+        val (primary, primaryChildren) = parent("MultiChild", "primary") opposite children("MultiOwner", "primaryChildren")
+        val (secondary, secondaryChildren) = parent("MultiChild", "secondary") opposite children("MultiOwner", "secondaryChildren")
         val forward = MigrationScript("move-primary-from-child") {
             val child = named("MultiChild", "child")
             val left = named("MultiOwner", "left")
             val right = named("MultiOwner", "right")
             child.setLink(primary, right)
-            assertEquals(emptyList(), left.linkedRows(primaryChildren).toList())
-            assertEquals(listOf("child"), right.linkedRows(primaryChildren).map { it.requireText("code") })
-            assertNull(child.linkedRow(secondary))
-            assertEquals(emptyList(), left.linkedRows(secondaryChildren).toList())
+            assertEquals(emptyList(), left.getLinks(primaryChildren).toList())
+            assertEquals(listOf("child"), right.getLinks(primaryChildren).map { it.getStringNotNull("code") })
+            assertNull(child.getLink(secondary))
+            assertEquals(emptyList(), left.getLinks(secondaryChildren).toList())
         }
         val abort = IllegalStateException("abort after reverse aggregation move")
         var failAfterReverse = true
@@ -221,11 +218,11 @@ class AggregationEvolutionDiskTest : SchemaEvolutionTestBase() {
             val left = named("MultiOwner", "left")
             val right = named("MultiOwner", "right")
             right.addLink(secondaryChildren, child)
-            assertEquals("right", child.linkedRow(secondary)?.requireText("code"))
-            assertEquals(emptyList(), left.linkedRows(secondaryChildren).toList())
-            assertEquals(listOf("child"), right.linkedRows(secondaryChildren).map { it.requireText("code") })
-            assertNull(child.linkedRow(primary))
-            assertEquals(emptyList(), right.linkedRows(primaryChildren).toList())
+            assertEquals("right", child.getLink(secondary)?.getStringNotNull("code"))
+            assertEquals(emptyList(), left.getLinks(secondaryChildren).toList())
+            assertEquals(listOf("child"), right.getLinks(secondaryChildren).map { it.getStringNotNull("code") })
+            assertNull(child.getLink(primary))
+            assertEquals(emptyList(), right.getLinks(primaryChildren).toList())
             if (failAfterReverse) throw abort
         }
         val catalog = listOf(forward, reverse)
@@ -276,22 +273,22 @@ class AggregationEvolutionDiskTest : SchemaEvolutionTestBase() {
                 RequiredManyChild.new { code = "b"; owner = right }
             }
         }
-        val (owner, children) = aggregation(link1("RequiredManyChild", "owner"), link1_N("RequiredManyOwner", "children"))
+        val (owner, children) = parent("RequiredManyChild", "owner") opposite children("RequiredManyOwner", "children")
         var emptied = false
         val move = MigrationScript("empty-required-collection") {
             val left = named("RequiredManyOwner", "left")
             val right = named("RequiredManyOwner", "right")
             val child = named("RequiredManyChild", "a")
             child.setLink(owner, right)
-            assertEquals(emptyList(), left.linkedRows(children).toList())
-            assertEquals(setOf("a", "b"), right.linkedRows(children).map { it.requireText("code") }.toSet())
+            assertEquals(emptyList(), left.getLinks(children).toList())
+            assertEquals(setOf("a", "b"), right.getLinks(children).map { it.getStringNotNull("code") }.toSet())
             emptied = true
         }
         val fill = MigrationScript("refill-required-collection") {
             val left = named("RequiredManyOwner", "left")
             val b = named("RequiredManyChild", "b")
             left.addLink(children, b)
-            assertEquals("left", b.linkedRow(owner)?.requireText("code"))
+            assertEquals("left", b.getLink(owner)?.getStringNotNull("code"))
         }
         val catalog = listOf(move, fill)
         val failed = rejectStart(OPEN_EXISTING, listOf(move))
@@ -328,15 +325,15 @@ class AggregationEvolutionDiskTest : SchemaEvolutionTestBase() {
                 assertNull(other.parent)
             }
         }
-        val (parent, children) = aggregation(link0_1("TreeNode", "parent"), link0_N("TreeNode", "children"))
+        val (parent, children) = parent("TreeNode", "parent") opposite children("TreeNode", "children")
         val move = MigrationScript("move-tree-leaf") {
             val root = named("TreeNode", "root")
             val other = named("TreeNode", "other")
             val leaf = named("TreeNode", "leaf")
             other.addLink(children, leaf)
-            assertEquals("other", leaf.linkedRow(parent)?.requireText("code"))
-            assertEquals(emptyList(), root.linkedRows(children).toList())
-            assertEquals(listOf("leaf"), other.linkedRows(children).map { it.requireText("code") })
+            assertEquals("other", leaf.getLink(parent)?.getStringNotNull("code"))
+            assertEquals(emptyList(), root.getLinks(children).toList())
+            assertEquals(listOf("leaf"), other.getLinks(children).map { it.getStringNotNull("code") })
         }
         repeat(2) {
             start(OPEN_EXISTING, listOf(move)) { store ->

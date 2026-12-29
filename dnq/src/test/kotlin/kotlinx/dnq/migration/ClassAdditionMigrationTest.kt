@@ -120,8 +120,8 @@ class ClassAdditionMigrationTest : SchemaEvolutionTestBase() {
         var executions = 0
         val abort = IllegalStateException("after editing the existing parent")
         val script = MigrationScript("update-populated-parent") {
-            assertTrue(rows("IndexedLeaf").none())
-            rows("IndexedRoot", includeDescendants = false).single().writeText("code", "shared")
+            assertTrue(query("IndexedLeaf").none())
+            query("IndexedRoot", polymorphic = false).single().setString("code", "shared")
             executions++
             if (fail) throw abort
         }

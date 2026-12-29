@@ -103,7 +103,7 @@ class FreshDiskImportGateTest : SchemaEvolutionTestBase() {
         assertTrue(failAt(FreshImportBoundary.BASELINE_COMMITTED, listOf(baseline)).baselineCommitted)
         start(DiskStartupMode.OPEN_EXISTING, listOf(baseline)) { }
         var calls = 0
-        val later = MigrationScript("later") { calls++; rows("GateLeaf").single().writeText("title", "upgraded") }
+        val later = MigrationScript("later") { calls++; query("GateLeaf").single().setString("title", "upgraded") }
         repeat(2) { start(DiskStartupMode.OPEN_EXISTING, listOf(baseline, later)) { } }
         assertEquals(1, calls)
     }

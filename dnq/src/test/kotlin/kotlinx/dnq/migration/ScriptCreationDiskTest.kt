@@ -34,9 +34,9 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class ScriptCreationDiskTest : SchemaEvolutionTestBase() {
-    private val ownership = bidirectional(link1("CreationChild", "owner"), link0_N("CreationPeer", "children"))
-    private val owner = ownership.forward
-    private val children = ownership.reverse
+    private val ownership = link("CreationChild", "owner") opposite links("CreationPeer", "children")
+    private val owner = ownership.left
+    private val children = ownership.right
 
     @Test
     fun createsPopulatedRootAndNewChildAcrossScriptsAndContinuesOrdinaryAllocation() = isolated {
@@ -54,32 +54,32 @@ class ScriptCreationDiskTest : SchemaEvolutionTestBase() {
 
         val first = MigrationScript("create-roots-and-child") {
             val visited = mutableSetOf<Long>()
-            for (row in rows("CreationRoot", includeDescendants = false)) {
+            for (row in query("CreationRoot", polymorphic = false)) {
                 assertTrue(visited.add(row.localId), "Repeated row while inserting into the scanned class")
                 assertTrue(visited.size <= original.size + 2, "Creation must not produce an unbounded scan")
-                if (row.requireText("code").startsWith("seed-")) {
-                    create("CreationRoot").writeText("code", "script-${row.requireText("code")}")
+                if (row.getStringNotNull("code").startsWith("seed-")) {
+                    create("CreationRoot").setString("code", "script-${row.getStringNotNull("code")}")
                 }
             }
             assertEquals(original.values.toSet(), visited)
             val child = create("CreationChild")
-            child.writeText("code", "direct")
-            child.setLink(owner, rows("CreationPeer").single())
+            child.setString("code", "direct")
+            child.setLink(owner, query("CreationPeer").single())
             val peer = create("CreationPeer")
-            peer.writeText("code", "pending")
+            peer.setString("code", "pending")
         }
         val second = MigrationScript("observe-and-create-inverse") {
             assertEquals(setOf("seed-a", "seed-b", "script-seed-a", "script-seed-b"),
-                rows("CreationRoot", includeDescendants = false).map { it.requireText("code") }.toSet())
-            val direct = rows("CreationChild").single()
-            assertEquals("existing", assertNotNull(direct.linkedRow(owner)).requireText("code"))
-            val existing = rows("CreationPeer").single { it.requireText("code") == "existing" }
-            assertEquals(listOf("direct"), existing.linkedRows(children).map { it.requireText("code") })
-            val pending = rows("CreationPeer").single { it.requireText("code") == "pending" }
+                query("CreationRoot", polymorphic = false).map { it.getStringNotNull("code") }.toSet())
+            val direct = query("CreationChild").single()
+            assertEquals("existing", assertNotNull(direct.getLink(owner)).getStringNotNull("code"))
+            val existing = query("CreationPeer").single { it.getStringNotNull("code") == "existing" }
+            assertEquals(listOf("direct"), existing.getLinks(children).map { it.getStringNotNull("code") })
+            val pending = query("CreationPeer").single { it.getStringNotNull("code") == "pending" }
             val inverse = create("CreationChild")
-            inverse.writeText("code", "inverse")
+            inverse.setString("code", "inverse")
             pending.addLink(children, inverse)
-            assertEquals("pending", assertNotNull(inverse.linkedRow(owner)).requireText("code"))
+            assertEquals("pending", assertNotNull(inverse.getLink(owner)).getStringNotNull("code"))
         }
         var ordinaryId = -1L
         repeat(2) { opening ->
@@ -136,8 +136,8 @@ class ScriptCreationDiskTest : SchemaEvolutionTestBase() {
         start(CREATE_ONLY) { store -> store.transactional { PeerV1.new { code = "existing" } } }
         install(Root, Child, PeerV2)
         val incomplete = MigrationScript("create-required") {
-            create("CreationRoot").writeText("code", "uncommitted")
-            create("CreationChild").setLink(owner, rows("CreationPeer").single())
+            create("CreationRoot").setString("code", "uncommitted")
+            create("CreationChild").setLink(owner, query("CreationPeer").single())
         }
         val failure = rejectStart(MIGRATE_EXISTING, listOf(incomplete))
         assertTrue("CreationChild.code" in failure.message.orEmpty(), "$failure")
@@ -147,16 +147,16 @@ class ScriptCreationDiskTest : SchemaEvolutionTestBase() {
             assertEquals(listOf("create-required"), ScalarMigrationScripts(listOf(incomplete)).pendingIds(session))
         }
         val missingOwner = MigrationScript("create-required") {
-            create("CreationChild").writeText("code", "orphan")
+            create("CreationChild").setString("code", "orphan")
         }
         val missing = rejectStart(OPEN_EXISTING, listOf(missingOwner))
         assertTrue("owner" in missing.message.orEmpty(), "$missing")
         readDisk { assertTrue(it.ids("CreationChild").isEmpty()) }
         val repaired = MigrationScript("create-required") {
-            create("CreationRoot").writeText("code", "committed")
+            create("CreationRoot").setString("code", "committed")
             val child = create("CreationChild")
-            child.writeText("code", "complete")
-            child.setLink(owner, rows("CreationPeer").single())
+            child.setString("code", "complete")
+            child.setLink(owner, query("CreationPeer").single())
         }
         repeat(2) {
             start(OPEN_EXISTING, listOf(repaired)) { store ->

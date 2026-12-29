@@ -134,6 +134,6 @@ class MigrationObjectStartupTest : SchemaEvolutionTestBase() {
 }
 
 private fun MigrationContext.appendStep(step: String) {
-    val journal = rows("MigrationObjectJournal").single()
-    journal.writeText("trace", journal.requireText("trace") + "|" + step)
+    val journal = query("MigrationObjectJournal").single()
+    journal.setString("trace", journal.getStringNotNull("trace") + "|" + step)
 }

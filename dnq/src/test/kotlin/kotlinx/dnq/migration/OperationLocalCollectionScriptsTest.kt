@@ -65,8 +65,8 @@ class OperationLocalCollectionScriptsTest {
         XdModel.registerNode(Watcher)
         XdModel.registerNode(Project)
         val groups = assertNotNull(RelationshipPlan.create(XdModel.captureModelDeclarations()))
-        val watchers = directed(link0_N("Issue", "watchers"), "Watcher")
-        val project = directed(link0_1("Issue", "project"), "Project")
+        val watchers = links("Issue", "watchers", "Watcher")
+        val project = link("Issue", "project", "Project")
         val store = RelationshipCandidateStore(disk.newFolder(), DISK)
         store.open {
             candidateWrite {
@@ -90,20 +90,20 @@ class OperationLocalCollectionScriptsTest {
             }
         }
         val add = MigrationScript(ADD) {
-            val source = rows(watchers.owner).single()
-            assertEquals(listOf(1L), source.linkedRows(watchers).map { it.localId })
-            source.addLink(watchers, rows(watchers.target).single { it.localId == 2L })
-            source.setLink(project, rows(project.target).single { it.localId == 2L })
+            val source = query(watchers.owner).single()
+            assertEquals(listOf(1L), source.getLinks(watchers).map { it.localId })
+            source.addLink(watchers, query(watchers.target).single { it.localId == 2L })
+            source.setLink(project, query(project.target).single { it.localId == 2L })
         }
         var caught: Throwable? = null
         fun remove(reject: Boolean) = MigrationScript(REMOVE) {
-            val source = rows(watchers.owner).single()
-            val pending = source.linkedRows(watchers)
+            val source = query(watchers.owner).single()
+            val pending = source.getLinks(watchers)
             assertEquals(listOf(1L, 2L), pending.map { it.localId }.sorted())
-            assertEquals(2L, assertNotNull(source.linkedRow(project)).localId)
+            assertEquals(2L, assertNotNull(source.getLink(project)).localId)
             source.removeLink(watchers, pending.single { it.localId == 1L })
-            assertEquals(listOf(2L), source.linkedRows(watchers).map { it.localId })
-            if (reject) caught = assertNotNull(runCatching { source.linkedRows(directed(link1_N(watchers.owner, watchers.name), watchers.target)) }.exceptionOrNull())
+            assertEquals(listOf(2L), source.getLinks(watchers).map { it.localId })
+            if (reject) caught = assertNotNull(runCatching { source.getLink(link(watchers.owner, watchers.name, watchers.target)) }.exceptionOrNull())
         }
         val success = ScalarMigrationScripts(listOf(add, remove(false)))
         val failure = assertFails {

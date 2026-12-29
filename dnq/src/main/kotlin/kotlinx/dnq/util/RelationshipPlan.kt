@@ -231,10 +231,16 @@ internal class RelationshipPlan private constructor(
             require((aggregation || ordinary) && primary.use.target == reciprocal.use.source &&
                 reciprocal.use.target == primary.use.source && forward.oppositeProperty == reverse.property &&
                 reverse.oppositeProperty == forward.property) { "Unsupported reciprocal relationship binding" }
-            require((forward.oppositeDatabaseNameOverride == null || forward.oppositeDatabaseNameOverride == reverse.databaseName) &&
-                (reverse.oppositeDatabaseNameOverride == null || reverse.oppositeDatabaseNameOverride == forward.databaseName)) {
-                "Conflicting relationship opposite names for ${forward.databaseName} and ${reverse.databaseName}"
+            fun checkOpposite(end: ExpectedRelationshipBinding, opposite: ExpectedRelationshipBinding) {
+                val name = end.use.end.declaration.oppositeDatabaseNameOverride ?: return
+                val actual = opposite.use.end.declaration.databaseName
+                require(name == actual) {
+                    "Conflicting relationship opposite ${opposite.use.source}.$name for ${end.use.end.slot}: " +
+                        "the declared stored name is $actual"
+                }
             }
+            checkOpposite(primary, reciprocal)
+            checkOpposite(reciprocal, primary)
             if (!aggregation) return
             for (binding in listOf(primary, reciprocal)) {
                 require(capture.declarations.types.getValue(binding.use.source).scalars.none { scalar ->

@@ -25,7 +25,6 @@ import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.Migration
 import kotlinx.dnq.migration.MigrationContext
-import kotlinx.dnq.migration.MigrationIntermediateScalar
 import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdRequiredStringProp
@@ -37,7 +36,7 @@ private const val DATABASE = "versioned-people"
 private const val SEED_MARKER = "xd-1293-skipped-scalar-demo"
 private const val PRODUCER = "prepare-normalized-name"
 private const val CONSUMER = "publish-display-name"
-private val normalized = MigrationIntermediateScalar("Person", "normalizedName", String::class)
+private const val NORMALIZED_NAME = "normalizedName"
 private val people = listOf(LeapValues(" Alice ", "Brown"), LeapValues("John", " Smith "))
 
 private enum class Version(val completed: Set<String>) {
@@ -68,7 +67,8 @@ private data class LeapState(
     fun checkVersion(expected: Version) {
         check(completed == expected.completed) { "Expected $expected completed scripts, found $completed" }
         check(rows.map { it.values } == people.map { it.at(expected) }) { "Unexpected $expected persisted people: $rows" }
-        check(expected == Version.V1 || normalizedDeclared) { "Missing persisted V2 intermediate field" }
+        check(expected != Version.V1 || !normalizedDeclared) { "Unexpected V1 normalizedName declaration" }
+        check(expected != Version.V2 || normalizedDeclared) { "Missing persisted V2 normalizedName declaration" }
         check(displayRequired == (expected == Version.V3)) { "Unexpected stored displayName requirement for $expected" }
     }
 }
@@ -105,10 +105,10 @@ internal fun runSkippedScalarDemo(base: Path, phase: DemoPhase) {
     val scripts = buildList<Migration> {
         // Register the consumer first. The producer's lower ordinal still places it first on a direct upgrade.
         if (target == Version.V3) {
-            add(MigrationScript(CONSUMER, consumes = normalized) {
+            add(MigrationScript(CONSUMER) {
                 check(expectsConsumer && ++consumerRuns == 1) { "Unexpected V3 script execution" }
-                for (person in rows("Person")) {
-                    person.writeText("displayName", display(person.requireIntermediate(normalized)))
+                for (person in query("Person")) {
+                    person.setString("displayName", display(person.getStringNotNull(NORMALIZED_NAME)))
                 }
                 if (deliberateFailure != null) throw deliberateFailure
             })
@@ -144,6 +144,9 @@ internal fun runSkippedScalarDemo(base: Path, phase: DemoPhase) {
     check(consumerRuns == if (expectsConsumer) 1 else 0) { "Unexpected V3 script executions: $consumerRuns" }
     val after = readLeap(base)
     after.checkVersion(if (deliberateFailure == null) target else checkNotNull(prior))
+    if (prior == Version.V1 && target == Version.V3) {
+        check(!after.normalizedDeclared) { "Direct upgrade declared an unmodeled historical scalar" }
+    }
     if (before != null) {
         check(before.rows.indices.all { before.rows[it].id == after.rows[it].id }) { "An original Person identity changed" }
     }
@@ -155,13 +158,12 @@ internal fun runSkippedScalarDemo(base: Path, phase: DemoPhase) {
 private class NormalizeName(private val entered: () -> Unit) : Migration {
     override val id = PRODUCER
     override val ordinal = 900
-    override val produces = normalized
 
     override fun MigrationContext.migrate() {
         entered()
-        for (person in rows("Person")) {
-            val value = normalize(person.requireText("firstName"), person.requireText("lastName"))
-            person.writeIntermediate(normalized, value)
+        for (person in query("Person")) {
+            val value = normalize(person.getStringNotNull("firstName"), person.getStringNotNull("lastName"))
+            person.setString(NORMALIZED_NAME, value)
         }
     }
 }

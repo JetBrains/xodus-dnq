@@ -67,7 +67,7 @@ internal class FreshDiskImport(
     private val options: FreshImportOptions,
     capture: CompleteDeclarationCapture,
 ) {
-    private val schema = MigrationSchemaPlan(capture, scripts.retainedIntermediates(), options.autoIndexSimpleProperties)
+    private val schema = MigrationSchemaPlan(capture, options.autoIndexSimpleProperties)
     private val sourceIdentity = source.identity
     private val types = capture.declarations.types
     private val unknown = sourceIdentity.typeIds.keys - types.keys

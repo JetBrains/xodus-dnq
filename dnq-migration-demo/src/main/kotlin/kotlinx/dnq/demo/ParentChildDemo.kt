@@ -22,11 +22,10 @@ import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
-import kotlinx.dnq.migration.MigrationRows
+import kotlinx.dnq.migration.MigrationContext
 import kotlinx.dnq.migration.MigrationScript
-import kotlinx.dnq.migration.aggregation
-import kotlinx.dnq.migration.link1
-import kotlinx.dnq.migration.link0_N
+import kotlinx.dnq.migration.parent
+import kotlinx.dnq.migration.children
 import kotlinx.dnq.query.XdMutableQuery
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdChildren0_N
@@ -47,7 +46,7 @@ private val folders = listOf(OLD_FOLDER, NEW_FOLDER)
 private val seeded = mapOf("Changelog" to NEW_FOLDER, CHILD to OLD_FOLDER, "Notes" to OLD_FOLDER)
 private val moved = seeded + (CHILD to NEW_FOLDER)
 private val completed = setOf(MOVE, OBSERVE)
-private val folderOwnership = aggregation(link1("Document", "folder"), link0_N("Folder", "documents"))
+private val folderOwnership = parent("Document", "folder") opposite children("Folder", "documents")
 
 internal fun runParentChildDemo(base: Path, phase: DemoPhase) {
     XdModel.registerNode(Folder)
@@ -65,9 +64,9 @@ internal fun runParentChildDemo(base: Path, phase: DemoPhase) {
         MigrationScript(MOVE) {
             check(!repeat && ++moveRuns == 1) { "Unexpected execution of '$MOVE'" }
             checkOwnership(seeded)
-            val document = rows("Document").single { it.requireText("name") == CHILD }
-            val published = rows("Folder").single { it.requireText("name") == NEW_FOLDER }
-            document.setLink(folderOwnership.forward, published)
+            val document = query("Document").single { it.getStringNotNull("name") == CHILD }
+            val published = query("Folder").single { it.getStringNotNull("name") == NEW_FOLDER }
+            document.setLink(folderOwnership.left, published)
         },
         MigrationScript(OBSERVE) {
             check(!repeat && ++observerRuns == 1) { "Unexpected execution of '$OBSERVE'" }
@@ -102,11 +101,11 @@ internal fun runParentChildDemo(base: Path, phase: DemoPhase) {
     for ((document, folder) in expected) println("$document -> $folder")
 }
 
-private fun MigrationRows.checkOwnership(expected: Map<String, String>) {
+private fun MigrationContext.checkOwnership(expected: Map<String, String>) {
     val (folderLink, documentsLink) = folderOwnership
-    val parents = rows("Document").associate { it.requireText("name") to it.linkedRow(folderLink)?.requireText("name") }
-    val children = rows("Folder").associate { folder ->
-        folder.requireText("name") to folder.linkedRows(documentsLink).map { it.requireText("name") }.toSet()
+    val parents = query("Document").associate { it.getStringNotNull("name") to it.getLink(folderLink)?.getStringNotNull("name") }
+    val children = query("Folder").associate { folder ->
+        folder.getStringNotNull("name") to folder.getLinks(documentsLink).map { it.getStringNotNull("name") }.toSet()
     }
     check(parents == expected && children == members(expected)) { "Unexpected pending folder ownership: $parents / $children" }
 }

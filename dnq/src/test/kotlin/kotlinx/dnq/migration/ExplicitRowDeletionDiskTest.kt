@@ -80,14 +80,14 @@ class ExplicitRowDeletionDiskTest : SchemaEvolutionTestBase() {
             PeerV1.new { name = "witness"; entry = duplicate }
         } }
         install(EntryV2, PeerV2)
-        val peerEntry = directed(link0_1("DeletionPeer", "entry"), "DeletionEntry")
+        val peerEntry = link("DeletionPeer", "entry", "DeletionEntry")
         var abort = true
         val catalog = listOf(MigrationScript("deduplicate-entry") {
-            val duplicate = assertNotNull(rows("DeletionPeer").single().linkedRow(peerEntry))
+            val duplicate = assertNotNull(query("DeletionPeer").single().getLink(peerEntry))
             val removedId = duplicate.localId
             duplicate.delete()
-            assertEquals(1, rows("DeletionEntry").count())
-            assertTrue(rows("DeletionEntry").none { it.localId == removedId })
+            assertEquals(1, query("DeletionEntry").count())
+            assertTrue(query("DeletionEntry").none { it.localId == removedId })
             if (abort) error("abort explicit deletion")
         })
         val failure = rejectStart(MIGRATE_EXISTING, catalog)
@@ -117,9 +117,9 @@ class ExplicitRowDeletionDiskTest : SchemaEvolutionTestBase() {
         } }
         var returned = false
         val script = MigrationScript("read-deleted") {
-            val handle = rows("DeletionEntry").single()
-            rows("DeletionEntry").single().delete()
-            runCatching { handle.requireText("key") }
+            val handle = query("DeletionEntry").single()
+            query("DeletionEntry").single().delete()
+            runCatching { handle.getStringNotNull("key") }
             returned = true
         }
         val error = rejectStart(MIGRATE_EXISTING, listOf(script))
@@ -137,11 +137,11 @@ class ExplicitRowDeletionDiskTest : SchemaEvolutionTestBase() {
         } }
         install(EntryV2)
         val catalog = listOf(MigrationScript("split-entry") {
-            val original = rows("DeletionEntry").single()
-            original.writeText("key", null)
+            val original = query("DeletionEntry").single()
+            original.setString("key", null)
             original.delete()
-            create("DeletionEntry").writeText("key", "left")
-            create("DeletionEntry").writeText("key", "right")
+            create("DeletionEntry").setString("key", "left")
+            create("DeletionEntry").setString("key", "right")
         })
         start(MIGRATE_EXISTING, catalog) { store -> store.transactional(readonly = true) {
             assertEquals(setOf("left", "right"), EntryV2.all().toList().map { it.key }.toSet())
@@ -163,7 +163,7 @@ class ExplicitRowDeletionDiskTest : SchemaEvolutionTestBase() {
             Triple("DeletionEntry", "DeletionPeer", "out_$label"),
             Triple("DeletionPeer", "DeletionEntry", "in_$label"),
         )) {
-            val script = MigrationScript("delete-$type") { rows(type).single().delete() }
+            val script = MigrationScript("delete-$type") { query(type).single().delete() }
             val policy = MigrationCleanupPolicy(isClientProperty = { cls, key -> cls == owner && key == bag })
             val failure = rejectStart(MIGRATE_EXISTING, listOf(script), policy)
             assertTrue("Cannot delete client relationship: $label" in failure.message.orEmpty(), "$failure")
@@ -181,7 +181,7 @@ class ExplicitRowDeletionDiskTest : SchemaEvolutionTestBase() {
             EntryV1.new { key = "protected"; tenant = "customer" }
         } }
         install(EntryV2)
-        val script = MigrationScript("delete-protected-entry") { rows("DeletionEntry").single().delete() }
+        val script = MigrationScript("delete-protected-entry") { query("DeletionEntry").single().delete() }
         val policy = MigrationCleanupPolicy(isClientProperty = { owner, name ->
             owner == "DeletionEntry" && name == "tenant"
         })
@@ -215,7 +215,7 @@ class ExplicitRowDeletionDiskTest : SchemaEvolutionTestBase() {
         }
         install(EntryV2)
         val catalog = listOf(MigrationScript("delete-retired-payload") {
-            rows("RetiredDeletionPayload").single().delete()
+            query("RetiredDeletionPayload").single().delete()
         })
         start(MIGRATE_EXISTING, catalog) {}
         start(OPEN_EXISTING, catalog) { store -> store.transactional(readonly = true) {
@@ -259,7 +259,7 @@ class ExplicitRowDeletionDiskTest : SchemaEvolutionTestBase() {
         }
         install(EntryV2)
         val scripts = listOf(MigrationScript("remove-payload-row") {
-            rows("DeletionEntry").single { it.requireText("key") == "remove" }.delete()
+            query("DeletionEntry").single { it.getStringNotNull("key") == "remove" }.delete()
         })
         start(MIGRATE_EXISTING, scripts) {}
         start(OPEN_EXISTING, scripts) { store -> store.transactional(readonly = true) {

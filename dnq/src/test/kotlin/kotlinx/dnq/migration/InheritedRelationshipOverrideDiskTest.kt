@@ -68,12 +68,12 @@ class InheritedRelationshipOverrideDiskTest : SchemaEvolutionTestBase() {
             }
         }
         start(OPEN_EXISTING) { assertDirected(it, "first") }
-        val childLink = directed(link0_1("Child", "target"), "Target")
+        val childLink = link("Child", "target", "Target")
         val script = MigrationScript("change-child-owner-alias") {
-            val child = rows("Child").single()
-            val second = rows("Target").single { it.requireText("name") == "second" }
+            val child = query("Child").single()
+            val second = query("Target").single { it.getStringNotNull("name") == "second" }
             child.setLink(childLink, second)
-            assertEquals("second", child.linkedRow(childLink)?.requireText("name"))
+            assertEquals("second", child.getLink(childLink)?.getStringNotNull("name"))
         }
         start(OPEN_EXISTING, listOf(script)) { assertDirected(it, "second") }
         install(Target, Base, IncompatibleChild)
@@ -97,12 +97,12 @@ class InheritedRelationshipOverrideDiskTest : SchemaEvolutionTestBase() {
             assertNotNull(session.schema.getClass("Member__groupRef_link"))
             assertNull(session.schema.getClass("SpecialMember__groupRef_link"))
         }
-        val (memberEnd, _) = bidirectional(link0_1("SpecialMember", "groupRef"), link0_N("Group", "members"))
+        val (memberEnd, _) = link("SpecialMember", "groupRef") opposite links("Group", "members")
         val script = MigrationScript("reassign-inherited-relationship") {
-            val second = rows("Group").single { it.requireText("name") == "second" }
-            val special = rows("SpecialMember").single()
+            val second = query("Group").single { it.getStringNotNull("name") == "second" }
+            val special = query("SpecialMember").single()
             special.setLink(memberEnd, second)
-            assertEquals("second", special.linkedRow(memberEnd)?.requireText("name"))
+            assertEquals("second", special.getLink(memberEnd)?.getStringNotNull("name"))
         }
         start(OPEN_EXISTING) { store -> store.transactional { Group.new { name = "second" } } }
         start(OPEN_EXISTING, listOf(script)) { assertReciprocal(it, "second") }

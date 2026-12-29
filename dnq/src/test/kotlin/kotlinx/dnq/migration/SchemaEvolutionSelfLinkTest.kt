@@ -73,15 +73,15 @@ class SchemaEvolutionSelfLinkTest : SchemaEvolutionTestBase() {
             store.transactional { listOf("Ada", "Bea", "Cyd").forEach { PersonV1.new { code = it } } }
         }
         install(PairedPerson)
-        val (next, previous) = bidirectional(link0_1("SelfPerson", "next"), link0_1("SelfPerson", "previous"))
-        val (previousAgain, nextAgain) = bidirectional(link0_1("SelfPerson", "previous"), link0_1("SelfPerson", "next"))
+        val (next, previous) = link("SelfPerson", "next") opposite link("SelfPerson", "previous")
+        val (previousAgain, nextAgain) = link("SelfPerson", "previous") opposite link("SelfPerson", "next")
         val script = MigrationScript("link-self-pair") {
-            val people = rows("SelfPerson").associateBy { it.requireText("code") }
+            val people = query("SelfPerson").associateBy { it.getStringNotNull("code") }
             people.getValue("Bea").setLink(previous, people.getValue("Ada"))
-            assertEquals("Bea", people.getValue("Ada").linkedRow(next)?.requireText("code"))
-            assertEquals("Ada", people.getValue("Bea").linkedRow(previousAgain)?.requireText("code"))
+            assertEquals("Bea", people.getValue("Ada").getLink(next)?.getStringNotNull("code"))
+            assertEquals("Ada", people.getValue("Bea").getLink(previousAgain)?.getStringNotNull("code"))
             people.getValue("Cyd").setLink(previousAgain, people.getValue("Bea"))
-            assertEquals("Cyd", people.getValue("Bea").linkedRow(nextAgain)?.requireText("code"))
+            assertEquals("Cyd", people.getValue("Bea").getLink(nextAgain)?.getStringNotNull("code"))
         }
         fun assertPairs() = start(OPEN_EXISTING, listOf(script)) { store ->
             store.transactional(readonly = true) {
@@ -104,10 +104,10 @@ class SchemaEvolutionSelfLinkTest : SchemaEvolutionTestBase() {
     @Test
     fun refusesAmbiguousReciprocalSlotsOnTheSameClass() {
         assertFailsWith<IllegalArgumentException> {
-            bidirectional(link0_1("SelfPerson", "peer"), link0_1("SelfPerson", "peer"))
+            link("SelfPerson", "peer") opposite link("SelfPerson", "peer")
         }
         assertFailsWith<IllegalArgumentException> {
-            bidirectional(link0_1("SelfPerson", "Peer"), link0_1("SelfPerson", "peer"))
+            link("SelfPerson", "Peer") opposite link("SelfPerson", "peer")
         }
     }
 

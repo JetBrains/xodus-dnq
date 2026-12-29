@@ -22,11 +22,10 @@ import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
-import kotlinx.dnq.migration.MigrationRows
+import kotlinx.dnq.migration.MigrationContext
 import kotlinx.dnq.migration.MigrationScript
-import kotlinx.dnq.migration.bidirectional
-import kotlinx.dnq.migration.link0_1
-import kotlinx.dnq.migration.link0_N
+import kotlinx.dnq.migration.link
+import kotlinx.dnq.migration.links
 import kotlinx.dnq.query.XdMutableQuery
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink0_1
@@ -44,7 +43,7 @@ private const val OBSERVE = "check-issue-42-move"
 private val seeded = mapOf("ISSUE-17" to TRIAGE, ISSUE to TRIAGE, "ISSUE-99" to DELIVERY)
 private val moved = seeded + (ISSUE to DELIVERY)
 private val projects = listOf(DELIVERY, TRIAGE)
-private val projectMembership = bidirectional(link0_1("Issue", "project"), link0_N("Project", "issues"))
+private val projectMembership = link("Issue", "project") opposite links("Project", "issues")
 
 internal fun runIssueProjectDemo(base: Path, phase: DemoPhase) {
     XdModel.registerNode(Issue)
@@ -65,9 +64,9 @@ internal fun runIssueProjectDemo(base: Path, phase: DemoPhase) {
         MigrationScript(MOVE) {
             check(!repeat && ++moveRuns == 1) { "Unexpected execution of '$MOVE'" }
             checkScriptLinks(seeded)
-            val issue = rows("Issue").single { it.requireText("name") == ISSUE }
-            val delivery = rows("Project").single { it.requireText("name") == DELIVERY }
-            issue.setLink(projectMembership.forward, delivery)
+            val issue = query("Issue").single { it.getStringNotNull("name") == ISSUE }
+            val delivery = query("Project").single { it.getStringNotNull("name") == DELIVERY }
+            issue.setLink(projectMembership.left, delivery)
         },
         MigrationScript(OBSERVE) {
             check(!repeat && ++observerRuns == 1) { "Unexpected execution of '$OBSERVE'" }
@@ -113,11 +112,11 @@ private fun TransientEntityStoreImpl.checkApplicationLinks(expected: Map<String,
     }
 }
 
-private fun MigrationRows.checkScriptLinks(expected: Map<String, String>) {
+private fun MigrationContext.checkScriptLinks(expected: Map<String, String>) {
     val (projectLink, issuesLink) = projectMembership
-    val assignments = rows("Issue").associate { it.requireText("name") to it.linkedRow(projectLink)?.requireText("name") }
-    val members = rows("Project").associate { project ->
-        project.requireText("name") to project.linkedRows(issuesLink).map { it.requireText("name") }.toSet()
+    val assignments = query("Issue").associate { it.getStringNotNull("name") to it.getLink(projectLink)?.getStringNotNull("name") }
+    val members = query("Project").associate { project ->
+        project.getStringNotNull("name") to project.getLinks(issuesLink).map { it.getStringNotNull("name") }.toSet()
     }
     check(assignments == expected && members == memberships(expected)) {
         "Migration script saw unexpected links: assignments=$assignments, memberships=$members"

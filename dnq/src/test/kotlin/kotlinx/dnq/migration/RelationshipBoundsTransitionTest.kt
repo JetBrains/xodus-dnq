@@ -61,18 +61,13 @@ class RelationshipBoundsTransitionTest : SchemaEvolutionTestBase() {
         val seedProjects = mapOf("left" to listOf("assigned"), "right" to emptyList())
         val backing = readState(emptyList(), emptyList(), false, seedIssues, seedProjects)
 
-        val (optionalIssues, optionalProject) = bidirectional(
-            link0_N("BoundsProject", "issues"), link0_1("BoundsIssue", "project"),
-        )
-        val (requiredIssues, requiredProject) = bidirectional(
-            link1_N("BoundsProject", "issues"), link1("BoundsIssue", "project"),
-        )
+        val (issueLinks, projectLink) = links("BoundsProject", "issues") opposite link("BoundsIssue", "project")
         install(RequiredProject, RequiredIssue)
         var moved = false
         val badTightening = MigrationScript("assign-waiting-issue") {
             val right = row("BoundsProject", "right")
-            right.addLink(optionalIssues, row("BoundsIssue", "assigned"))
-            assertEquals(emptyList(), row("BoundsProject", "left").linkedRows(optionalIssues))
+            right.addLink(issueLinks, row("BoundsIssue", "assigned"))
+            assertEquals(emptyList(), row("BoundsProject", "left").getLinks(issueLinks))
             moved = true
         }
         val rejected = rejectStart(OPEN_EXISTING, listOf(badTightening))
@@ -81,8 +76,8 @@ class RelationshipBoundsTransitionTest : SchemaEvolutionTestBase() {
 
         val fill = MigrationScript(badTightening.id) {
             val waiting = row("BoundsIssue", "waiting")
-            row("BoundsProject", "right").addLink(requiredIssues, waiting)
-            assertEquals("right", waiting.linkedRow(requiredProject)?.requireText("code"))
+            row("BoundsProject", "right").addLink(issueLinks, waiting)
+            assertEquals("right", waiting.getLink(projectLink)?.getStringNotNull("code"))
         }
         start(OPEN_EXISTING, listOf(fill)) { store ->
             store.transactional(readonly = true) {
@@ -98,15 +93,15 @@ class RelationshipBoundsTransitionTest : SchemaEvolutionTestBase() {
         install(OptionalProject, OptionalIssue)
         var cleared = false
         val abortRelaxation = MigrationScript("clear-assigned-issue") {
-            row("BoundsIssue", "assigned").setLink(optionalProject, null)
-            assertEquals(emptyList(), row("BoundsProject", "left").linkedRows(optionalIssues))
+            row("BoundsIssue", "assigned").setLink(projectLink, null)
+            assertEquals(emptyList(), row("BoundsProject", "left").getLinks(issueLinks))
             cleared = true
             error("abort after reciprocal relaxation")
         }
         val failedRelaxation = rejectStart(OPEN_EXISTING, listOf(fill, abortRelaxation))
         assertTrue(cleared && failedRelaxation.hasCauseMessage("abort after reciprocal relaxation"))
         assertEquals(backing, readState(listOf(abortRelaxation.id), listOf(fill, abortRelaxation), true, filledIssues, filledProjects))
-        val clear = MigrationScript(abortRelaxation.id) { row("BoundsIssue", "assigned").setLink(optionalProject, null) }
+        val clear = MigrationScript(abortRelaxation.id) { row("BoundsIssue", "assigned").setLink(projectLink, null) }
         start(OPEN_EXISTING, listOf(fill, clear)) { store ->
             store.transactional(readonly = true) {
                 val assigned = OptionalIssue.all().toList().single { it.code == "assigned" }
@@ -131,22 +126,19 @@ class RelationshipBoundsTransitionTest : SchemaEvolutionTestBase() {
                 PairedTicket.new { code = "waiting" }
             }
         }
-        val (historicDesk, historicTicket) = bidirectional(
-            link0_1("BoundsTicket", "desk"), link0_1("BoundsDesk", "ticket"),
-        )
-        val currentDesk = directed(link1("BoundsTicket", "desk"), "BoundsDesk")
+        val (historicDesk, historicTicket) = link("BoundsTicket", "desk") opposite link("BoundsDesk", "ticket")
         var moved = false
         val displace = MigrationScript("displace-ticket") {
             val left = row("BoundsDesk", "left")
             left.setLink(historicTicket, row("BoundsTicket", "waiting"))
             val old = row("BoundsTicket", "assigned")
-            assertNull(old.linkedRow(if (stepped) historicDesk else currentDesk))
+            assertNull(old.getLink(historicDesk))
             moved = true
         }
         val repair = MigrationScript("reassign-displaced-ticket") {
             val old = row("BoundsTicket", "assigned")
             row("BoundsDesk", "right").setLink(historicTicket, old)
-            assertEquals("right", old.linkedRow(if (stepped) historicDesk else currentDesk)?.requireText("code"))
+            assertEquals("right", old.getLink(historicDesk)?.getStringNotNull("code"))
         }
         val scripts = listOf(displace, repair)
         if (stepped) {
@@ -190,14 +182,14 @@ class RelationshipBoundsTransitionTest : SchemaEvolutionTestBase() {
             }
         }
         install(DirectedDesk, RequiredDirectedTicket)
-        val current = directed(link1("BoundsTicket", "desk"), "BoundsDesk")
-        val (historical, _) = bidirectional(link0_1("BoundsTicket", "desk"), link0_1("BoundsDesk", "ticket"))
+        val current = link("BoundsTicket", "desk", "BoundsDesk")
+        val (historical, _) = link("BoundsTicket", "desk") opposite link("BoundsDesk", "ticket")
         var installed = false
         val attempt = MigrationScript("provisional-direction") {
             val ticket = row("BoundsTicket", "ticket")
             val desk = row("BoundsDesk", "desk")
             ticket.setLink(current, desk)
-            assertEquals("desk", ticket.linkedRow(current)?.requireText("code"))
+            assertEquals("desk", ticket.getLink(current)?.getStringNotNull("code"))
             installed = true
             ticket.setLink(historical, desk)
         }
@@ -214,7 +206,7 @@ class RelationshipBoundsTransitionTest : SchemaEvolutionTestBase() {
         parts.all { it in failure.message.orEmpty() }
     }
 
-    private fun MigrationRows.row(type: String, code: String) = rows(type).single { it.requireText("code") == code }
+    private fun MigrationContext.row(type: String, code: String) = query(type).single { it.getStringNotNull("code") == code }
 
     private fun DatabaseSessionEmbedded.memberships(type: String, link: String): Map<String, List<String>> =
         activeTransaction.query("select from $type").use { rows ->

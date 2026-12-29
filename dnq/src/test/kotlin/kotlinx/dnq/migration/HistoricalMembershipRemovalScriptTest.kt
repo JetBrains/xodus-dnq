@@ -49,7 +49,7 @@ import kotlin.test.fail
 class HistoricalMembershipRemovalScriptTest {
     @Rule @JvmField val disk = historicalDisk()
 
-    private val relationship = bidirectional(link0_N("Article", "tags"), link0_N("Tag", "articles"))
+    private val relationship = links("Article", "tags") opposite links("Tag", "articles")
     private val tags = DeclarationPropertyId("Article", "tagRefs")
     private val articles = DeclarationPropertyId("Tag", "articleRefs")
     private val selections = listOf(tags, articles).map { RelationshipSchemaSelection(it, LinkSlotId(it.owner, it.kotlinName)) }
@@ -86,14 +86,14 @@ class HistoricalMembershipRemovalScriptTest {
         }
         val remove = MigrationScript("remove-existing-tag") {
             val x = row("Tag", "X")
-            assertEquals(listOf("A", "B"), x.members(relationship.reverse))
-            x.removeLink(relationship.reverse, row("Article", "A"))
+            assertEquals(listOf("A", "B"), x.members(relationship.right))
+            x.removeLink(relationship.right, row("Article", "A"))
         }
         val observe = MigrationScript("observe-removed-tag") {
-            assertEquals(listOf("Y"), row("Article", "A").members(relationship.forward))
-            assertEquals(listOf("B"), row("Tag", "X").members(relationship.reverse))
-            assertEquals(listOf("X"), row("Article", "B").members(relationship.forward))
-            assertEquals(listOf("A"), row("Tag", "Y").members(relationship.reverse))
+            assertEquals(listOf("Y"), row("Article", "A").members(relationship.left))
+            assertEquals(listOf("B"), row("Tag", "X").members(relationship.right))
+            assertEquals(listOf("X"), row("Article", "B").members(relationship.left))
+            assertEquals(listOf("A"), row("Tag", "Y").members(relationship.right))
         }
         val scripts = ScalarMigrationScripts(listOf(remove, observe))
         val scriptIds = listOf(remove.id, observe.id)
@@ -135,9 +135,9 @@ class HistoricalMembershipRemovalScriptTest {
         }
     }
 
-    private fun MigrationRows.row(type: String, marker: String) = rows(type, false).single { it.requireText("marker") == marker }
-    private fun MigrationRow.members(link: MigrationLink<MigrationLink.Kind.Many>) =
-        linkedRows(link).map { it.requireText("marker") }.sorted()
+    private fun MigrationContext.row(type: String, marker: String) = query(type, false).single { it.getStringNotNull("marker") == marker }
+    private fun MigrationRecord.members(link: MigrationLink<MigrationLink.Kind.Many>) =
+        getLinks(link).map { it.getStringNotNull("marker") }.sorted()
 
     private fun DatabaseSessionEmbedded.assertMembership(vararg memberships: Pair<String, String>) {
         val edges = memberships.flatMap { (article, tag) ->

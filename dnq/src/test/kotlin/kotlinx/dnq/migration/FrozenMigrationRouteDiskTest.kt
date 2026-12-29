@@ -35,7 +35,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-class FrozenMigrationRouteExperimentTest : SchemaEvolutionTestBase() {
+class FrozenMigrationRouteDiskTest : SchemaEvolutionTestBase() {
     class RequiredEntry(entity: Entity) : XdEntity(entity) {
         companion object : XdNaturalEntityType<RequiredEntry>(ENTRY)
         var note by xdRequiredStringProp(indexed = false)
@@ -87,7 +87,7 @@ class FrozenMigrationRouteExperimentTest : SchemaEvolutionTestBase() {
     fun directRequiredOptionalRequiredWithoutRepairRollsBack() = isolated {
         seedEntry()
         val catalog = listOf(clearNote, MigrationScript("observe-unrepaired-note") {
-            assertNull(rows(ENTRY).single().text("note"))
+            assertNull(query(ENTRY).single().getString("note"))
         })
         val failure = rejectStart(MIGRATE_EXISTING, catalog)
         assertContains(failure.diagnostic(), "Required scalar $ENTRY.note missing or empty")
@@ -144,8 +144,8 @@ class FrozenMigrationRouteExperimentTest : SchemaEvolutionTestBase() {
     fun explicitTemporaryDeletionRollsBackWithTheBatch() = isolated {
         seedSurvivor()
         val abort = MigrationScript("abort-after-delete") {
-            assertTrue(rows(CONTACT).none())
-            assertEquals("deleted", rows(SURVIVOR).single().requireText("marker"))
+            assertTrue(query(CONTACT).none())
+            assertEquals("deleted", query(SURVIVOR).single().getStringNotNull("marker"))
             error("abort after linked temporary deletion")
         }
         val catalog = listOf(createContact, removeContact, abort)
@@ -196,35 +196,35 @@ class FrozenMigrationRouteExperimentTest : SchemaEvolutionTestBase() {
         const val SURVIVOR = "FrozenSurvivor"
         const val CONTACT = "FrozenContact"
         const val OWNER_EDGE = "FrozenContact__owner_link"
-        val ownerLink = directed(link0_1(CONTACT, "owner"), SURVIVOR)
+        val ownerLink = link(CONTACT, "owner", SURVIVOR)
 
         val clearNote = MigrationScript("clear-note") {
-            val row = rows(ENTRY).single()
-            assertEquals("original", row.requireText("note"))
-            row.writeText("note", null)
-            assertNull(row.text("note"))
+            val row = query(ENTRY).single()
+            assertEquals("original", row.getStringNotNull("note"))
+            row.setString("note", null)
+            assertNull(row.getString("note"))
         }
         val repairNote = MigrationScript("repair-note") {
-            val row = rows(ENTRY).single()
-            assertNull(row.text("note"))
-            row.writeText("note", "repaired")
+            val row = query(ENTRY).single()
+            assertNull(row.getString("note"))
+            row.setString("note", "repaired")
         }
         val createContact = MigrationScript("create-linked-contact") {
-            val survivor = rows(SURVIVOR).single()
+            val survivor = query(SURVIVOR).single()
             val contact = create(CONTACT)
-            contact.writeText("memo", "contact")
+            contact.setString("memo", "contact")
             contact.setLink(ownerLink, survivor)
-            assertEquals("before", contact.linkedRow(ownerLink)?.requireText("marker"))
-            survivor.writeText("marker", "created")
+            assertEquals("before", contact.getLink(ownerLink)?.getStringNotNull("marker"))
+            survivor.setString("marker", "created")
         }
         val removeContact = MigrationScript("delete-linked-contact") {
-            val contact = rows(CONTACT).single()
-            val survivor = assertNotNull(contact.linkedRow(ownerLink))
-            assertEquals("created", survivor.requireText("marker"))
-            assertEquals("contact", contact.requireText("memo"))
+            val contact = query(CONTACT).single()
+            val survivor = assertNotNull(contact.getLink(ownerLink))
+            assertEquals("created", survivor.getStringNotNull("marker"))
+            assertEquals("contact", contact.getStringNotNull("memo"))
             contact.delete()
-            assertTrue(rows(CONTACT).none())
-            survivor.writeText("marker", "deleted")
+            assertTrue(query(CONTACT).none())
+            survivor.setString("marker", "deleted")
         }
     }
 }

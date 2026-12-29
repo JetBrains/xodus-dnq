@@ -87,18 +87,18 @@ class ScriptCatalogEvolutionDiskTest : SchemaEvolutionTestBase() {
         }
         install(Journal)
         val create = MigrationScript("create-in-obsolete-class") {
-            val original = rows("CatalogRetired", includeDescendants = false).single()
+            val original = query("CatalogRetired", polymorphic = false).single()
             val created = create("CatalogRetired")
             assertTrue(created.localId > original.localId)
-            created.writeText("text", "scripted")
+            created.setString("text", "scripted")
             assertEquals(setOf("original", "scripted"),
-                rows("CatalogRetired", includeDescendants = false).map { it.requireText("text") }.toSet())
+                query("CatalogRetired", polymorphic = false).map { it.getStringNotNull("text") }.toSet())
         }
         val remove = MigrationScript("remove-obsolete-rows") {
-            val obsolete = rows("CatalogRetired", includeDescendants = false).toList()
-            assertEquals(setOf("original", "scripted"), obsolete.map { it.requireText("text") }.toSet())
+            val obsolete = query("CatalogRetired", polymorphic = false).toList()
+            assertEquals(setOf("original", "scripted"), obsolete.map { it.getStringNotNull("text") }.toSet())
             obsolete.forEach { it.delete() }
-            assertTrue(rows("CatalogRetired", includeDescendants = false).none())
+            assertTrue(query("CatalogRetired", polymorphic = false).none())
         }
         start(MIGRATE_EXISTING, listOf(create, remove)) { store ->
             store.transactional(readonly = true) { assertEquals("retained", Journal.all().toList().single().text) }
@@ -113,8 +113,8 @@ class ScriptCatalogEvolutionDiskTest : SchemaEvolutionTestBase() {
     }
 
     private fun MigrationContext.append(step: String) {
-        val row = rows("CatalogJournal").single()
-        row.writeText("text", "${row.requireText("text")}|$step")
+        val row = query("CatalogJournal").single()
+        row.setString("text", "${row.getStringNotNull("text")}|$step")
     }
 
     private object HistoricalObject : Migration {

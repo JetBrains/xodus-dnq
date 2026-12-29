@@ -62,8 +62,8 @@ class ObsoleteSchemaMigrationTest {
         })
         val scriptId = "copy-retired-into-summary"
         val interrupted = MigrationScript(scriptId) {
-            val row = rows("ArchivedItem").single()
-            row.writeText("summary", row.requireText("retired"))
+            val row = query("ArchivedItem").single()
+            row.setString("summary", row.getStringNotNull("retired"))
             error("interrupt before declaration cleanup")
         }
         val failure = rejectStart(MIGRATE_EXISTING, listOf(interrupted), ownership)
@@ -72,8 +72,8 @@ class ObsoleteSchemaMigrationTest {
             assertNotNull(session.schema.getClass("ArchivedItem").getProperty("retired"))
         }
         val catalog = listOf(MigrationScript(scriptId) {
-            val row = rows("ArchivedItem").single()
-            row.writeText("summary", row.requireText("retired"))
+            val row = query("ArchivedItem").single()
+            row.setString("summary", row.getStringNotNull("retired"))
         })
         start(MIGRATE_EXISTING, catalog, ownership) { store ->
             assertEquals("legacy", store.transactional(readonly = true) { RecordV2.all().toList().single().summary })
@@ -128,9 +128,9 @@ class ObsoleteSchemaMigrationTest {
         })
         var executions = 0
         val edit = MigrationScript("rename-client-record") {
-            val row = rows("ClientLeaf").single()
-            assertEquals("archive", row.requireText("legacy"))
-            row.writeText("name", "after")
+            val row = query("ClientLeaf").single()
+            assertEquals("archive", row.getStringNotNull("legacy"))
+            row.setString("name", "after")
             executions++
         }
         val catalog = listOf(edit)
@@ -180,10 +180,10 @@ class ObsoleteSchemaMigrationTest {
         var runs = 0
         val catalog = listOf(MigrationScript("reuse-name") {
             runs++
-            val beta = rows("Entry").single { it.requireText("name") == "beta" }
-            assertEquals("legacy", beta.requireText("retired"))
+            val beta = query("Entry").single { it.getStringNotNull("name") == "beta" }
+            assertEquals("legacy", beta.getStringNotNull("retired"))
             // Cleanup must remove V1's unique constraint before the first script.
-            beta.writeText("name", "alpha")
+            beta.setString("name", "alpha")
         })
         val rejection = rejectStart(OPEN_EXISTING, catalog, keep)
         assertTrue(rejection.mentions("Entry_name_unique") || rejection.mentions("Entry_out_Entry__reviewer_link_retired"), "$rejection")
@@ -255,9 +255,9 @@ class ObsoleteSchemaMigrationTest {
     fun retryOfSameReleaseKeepsSuccessfulBackingFromPartialBuild() = isolated {
         val (catalog, firstId) = interruptTicketIndexBuild()
         val repair = MigrationScript("repair-reviewer-scope") {
-            val beta = rows("Ticket").single { it.requireText("name") == "beta" }
-            assertEquals(11, beta.value("scope", Int::class))
-            beta.writeValue("scope", Int::class, 22)
+            val beta = query("Ticket").single { it.getStringNotNull("name") == "beta" }
+            assertEquals(11, beta.get("scope", Int::class))
+            beta.set("scope", Int::class, 22)
         }
         start(MIGRATE_EXISTING, catalog + repair) { store ->
             assertEquals(mapOf("alpha" to 11, "beta" to 22), store.transactional(readonly = true) {
@@ -283,7 +283,7 @@ class ObsoleteSchemaMigrationTest {
         var runs = 0
         val catalog = listOf(MigrationScript("merge-reviewer-scopes") {
             assertEquals(1, ++runs, "A committed script must not replay during recovery")
-            rows("Ticket").single { it.requireText("name") == "beta" }.writeValue("scope", Int::class, 11)
+            query("Ticket").single { it.getStringNotNull("name") == "beta" }.set("scope", Int::class, 11)
         })
         val failure = assertIs<UniqueIndexViolationException>(rejectStart(MIGRATE_EXISTING, catalog))
         assertEquals(TICKET_REVIEWER_SCOPE_UNIQUE, assertIs<RecordDuplicatedException>(failure.cause).indexName)

@@ -36,9 +36,9 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class FrozenRelationshipBindingDiskTest : SchemaEvolutionTestBase() {
-    private val one = directed(link0_1("ProbeItem", "one"), "ProbeTarget")
-    private val many = directed(link0_N("ProbeItem", "many"), "ProbeTarget")
-    private val wide = directed(link0_N("ProbeItem", "one"), "ProbeTarget")
+    private val one = link("ProbeItem", "one", "ProbeTarget")
+    private val many = links("ProbeItem", "many", "ProbeTarget")
+    private val wide = links("ProbeItem", "one", "ProbeTarget")
 
     @Test fun steppedMinimumRoundTripUsesFrozenV2Scripts() = minimumRoundTrip(stepped = true)
     @Test fun directMinimumRoundTripUsesFrozenV2Scripts() = minimumRoundTrip(stepped = false)
@@ -65,10 +65,10 @@ class FrozenRelationshipBindingDiskTest : SchemaEvolutionTestBase() {
             val item = row("ProbeItem", "a")
             if (singleton) {
                 item.setLink(one, null)
-                assertNull(item.linkedRow(one))
+                assertNull(item.getLink(one))
             } else {
                 item.removeLink(many, row("ProbeTarget", "left"))
-                assertEquals(emptyList(), item.linkedRows(many))
+                assertEquals(emptyList(), item.getLinks(many))
             }
             emptied = true
         }
@@ -109,39 +109,39 @@ class FrozenRelationshipBindingDiskTest : SchemaEvolutionTestBase() {
 
     @Test fun absentHistoricalPairsDisplaceOnlyWithSingletonInverse() = isolated {
         seedBare()
-        val (exclusive, inverseOne) = bidirectional(link0_1("ProbeItem", "exclusive"), link0_1("ProbeTarget", "exclusiveFrom"))
-        val (shared, inverseMany) = bidirectional(link0_1("ProbeItem", "shared"), link0_N("ProbeTarget", "sharedFrom"))
+        val (exclusive, inverseOne) = link("ProbeItem", "exclusive") opposite link("ProbeTarget", "exclusiveFrom")
+        val (shared, inverseMany) = link("ProbeItem", "shared") opposite links("ProbeTarget", "sharedFrom")
         val script = MigrationScript("FrozenTransientPairs") {
             val a = row("ProbeItem", "a")
             val b = row("ProbeItem", "b")
             val left = row("ProbeTarget", "left")
-            assertNull(a.linkedRow(exclusive))
-            assertNull(left.linkedRow(inverseOne))
-            assertEquals(emptyList(), left.linkedRows(inverseMany))
+            assertNull(a.getLink(exclusive))
+            assertNull(left.getLink(inverseOne))
+            assertEquals(emptyList(), left.getLinks(inverseMany))
             a.setLink(exclusive, left)
             b.setLink(exclusive, left)
-            assertNull(a.linkedRow(exclusive))
-            assertEquals("b", left.linkedRow(inverseOne)?.requireText("code"))
+            assertNull(a.getLink(exclusive))
+            assertEquals("b", left.getLink(inverseOne)?.getStringNotNull("code"))
             a.setLink(shared, left)
             b.setLink(shared, left)
-            assertEquals("left", a.linkedRow(shared)?.requireText("code"))
-            assertEquals(setOf("a", "b"), left.linkedRows(inverseMany).map { it.requireText("code") }.toSet())
+            assertEquals("left", a.getLink(shared)?.getStringNotNull("code"))
+            assertEquals(setOf("a", "b"), left.getLinks(inverseMany).map { it.getStringNotNull("code") }.toSet())
         }
         start(OPEN_EXISTING, listOf(script)) {}
     }
 
     @Test fun absentHistoricalSingleParentCanMoveWithOneRoleDescriptor() = isolated {
         seedBare()
-        val (parent, children) = aggregation(link1("ProbeItem", "parent"), link0_N("ProbeTarget", "children"))
+        val (parent, children) = parent("ProbeItem", "parent") opposite children("ProbeTarget", "children")
         val script = MigrationScript("FrozenSingleRole") {
             val child = row("ProbeItem", "a")
             val left = row("ProbeTarget", "left")
             val right = row("ProbeTarget", "right")
             child.setLink(parent, left)
             child.setLink(parent, right)
-            assertEquals("right", child.linkedRow(parent)?.requireText("code"))
-            assertEquals(emptyList(), left.linkedRows(children))
-            assertEquals(listOf("a"), right.linkedRows(children).map { it.requireText("code") })
+            assertEquals("right", child.getLink(parent)?.getStringNotNull("code"))
+            assertEquals(emptyList(), left.getLinks(children))
+            assertEquals(listOf("a"), right.getLinks(children).map { it.getStringNotNull("code") })
         }
         start(OPEN_EXISTING, listOf(script)) {}
     }
@@ -156,18 +156,18 @@ class FrozenRelationshipBindingDiskTest : SchemaEvolutionTestBase() {
             }
         }
         install(RetiredOwner, RetiredChild)
-        val (primary, primaryChildren) = aggregation(link0_1("MultiChild", "primary"), link0_N("MultiOwner", "primaryChildren"))
-        val (secondary, secondaryChildren) = aggregation(link0_1("MultiChild", "secondary"), link0_N("MultiOwner", "secondaryChildren"))
+        val (primary, primaryChildren) = parent("MultiChild", "primary") opposite children("MultiOwner", "primaryChildren")
+        val (secondary, secondaryChildren) = parent("MultiChild", "secondary") opposite children("MultiOwner", "secondaryChildren")
         val move = MigrationScript("FrozenMultipleRoles") {
             val child = row("MultiChild", "child")
             val left = row("MultiOwner", "left")
             val right = row("MultiOwner", "right")
             // No read of the previous role before the move.
             child.setLink(primary, right)
-            assertEquals("right", child.linkedRow(primary)?.requireText("code"))
-            assertNull(child.linkedRow(secondary))
-            assertEquals(emptyList(), left.linkedRows(secondaryChildren))
-            assertEquals(listOf("child"), right.linkedRows(primaryChildren).map { it.requireText("code") })
+            assertEquals("right", child.getLink(primary)?.getStringNotNull("code"))
+            assertNull(child.getLink(secondary))
+            assertEquals(emptyList(), left.getLinks(secondaryChildren))
+            assertEquals(listOf("child"), right.getLinks(primaryChildren).map { it.getStringNotNull("code") })
         }
         val oldLabel = declaredEdgeClassName("MultiOwner", "secondaryChildren")
         val protected = MigrationCleanupPolicy(isClientProperty = { owner, field ->
@@ -193,14 +193,14 @@ class FrozenRelationshipBindingDiskTest : SchemaEvolutionTestBase() {
     private fun singletonRepair() = MigrationScript("FrozenV2Singleton") {
         val item = row("ProbeItem", "a")
         item.setLink(one, null)
-        assertNull(item.linkedRow(one))
+        assertNull(item.getLink(one))
         item.setLink(one, row("ProbeTarget", "right"))
     }
 
     private fun manyRepair() = MigrationScript("FrozenV2Many") {
         val item = row("ProbeItem", "a")
         item.removeLink(many, row("ProbeTarget", "left"))
-        assertEquals(emptyList(), item.linkedRows(many))
+        assertEquals(emptyList(), item.getLinks(many))
         item.addLink(many, row("ProbeTarget", "right"))
     }
 
@@ -208,7 +208,7 @@ class FrozenRelationshipBindingDiskTest : SchemaEvolutionTestBase() {
         onEnter()
         val item = row("ProbeItem", "a")
         item.addLink(wide, row("ProbeTarget", "right"))
-        assertEquals(setOf("left", "right"), item.linkedRows(wide).map { it.requireText("code") }.toSet())
+        assertEquals(setOf("left", "right"), item.getLinks(wide).map { it.getStringNotNull("code") }.toSet())
         item.removeLink(wide, row("ProbeTarget", "left"))
     }
 
@@ -247,9 +247,8 @@ class FrozenRelationshipBindingDiskTest : SchemaEvolutionTestBase() {
         assertEquals(scripts.map { it.id }, ScalarMigrationScripts(scripts).pendingIds(it))
     }
 
-    private fun MigrationRows.row(type: String, code: String) = rows(type).single { it.requireText("code") == code }
+    private fun MigrationContext.row(type: String, code: String) = query(type).single { it.getStringNotNull("code") == code }
     private fun Throwable.description() = generateSequence(this) { it.cause }.joinToString(" | ") { it.message.orEmpty() }
-
     class Target(entity: Entity) : XdEntity(entity) {
         companion object : XdNaturalEntityType<Target>("ProbeTarget")
         var code by xdRequiredStringProp(indexed = false)

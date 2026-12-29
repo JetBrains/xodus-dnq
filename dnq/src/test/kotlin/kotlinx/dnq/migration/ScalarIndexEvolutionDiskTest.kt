@@ -123,9 +123,9 @@ class ScalarIndexEvolutionDiskTest : SchemaEvolutionTestBase() {
             })
         }
         val repair = MigrationScript("repair-retired-scalar-index-duplicates") {
-            rows(ROW).single { it.requireText("marker") == "beta" }.apply {
-                writeText("code", "repaired")
-                writeText("tag", "repaired")
+            query(ROW).single { it.getStringNotNull("marker") == "beta" }.apply {
+                setString("code", "repaired")
+                setString("tag", "repaired")
             }
         }
         start(MIGRATE_EXISTING, listOf(repair), autoIndexSimpleProperties = false) { store ->

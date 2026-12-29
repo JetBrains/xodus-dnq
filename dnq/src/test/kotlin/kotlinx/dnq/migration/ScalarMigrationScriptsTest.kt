@@ -47,12 +47,12 @@ class ScalarMigrationScriptsTest {
         val entered = mutableListOf<String>()
         val write = MigrationScript("write") {
             entered += "write"
-            rows(PERSON).forEach { row -> row.writeText(DISPLAY, row.requireText(FIRST)) }
+            query(PERSON).forEach { row -> row.setString(DISPLAY, row.getStringNotNull(FIRST)) }
         }
         val append = MigrationScript("append") {
             entered += "append"
-            rows(PERSON).forEach { row ->
-                row.writeText(DISPLAY, "${row.requireText(DISPLAY)} ${row.requireText(LAST)}")
+            query(PERSON).forEach { row ->
+                row.setString(DISPLAY, "${row.getStringNotNull(DISPLAY)} ${row.getStringNotNull(LAST)}")
             }
         }
         val scripts = ScalarMigrationScripts(listOf(write, append))
@@ -114,11 +114,11 @@ class ScalarMigrationScriptsTest {
         }
         db.write { schema.getClass(PERSON).createProperty(DISPLAY, PropertyType.STRING) }
         val first = MigrationScript("first") {
-            rows(PERSON).single { it.localId == 1L }.writeText(DISPLAY, "Ada Lovelace")
+            query(PERSON).single { it.localId == 1L }.setString(DISPLAY, "Ada Lovelace")
         }
         val scriptFailure = IllegalStateException("script failed")
         val throwing = MigrationScript("second") {
-            rows(PERSON).single { it.localId == 2L }.writeText(DISPLAY, "Grace Hopper")
+            query(PERSON).single { it.localId == 2L }.setString(DISPLAY, "Grace Hopper")
             throw scriptFailure
         }
         val reports = mutableListOf<String>()
@@ -128,7 +128,7 @@ class ScalarMigrationScriptsTest {
         assertEquals(listOf("second"), reports)
 
         val good = MigrationScript("second") {
-            rows(PERSON).single { it.localId == 2L }.writeText(DISPLAY, "Grace Hopper")
+            query(PERSON).single { it.localId == 2L }.setString(DISPLAY, "Grace Hopper")
         }
         val retry = ScalarMigrationScripts(listOf(neverRun("old"), first, good))
         fun assertRolledBack() = db.read {

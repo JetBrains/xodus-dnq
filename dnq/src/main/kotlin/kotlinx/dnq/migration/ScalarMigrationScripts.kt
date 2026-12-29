@@ -32,46 +32,20 @@ internal class IndexRecoveryRefused(message: String, cause: Throwable? = null) :
  * The runner owns physical origin checks, finalization and commit or rollback on failure.
  */
 internal class ScalarMigrationScripts(scripts: List<Migration>) {
-    // Snapshot application getters once: execution and completion must use exactly the
-    // identity and intermediate declarations validated before the database was opened.
+    // Capture each ID and ordinal once, before opening the database.
     private val catalog = scripts.mapTo(ArrayList(scripts.size)) { script ->
         if (script is MigrationScript) script else with(script) {
-            MigrationScript(id, ordinal, produces, consumes) { migrate() }
+            MigrationScript(id, ordinal) { migrate() }
         }
     }.apply { sortBy { it.ordinal } }
 
-    private class Intermediate(val field: MigrationIntermediateScalar<*>, val producer: String) {
-        val consumers = mutableListOf<String>()
-    }
-
-    private val intermediates: List<Intermediate>
-
     init {
         val ids = HashSet<String>()
-        val producers = linkedMapOf<Pair<String, String>, Intermediate>()
-        fun MigrationIntermediateScalar<*>.key() = owner.lowercase() to name.lowercase()
         for (script in catalog) {
             require(script.id.isNotBlank()) { "Migration script IDs must not be blank" }
             require(ids.add(script.id)) { "Duplicate migration script ID: ${script.id}" }
-            script.consumes?.let { field ->
-                val claim = producers[field.key()]
-                require(claim != null && claim.field == field) {
-                    "Script ${script.id} needs an earlier producer of the exact scalar ${field.owner}.${field.name}"
-                }
-                claim.consumers += script.id
-            }
-            script.produces?.let { field ->
-                HistoricalScriptEngine.validateIntermediateScalar(field)
-                require(producers.putIfAbsent(field.key(), Intermediate(field, script.id)) == null) {
-                    "Multiple producers or ambiguous declarations for ${field.owner}.${field.name}"
-                }
-            }
         }
-        intermediates = producers.values.toList()
     }
-
-    fun retainedIntermediates(): List<IntermediateScalarPlan> =
-        intermediates.map { IntermediateScalarPlan(it.field, IntermediateScalarNeed.RETAIN) }
 
     /**
      * Nontransactional creation can leave registered but incomplete indexes. Persist the
@@ -99,7 +73,6 @@ internal class ScalarMigrationScripts(scripts: List<Migration>) {
 
     data class HistoryState(
         val pendingIds: List<String>,
-        val intermediates: List<IntermediateScalarPlan>,
         val indexBuild: Set<String>,
     ) {
         val abandonedBuild get() = indexBuild.isNotEmpty()
@@ -126,16 +99,8 @@ internal class ScalarMigrationScripts(scripts: List<Migration>) {
             }
         }
         val completed = record.completedIds()
-        val plan = intermediates.map {
-            val need = when {
-                it.producer !in completed -> IntermediateScalarNeed.PRODUCE
-                it.consumers.any { id -> id !in completed } -> IntermediateScalarNeed.CONSUME
-                else -> IntermediateScalarNeed.RETAIN
-            }
-            IntermediateScalarPlan(it.field, need)
-        }
         val pendingIds = catalog.mapNotNull { script -> script.id.takeUnless { it in completed } }
-        return HistoryState(pendingIds, plan, names)
+        return HistoryState(pendingIds, names)
     }
 
     fun pendingIds(session: DatabaseSessionEmbedded): List<String> = readState(session).pendingIds
@@ -148,13 +113,14 @@ internal class ScalarMigrationScripts(scripts: List<Migration>) {
         operationLocalLink: RelationshipScope? = null,
         requiredFields: Map<String, Set<String>> = emptyMap(),
         retirement: MigrationRetirement? = null,
+        historical: HistoricalScalarAccess? = null,
     ) {
         val record = session.readHistory(writable = true)
         val completed = record.completedIds()
         val pending = catalog.filterNot { it.id in completed }
         if (pending.isEmpty() && operationLocalLink?.requiresFinish != true) return
         HistoricalScriptEngine().run(
-            session, writableFields, pending, intermediates.map { it.field }, operationLocalLink, requiredFields, retirement,
+            session, writableFields, pending, operationLocalLink, requiredFields, retirement, historical,
         ) {
             reportFailure(pending[it - 1].id)
         }

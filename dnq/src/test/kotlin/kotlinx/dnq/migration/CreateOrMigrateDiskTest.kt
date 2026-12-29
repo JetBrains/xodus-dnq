@@ -112,7 +112,7 @@ class CreateOrMigrateDiskTest : SchemaEvolutionTestBase() {
         var laterRuns = 0
         val later = MigrationScript("later") {
             laterRuns++
-            rows("Person").single().writeText("note", "upgraded")
+            query("Person").single().setString("note", "upgraded")
         }
         repeat(2) {
             start(CREATE_OR_MIGRATE, listOf(initial, later)) { store ->
@@ -135,7 +135,7 @@ class CreateOrMigrateDiskTest : SchemaEvolutionTestBase() {
         var failures = 0
         val failing = MigrationScript("set-note") {
             failures++
-            rows("Person").single().writeText("note", "uncommitted")
+            query("Person").single().setString("note", "uncommitted")
             error("upgrade interrupted")
         }
         rejectStart(CREATE_OR_MIGRATE, listOf(failing))
@@ -150,7 +150,7 @@ class CreateOrMigrateDiskTest : SchemaEvolutionTestBase() {
         var retries = 0
         val repaired = MigrationScript("set-note") {
             retries++
-            rows("Person").single().writeText("note", "committed")
+            query("Person").single().setString("note", "committed")
         }
         repeat(2) {
             start(CREATE_OR_MIGRATE, listOf(repaired)) { store ->

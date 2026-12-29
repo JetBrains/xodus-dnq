@@ -36,12 +36,7 @@ internal class MigrationCreation(
     private val operations: RelationshipOperations,
     private val retirement: MigrationRetirement?,
 ) {
-    private class TemporaryClass {
-        var next = 0L
-        val fields = sortedMapOf<String, Pair<String, PropertyType>>(String.CASE_INSENSITIVE_ORDER)
-    }
-
-    private val temporary = mutableMapOf<String, TemporaryClass>()
+    private val temporary = mutableMapOf<String, Long>()
     private val allocators = mutableMapOf<String, DBSequence>()
 
     fun isTemporary(name: String) = name in temporary
@@ -68,28 +63,21 @@ internal class MigrationCreation(
             // Exactly the allocator used by ordinary DNQ writes. An aborted attempt can leave gaps.
             counter.next(session)
         } else {
-            val local = temporary.getOrPut(name) {
+            val local = temporary[name] ?: run {
                 require(className.matches(name) && !name.equals(ScalarMigrationScripts.HISTORY_CLASS, true) &&
                     youTrackDbEngineSchemaClasses.none { it.equals(name, true) } && session.schema.getClass(name) == null &&
                     scope.declaredTypes.keys.none { it.equals(name, true) }) { "Invalid or occupied intermediate class $name" }
                 operations.createTemporaryClass(name)
-                TemporaryClass()
+                0L
             }
-            local.next++
+            temporary[name] = local + 1
+            local
         }
         check(nextId >= 0) { "Local identity exhausted for $name" }
         val row = session.newVertex(name) as VertexEntityImpl
         row.setProperty(LOCAL_ID, nextId, PropertyType.LONG)
         operations.registerCreated(row)
         return row
-    }
-
-    /** Standalone intermediate fields are raw values. Bind a stored name to one type across all scripts and rows. */
-    fun temporaryDestination(owner: String, field: String, type: PropertyType): Boolean {
-        val local = temporary[owner] ?: return false
-        val binding = local.fields.getOrPut(field) { field to type }
-        require(binding.first == field && binding.second == type) { "Conflicting intermediate field $owner.$field" }
-        return true
     }
 
     fun checkCreated(requiredFields: Map<String, Set<String>>) {

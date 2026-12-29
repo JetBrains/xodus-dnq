@@ -57,28 +57,28 @@ class ConstrainedScalarMigrationTest : SchemaEvolutionTestBase() {
         var repairRuns = 0
         val stage = MigrationScript("stage-constrained-scalars") {
             stagingRuns++
-            rows(RECORD).single().apply {
-                writeText("title", "x")
-                writeText("address", "not an email")
-                writeValue("lowerBounded", Int::class, 0)
-                writeValue("upperBounded", Int::class, 1000)
-                writeText("dependent", null)
+            query(RECORD).single().apply {
+                setString("title", "x")
+                setString("address", "not an email")
+                set("lowerBounded", Int::class, 0)
+                set("upperBounded", Int::class, 1000)
+                setString("dependent", null)
             }
         }
         val repair = MigrationScript("repair-constrained-scalars") {
             repairRuns++
-            rows(RECORD).single().apply {
-                assertEquals("x", text("title"))
-                assertEquals("not an email", text("address"))
-                assertEquals(0, value("lowerBounded", Int::class))
-                assertEquals(1000, value("upperBounded", Int::class))
-                assertEquals("enabled", text("condition"))
-                assertEquals(null, text("dependent"))
-                writeText("title", "repaired")
-                writeText("address", "fixed@example.org")
-                writeValue("lowerBounded", Int::class, 25)
-                writeValue("upperBounded", Int::class, 75)
-                writeText("dependent", "repaired")
+            query(RECORD).single().apply {
+                assertEquals("x", getString("title"))
+                assertEquals("not an email", getString("address"))
+                assertEquals(0, get("lowerBounded", Int::class))
+                assertEquals(1000, get("upperBounded", Int::class))
+                assertEquals("enabled", getString("condition"))
+                assertEquals(null, getString("dependent"))
+                setString("title", "repaired")
+                setString("address", "fixed@example.org")
+                set("lowerBounded", Int::class, 25)
+                set("upperBounded", Int::class, 75)
+                setString("dependent", "repaired")
             }
             if (abort) error("abort after scalar repair")
         }

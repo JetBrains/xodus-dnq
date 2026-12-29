@@ -46,7 +46,7 @@ import kotlin.test.fail
 class HistoricalDirectedMembershipScriptTest {
     @Rule @JvmField val disk = historicalDisk()
 
-    private val watchersLink = directed(link0_N(ISSUE, WATCHERS), WATCHER)
+    private val watchersLink = links(ISSUE, WATCHERS, WATCHER)
     private val capture = candidateCapture(listOf(
         TypeDeclaration(ISSUE, false, emptyList(), NATURAL, endpoints = listOf(
             EndpointDeclaration(DeclarationPropertyId(ISSUE, WATCHERS), WATCHERS, null, WATCHER, null, null,
@@ -142,8 +142,8 @@ class HistoricalDirectedMembershipScriptTest {
         }
     }
 
-    private fun MigrationRows.row(type: String, marker: String) = rows(type, false).single { it.requireText("marker") == marker }
-    private fun MigrationRow.watchers() = linkedRows(watchersLink).map { it.requireText("marker") }.sorted()
+    private fun MigrationContext.row(type: String, marker: String) = query(type, false).single { it.getStringNotNull("marker") == marker }
+    private fun MigrationRecord.watchers() = getLinks(watchersLink).map { it.getStringNotNull("marker") }.sorted()
 
     private fun DatabaseSessionEmbedded.assertPhysicalBags(expected: Set<String>) {
         val changed = candidateRow(ISSUE, "change")

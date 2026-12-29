@@ -38,7 +38,7 @@ import kotlin.test.assertTrue
 
 class ScalarRequirementEvolutionTest : SchemaEvolutionTestBase() {
     @Test
-    fun freshRequiredIntermediateUsesTheModelNotTheSkippedProducer() = isolated {
+    fun freshRequiredFieldUsesTheModelNotSkippedScripts() = isolated {
         val catalog = PromotionCatalog()
         install(RecordV3)
         start(CREATE_ONLY, catalog.scripts) { store ->
@@ -73,12 +73,6 @@ class ScalarRequirementEvolutionTest : SchemaEvolutionTestBase() {
             assertPromotionState(catalog, false, listOf("consume"), "DANA", null)
         }
         install(RecordV3)
-        if (!stepped) {
-            catalog.useOrdinaryWrite = true
-            assertContains(rejectStart(OPEN_EXISTING, catalog.scripts).message.orEmpty(), "Use declared intermediate scalar access")
-            assertPromotionState(catalog, false, listOf("produce", "consume"), null, null)
-            catalog.useOrdinaryWrite = false
-        }
         repeat(2) {
             start(OPEN_EXISTING, catalog.scripts) { store ->
                 store.transactional {
@@ -89,32 +83,20 @@ class ScalarRequirementEvolutionTest : SchemaEvolutionTestBase() {
             }
         }
         assertPromotionState(catalog, true, emptyList(), "DANA", "used:DANA")
-        assertEquals(if (stepped) listOf("produce", "consume") else listOf("produce", "produce", "consume"), catalog.ran)
+        assertEquals(listOf("produce", "consume"), catalog.ran)
     }
 
     @Test
-    fun promotionDoesNotSynthesizeACompletedProducersMissingInput() = isolated {
+    fun completedWriterDoesNotSynthesizeMissingInput() = isolated {
         val catalog = PromotionCatalog()
         install(RecordV1)
         start(CREATE_ONLY, listOf(catalog.producer)) { store ->
             store.transactional { RecordV1.new { name = "Dana" } }
         }
         install(RecordV3)
-        assertContains(rejectStart(OPEN_EXISTING, catalog.scripts).message.orEmpty(), "Missing required historical scalar")
-        readDisk { session ->
-            assertNull(session.schema.getClass(RECORD).getProperty("code"))
-            assertEquals(listOf("consume"), ScalarMigrationScripts(catalog.scripts).pendingIds(session))
-        }
-        assertTrue(catalog.ran.isEmpty())
-    }
-
-    @Test
-    fun rejectsAnIncompatibleTypedIntermediateBeforeCreatingAStore() = isolated {
-        install(RecordV3)
-        val wrongType = MigrationIntermediateScalar(RECORD, "code", Int::class)
-        val scripts = listOf(MigrationScript("wrong type", produces = wrongType) { error("Not reached") })
-        assertContains(rejectStart(CREATE_ONLY, scripts).message.orEmpty(), "Historical scalar collision")
-        assertTrue(folder.root.list().orEmpty().isEmpty())
+        assertContains(rejectStart(OPEN_EXISTING, catalog.scripts).message.orEmpty(), "Missing required String: $RECORD.code")
+        assertEquals(listOf("consume"), catalog.ran)
+        assertPromotionState(catalog, false, listOf("consume"), null, null)
     }
 
     private fun assertPromotionState(
@@ -137,19 +119,16 @@ class ScalarRequirementEvolutionTest : SchemaEvolutionTestBase() {
     }
 
     private class PromotionCatalog {
-        var useOrdinaryWrite = false
         val ran = mutableListOf<String>()
-        private val code = MigrationIntermediateScalar(RECORD, "code", String::class)
-        val producer = MigrationScript("produce", produces = code) {
+        val producer = MigrationScript("produce") {
             ran += "produce"
-            val row = rows(RECORD).single()
-            val value = row.requireText("name").uppercase()
-            if (useOrdinaryWrite) row.writeText("code", value) else row.writeIntermediate(code, value)
+            val row = query(RECORD).single()
+            row.setString("code", row.getStringNotNull("name").uppercase())
         }
-        val scripts = listOf(producer, MigrationScript("consume", consumes = code) {
+        val scripts = listOf(producer, MigrationScript("consume") {
             ran += "consume"
-            val row = rows(RECORD).single()
-            row.writeText("summary", "used:${row.requireIntermediate(code)}")
+            val row = query(RECORD).single()
+            row.setString("summary", "used:${row.getStringNotNull("code")}")
         })
     }
 
@@ -188,9 +167,9 @@ class ScalarRequirementEvolutionTest : SchemaEvolutionTestBase() {
         var runs = 0
         val scripts = listOf(MigrationScript("set alias") {
             runs++
-            rows(ALIAS_ROOT, includeDescendants = false).single().writeText("shared", null)
-            rows(ALIAS_SIBLING).single().writeText("shared", null)
-            rows(ALIAS_CHILD).single().writeText("shared", if (invalid) null else "present")
+            query(ALIAS_ROOT, polymorphic = false).single().setString("shared", null)
+            query(ALIAS_SIBLING).single().setString("shared", null)
+            query(ALIAS_CHILD).single().setString("shared", if (invalid) null else "present")
         })
         assertContains(rejectStart(OPEN_EXISTING, scripts).message.orEmpty(), "Required scalar $ALIAS_CHILD.shared missing or empty")
         readDisk { session ->

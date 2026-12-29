@@ -42,7 +42,7 @@ class HistoricalRowScanTest {
                     HistoricalScriptFixture().run(tx, emptyMap(), listOf({
                         // No baseline query in this session: it would warm the rows under measurement.
                         val before = session.stats.loadedRecords.toLong()
-                        val cursor = rows(BASE, includeDescendants = false).iterator()
+                        val cursor = query(BASE, polymorphic = false).iterator()
                         assertTrue(cursor.hasNext())
                         assertTrue(cursor.hasNext(), "Repeated hasNext must not skip the first row")
                         val first = cursor.next().localId
@@ -82,7 +82,7 @@ class HistoricalRowScanTest {
                 }
                 native.delete(removed)
                 HistoricalScriptFixture().run(tx, emptyMap(), listOf({
-                    val scan = rows(BASE)
+                    val scan = query(BASE)
                     val expected = (0L..159L).filterNot { it in 32L..99L || it == 150L }
                     assertEquals(expected, scan.map { it.localId }.sorted())
                     assertEquals(expected.size, scan.count())
@@ -101,8 +101,8 @@ class HistoricalRowScanTest {
             try {
                 lateinit var expected: Map<String, ObservedRow>
                 HistoricalScriptFixture().run(tx, mapOf(BASE to setOf(TEXT), CHILD to setOf(TEXT)), listOf({
-                    val base = rows(BASE, includeDescendants = false)
-                    val all = rows(BASE)
+                    val base = query(BASE, polymorphic = false)
+                    val all = query(BASE)
                     val baseCursor = base.iterator()
                     val allCursor = all.iterator()
                     val firstBase = baseCursor.next()
@@ -110,11 +110,11 @@ class HistoricalRowScanTest {
 
                     // Abandon an independent iterator while both outer cursors remain live.
                     assertEquals(firstAll.observed(), all.first().observed())
-                    val nestedChild = rows(CHILD, includeDescendants = false).first()
-                    firstBase.writeText(TEXT, "staged base")
-                    nestedChild.writeText(TEXT, "staged child")
+                    val nestedChild = query(CHILD, polymorphic = false).first()
+                    firstBase.setString(TEXT, "staged base")
+                    nestedChild.setString(TEXT, "staged child")
                     assertEquals(firstBase.observed(), base.first().observed())
-                    assertEquals(nestedChild.observed(), rows(CHILD).first().observed())
+                    assertEquals(nestedChild.observed(), query(CHILD).first().observed())
 
                     val baseOrder = mutableListOf(firstBase.observed())
                     val allOrder = mutableListOf(firstAll.observed())
@@ -122,7 +122,7 @@ class HistoricalRowScanTest {
                         if (baseCursor.hasNext()) baseOrder += baseCursor.next().observed()
                         if (allCursor.hasNext()) allOrder += allCursor.next().observed()
                     }
-                    val childOrder = rows(CHILD, includeDescendants = false).map { it.observed() }
+                    val childOrder = query(CHILD, polymorphic = false).map { it.observed() }
                     assertEquals(baseOrder, base.map { it.observed() })
                     assertEquals(allOrder, all.map { it.observed() })
                     assertEquals(baseOrder, allOrder.filter { it.key.startsWith("base-") })
@@ -130,8 +130,8 @@ class HistoricalRowScanTest {
                     // Local IDs overlap across the two classes, but each row is visited once.
                     val seedRows = ((0L..3L).map { ObservedRow("base-$it", it, "original") } +
                         (0L..2L).map { ObservedRow("child-$it", it, "original") }).associateBy { it.key }
-                    val baseKey = firstBase.requireText(KEY)
-                    val childKey = nestedChild.requireText(KEY)
+                    val baseKey = firstBase.getStringNotNull(KEY)
+                    val childKey = nestedChild.getStringNotNull(KEY)
                     expected = seedRows + mapOf(
                         baseKey to seedRows.getValue(baseKey).copy(value = "staged base"),
                         childKey to seedRows.getValue(childKey).copy(value = "staged child"),
@@ -139,7 +139,7 @@ class HistoricalRowScanTest {
                     assertEquals(expected.size, allOrder.size)
                     assertEquals(expected, allOrder.associateBy { it.key })
                 }, {
-                    assertEquals(expected, rows(BASE).associate { it.requireText(KEY) to it.observed() })
+                    assertEquals(expected, query(BASE).associate { it.getStringNotNull(KEY) to it.observed() })
                 }), ::unexpectedFailure)
                 tx.commit()
                 expected
@@ -179,7 +179,7 @@ class HistoricalRowScanTest {
 
     private data class ObservedRow(val key: String, val localId: Long, val value: String)
 
-    private fun MigrationRow.observed() = ObservedRow(requireText(KEY), localId, requireText(TEXT))
+    private fun MigrationRecord.observed() = ObservedRow(getStringNotNull(KEY), localId, getStringNotNull(TEXT))
 
     private fun unexpectedFailure(position: Int): Nothing = fail("Unexpected failed script: $position")
 

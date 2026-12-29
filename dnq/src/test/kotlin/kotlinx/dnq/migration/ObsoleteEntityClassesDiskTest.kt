@@ -85,7 +85,7 @@ class ObsoleteEntityClassesDiskTest : SchemaEvolutionTestBase() {
             assertEquals(1L, session.countClass("OldRoot", false))
         }
         start(MIGRATE_EXISTING, listOf(MigrationScript("remove-old-row") {
-            rows("OldRoot", includeDescendants = false).single().delete()
+            query("OldRoot", polymorphic = false).single().delete()
         })) {}
         readDisk { session -> assertNull(session.schema.getClass("OldRoot")) }
     }

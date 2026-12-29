@@ -24,8 +24,7 @@ import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.MIGRATE_EXISTING
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.MigrationScript
-import kotlinx.dnq.migration.directed
-import kotlinx.dnq.migration.link1
+import kotlinx.dnq.migration.link
 import kotlinx.dnq.query.and
 import kotlinx.dnq.query.eq
 import kotlinx.dnq.query.filter
@@ -42,7 +41,7 @@ private const val ASSIGN = "assign-project-and-scope"
 private const val REPAIR = "split-project-scope"
 private const val REVIEW_INDEX = "Issue_out_Issue__reviewer_link_scope_unique"
 private const val PROJECT_INDEX = "Issue_out_Issue__project_link_scope_unique"
-private val projectLink = directed(link1("Issue", "project"), "Project")
+private val projectLink = link("Issue", "project", "Project")
 
 internal fun runScheduledIndexesDemo(base: Path, phase: IndexRecoveryPhase) {
     XdModel.registerNodes(Reviewer, IndependentLinkProject)
@@ -82,18 +81,18 @@ internal fun runScheduledIndexesDemo(base: Path, phase: IndexRecoveryPhase) {
         add(MigrationScript(ASSIGN) {
             check(phase == IndexRecoveryPhase.PREPARE) { "Backfill replayed" }
             executed += ASSIGN
-            val core = rows("Project").single()
-            for (issue in rows("Issue")) {
+            val core = query("Project").single()
+            for (issue in query("Issue")) {
                 issue.setLink(projectLink, core)
-                issue.writeValue("scope", Int::class, 1)
+                issue.set("scope", Int::class, 1)
             }
         })
         if (phase != IndexRecoveryPhase.PREPARE) add(MigrationScript(REPAIR) {
             check(phase == IndexRecoveryPhase.REPAIR) { "Repair replayed or ran during ordinary open" }
             executed += REPAIR
-            val issue = rows("Issue").single { it.requireText("name") == "ISSUE-17" }
-            check(issue.value("scope", Int::class) == 1)
-            issue.writeValue("scope", Int::class, 2)
+            val issue = query("Issue").single { it.getStringNotNull("name") == "ISSUE-17" }
+            check(issue.getNotNull("scope", Int::class) == 1)
+            issue.set("scope", Int::class, 2)
         })
     }
     val mode = if (phase == IndexRecoveryPhase.OPEN) OPEN_EXISTING else MIGRATE_EXISTING

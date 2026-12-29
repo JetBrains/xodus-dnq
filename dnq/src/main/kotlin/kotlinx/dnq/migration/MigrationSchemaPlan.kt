@@ -36,7 +36,6 @@ import kotlinx.dnq.util.toStoredScalarTarget
 /** The captured declarations stay intact. Only the storage projection uses owner-wide flags. */
 internal class MigrationSchemaPlan(
     capture: CompleteDeclarationCapture,
-    historical: List<IntermediateScalarPlan> = emptyList(),
     autoIndex: Boolean = false,
 ) {
     private val declarations = capture.planIndexes(autoIndex = autoIndex)
@@ -90,7 +89,7 @@ internal class MigrationSchemaPlan(
         }
         val ownership = capture.expectedScalarOwnership()
         scalars = ownership.toStoredScalarTarget(declarations.requiredScalarKeys)
-        ScalarSchemaMigration.validateTarget(scalars, historical)
+        ScalarSchemaMigration.validateTarget(scalars)
         generated = GeneratedStoragePlan(scalars, relationships)
         // Embedded sets use the ordinary per-element backing, not the scalar index planner.
         setIndexes = buildMap {

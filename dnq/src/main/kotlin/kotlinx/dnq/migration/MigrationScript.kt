@@ -19,29 +19,14 @@ import kotlin.reflect.KClass
 
 private const val DEFAULT_ORDINAL = 1000
 
-/** The row API available to a migration during its execution. */
-typealias MigrationContext = MigrationRows
-
-/**
- * One application migration, typically a stateless Kotlin object. Keep execution state local
- * to [migrate]; never retain the context or its rows between attempts.
- */
+/** Keep execution state local to [migrate]; never retain the context or records between attempts. */
 interface Migration {
-    /**
-     * Stable history key. Defaults to the simple class name, without the package.
-     * Preserve the old ID explicitly when renaming a shipped migration.
-     */
+    /** Stable history key. Preserve the old ID explicitly when renaming a shipped migration. */
     val id: String
         get() = requireNotNull(this::class.simpleName) { "Anonymous migrations must declare an explicit ID" }
 
     /** Lower values run first. Ties keep registration order. This value is not part of the ID. */
     val ordinal: Int get() = DEFAULT_ORDINAL
-
-    /** Optional typed output for a later migration. */
-    val produces: MigrationIntermediateScalar<*>? get() = null
-
-    /** Optional typed input from an earlier migration in execution order. */
-    val consumes: MigrationIntermediateScalar<*>? get() = null
 
     fun MigrationContext.migrate()
 }
@@ -49,72 +34,76 @@ interface Migration {
 /** Lambda form of [Migration], with an explicit history key. */
 class MigrationScript(
     override val id: String,
-    override val ordinal: Int,
-    override val produces: MigrationIntermediateScalar<*>? = null,
-    override val consumes: MigrationIntermediateScalar<*>? = null,
+    override val ordinal: Int = DEFAULT_ORDINAL,
     private val body: MigrationContext.() -> Unit,
 ) : Migration {
-    constructor(
-        id: String,
-        produces: MigrationIntermediateScalar<*>? = null,
-        consumes: MigrationIntermediateScalar<*>? = null,
-        body: MigrationContext.() -> Unit,
-    ) : this(id, DEFAULT_ORDINAL, produces, consumes, body)
-
-    constructor(id: String, body: MigrationContext.() -> Unit) : this(id, DEFAULT_ORDINAL, body = body)
-
     override fun MigrationContext.migrate() = body()
 }
 
-interface MigrationRows {
-    /** Reads by stored class name, independently of the current Kotlin model. */
-    fun rows(type: String, includeDescendants: Boolean = true): Iterable<MigrationRow>
+interface MigrationContext {
+    /** Scan by stored class name. Include descendants in the current storage hierarchy by default. */
+    fun query(type: String, polymorphic: Boolean = true): Iterable<MigrationRecord>
 
     /**
-     * Create a row by stored class name. A class absent from storage and the final model
-     * is temporary: its rows are shared across this script batch only. Disconnect them
-     * from surviving rows before the batch ends. Never persist temporary identifiers.
+     * Create by stored class name. A class absent from storage and the final model is temporary
+     * and standalone. Disconnect temporary records from survivors or explicitly delete them
+     * before the batch ends. Never persist temporary identifiers.
      */
-    fun create(type: String): MigrationRow
+    fun create(type: String): MigrationRecord
 }
 
-interface MigrationRow {
+/** Stored names and exact scalar types, independent of the application model at any one release. */
+interface MigrationRecord {
     val localId: Long
     fun has(name: String): Boolean
-    fun text(name: String): String?
+    fun <T : Any> get(name: String, type: KClass<T>): T?
 
     /** Missing or null input fails the migration even if the script catches the error. */
-    fun requireText(name: String): String
-    fun writeText(name: String, value: String?)
-    fun <T : Any> value(name: String, type: KClass<T>): T?
-    fun writeValue(name: String, type: KClass<*>, value: Any?)
+    fun <T : Any> getNotNull(name: String, type: KClass<T>): T
 
-    /** Remove an obsolete ordinary field after reading it. Never removes a current or client-owned field. */
-    fun removeObsoleteValue(name: String)
+    /** Write without implicit conversion. Null removes the value, not the declaration. */
+    fun set(name: String, type: KClass<*>, value: Any?)
 
-    /** Delete a current, obsolete, or temporary entity explicitly. Never cascades to other entities;
-     * required links on surviving peers must be repaired before the batch completes.
-     */
+    fun getString(name: String) = get(name, String::class)
+    fun getStringNotNull(name: String) = getNotNull(name, String::class)
+    fun setString(name: String, value: String?) = set(name, String::class, value)
+
+    fun getBoolean(name: String) = get(name, Boolean::class)
+    fun getBooleanNotNull(name: String) = getNotNull(name, Boolean::class)
+    fun setBoolean(name: String, value: Boolean?) = set(name, Boolean::class, value)
+
+    fun getByte(name: String) = get(name, Byte::class)
+    fun getByteNotNull(name: String) = getNotNull(name, Byte::class)
+    fun setByte(name: String, value: Byte?) = set(name, Byte::class, value)
+
+    fun getShort(name: String) = get(name, Short::class)
+    fun getShortNotNull(name: String) = getNotNull(name, Short::class)
+    fun setShort(name: String, value: Short?) = set(name, Short::class, value)
+
+    fun getInt(name: String) = get(name, Int::class)
+    fun getIntNotNull(name: String) = getNotNull(name, Int::class)
+    fun setInt(name: String, value: Int?) = set(name, Int::class, value)
+
+    fun getLong(name: String) = get(name, Long::class)
+    fun getLongNotNull(name: String) = getNotNull(name, Long::class)
+    fun setLong(name: String, value: Long?) = set(name, Long::class, value)
+
+    fun getFloat(name: String) = get(name, Float::class)
+    fun getFloatNotNull(name: String) = getNotNull(name, Float::class)
+    fun setFloat(name: String, value: Float?) = set(name, Float::class, value)
+
+    fun getDouble(name: String) = get(name, Double::class)
+    fun getDoubleNotNull(name: String) = getNotNull(name, Double::class)
+    fun setDouble(name: String, value: Double?) = set(name, Double::class, value)
+
+    /** Delete this record and its incident links, never its neighbors. Repair required peers before completion. */
     fun delete()
 
-    /** Read this script's declared input; missing or null input fails the attempt. */
-    fun <T : Any> requireIntermediate(field: MigrationIntermediateScalar<T>): T
+    fun getLink(link: MigrationLink<MigrationLink.Kind.One>): MigrationRecord?
+    fun setLink(link: MigrationLink<MigrationLink.Kind.One>, target: MigrationRecord?)
 
-    /** Write this script's declared output to the approved stored scalar. */
-    fun <T : Any> writeIntermediate(field: MigrationIntermediateScalar<T>, value: T)
-
-    /** Reads the selected to-one end without creating storage. */
-    fun linkedRow(link: MigrationLink<MigrationLink.Kind.One>): MigrationRow?
-
-    /** Sets the selected to-one end and maintains its described inverse. Null clears an installed optional end. */
-    fun setLink(link: MigrationLink<MigrationLink.Kind.One>, target: MigrationRow?)
-
-    /** Reads the selected collection without creating storage. Order is unspecified. */
-    fun linkedRows(link: MigrationLink<MigrationLink.Kind.Many>): List<MigrationRow>
-
-    /** Adds a member to the selected collection and maintains its described inverse, if present. */
-    fun addLink(link: MigrationLink<MigrationLink.Kind.Many>, target: MigrationRow)
-
-    /** Removes a member from the selected collection and maintains its described inverse, if present. */
-    fun removeLink(link: MigrationLink<MigrationLink.Kind.Many>, target: MigrationRow)
+    /** Collection order is unspecified. Mutations maintain the described opposite, if present. */
+    fun getLinks(link: MigrationLink<MigrationLink.Kind.Many>): List<MigrationRecord>
+    fun addLink(link: MigrationLink<MigrationLink.Kind.Many>, target: MigrationRecord)
+    fun removeLink(link: MigrationLink<MigrationLink.Kind.Many>, target: MigrationRecord)
 }

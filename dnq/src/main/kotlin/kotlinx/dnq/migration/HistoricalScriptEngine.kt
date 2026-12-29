@@ -44,21 +44,21 @@ import kotlin.reflect.KClass
 /**
  * Runs trusted scripts with exclusive use of the caller's writable DNQ application transaction.
  * The application user must have full access to the native schema and rows.
- * The caller supplies approved fields by concrete class.
+ * The caller supplies modeled scalar fields and, for startup, the historical binding policy.
  */
 internal class HistoricalScriptEngine {
     fun run(
         session: DatabaseSessionEmbedded,
         writableFields: Map<String, Set<String>>,
         scripts: List<MigrationScript>,
-        intermediates: List<MigrationIntermediateScalar<*>>,
         operationLocalLink: RelationshipScope?,
         requiredFields: Map<String, Set<String>>,
         retirement: MigrationRetirement? = null,
+        historical: HistoricalScalarAccess? = null,
         reportFailure: (position: Int) -> Unit,
     ) {
         if (scripts.isEmpty() && operationLocalLink?.requiresFinish != true) return
-        withRun(session, writableFields, intermediates, operationLocalLink, requiredFields, retirement = retirement) {
+        withRun(session, writableFields, operationLocalLink, requiredFields, retirement = retirement, historical = historical) {
             executeScripts(scripts, reportFailure, ::execute)
             complete()
             finishRelationships()
@@ -69,18 +69,18 @@ internal class HistoricalScriptEngine {
     fun withRun(
         session: DatabaseSessionEmbedded,
         writableFields: Map<String, Set<String>>,
-        intermediates: List<MigrationIntermediateScalar<*>> = emptyList(),
         operationLocalLink: RelationshipScope? = null,
         requiredFields: Map<String, Set<String>> = emptyMap(),
         owner: YTDBStoreTransactionImpl? = null,
         afterNativeWrite: (() -> Unit)? = null,
         retirement: MigrationRetirement? = null,
+        historical: HistoricalScalarAccess? = null,
         body: Run.() -> Unit,
     ) {
         check(executingRun.get() == null) { "Historical script runs cannot overlap on one thread" }
         val run = Run(
             session, owner, writableFields.mapValues { it.value.toSet() }, afterNativeWrite,
-            managedIntermediates(session, intermediates), operationLocalLink, requiredFields, retirement,
+            historical, operationLocalLink, requiredFields, retirement,
         )
         executingRun.set(run)
         try {
@@ -95,41 +95,16 @@ internal class HistoricalScriptEngine {
         }
     }
 
-    private fun managedIntermediates(
-        session: DatabaseSessionEmbedded,
-        intermediates: List<MigrationIntermediateScalar<*>>,
-    ): Map<String, Map<String, MigrationIntermediateScalar<*>?>> {
-        if (intermediates.isEmpty()) return emptyMap()
-        return buildMap<String, MutableMap<String, MigrationIntermediateScalar<*>?>> {
-            for (field in intermediates) {
-                val owner = session.schema.getClass(field.owner)?.takeIf { it.name == field.owner } ?: continue
-                val name = field.name.lowercase()
-                val nativeType = scalarType(field.type)
-                for (cls in sequenceOf(owner) + owner.allSubclasses.asSequence()) {
-                    if (cls.isAbstract) continue
-                    val fields = getOrPut(cls.name) { mutableMapOf() }
-                    val property = declarations(cls, field.name).singleOrNull()
-                    // Null reserves the name without authorizing typed access to absent or ambiguous storage.
-                    fields[name] = field.takeIf {
-                        name !in fields && property != null && property.ownerClass.name == field.owner &&
-                            property.name == field.name && property.type == nativeType &&
-                            property.linkedType == null && property.linkedClass == null
-                    }
-                }
-            }
-        }
-    }
-
     class Run(
         private val session: DatabaseSessionEmbedded,
         private val owner: YTDBStoreTransactionImpl?,
         private val writableFields: Map<String, Set<String>>,
         private val afterNativeWrite: (() -> Unit)?,
-        private val managedFields: Map<String, Map<String, MigrationIntermediateScalar<*>?>>,
+        private val historical: HistoricalScalarAccess?,
         private val operationLocalLink: RelationshipScope?,
         private val requiredFields: Map<String, Set<String>>,
         private val retirement: MigrationRetirement?,
-    ) : MigrationRows {
+    ) : MigrationContext {
         private var operations: RelationshipOperations? = null
         private var creation: MigrationCreation? = null
         private val native = session.activeTransaction
@@ -137,7 +112,6 @@ internal class HistoricalScriptEngine {
         private val operation = checkNotNull(native.atomicOperation) { "No writable native transaction" }
         private val thread = Thread.currentThread()
         private var failure: Throwable? = null
-        private var activeScript: MigrationScript? = null
         // Track only unresolved violations, not every row touched by a backfill.
         private val undefinedRequired = mutableMapOf<RID, MutableSet<String>>()
         private var hasDeletions = false
@@ -161,14 +135,7 @@ internal class HistoricalScriptEngine {
             }
         }
 
-        fun execute(script: MigrationScript) {
-            activeScript = script
-            try {
-                with(script) { migrate() }
-            } finally {
-                activeScript = null
-            }
-        }
+        fun execute(script: MigrationScript) = with(script) { migrate() }
 
         fun finishRelationships() {
             if (operations != null || operationLocalLink?.requiresFinish == true) {
@@ -179,7 +146,7 @@ internal class HistoricalScriptEngine {
             }
         }
 
-        private fun relationshipVertex(handle: MigrationRow): VertexEntityImpl {
+        private fun relationshipVertex(handle: MigrationRecord): VertexEntityImpl {
             require(handle is NativeRow) { "Relationship endpoint belongs to another script attempt" }
             return handle.vertexFor(this)
         }
@@ -239,12 +206,12 @@ internal class HistoricalScriptEngine {
             }
         }
 
-        override fun rows(type: String, includeDescendants: Boolean): Iterable<NativeRow> = read {
+        override fun query(type: String, polymorphic: Boolean): Iterable<NativeRow> = read {
             Iterable {
                 checkActive()
                 val cls = session.schema.getClass(type)
                 val rows = if (cls == null) emptyList<EntityImpl>().iterator()
-                    else session.migrationRecords(collections(cls, includeDescendants)) { native.loadVertexOrNull(it) as EntityImpl? }
+                    else session.migrationRecords(collections(cls, polymorphic)) { native.loadVertexOrNull(it) as EntityImpl? }
                 object : Iterator<NativeRow> {
                     override fun hasNext() = read { rows.hasNext() }
                     override fun next() = read { NativeRow(rows.next()) }
@@ -288,48 +255,38 @@ internal class HistoricalScriptEngine {
         private fun storedClass(type: String): SchemaClass =
             checkNotNull(session.schema.getClass(type)) { "Unknown historical class: $type" }
 
-        inner class NativeRow(val row: EntityImpl) : MigrationRow {
+        inner class NativeRow(val row: EntityImpl) : MigrationRecord {
             private val run get() = this@Run
 
             override fun delete() {
-                retire {
+                requireExecuting("Only the executing run can delete a migration record")
+                mutate {
+                    val authority = checkNotNull(retirement) { "Explicit data removal requires MIGRATE_EXISTING" }
                     val target = vertex()
-                    it.delete(session, target, creation) { operationLocalOperations().beforeDelete(target) }
+                    authority.delete(session, target, creation) { operationLocalOperations().beforeDelete(target) }
+                    nativeWrite()
                 }
                 hasDeletions = true
                 undefinedRequired.remove(row.identity)
             }
 
-            override fun removeObsoleteValue(name: String) = retire {
-                requireOrdinaryAccess(name)
-                it.removeValue(session, vertex(), name)
-            }
-
-            private inline fun retire(action: (MigrationRetirement) -> Unit) {
-                requireExecuting("Only the executing run can remove historical data")
-                mutate {
-                    action(checkNotNull(retirement) { "Explicit data removal requires MIGRATE_EXISTING" })
-                    nativeWrite()
-                }
-            }
-
-            override fun linkedRow(link: MigrationLink<MigrationLink.Kind.One>): NativeRow? = withRelationship {
+            override fun getLink(link: MigrationLink<MigrationLink.Kind.One>): NativeRow? = withRelationship {
                 operationLocalOperations().linkedRow(link, vertex())?.let(::NativeRow)
             }
 
-            override fun setLink(link: MigrationLink<MigrationLink.Kind.One>, target: MigrationRow?) = withRelationship {
+            override fun setLink(link: MigrationLink<MigrationLink.Kind.One>, target: MigrationRecord?) = withRelationship {
                 operationLocalOperations().setLink(link, vertex(), target?.let { relationshipVertex(it) })
             }
 
-            override fun linkedRows(link: MigrationLink<MigrationLink.Kind.Many>): List<NativeRow> = withRelationship {
+            override fun getLinks(link: MigrationLink<MigrationLink.Kind.Many>): List<NativeRow> = withRelationship {
                 operationLocalOperations().linkedRows(link, vertex()).map(::NativeRow)
             }
 
-            override fun addLink(link: MigrationLink<MigrationLink.Kind.Many>, target: MigrationRow) = withRelationship {
+            override fun addLink(link: MigrationLink<MigrationLink.Kind.Many>, target: MigrationRecord) = withRelationship {
                 operationLocalOperations().addLink(link, vertex(), relationshipVertex(target))
             }
 
-            override fun removeLink(link: MigrationLink<MigrationLink.Kind.Many>, target: MigrationRow) = withRelationship {
+            override fun removeLink(link: MigrationLink<MigrationLink.Kind.Many>, target: MigrationRecord) = withRelationship {
                 operationLocalOperations().removeLink(link, vertex(), relationshipVertex(target))
             }
 
@@ -366,80 +323,38 @@ internal class HistoricalScriptEngine {
             }
 
             override fun has(name: String) = readRow {
-                requireOrdinaryAccess(name)
                 if (!visible(name)) return@readRow false
                 checkReadableSlot(name)
                 row.hasProperty(name)
             }
-            override fun text(name: String): String? = value(name, String::class)
+            override fun <T : Any> getNotNull(name: String, type: KClass<T>): T =
+                required(name, type) { get(name, type) }
 
-            override fun requireText(name: String): String = requireText(name) { text(name) }
-
-            fun requireText(name: String, value: () -> String?): String {
-                check(executingRun.get() === this@Run) { "Only the executing run can require input through this row" }
-                return value() ?: throw invalidate(IllegalStateException("Missing required text: ${row.schemaClassName}.$name"))
+            inline fun <T : Any> required(name: String, type: KClass<T>, read: () -> T?): T {
+                requireExecuting("Only the executing run can require input through this record")
+                return read() ?: throw invalidate(IllegalStateException(
+                    "Missing required ${type.simpleName}: ${row.schemaClassName}.$name"))
             }
 
-            override fun writeText(name: String, value: String?) = writeValue(name, String::class, value)
-
-            override fun <T : Any> value(name: String, type: KClass<T>): T? = readRow {
-                requireOrdinaryAccess(name)
+            override fun <T : Any> get(name: String, type: KClass<T>): T? = readRow {
                 scalarType(type)
                 if (!visible(name)) return@readRow null
                 checkReadableSlot(name)
                 checkedValue(name, type, row.rawValue(name))
             }
 
-            override fun <T : Any> requireIntermediate(field: MigrationIntermediateScalar<T>): T =
-                intermediate(field, activeScript?.consumes) {
-                    val value = checkNotNull(row.rawValue(field.name)) {
-                        "Missing required intermediate scalar: ${field.owner}.${field.name}"
-                    }
-                    checkStoredScalar(field.name, field.type, value, row.getPropertyTypeInternal(field.name)?.publicPropertyType)
-                    field.type.javaObjectType.cast(value)
-                }
-
-            override fun <T : Any> writeIntermediate(field: MigrationIntermediateScalar<T>, value: T) =
-                intermediate(field, activeScript?.produces) {
-                    writeScalar(field.name, field.type, value, intermediate = true)
-                }
-
-            private inline fun <T> intermediate(
-                field: MigrationIntermediateScalar<*>,
-                allowed: MigrationIntermediateScalar<*>?,
-                operation: () -> T,
-            ): T {
-                check(executingRun.get() === this@Run) { "Only the executing run can access intermediate scalars" }
-                try {
-                    checkActive()
-                    currentRow()
-                    val fields = row.schemaClassName?.let { managedFields[it] }
-                    require(field == allowed && fields?.get(field.name.lowercase()) == field) {
-                        "Not a declared intermediate scalar for this script and row: ${field.owner}.${field.name}"
-                    }
-                    return operation()
-                } catch (failure: Throwable) {
-                    throw invalidate(failure)
-                }
-            }
-
-            private fun requireOrdinaryAccess(name: String) {
-                if (managedFields.isEmpty()) return
-                val owner = row.schemaClassName ?: return
-                val fields = managedFields[owner] ?: return
-                if (name.lowercase() in fields) {
-                    throw invalidate(IllegalArgumentException("Use declared intermediate scalar access: $owner.$name"))
-                }
-            }
-
-            override fun writeValue(name: String, type: KClass<*>, value: Any?) =
-                writeScalar(name, type, value, intermediate = false)
-
-            private fun writeScalar(name: String, type: KClass<*>, value: Any?, intermediate: Boolean) {
-                requireWritable(name, intermediate)
+            override fun set(name: String, type: KClass<*>, value: Any?) {
+                requireWritable(name)
                 val nativeType = scalarType(type)
-                // Intermediate destinations were resolved before scripts began.
-                if (!intermediate) requireDestination(name, nativeType)
+                val owner = checkNotNull(row.schemaClassName)
+                if (writableFields[owner]?.contains(name) == true) {
+                    val fields = declarations(storedClass(owner), name).toList()
+                    require(fields.isNotEmpty() && fields.all { it.name == name && it.type == nativeType }) {
+                        "No compatible storage type: $owner.$name"
+                    }
+                } else {
+                    checkNotNull(historical).bind(storedClass(owner), row, name, nativeType)
+                }
                 checkedValue(name, type, row.rawValue(name))
                 val next = writableValue(name, type, value)
                 mutate {
@@ -470,28 +385,19 @@ internal class HistoricalScriptEngine {
                 nativeWrite()
             }
 
-            fun requireWritable(name: String, intermediate: Boolean = false) {
-                requireExecuting("Only the executing run can write through this row")
-                if (!intermediate) requireOrdinaryAccess(name)
+            fun requireWritable(name: String) {
+                requireExecuting("Only the executing run can write through this record")
+                currentRow()
                 val type = checkNotNull(row.schemaClassName)
-                val unapproved = "Not an approved application field: $type.$name"
+                fun unapproved() = "Not an approved application field: $type.$name"
                 if (name.equals(LOCAL_ID, ignoreCase = true)) {
-                    throw invalidate(IllegalArgumentException(unapproved))
+                    throw invalidate(IllegalArgumentException(unapproved()))
                 }
                 require(isApplicationName(name) && !row.hasProperty(blobHashProperty(name)) &&
                     !row.hasProperty(blobSizeProperty(name)) &&
-                    (writableFields[type]?.contains(name) == true || creation?.isTemporary(type) == true ||
-                        operations?.isCreated(vertex()) == true && retirement?.canPopulateObsolete(session, type, name) == true)
-                ) { unapproved }
-            }
-
-            private fun requireDestination(name: String, nativeType: PropertyType) {
-                val type = checkNotNull(row.schemaClassName)
-                if (creation?.temporaryDestination(type, name, nativeType) == true) return
-                val fields = declarations(storedClass(type), name).toList()
-                require(fields.isNotEmpty() && fields.all { it.name == name && it.type == nativeType }) {
-                    "No compatible storage type: $type.$name"
-                }
+                    (writableFields[type]?.contains(name) == true || historical != null &&
+                        (operationLocalLink?.declaredTypes?.containsKey(type) == true || creation?.isTemporary(type) == true))
+                ) { unapproved() }
             }
 
             inline fun mutate(edit: () -> Unit) {
@@ -535,13 +441,6 @@ internal class HistoricalScriptEngine {
 
         fun scalarType(type: KClass<*>): PropertyType =
             requireNotNull(scalarTypes[type]) { "Unsupported ordinary scalar type: $type" }
-
-        fun validateIntermediateScalar(field: MigrationIntermediateScalar<*>) {
-            require(field.owner.isNotBlank() && isApplicationName(field.name) && !field.name.equals(LOCAL_ID, true)) {
-                "Invalid intermediate scalar: ${field.owner}.${field.name}"
-            }
-            scalarType(field.type)
-        }
 
         fun <T : Any> checkedValue(name: String, type: KClass<T>, value: Any?): T? {
             if (value == null) return null

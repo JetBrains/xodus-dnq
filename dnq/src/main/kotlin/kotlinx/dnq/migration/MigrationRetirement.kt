@@ -23,7 +23,6 @@ import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.IGNORED_SUFFIXES
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME as LOCAL_ID
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.blobHashProperty
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.blobSizeProperty
 import jetbrains.exodus.query.metadata.MigrationSlot
 import jetbrains.exodus.query.metadata.TypeDeclaration
@@ -48,9 +47,6 @@ internal class MigrationRetirement(
         policy.purgeObsoleteData || deletedPayloads.isNotEmpty()
 
     fun willPurge(type: String) = policy.purgeObsoleteData && type in obsoleteTypes
-
-    fun canPopulateObsolete(session: DatabaseSessionEmbedded, type: String, name: String): Boolean =
-        type in obsoleteTypes && !protected(session, type, name)
 
     private fun labels(links: RelationshipScope) =
         if (links.createdHistoricalEdges.isEmpty()) retired else retired + links.createdHistoricalEdges
@@ -78,29 +74,8 @@ internal class MigrationRetirement(
         }
     }
 
-    private fun protected(session: DatabaseSessionEmbedded, type: String, name: String): Boolean {
-        val cls = session.schema.getClass(type)
-        val property = cls.getProperty(name)
-        fun protectedAt(owner: String) = policy.isClientProperty(owner, name) ||
-            (protectedSlots.isNotEmpty() && MigrationSlot(owner, name) in protectedSlots)
-        if (property != null) return property.name != name || protectedAt(property.ownerClass.name)
-        return protectedAt(type) || cls.allSuperClasses.any { protectedAt(it.name) }
-    }
-
-    fun removeValue(session: DatabaseSessionEmbedded, row: VertexEntityImpl, name: String) {
-        val type = checkNotNull(row.schemaClassName)
-        require(type in target.scalars || type in obsoleteTypes) { "Not an application row: $type" }
-        require(HistoricalScriptEngine.isApplicationName(name) && !name.equals(LOCAL_ID, true) &&
-            target.scalars[type]?.lookups?.keys.orEmpty().none { it.equals(name, true) } &&
-            !protected(session, type, name) && !row.hasProperty(blobSizeProperty(name)) &&
-            !row.hasProperty(blobHashProperty(name))) { "Not a removable obsolete field: $type.$name" }
-        if (!row.hasProperty(name)) return
-        when (row.getPropertyTypeInternal(name)?.publicPropertyType) {
-            PropertyType.BOOLEAN, PropertyType.BYTE, PropertyType.SHORT, PropertyType.INTEGER, PropertyType.LONG,
-            PropertyType.FLOAT, PropertyType.DOUBLE, PropertyType.STRING, PropertyType.EMBEDDEDSET -> row.removeProperty<Any?>(name)
-            else -> error("Unsupported obsolete value: $type.$name")
-        }
-    }
+    private fun protected(session: DatabaseSessionEmbedded, type: String, name: String) =
+        policy.protects(session.schema.getClass(type), name, protectedSlots)
 
     /** A delete removes both endpoint BAG entries even for a directed relationship.
      * Use the typed edge endpoints: retired BAG declarations may already be gone. */

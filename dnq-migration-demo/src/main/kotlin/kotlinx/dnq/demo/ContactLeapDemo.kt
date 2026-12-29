@@ -26,9 +26,8 @@ import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.MIGRATE_EXISTING
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.MigrationScript
-import kotlinx.dnq.migration.bidirectional
-import kotlinx.dnq.migration.link1
-import kotlinx.dnq.migration.link0_N
+import kotlinx.dnq.migration.link
+import kotlinx.dnq.migration.links
 import kotlinx.dnq.query.and
 import kotlinx.dnq.query.eq
 import kotlinx.dnq.query.filter
@@ -140,22 +139,22 @@ internal fun runContactLeap(base: Path, phase: DemoPhase) {
     val abort = IllegalStateException("Abort after customer creation")
     val extract = MigrationScript(EXTRACT) {
         executions += EXTRACT
-        for (person in rows("Member")) create("Contact").apply {
-            writeText("name", person.requireText("name"))
-            writeText("address", person.requireText("address").lowercase())
+        for (person in query("Member")) create("Contact").apply {
+            setString("name", person.getStringNotNull("name"))
+            setString("address", person.getStringNotNull("address").lowercase())
         }
     }
     val promote = MigrationScript(PROMOTE) {
         executions += PROMOTE
-        val members = rows("Member").associateBy { it.requireText("name") }
-        val owner = bidirectional(link1("Customer", "member"), link0_N("Member", "customers")).forward
-        for (contact in rows("Contact")) {
+        val members = query("Member").associateBy { it.getStringNotNull("name") }
+        val owner = (link("Customer", "member") opposite links("Member", "customers")).left
+        for (contact in query("Contact")) {
             val customer = create("Customer")
-            customer.writeText("address", contact.requireText("address"))
-            customer.setLink(owner, members.getValue(contact.requireText("name")))
+            customer.setString("address", contact.getStringNotNull("address"))
+            customer.setLink(owner, members.getValue(contact.getStringNotNull("name")))
             contact.delete()
         }
-        check(rows("Customer").count() == members.size)
+        check(query("Customer").count() == members.size)
         if (phase == DemoPhase.FAIL) throw abort
     }
     val scripts = if (v2) listOf(extract) else listOf(extract, promote)

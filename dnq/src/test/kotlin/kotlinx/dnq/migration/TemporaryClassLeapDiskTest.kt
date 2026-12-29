@@ -158,10 +158,10 @@ class TemporaryClassLeapDiskTest : SchemaEvolutionTestBase() {
     fun aTemporaryFieldCannotChangeTypeAcrossRowsOrScripts() = isolated {
         seedPeople()
         val populate = MigrationScript("stage") {
-            assertTrue(rows("Contact").none())
-            create("Contact").writeValue("rank", Int::class, 1)
+            assertTrue(query("Contact").none())
+            create("Contact").set("rank", Int::class, 1)
         }
-        val mismatch = MigrationScript("mismatch") { create("Contact").writeText("rank", "one") }
+        val mismatch = MigrationScript("mismatch") { create("Contact").setString("rank", "one") }
         val failure = rejectStart(MIGRATE_EXISTING, listOf(populate, mismatch))
         assertTrue("Contact.rank" in failure.message.orEmpty(), "$failure")
         readDisk { session ->
@@ -190,30 +190,30 @@ class TemporaryClassLeapDiskTest : SchemaEvolutionTestBase() {
     ): List<Migration> = listOf(
         MigrationScript("make-contacts") {
             produced.clear()
-            rows("Person", includeDescendants = false).forEach { person ->
+            query("Person", polymorphic = false).forEach { person ->
                 val contact = create("Contact")
                 produced += contact.localId
-                contact.writeText("name", person.requireText("name"))
-                contact.writeValue("score", Int::class, scores.getValue(person.requireText("name")))
+                contact.setString("name", person.getStringNotNull("name"))
+                contact.set("score", Int::class, scores.getValue(person.getStringNotNull("name")))
             }
             assertEquals(2, produced.distinct().size)
             afterProduce()
         },
         MigrationScript("consume-contacts") {
             consumed.clear()
-            val sourceNames = rows("Person", includeDescendants = false).map { it.requireText("name") }.toSet()
-            val contacts = rows("Contact", includeDescendants = false).toList()
-            assertEquals(sourceNames, contacts.map { it.requireText("name") }.toSet())
+            val sourceNames = query("Person", polymorphic = false).map { it.getStringNotNull("name") }.toSet()
+            val contacts = query("Contact", polymorphic = false).toList()
+            assertEquals(sourceNames, contacts.map { it.getStringNotNull("name") }.toSet())
             assertEquals(2, contacts.size)
             contacts.forEach { contact ->
                 consumed += contact.localId
                 assertTrue(contact.localId >= 0)
-                val name = contact.requireText("name")
-                val score = assertNotNull(contact.value("score", Int::class))
+                val name = contact.getStringNotNull("name")
+                val score = assertNotNull(contact.get("score", Int::class))
                 assertEquals(scores.getValue(name), score)
                 create("Customer").also { customer ->
-                    customer.writeText("name", name)
-                    customer.writeValue("score", Int::class, score)
+                    customer.setString("name", name)
+                    customer.set("score", Int::class, score)
                 }
                 if (deleteContacts) contact.delete()
             }

@@ -27,10 +27,8 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
 import jetbrains.exodus.query.metadata.TypeDeclaration
 import kotlinx.dnq.migration.RETIRED_BAG
-import kotlinx.dnq.migration.directed
-import kotlinx.dnq.migration.link0_1
-import kotlinx.dnq.migration.link1
-import kotlinx.dnq.migration.link0_N
+import kotlinx.dnq.migration.link
+import kotlinx.dnq.migration.links
 import kotlinx.dnq.migration.historicalDisk
 import kotlinx.dnq.util.RelationshipPlan
 import kotlinx.dnq.util.bag
@@ -44,7 +42,7 @@ class HistoricalEdgeOnlyOperationsDiskTest {
         TypeDeclaration("Issue", false, emptyList(), NATURAL),
         TypeDeclaration("Owner", false, emptyList(), NATURAL),
     ))
-    private val reviewer = directed(link0_1("Issue", "reviewer"), "Owner")
+    private val reviewer = link("Issue", "reviewer", "Owner")
     private val label = "Issue__reviewer_link"
 
     @Test fun absentTypedDirectionIsLazyAndRollbackCanRetry() {
@@ -106,7 +104,7 @@ class HistoricalEdgeOnlyOperationsDiskTest {
                 tx.commit()
                 rows.map { it.identity.key() }
             }
-            val many = directed(link0_N("Issue", "watchers"), "Owner")
+            val many = links("Issue", "watchers", "Owner")
             val scope = committed { RelationshipPlan.create(capture).acquireOriginal(this) }
             begin().let { tx ->
                 val source = load(ids[0]); val target = load(ids[1])
@@ -125,7 +123,7 @@ class HistoricalEdgeOnlyOperationsDiskTest {
         }
     }
 
-    @Test fun requiredAbsentReadFailsWithoutInstallingAnything() {
+    @Test fun absentSingletonReadsAsNullWithoutInstallingAnything() {
         val params = params()
         open(params, create = true) {
             begin().also { tx ->
@@ -141,10 +139,8 @@ class HistoricalEdgeOnlyOperationsDiskTest {
             val scope = committed { RelationshipPlan.create(capture).acquireOriginal(this) }
             begin().let { tx ->
                 val operations = scope.open(this)
-                val required = directed(link1("Issue", "reviewer"), "Owner")
-                assertFailsWith<IllegalStateException> {
-                    operations.linkedRow(required, load(id))
-                }
+                val reviewer = link("Issue", "reviewer", "Owner")
+                assertNull(operations.linkedRow(reviewer, load(id)))
                 assertNull(schema.getClass(label))
                 tx.rollback()
             }

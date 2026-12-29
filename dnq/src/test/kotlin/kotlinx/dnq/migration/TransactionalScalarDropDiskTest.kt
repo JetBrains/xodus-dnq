@@ -58,8 +58,8 @@ class TransactionalScalarDropDiskTest : SchemaEvolutionTestBase() {
         var executions = 0
         val catalog = listOf(MigrationScript("allow-duplicate-code") {
             executions++
-            val row = rows(LABEL).single { it.requireText("code") == "two" }
-            row.writeText("code", "one")
+            val row = query(LABEL).single { it.getStringNotNull("code") == "two" }
+            row.setString("code", "one")
             if (abort) throw interrupted
         })
         assertSame(interrupted, rejectStart(MIGRATE_EXISTING, catalog))

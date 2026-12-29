@@ -21,10 +21,9 @@ import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
-import kotlinx.dnq.migration.MigrationRows
+import kotlinx.dnq.migration.MigrationContext
 import kotlinx.dnq.migration.MigrationScript
-import kotlinx.dnq.migration.directed
-import kotlinx.dnq.migration.link0_1
+import kotlinx.dnq.migration.link
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink0_1
 import kotlinx.dnq.xdRequiredStringProp
@@ -40,7 +39,7 @@ private const val OBSERVE = "check-reviewer-reassignment"
 private val reviewers = listOf(OLD_REVIEWER, NEW_REVIEWER)
 private val seeded = mapOf("ISSUE-00" to null, "ISSUE-17" to OLD_REVIEWER, ISSUE to OLD_REVIEWER, "ISSUE-99" to NEW_REVIEWER)
 private val moved = seeded + (ISSUE to NEW_REVIEWER)
-private val reviewerLink = directed(link0_1("Issue", "reviewer"), "Reviewer")
+private val reviewerLink = link("Issue", "reviewer", "Reviewer")
 
 internal fun runDirectedReviewerDemo(base: Path, phase: DemoPhase) {
     XdModel.registerNode(ReviewIssue)
@@ -60,8 +59,8 @@ internal fun runDirectedReviewerDemo(base: Path, phase: DemoPhase) {
         MigrationScript(MOVE) {
             check(!repeat && ++moveRuns == 1) { "Unexpected execution of '$MOVE'" }
             checkReviewerLinks(seeded)
-            val issue = rows("Issue").single { it.requireText("name") == ISSUE }
-            val reviewer = rows("Reviewer").single { it.requireText("name") == NEW_REVIEWER }
+            val issue = query("Issue").single { it.getStringNotNull("name") == ISSUE }
+            val reviewer = query("Reviewer").single { it.getStringNotNull("name") == NEW_REVIEWER }
             issue.setLink(reviewerLink, reviewer)
         },
         MigrationScript(OBSERVE) {
@@ -94,8 +93,8 @@ internal fun runDirectedReviewerDemo(base: Path, phase: DemoPhase) {
     for ((issue, reviewer) in expected) println("$issue -> ${reviewer ?: "unassigned"}")
 }
 
-private fun MigrationRows.checkReviewerLinks(expected: Map<String, String?>) {
-    val actual = rows("Issue").associate { it.requireText("name") to it.linkedRow(reviewerLink)?.requireText("name") }
+private fun MigrationContext.checkReviewerLinks(expected: Map<String, String?>) {
+    val actual = query("Issue").associate { it.getStringNotNull("name") to it.getLink(reviewerLink)?.getStringNotNull("name") }
     check(actual == expected) { "Migration script saw unexpected reviewer assignments: $actual" }
 }
 

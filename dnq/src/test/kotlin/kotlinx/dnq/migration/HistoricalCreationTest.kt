@@ -84,35 +84,35 @@ class HistoricalCreationTest {
         engine.run(tx, writes, listOf({
             entered += 1
             scope = this
-            val source = rows(SOURCE, false).single()
-            val type = source.requireText(NAME)
+            val source = query(SOURCE, false).single()
+            val type = source.getStringNotNull(NAME)
             assertEquals(DRAFT, type)
             assertNull(XdModel[type])
-            source.writeText(NAME, "pending")
-            delayed = rows(type)
+            source.setString(NAME, "pending")
+            delayed = query(type)
             assertEquals(0, delayed.count())
             first = create(type)
             assertEquals(firstLocal, first.localId)
             assertFalse(first.has(NAME))
             assertEquals(mapOf(LOCAL to firstLocal), session.snapshot().data.getValue(type to firstLocal))
-            first.writeText(NAME, "initial")
+            first.setString(NAME, "initial")
             copy = delayed.toList()
             assertEquals(listOf(firstLocal), copy.map { it.localId })
             assertEquals(1, delayed.count())
-            create(type).writeText(NAME, "second")
+            create(type).setString(NAME, "second")
             // A second new type needs its first counter after the caller has already made schema changes.
-            create(OTHER).writeText(NAME, "other")
-            create(SOURCE).writeText(NAME, "new source")
+            create(OTHER).setString(NAME, "other")
+            create(SOURCE).setString(NAME, "new source")
         }, {
             entered += 2
-            val matches = rows(DRAFT, false).filter { it.localId == firstLocal }
-            assertEquals("initial", matches.single().requireText(NAME))
-            matches.single().writeText(NAME, "copied")
-            assertEquals("copied", first.requireText(NAME))
-            assertEquals("copied", copy.single().requireText(NAME))
-            assertTrue(rows(DRAFT, false).none { it.localId == firstLocal + 2 })
-            assertEquals("other", rows(OTHER, false).single { it.localId == otherLocal }.requireText(NAME))
-            assertEquals("new source", rows(SOURCE, false).single { it.localId == sourceLocal }.requireText(NAME))
+            val matches = query(DRAFT, false).filter { it.localId == firstLocal }
+            assertEquals("initial", matches.single().getStringNotNull(NAME))
+            matches.single().setString(NAME, "copied")
+            assertEquals("copied", first.getStringNotNull(NAME))
+            assertEquals("copied", copy.single().getStringNotNull(NAME))
+            assertTrue(query(DRAFT, false).none { it.localId == firstLocal + 2 })
+            assertEquals("other", query(OTHER, false).single { it.localId == otherLocal }.getStringNotNull(NAME))
+            assertEquals("new source", query(SOURCE, false).single { it.localId == sourceLocal }.getStringNotNull(NAME))
             assertEquals(2, delayed.count())
             assertEquals(setOf(firstLocal, firstLocal + 1), delayed.map { it.localId }.toSet())
             iterator = delayed.iterator()
@@ -142,7 +142,7 @@ class HistoricalCreationTest {
             assertFailsWith<IllegalStateException> { iterator.hasNext() }
             assertFailsWith<IllegalStateException> { iterator.next() }
             assertFailsWith<IllegalStateException> { copy.single().localId }
-            assertFailsWith<IllegalStateException> { first.writeText(NAME, "expired") }
+            assertFailsWith<IllegalStateException> { first.setString(NAME, "expired") }
             assertFailsWith<IllegalStateException> { scope.create(DRAFT) }
             val committed = replacement.activeYtdbSession().snapshot()
             assertEquals(if (retry) expected else original, committed.data)
@@ -175,7 +175,7 @@ class HistoricalCreationTest {
                 engine.run(tx, writes, listOf({
                     entered += 1
                     caught = runCatching { create(DRAFT) }.exceptionOrNull()
-                    rejected = runCatching { rows(SOURCE).count() }.exceptionOrNull()
+                    rejected = runCatching { query(SOURCE).count() }.exceptionOrNull()
                 }, { entered += 2 }), { reports += it; error("reporter error") })
             }
             assertSame(originalError, caught)
@@ -211,7 +211,7 @@ class HistoricalCreationTest {
                 entries += 1
                 val row = create(SOURCE)
                 assertEquals(8L, row.localId)
-                refusal = runCatching { row.writeValue(LOCAL, Long::class, 0L) }.exceptionOrNull()
+                refusal = runCatching { row.set(LOCAL, Long::class, 0L) }.exceptionOrNull()
             }, { entries += 2 }), { reports += it })
         }
         assertSame(refusal, failure)

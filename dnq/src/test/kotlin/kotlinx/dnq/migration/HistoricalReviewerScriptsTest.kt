@@ -50,7 +50,7 @@ import kotlin.test.fail
 class HistoricalReviewerScriptsTest {
     @Rule @JvmField val disk = historicalDisk()
 
-    private val reviewer = directed(link0_1(ISSUE, "reviewer"), REVIEWER)
+    private val reviewer = link(ISSUE, "reviewer", REVIEWER)
     private val issue = TypeDeclaration(ISSUE, false, emptyList(), NATURAL)
     private val reviewerType = TypeDeclaration(REVIEWER, false, emptyList(), NATURAL)
     private val current = candidateCapture(listOf(issue.copy(endpoints = listOf(
@@ -63,14 +63,14 @@ class HistoricalReviewerScriptsTest {
         val store = store()
         val groups = RelationshipPlan.create(retained)
         val move = MigrationScript("move-reviewer") {
-            issue().setLink(reviewer, rows(REVIEWER).single { it.requireText("marker") == "new" })
+            issue().setLink(reviewer, query(REVIEWER).single { it.getStringNotNull("marker") == "new" })
         }
         val failure = IllegalStateException("consumer rejected derived name")
         fun read(abort: Boolean) = MigrationScript("derive-reviewer-name") {
             val row = issue()
-            val value = assertNotNull(row.linkedRow(reviewer)).requireText("marker")
+            val value = assertNotNull(row.getLink(reviewer)).getStringNotNull("marker")
             assertEquals("new", value)
-            row.writeText(REVIEWER_NAME, value)
+            row.setString(REVIEWER_NAME, value)
             if (abort) throw failure
         }
         val scripts = ScalarMigrationScripts(listOf(move, read(false)))
@@ -111,17 +111,17 @@ class HistoricalReviewerScriptsTest {
     fun historicalAccessNeedsAnExactTypedDescriptorAndValidOperands() {
         val store = store()
         val groups = RelationshipPlan.create(retained)
-        val unbound = ScalarMigrationScripts(listOf(MigrationScript("unbound") { issue().linkedRow(reviewer) }))
-        val operations: List<MigrationRows.() -> Unit> = listOf(
-            { issue().linkedRow(directed(link0_1(ISSUE, reviewer.name), ISSUE)) },
-            { rows(REVIEWER).first().linkedRow(reviewer) },
+        val unbound = ScalarMigrationScripts(listOf(MigrationScript("unbound") { issue().getLink(reviewer) }))
+        val operations: List<MigrationContext.() -> Unit> = listOf(
+            { issue().getLink(link(ISSUE, reviewer.name, ISSUE)) },
+            { query(REVIEWER).first().getLink(reviewer) },
             { issue().setLink(reviewer, issue()) },
         )
         store.open(create = false) {
             assertFailsWith<IllegalStateException> { candidateWrite { unbound.runPending(this, emptyMap()) } }
             val read = MigrationScript("read-absent") {
-                assertNull(issue().linkedRow(directed(link0_1(ISSUE, "different"), REVIEWER)))
-                assertEquals("old", issue().linkedRow(reviewer)?.requireText("marker"))
+                assertNull(issue().getLink(link(ISSUE, "different", REVIEWER)))
+                assertEquals("old", issue().getLink(reviewer)?.getStringNotNull("marker"))
             }
             candidateWrite {
                 ScalarMigrationScripts(listOf(read)).runPending(this, emptyMap(), operationLocalLink = groups.acquireOriginal(this))
@@ -151,7 +151,7 @@ class HistoricalReviewerScriptsTest {
     fun initiallySkippedHistoricalScriptDoesNotCreateStorage() {
         val skipped = MigrationScript("skipped") { fail("Fresh schema ran skipped script") }
         val store = store(installLink = false, initial = ScalarMigrationScripts(listOf(skipped)))
-        val later = MigrationScript("unrelated") { issue().writeText(REVIEWER_NAME, "ordinary scalar") }
+        val later = MigrationScript("unrelated") { issue().setString(REVIEWER_NAME, "ordinary scalar") }
         val scripts = ScalarMigrationScripts(listOf(skipped, later))
         val groups = RelationshipPlan.create(retained)
         store.open(create = false) {
@@ -194,7 +194,7 @@ class HistoricalReviewerScriptsTest {
             }
         }
 
-    private fun MigrationRows.issue() = rows(ISSUE).single { it.requireText("marker") == "change" }
+    private fun MigrationContext.issue() = query(ISSUE).single { it.getStringNotNull("marker") == "change" }
 
     private fun DatabaseSessionEmbedded.assertPersisted(assigned: String, reviewerName: String?) {
         val changed = candidateRow(ISSUE, "change")

@@ -17,10 +17,10 @@ package kotlinx.dnq.migration
 
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_n
-import jetbrains.exodus.query.metadata.AssociationEndCardinality._1
-import jetbrains.exodus.query.metadata.AssociationEndCardinality._1_n
+import kotlinx.dnq.migration.MigrationLink.Kind.Many
+import kotlinx.dnq.migration.MigrationLink.Kind.One
 
-/** An oriented handle to a relationship description, checked against storage at use. */
+/** A stored direction. Scripts specify width; the active model supplies requiredness. */
 class MigrationLink<K : MigrationLink.Kind> internal constructor(
     internal val definition: ScriptRelationship,
     private val end: ScriptRelationshipEnd,
@@ -35,62 +35,67 @@ class MigrationLink<K : MigrationLink.Kind> internal constructor(
         sealed interface Many : Kind
     }
 
-    /** One end whose target is supplied when constructing the relationship. */
-    class End<K : Kind> internal constructor(internal val descriptor: ScriptRelationshipEnd)
+    /** Ordinary paired association. Both named directions are maintained together. */
+    class End<K : Kind> internal constructor(internal val descriptor: ScriptRelationshipEnd) {
+        infix fun <R : Kind> opposite(other: End<R>): MigrationRelationship<K, R> =
+            paired(descriptor, other.descriptor, aggregation = false)
+    }
+
+    /** A single parent role, including one of several possible roles on the same child. */
+    class Parent internal constructor(private val descriptor: ScriptRelationshipEnd) {
+        infix fun <R : Kind> opposite(other: Children<R>): MigrationRelationship<One, R> =
+            paired(descriptor, other.descriptor, aggregation = true)
+    }
+
+    class Children<K : Kind> internal constructor(internal val descriptor: ScriptRelationshipEnd)
 }
 
-/** Both directions of one immutable description. */
-class MigrationRelationship<F : MigrationLink.Kind, R : MigrationLink.Kind> internal constructor(
-    val forward: MigrationLink<F>,
-    val reverse: MigrationLink<R>,
+/** Directions in declaration order. Both are outgoing links on their own owners. */
+class MigrationRelationship<L : MigrationLink.Kind, R : MigrationLink.Kind> internal constructor(
+    val left: MigrationLink<L>,
+    val right: MigrationLink<R>,
 ) {
-    operator fun component1(): MigrationLink<F> = forward
-    operator fun component2(): MigrationLink<R> = reverse
+    operator fun component1(): MigrationLink<L> = left
+    operator fun component2(): MigrationLink<R> = right
 }
 
-fun link0_1(owner: String, name: String): MigrationLink.End<MigrationLink.Kind.One> =
+fun link(owner: String, name: String, target: String): MigrationLink<One> =
+    directed(ScriptRelationshipEnd(owner, name, _0_1), target)
+
+fun links(owner: String, name: String, target: String): MigrationLink<Many> =
+    directed(ScriptRelationshipEnd(owner, name, _0_n), target)
+
+fun link(owner: String, name: String): MigrationLink.End<One> =
     MigrationLink.End(ScriptRelationshipEnd(owner, name, _0_1))
 
-fun link1(owner: String, name: String): MigrationLink.End<MigrationLink.Kind.One> =
-    MigrationLink.End(ScriptRelationshipEnd(owner, name, _1))
-
-fun link0_N(owner: String, name: String): MigrationLink.End<MigrationLink.Kind.Many> =
+fun links(owner: String, name: String): MigrationLink.End<Many> =
     MigrationLink.End(ScriptRelationshipEnd(owner, name, _0_n))
 
-fun link1_N(owner: String, name: String): MigrationLink.End<MigrationLink.Kind.Many> =
-    MigrationLink.End(ScriptRelationshipEnd(owner, name, _1_n))
+fun parent(owner: String, name: String): MigrationLink.Parent =
+    MigrationLink.Parent(ScriptRelationshipEnd(owner, name, _0_1))
 
-fun <F : MigrationLink.Kind, R : MigrationLink.Kind> bidirectional(
-    left: MigrationLink.End<F>,
-    right: MigrationLink.End<R>,
-): MigrationRelationship<F, R> = paired(left, right, aggregation = false)
+fun child(owner: String, name: String): MigrationLink.Children<One> =
+    MigrationLink.Children(ScriptRelationshipEnd(owner, name, _0_1))
 
-/** The forward end points from the child to its parent. */
-fun <R : MigrationLink.Kind> aggregation(
-    child: MigrationLink.End<MigrationLink.Kind.One>,
-    parent: MigrationLink.End<R>,
-): MigrationRelationship<MigrationLink.Kind.One, R> = paired(child, parent, aggregation = true)
+fun children(owner: String, name: String): MigrationLink.Children<Many> =
+    MigrationLink.Children(ScriptRelationshipEnd(owner, name, _0_n))
 
-fun <K : MigrationLink.Kind> directed(end: MigrationLink.End<K>, target: String): MigrationLink<K> =
-    MigrationLink(ScriptRelationship(end.descriptor, target), end.descriptor, target)
+private fun <K : MigrationLink.Kind> directed(end: ScriptRelationshipEnd, target: String): MigrationLink<K> =
+    MigrationLink(ScriptRelationship(end, target), end, target)
 
-private fun <F : MigrationLink.Kind, R : MigrationLink.Kind> paired(
-    left: MigrationLink.End<F>,
-    right: MigrationLink.End<R>,
-    aggregation: Boolean,
-): MigrationRelationship<F, R> {
-    val forward = left.descriptor
-    val reverse = right.descriptor
-    require(forward.owner != reverse.owner || !forward.name.equals(reverse.name, ignoreCase = true)) {
-        "Reciprocal relationship ends on ${forward.owner} require distinct names"
+private fun <L : MigrationLink.Kind, R : MigrationLink.Kind> paired(
+    left: ScriptRelationshipEnd, right: ScriptRelationshipEnd, aggregation: Boolean,
+): MigrationRelationship<L, R> {
+    require(left.owner != right.owner || !left.name.equals(right.name, ignoreCase = true)) {
+        "Reciprocal relationship ends on ${left.owner} require distinct names"
     }
-    // Keep handle order as written, but key the writer identically for either order of an ordinary pair.
-    val definition = if (!aggregation && (forward.owner > reverse.owner ||
-            forward.owner == reverse.owner && forward.name > reverse.name))
-        ScriptRelationship(reverse, forward.owner, forward)
-    else ScriptRelationship(forward, reverse.owner, reverse, aggregation)
+    // Ordinary pairs share a writer even when another script declares them in reverse order.
+    val definition = if (!aggregation && (left.owner > right.owner ||
+            left.owner == right.owner && left.name > right.name))
+        ScriptRelationship(right, left.owner, left)
+    else ScriptRelationship(left, right.owner, right, aggregation)
     return MigrationRelationship(
-        MigrationLink<F>(definition, forward, reverse.owner),
-        MigrationLink<R>(definition, reverse, forward.owner),
+        MigrationLink<L>(definition, left, right.owner),
+        MigrationLink<R>(definition, right, left.owner),
     )
 }

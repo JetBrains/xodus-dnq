@@ -25,10 +25,9 @@ import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
-import kotlinx.dnq.migration.MigrationRows
+import kotlinx.dnq.migration.MigrationContext
 import kotlinx.dnq.migration.MigrationScript
-import kotlinx.dnq.migration.directed
-import kotlinx.dnq.migration.link1
+import kotlinx.dnq.migration.link
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink1
 import kotlinx.dnq.xdRequiredStringProp
@@ -44,7 +43,7 @@ private const val OBSERVE = "check-required-owner-reassignment"
 private val owners = listOf(OLD_OWNER, NEW_OWNER)
 private val seeded = mapOf("ISSUE-17" to OLD_OWNER, ISSUE to OLD_OWNER, "ISSUE-99" to NEW_OWNER)
 private val moved = seeded + (ISSUE to NEW_OWNER)
-private val ownerLink = directed(link1("Issue", "owner"), "Owner")
+private val ownerLink = link("Issue", "owner", "Owner")
 
 internal fun runRequiredOwnerDemo(base: Path, phase: DemoPhase) {
     XdModel.registerNode(OwnedIssue)
@@ -64,8 +63,8 @@ internal fun runRequiredOwnerDemo(base: Path, phase: DemoPhase) {
         MigrationScript(MOVE) {
             check(!repeat && ++moveRuns == 1) { "Unexpected execution of '$MOVE'" }
             checkOwnerLinks(seeded)
-            val issue = rows("Issue").single { it.requireText("name") == ISSUE }
-            val owner = rows("Owner").single { it.requireText("name") == NEW_OWNER }
+            val issue = query("Issue").single { it.getStringNotNull("name") == ISSUE }
+            val owner = query("Owner").single { it.getStringNotNull("name") == NEW_OWNER }
             issue.setLink(ownerLink, owner)
         },
         MigrationScript(OBSERVE) {
@@ -95,8 +94,8 @@ internal fun runRequiredOwnerDemo(base: Path, phase: DemoPhase) {
     for ((issue, owner) in expected) println("$issue -> $owner")
 }
 
-private fun MigrationRows.checkOwnerLinks(expected: Map<String, String>) {
-    val actual = rows("Issue").associate { it.requireText("name") to it.linkedRow(ownerLink)?.requireText("name") }
+private fun MigrationContext.checkOwnerLinks(expected: Map<String, String>) {
+    val actual = query("Issue").associate { it.getStringNotNull("name") to it.getLink(ownerLink)?.getStringNotNull("name") }
     check(actual == expected) { "Migration script saw unexpected required owners: $actual" }
 }
 

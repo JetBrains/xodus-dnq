@@ -55,7 +55,7 @@ import kotlin.test.fail
 class HistoricalIssueMoveScriptTest {
     @Rule @JvmField val disk = historicalDisk()
 
-    private val relationship = bidirectional(link0_1("Issue", PROJECT), link0_N("Project", ISSUES))
+    private val relationship = link("Issue", PROJECT) opposite links("Project", ISSUES)
     private val one = DeclarationPropertyId("Issue", "projectRef")
     private val many = DeclarationPropertyId("Project", "issueList")
     private val selections = listOf(one, many).map { RelationshipSchemaSelection(it, LinkSlotId(it.owner, it.kotlinName)) }
@@ -85,20 +85,20 @@ class HistoricalIssueMoveScriptTest {
         val move = MigrationScript(MOVE) {
             entered += MOVE
             val issue = row("Issue", "I")
-            assertEquals("P", issue.linkedRow(relationship.forward)?.label())
-            issue.setLink(relationship.forward, row("Project", "Q"))
+            assertEquals("P", issue.getLink(relationship.left)?.label())
+            issue.setLink(relationship.left, row("Project", "Q"))
         }
         var failAfterRead = false
         var caught: Throwable? = null
         val observe = MigrationScript(OBSERVE) {
             entered += OBSERVE
             val issue = row("Issue", "I")
-            assertEquals("Q", issue.linkedRow(relationship.forward)?.label())
-            assertEquals(listOf("J"), row("Project", "P").linkedRows(relationship.reverse).map { it.label() })
-            assertEquals(listOf("I", "K"), row("Project", "Q").linkedRows(relationship.reverse).map { it.label() }.sorted())
+            assertEquals("Q", issue.getLink(relationship.left)?.label())
+            assertEquals(listOf("J"), row("Project", "P").getLinks(relationship.right).map { it.label() })
+            assertEquals(listOf("I", "K"), row("Project", "Q").getLinks(relationship.right).map { it.label() }.sorted())
             if (failAfterRead) {
                 // Catch the checked access error in the script. It must still abort the attempt.
-                caught = assertFailsWith<IllegalArgumentException> { row("Project", "Q").linkedRow(relationship.forward) }
+                caught = assertFailsWith<IllegalArgumentException> { row("Project", "Q").getLink(relationship.left) }
             }
         }
         val scripts = ScalarMigrationScripts(listOf(move, observe))
@@ -160,8 +160,8 @@ class HistoricalIssueMoveScriptTest {
         }
     }
 
-    private fun MigrationRows.row(type: String, label: String) = rows(type, false).single { it.label() == label }
-    private fun MigrationRow.label() = requireText("marker")
+    private fun MigrationContext.row(type: String, label: String) = query(type, false).single { it.label() == label }
+    private fun MigrationRecord.label() = getStringNotNull("marker")
 
     private fun DatabaseSessionEmbedded.seed() {
         val p = candidateVertex("Project", 1, "P")

@@ -30,8 +30,7 @@ import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.DiskStartupMode.MIGRATE_EXISTING
 import kotlinx.dnq.migration.MigrationScript
-import kotlinx.dnq.migration.directed
-import kotlinx.dnq.migration.link0_1
+import kotlinx.dnq.migration.link
 import kotlinx.dnq.query.and
 import kotlinx.dnq.query.eq
 import kotlinx.dnq.query.filter
@@ -52,7 +51,7 @@ private const val OBSERVE_BACKFILL = "verify-native-reviewer-population"
 private const val LOCAL_BACKFILL = "set-native-reviewer-links"
 private const val OBSERVE_LOCAL_BACKFILL = "check-local-native-reviewer-links"
 private const val OUTGOING = "out_Issue__reviewer_link"
-private val reviewerLink = directed(link0_1("Issue", "reviewer"), "Reviewer")
+private val reviewerLink = link("Issue", "reviewer", "Reviewer")
 private const val ISSUE = "ISSUE-42"
 private const val CLEANUP_ISSUE = "ISSUE-17"
 private const val REMAINING_DUPLICATE = "ISSUE-77"
@@ -120,9 +119,9 @@ internal fun runByValueCleanupDemo(base: Path, phase: IndexRecoveryPhase) {
         check(phase == IndexRecoveryPhase.PREPARE && CLEANUP !in checkNotNull(before).second && ++runs == 1) {
             "Unexpected cleanup script execution"
         }
-        val issue = rows("Issue").single { it.requireText("name") == CLEANUP_ISSUE }
-        check(issue.value("scope", Int::class) == 1) { "Unexpected starting scope on $CLEANUP_ISSUE" }
-        issue.writeValue("scope", Int::class, 2)
+        val issue = query("Issue").single { it.getStringNotNull("name") == CLEANUP_ISSUE }
+        check(issue.getNotNull("scope", Int::class) == 1) { "Unexpected starting scope on $CLEANUP_ISSUE" }
+        issue.set("scope", Int::class, 2)
         println("Cleanup assigned $CLEANUP_ISSUE to scope 2")
     })
     val mode = when (phase) {
@@ -177,15 +176,15 @@ internal fun runByValueBackfillDemo(base: Path, phase: IndexRecoveryPhase, opera
     val scripts = if (phase == IndexRecoveryPhase.SEED) emptyList() else listOf(
         MigrationScript(assignId) {
             check(++runs == expectedRuns) { "Unexpected relationship backfill execution" }
-            val reviewers = rows("Reviewer").associateBy { it.requireText("name") }
-            for (issue in rows("Issue")) {
-                val name = indexedBackfill.getValue(issue.requireText("name")).reviewer ?: continue
+            val reviewers = query("Reviewer").associateBy { it.getStringNotNull("name") }
+            for (issue in query("Issue")) {
+                val name = indexedBackfill.getValue(issue.getStringNotNull("name")).reviewer ?: continue
                 issue.setLink(reviewerLink, reviewers.getValue(name))
             }
         },
         MigrationScript(observeId) {
             check(++observations == expectedRuns) { "Unexpected backfill observer execution" }
-            val reviewers = rows("Issue").associate { it.requireText("name") to it.linkedRow(reviewerLink)?.requireText("name") }
+            val reviewers = query("Issue").associate { it.getStringNotNull("name") to it.getLink(reviewerLink)?.getStringNotNull("name") }
             check(reviewers == indexedBackfill.mapValues { it.value.reviewer }) { "Unexpected pending reviewer links" }
             println("Backfill observer saw the new reviewer assignments")
         },

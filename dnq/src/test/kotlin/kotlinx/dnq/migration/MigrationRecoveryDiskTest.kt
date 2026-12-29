@@ -71,7 +71,7 @@ class MigrationRecoveryDiskTest : SchemaEvolutionTestBase() {
         val problem = IllegalStateException("script failed")
         val reporter = IllegalArgumentException("reporter failed")
         val catalog = listOf(MigrationScript("edit") {
-            rows("RecoveryEntry").single().writeText("name", "pending")
+            query("RecoveryEntry").single().setString("name", "pending")
             throw problem
         })
         assertSame(problem, assertFails { launch(catalog, reportingFailure = reporter) })
@@ -93,7 +93,7 @@ class MigrationRecoveryDiskTest : SchemaEvolutionTestBase() {
         val failure = assertFails { launch(catalog) }
         assertIs<UniqueIndexViolationException>(failure)
         assertEquals(MigrationRecovery.INDEX_REPAIR_REQUIRED to failure, failures.single())
-        val repair = MigrationScript("repair") { rows("RecoveryEntry").first().writeText("name", "distinct") }
+        val repair = MigrationScript("repair") { query("RecoveryEntry").first().setString("name", "distinct") }
         start(MIGRATE_EXISTING, catalog + repair) { store ->
             assertEquals(setOf("same", "distinct"), store.transactional(readonly = true) {
                 UniqueEntry.all().toList().map { it.name }.toSet()
@@ -107,7 +107,7 @@ class MigrationRecoveryDiskTest : SchemaEvolutionTestBase() {
         install(Entry)
         start(CREATE_ONLY) { store -> store.transactional { Entry.new { name = "before" } } }
         install(UniqueEntry)
-        val scripts = listOf(MigrationScript("edit") { rows("RecoveryEntry").single().writeText("name", "after") })
+        val scripts = listOf(MigrationScript("edit") { query("RecoveryEntry").single().setString("name", "after") })
         val stop = IllegalStateException("stop before external build")
         withDiskMigrationTarget(folder.root.toPath(), "schema-evolution", "admin", "password", MIGRATE_EXISTING, assurances) { target ->
             val runner = ScalarMigrationRunner(XdModel.captureMigrationDeclarations(), ScalarMigrationScripts(scripts),
@@ -131,7 +131,7 @@ class MigrationRecoveryDiskTest : SchemaEvolutionTestBase() {
         }
         var bodyCompleted = false
         val catalog = listOf(MigrationScript("collide") {
-            rows("RecoveryEntry").single { it.requireText("name") == "two" }.writeText("name", "one")
+            query("RecoveryEntry").single { it.getStringNotNull("name") == "two" }.setString("name", "one")
             bodyCompleted = true
         })
         val failure = assertFails { launch(catalog) }

@@ -57,17 +57,17 @@ class RequiredManyLifecycleDiskTest : SchemaEvolutionTestBase() {
                 }
             }
         }
-        val required = directed(link1_N(SOURCE, STORED), MEMBER)
+        val required = links(SOURCE, STORED, MEMBER)
         val fill = MigrationScript("assign-empty-support-team") {
-            val source = rows(SOURCE).single { it.requireText("code") == "empty" }
-            val gamma = rows(MEMBER).single { it.requireText("code") == "gamma" }
+            val source = query(SOURCE).single { it.getStringNotNull("code") == "empty" }
+            val gamma = query(MEMBER).single { it.getStringNotNull("code") == "gamma" }
             source.addLink(required, gamma)
-            assertEquals(listOf("gamma"), source.linkedRows(required).map { it.requireText("code") })
+            assertEquals(listOf("gamma"), source.getLinks(required).map { it.getStringNotNull("code") })
         }
         install(RequiredSource, Member)
         val unassign = MigrationScript("assign-empty-support-team") {
-            val assigned = rows(SOURCE).single { it.requireText("code") == "assigned" }
-            assigned.removeLink(required, rows(MEMBER).single { it.requireText("code") == "alpha" })
+            val assigned = query(SOURCE).single { it.getStringNotNull("code") == "assigned" }
+            assigned.removeLink(required, query(MEMBER).single { it.getStringNotNull("code") == "alpha" })
         }
         assertContains(rejectStart(OPEN_EXISTING, listOf(unassign)).message.orEmpty(), "Missing required link")
         readDisk { session ->
@@ -91,11 +91,11 @@ class RequiredManyLifecycleDiskTest : SchemaEvolutionTestBase() {
         }
 
         val repair = MigrationScript("replace-last-support-member") {
-            val source = rows(SOURCE).single { it.requireText("code") == "empty" }
-            val members = rows(MEMBER).associateBy { it.requireText("code") }
+            val source = query(SOURCE).single { it.getStringNotNull("code") == "empty" }
+            val members = query(MEMBER).associateBy { it.getStringNotNull("code") }
             source.addLink(required, members.getValue("beta"))
             source.removeLink(required, members.getValue("gamma"))
-            assertEquals(listOf("beta"), source.linkedRows(required).map { it.requireText("code") })
+            assertEquals(listOf("beta"), source.getLinks(required).map { it.getStringNotNull("code") })
         }
         val scripts = listOf(fill, repair)
         start(OPEN_EXISTING, scripts) { store ->

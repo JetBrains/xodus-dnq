@@ -22,10 +22,9 @@ import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
-import kotlinx.dnq.migration.MigrationRows
+import kotlinx.dnq.migration.MigrationContext
 import kotlinx.dnq.migration.MigrationScript
-import kotlinx.dnq.migration.directed
-import kotlinx.dnq.migration.link0_N
+import kotlinx.dnq.migration.links
 import kotlinx.dnq.query.XdMutableQuery
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink0_N
@@ -45,7 +44,7 @@ private val added = seeded + (ISSUE to setOf("Ada", "Bea", "Cam"))
 private val removed = seeded + (ISSUE to setOf("Bea", "Cam"))
 private val afterAdd = setOf(ADD, CHECK_ADD)
 private val afterRemove = afterAdd + setOf(REMOVE, CHECK_REMOVE)
-private val subscriptions = directed(link0_N("Issue", "watchers"), "Watcher")
+private val subscriptions = links("Issue", "watchers", "Watcher")
 
 internal fun runDirectedWatchersDemo(base: Path, phase: DemoPhase) {
     XdModel.registerNode(SubscriptionIssue)
@@ -70,8 +69,8 @@ internal fun runDirectedWatchersDemo(base: Path, phase: DemoPhase) {
         add(MigrationScript(ADD) {
             check(adding && ++addRuns == 1) { "Unexpected execution of '$ADD'" }
             checkMembership(seeded)
-            val issue = rows("Issue").single { it.requireText("name") == ISSUE }
-            val cam = rows("Watcher").single { it.requireText("name") == "Cam" }
+            val issue = query("Issue").single { it.getStringNotNull("name") == ISSUE }
+            val cam = query("Watcher").single { it.getStringNotNull("name") == "Cam" }
             issue.addLink(subscriptions, cam)
         })
         add(MigrationScript(CHECK_ADD) {
@@ -82,8 +81,8 @@ internal fun runDirectedWatchersDemo(base: Path, phase: DemoPhase) {
             add(MigrationScript(REMOVE) {
                 check(!repeat && ++removeRuns == 1) { "Unexpected execution of '$REMOVE'" }
                 checkMembership(added)
-                val issue = rows("Issue").single { it.requireText("name") == ISSUE }
-                val ada = rows("Watcher").single { it.requireText("name") == "Ada" }
+                val issue = query("Issue").single { it.getStringNotNull("name") == ISSUE }
+                val ada = query("Watcher").single { it.getStringNotNull("name") == "Ada" }
                 issue.removeLink(subscriptions, ada)
             })
             add(MigrationScript(CHECK_REMOVE) {
@@ -135,9 +134,9 @@ internal fun runDirectedWatchersDemo(base: Path, phase: DemoPhase) {
     for ((issue, members) in expected) println("$issue -> ${members.sorted()}")
 }
 
-private fun MigrationRows.checkMembership(expected: Map<String, Set<String>>) {
-    val actual = rows("Issue").associate { issue ->
-        issue.requireText("name") to issue.linkedRows(subscriptions).map { it.requireText("name") }.toSet()
+private fun MigrationContext.checkMembership(expected: Map<String, Set<String>>) {
+    val actual = query("Issue").associate { issue ->
+        issue.getStringNotNull("name") to issue.getLinks(subscriptions).map { it.getStringNotNull("name") }.toSet()
     }
     check(actual == expected) { "Migration script saw unexpected directed memberships: $actual" }
 }

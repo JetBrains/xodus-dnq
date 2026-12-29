@@ -23,8 +23,7 @@ import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.MigrationScript
-import kotlinx.dnq.migration.directed
-import kotlinx.dnq.migration.link0_1
+import kotlinx.dnq.migration.link
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink0_1
 import kotlinx.dnq.xdRequiredStringProp
@@ -42,8 +41,8 @@ private const val KAI = "Kai"
 private const val SAM = "Sam"
 private const val CORE = "Core"
 private const val WEB = "Web"
-private val reviewerLink = directed(link0_1("Issue", "reviewer"), "Reviewer")
-private val projectLink = directed(link0_1("Issue", "project"), "Project")
+private val reviewerLink = link("Issue", "reviewer", "Reviewer")
+private val projectLink = link("Issue", "project", "Project")
 private data class Assignments(val reviewer: String?, val project: String?)
 private val seeded = sortedMapOf(
     "ISSUE-00" to Assignments(null, WEB),
@@ -76,21 +75,21 @@ internal fun runIndependentLinksDemo(base: Path, phase: DemoPhase, moveBoth: Boo
         moveBoth -> listOf(
             MigrationScript(MOVE_REVIEWER) {
                 check(expectedRuns == 1 && ++moves == 1) { "Unexpected execution of '$MOVE_REVIEWER'" }
-                val issue = rows("Issue").single { it.requireText("name") == ISSUE }
-                check(issue.linkedRow(reviewerLink)?.requireText("name") == KAI)
-                issue.setLink(reviewerLink, rows("Reviewer").single { it.requireText("name") == SAM })
+                val issue = query("Issue").single { it.getStringNotNull("name") == ISSUE }
+                check(issue.getLink(reviewerLink)?.getStringNotNull("name") == KAI)
+                issue.setLink(reviewerLink, query("Reviewer").single { it.getStringNotNull("name") == SAM })
             },
             MigrationScript(MOVE_PROJECT) {
                 check(expectedRuns == 1 && ++moves == 2) { "Unexpected execution of '$MOVE_PROJECT'" }
-                val issue = rows("Issue").single { it.requireText("name") == ISSUE }
-                check(issue.linkedRow(projectLink)?.requireText("name") == CORE)
-                issue.setLink(projectLink, rows("Project").single { it.requireText("name") == WEB })
+                val issue = query("Issue").single { it.getStringNotNull("name") == ISSUE }
+                check(issue.getLink(projectLink)?.getStringNotNull("name") == CORE)
+                issue.setLink(projectLink, query("Project").single { it.getStringNotNull("name") == WEB })
             },
             MigrationScript(OBSERVE_BOTH) {
                 check(++observations == expectedRuns) { "Unexpected execution of '$OBSERVE_BOTH'" }
-                val actual = rows("Issue").associate { issue ->
-                    issue.requireText("name") to Assignments(
-                        issue.linkedRow(reviewerLink)?.requireText("name"), issue.linkedRow(projectLink)?.requireText("name"),
+                val actual = query("Issue").associate { issue ->
+                    issue.getStringNotNull("name") to Assignments(
+                        issue.getLink(reviewerLink)?.getStringNotNull("name"), issue.getLink(projectLink)?.getStringNotNull("name"),
                     )
                 }
                 check(actual == migrated) { "Unexpected pending assignments: $actual" }
@@ -100,13 +99,13 @@ internal fun runIndependentLinksDemo(base: Path, phase: DemoPhase, moveBoth: Boo
         else -> listOf(
             MigrationScript(MOVE) {
                 check(++moves == expectedRuns) { "Unexpected execution of '$MOVE'" }
-                val issue = rows("Issue").single { it.requireText("name") == ISSUE }
-                check(issue.linkedRow(reviewerLink)?.requireText("name") == KAI)
-                issue.setLink(reviewerLink, rows("Reviewer").single { it.requireText("name") == SAM })
+                val issue = query("Issue").single { it.getStringNotNull("name") == ISSUE }
+                check(issue.getLink(reviewerLink)?.getStringNotNull("name") == KAI)
+                issue.setLink(reviewerLink, query("Reviewer").single { it.getStringNotNull("name") == SAM })
             },
             MigrationScript(OBSERVE) {
                 check(++observations == expectedRuns) { "Unexpected execution of '$OBSERVE'" }
-                val actual = rows("Issue").associate { it.requireText("name") to it.linkedRow(reviewerLink)?.requireText("name") }
+                val actual = query("Issue").associate { it.getStringNotNull("name") to it.getLink(reviewerLink)?.getStringNotNull("name") }
                 check(actual == migrated.mapValues { it.value.reviewer }) { "Unexpected reviewer assignments in the migration: $actual" }
                 if (injected != null) throw injected
             },

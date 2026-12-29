@@ -47,16 +47,16 @@ class TransactionalByValueDropDiskTest : SchemaEvolutionTestBase() {
         }
         val stockId = readDisk { it.stockIndexId() }
         install(PlainIssue, Project)
-        val link = directed(link0_1("Issue", "project"), "Project")
+        val link = link("Issue", "project", "Project")
         val failure = IllegalStateException("abort after duplicate assignment")
         var abort = true
         var runs = 0
         val catalog = listOf(MigrationScript("move-to-duplicate-project") {
             runs++
-            val second = rows("Issue").single { it.requireText("name") == "second" }
-            val left = rows("Project").single { it.requireText("name") == "left" }
+            val second = query("Issue").single { it.getStringNotNull("name") == "second" }
+            val left = query("Project").single { it.getStringNotNull("name") == "left" }
             second.setLink(link, left)
-            assertEquals("left", second.linkedRow(link)?.requireText("name"))
+            assertEquals("left", second.getLink(link)?.getStringNotNull("name"))
             if (abort) throw failure
         })
         val rejected = rejectStart(MIGRATE_EXISTING, catalog)

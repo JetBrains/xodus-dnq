@@ -127,11 +127,11 @@ class ObsoleteEdgePurgeDiskTest : SchemaEvolutionTestBase() {
                 DocumentKept.new { code = "child"; folder = old }.xdId
             }
         }
-        val (folder, documents) = aggregation(link1("PurgeDocument", "folder"), link0_N("PurgeFolder", "documents"))
+        val (folder, documents) = parent("PurgeDocument", "folder") opposite children("PurgeFolder", "documents")
         var detached = false
         val remove = MigrationScript("retire-owner") {
-            rows("PurgeFolder").single { it.requireText("code") == "old" }.delete()
-            assertNull(rows("PurgeDocument").single().linkedRow(folder))
+            query("PurgeFolder").single { it.getStringNotNull("code") == "old" }.delete()
+            assertNull(query("PurgeDocument").single().getLink(folder))
             detached = true
         }
         val failure = rejectStart(MIGRATE_EXISTING, listOf(remove))
@@ -142,9 +142,9 @@ class ObsoleteEdgePurgeDiskTest : SchemaEvolutionTestBase() {
             }
         }
         val repair = MigrationScript("relocate-child") {
-            val parent = rows("PurgeFolder").single()
-            parent.addLink(documents, rows("PurgeDocument").single())
-            assertEquals("new", rows("PurgeDocument").single().linkedRow(folder)?.requireText("code"))
+            val parent = query("PurgeFolder").single()
+            parent.addLink(documents, query("PurgeDocument").single())
+            assertEquals("new", query("PurgeDocument").single().getLink(folder)?.getStringNotNull("code"))
         }
         val catalog = listOf(remove, repair)
         start(MIGRATE_EXISTING, catalog) { }

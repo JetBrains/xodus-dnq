@@ -164,7 +164,7 @@ class MigrateXodusToOrientDbSmokeTest {
                     }
                 }
                 val upgrade = MigrationScript("later") {
-                    rows("Item").single().writeText("title", "after")
+                    query("Item").single().setString("title", "after")
                 }
                 repeat(2) {
                     f.withRuntime(listOf(baseline, upgrade)) { store ->

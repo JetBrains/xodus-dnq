@@ -47,15 +47,15 @@ class InheritedConstrainedWriteTest : SchemaEvolutionTestBase() {
         }
 
         val wrongType = MigrationScript("rewrite-code") {
-            rows(ROOT, includeDescendants = false).single().writeText(STORED, "new-parent")
-            rows(LEAF).single().writeValue(STORED, Int::class, 7)
+            query(ROOT, polymorphic = false).single().setString(STORED, "new-parent")
+            query(LEAF).single().set(STORED, Int::class, 7)
         }
         assertContains(rejectStart(OPEN_EXISTING, listOf(wrongType)).message.orEmpty(), "No compatible storage type")
         state(listOf(wrongType), setOf("old-parent", "old-child"))
 
         val empty = MigrationScript("rewrite-code") {
-            rows(ROOT, includeDescendants = false).single().writeText(STORED, "new-parent")
-            rows(LEAF).single().writeText(STORED, "")
+            query(ROOT, polymorphic = false).single().setString(STORED, "new-parent")
+            query(LEAF).single().setString(STORED, "")
         }
         assertContains(rejectStart(OPEN_EXISTING, listOf(empty)).message.orEmpty(), "Required scalar $LEAF.$STORED missing or empty")
         state(listOf(empty), setOf("old-parent", "old-child"))
@@ -63,8 +63,8 @@ class InheritedConstrainedWriteTest : SchemaEvolutionTestBase() {
         var runs = 0
         val repair = MigrationScript("rewrite-code") {
             runs++
-            rows(ROOT, includeDescendants = false).single().writeText(STORED, "new-parent")
-            rows(LEAF).single().writeText(STORED, "new-child")
+            query(ROOT, polymorphic = false).single().setString(STORED, "new-parent")
+            query(LEAF).single().setString(STORED, "new-child")
         }
         repeat(2) {
             start(OPEN_EXISTING, listOf(repair)) { store ->

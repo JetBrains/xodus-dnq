@@ -24,10 +24,8 @@ import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
-import kotlinx.dnq.migration.MigrationIntermediateScalar
 import kotlinx.dnq.migration.MigrationScript
-import kotlinx.dnq.migration.directed
-import kotlinx.dnq.migration.link0_1
+import kotlinx.dnq.migration.link
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink0_1
 import kotlinx.dnq.xdRequiredStringProp
@@ -39,8 +37,8 @@ private const val ISSUE = "ISSUE-42"
 private const val KAI = "Kai"
 private const val SAM = "Sam"
 // Scripts consume the V1/V2 reviewer relationship even when the V3 model has retired it.
-private val historicalReviewerLink = directed(link0_1("Issue", "reviewer"), "Reviewer")
-private val normalizedQueue = MigrationIntermediateScalar("Issue", "normalizedQueue", String::class)
+private val historicalReviewerLink = link("Issue", "reviewer", "Reviewer")
+private const val NORMALIZED_QUEUE = "normalizedQueue"
 private val original = sortedMapOf("ISSUE-17" to KAI, ISSUE to KAI, "ISSUE-99" to SAM)
 private val reassigned = original + (ISSUE to SAM)
 private val rawQueues = mapOf("ISSUE-17" to "Triage", ISSUE to " Urgent ", "ISSUE-99" to "Backlog")
@@ -54,10 +52,10 @@ internal enum class ReviewerLeapCase(
     val producer: String,
     val consumer: String,
     val output: String,
-    val intermediate: MigrationIntermediateScalar<String>? = null,
+    val usesQueue: Boolean = false,
 ) {
     REVIEWER("reviewer-leap", "Reviewer leap", "reassign-historical-reviewer", "copy-historical-reviewer-name", "reviewerName"),
-    ROUTING("routing-leap", "Routing leap", "prepare-routing", "record-routing", "routingLabel", normalizedQueue);
+    ROUTING("routing-leap", "Routing leap", "prepare-routing", "record-routing", "routingLabel", true);
 
     val fingerprint get() = "xd-1293-$database-demo"
 
@@ -96,9 +94,11 @@ private data class ReviewState(
         val final = epoch == ReviewEpoch.V3
         val expected = if (final) demo.finalValues() else original.mapValues { null }
         check(mandatory == final && notNull == final && outputs == expected) { "Unexpected $epoch ${demo.output}: $this" }
-        if (demo.intermediate != null) {
+        if (demo.usesQueue) {
             val expectedQueues = if (epoch == ReviewEpoch.V1) rawQueues.mapValues { null } else rawQueues.mapValues { normalize(it.value) }
-            check((epoch == ReviewEpoch.V1 || queueDeclared) && queues == expectedQueues) { "Unexpected $epoch normalized queues: $this" }
+            check((epoch != ReviewEpoch.V1 || !queueDeclared) && (epoch != ReviewEpoch.V2 || queueDeclared) && queues == expectedQueues) {
+                "Unexpected $epoch normalized queues: $this"
+            }
         }
     }
 }
@@ -144,22 +144,22 @@ internal fun runSkippedReviewerDemo(base: Path, phase: DemoPhase, demo: Reviewer
     var moves = 0
     var copies = 0
     val deliberateFailure = if (phase == DemoPhase.FAIL) IllegalStateException("Demo V3 failure after writing ${demo.output}") else null
-    val reassign = MigrationScript(demo.producer, produces = demo.intermediate) {
+    val reassign = MigrationScript(demo.producer) {
         check(++moves == expectedMoves) { "Unexpected V2 execution" }
-        val issue = rows("Issue").single { it.requireText("name") == ISSUE }
-        check(issue.linkedRow(historicalReviewerLink)?.requireText("name") == KAI)
-        issue.setLink(historicalReviewerLink, rows("Reviewer").single { it.requireText("name") == SAM })
-        demo.intermediate?.let { field ->
-            for (row in rows("Issue")) row.writeIntermediate(field, normalize(row.requireText("queue")))
+        val issue = query("Issue").single { it.getStringNotNull("name") == ISSUE }
+        check(issue.getLink(historicalReviewerLink)?.getStringNotNull("name") == KAI)
+        issue.setLink(historicalReviewerLink, query("Reviewer").single { it.getStringNotNull("name") == SAM })
+        if (demo.usesQueue) {
+            for (row in query("Issue")) row.setString(NORMALIZED_QUEUE, normalize(row.getStringNotNull("queue")))
         }
     }
-    val copy = MigrationScript(demo.consumer, consumes = demo.intermediate) {
+    val copy = MigrationScript(demo.consumer) {
         check(++copies == expectedCopies) { "Unexpected V3 execution" }
-        for (issue in rows("Issue")) {
-            val reviewer = checkNotNull(issue.linkedRow(historicalReviewerLink)) { "Missing reviewer on ${issue.requireText("name")}" }
-                .requireText("name")
-            val value = demo.intermediate?.let { routingLabel(issue.requireIntermediate(it), reviewer) } ?: reviewer
-            issue.writeText(demo.output, value)
+        for (issue in query("Issue")) {
+            val reviewer = checkNotNull(issue.getLink(historicalReviewerLink)) { "Missing reviewer on ${issue.getStringNotNull("name")}" }
+                .getStringNotNull("name")
+            val value = if (demo.usesQueue) routingLabel(issue.getStringNotNull(NORMALIZED_QUEUE), reviewer) else reviewer
+            issue.setString(demo.output, value)
         }
         if (deliberateFailure != null) throw deliberateFailure
     }
@@ -216,11 +216,14 @@ internal fun runSkippedReviewerDemo(base: Path, phase: DemoPhase, demo: Reviewer
     val after = readReviewState(base, demo)
     val persisted = if (deliberateFailure == null) target else checkNotNull(prior)
     after.checkEpoch(demo, persisted)
+    if (demo.usesQueue && prior == ReviewEpoch.V1 && target == ReviewEpoch.V3) {
+        check(!after.queueDeclared) { "Direct upgrade declared an unmodeled historical scalar" }
+    }
     if (before != null) check(before.issues == after.issues && before.reviewers == after.reviewers) { "An original identity changed" }
     val launch = if (phase == DemoPhase.REPEAT) "V3 repeat" else phase.title
     println("${demo.title} $launch: persisted=$persisted; completed=${after.completed.sorted()}; V2 executions=$moves; V3 executions=$copies")
     for ((issue, reviewer) in after.links.toSortedMap()) {
-        val queue = if (demo.intermediate == null) "" else "normalizedQueue=${after.queues.getValue(issue) ?: "unset"}; "
+        val queue = if (!demo.usesQueue) "" else "normalizedQueue=${after.queues.getValue(issue) ?: "unset"}; "
         println("$issue -> $reviewer; $queue${demo.output}=${after.outputs.getValue(issue) ?: "unset"}")
     }
 }
@@ -239,7 +242,7 @@ private fun readReviewState(base: Path, demo: ReviewerLeapCase): ReviewState = r
     val tx = session.activeTransaction
     val issueClass = checkNotNull(session.schema.getClass("Issue"))
     val output = issueClass.getProperty(demo.output)
-    val queueDeclared = demo.intermediate?.let { issueClass.getProperty(it.name) != null } == true
+    val queueDeclared = demo.usesQueue && issueClass.getProperty(NORMALIZED_QUEUE) != null
     val outputs = linkedMapOf<String, String?>()
     val queues = linkedMapOf<String, String?>()
     val issuesByRid = tx.query("select from Issue").use { rows ->
@@ -247,7 +250,7 @@ private fun readReviewState(base: Path, demo: ReviewerLeapCase): ReviewState = r
             val row = entity as EntityImpl
             val name = checkNotNull(row.getProperty<String>("name"))
             outputs[name] = row.getProperty<String>(demo.output)
-            demo.intermediate?.let { queues[name] = row.getProperty<String>(it.name) }
+            if (demo.usesQueue) queues[name] = row.getProperty<String>(NORMALIZED_QUEUE)
             row.identity.toString() to name
         }
     }

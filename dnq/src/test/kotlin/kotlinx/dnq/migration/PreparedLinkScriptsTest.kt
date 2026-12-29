@@ -46,7 +46,7 @@ import kotlin.test.assertTrue
 class PreparedLinkScriptsTest {
     @Rule @JvmField val disk = historicalDisk()
 
-    private val project = directed(link0_1("Issue", "project"), "Project")
+    private val project = link("Issue", "project", "Project")
     private val capture = candidateCapture(listOf(
         TypeDeclaration(project.owner, false, emptyList(), NATURAL, endpoints = listOf(
             EndpointDeclaration(DeclarationPropertyId(project.owner, project.name), project.name, null, project.target,
@@ -59,7 +59,7 @@ class PreparedLinkScriptsTest {
         val groups = RelationshipPlan.create(capture)
         val store = store(emptySource = true)
         val scripts = ScalarMigrationScripts(listOf(MigrationScript("empty-owner") {
-            assertTrue(rows(project.owner).none())
+            assertTrue(query(project.owner).none())
         }))
         store.open(create = false) {
             candidateRead { assertNull(schema.getClass(LABEL)) }
@@ -81,27 +81,27 @@ class PreparedLinkScriptsTest {
     fun firstUseAssignsExistingIssuesAndCaughtRefusalRestoresAbsence() {
         val groups = RelationshipPlan.create(capture)
         val store = store()
-        var oldHandle: MigrationRow? = null
+        var oldHandle: MigrationRecord? = null
         val assign = MigrationScript(ASSIGN) {
             val a = issue("a")
-            val target = rows(project.target).single()
+            val target = query(project.target).single()
             oldHandle = target
             a.setLink(project, target)
             issue("b").setLink(project, target)
         }
-        fun MigrationRows.assertAssignments() {
-            assertEquals("p", assertNotNull(issue("a").linkedRow(project)).requireText("marker"))
-            assertEquals("p", assertNotNull(issue("b").linkedRow(project)).requireText("marker"))
-            assertNull(issue("unmatched").linkedRow(project))
+        fun MigrationContext.assertAssignments() {
+            assertEquals("p", assertNotNull(issue("a").getLink(project)).getStringNotNull("marker"))
+            assertEquals("p", assertNotNull(issue("b").getLink(project)).getStringNotNull("marker"))
+            assertNull(issue("unmatched").getLink(project))
         }
         val observe = MigrationScript(OBSERVE) { assertAssignments() }
         var caught: Throwable? = null
         val wrongDescriptor = MigrationScript(OBSERVE) {
             assertAssignments()
-            val absent = directed(link0_1(project.owner, "different"), project.target)
-            assertNull(issue("a").linkedRow(absent))
-            val wrongTarget = directed(link0_1(project.owner, project.name), project.owner)
-            caught = assertFails { issue("a").linkedRow(wrongTarget) }
+            val absent = link(project.owner, "different", project.target)
+            assertNull(issue("a").getLink(absent))
+            val wrongTarget = link(project.owner, project.name, project.owner)
+            caught = assertFails { issue("a").getLink(wrongTarget) }
         }
         val scripts = ScalarMigrationScripts(listOf(assign, observe))
         store.open(create = false) {
@@ -155,7 +155,7 @@ class PreparedLinkScriptsTest {
         }
     }
 
-    private fun MigrationRows.issue(marker: String) = rows(project.owner).single { it.requireText("marker") == marker }
+    private fun MigrationContext.issue(marker: String) = query(project.owner).single { it.getStringNotNull("marker") == marker }
 
     private companion object {
         const val ASSIGN = "prepare-project"

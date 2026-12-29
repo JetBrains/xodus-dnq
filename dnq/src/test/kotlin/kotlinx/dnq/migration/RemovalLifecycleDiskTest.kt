@@ -47,32 +47,32 @@ class RemovalLifecycleDiskTest : SchemaEvolutionTestBase() {
                 article.xdId
             }
         }
-        val editor = directed(link0_1("Article", "editor"), "Author")
-        val noteArticle = directed(link0_1("LegacyNote", "articleRef"), "Article")
-        val (author, works) = bidirectional(link0_1("Article", "author"), link0_N("Author", "works"))
+        val editor = link("Article", "editor", "Author")
+        val noteArticle = link("LegacyNote", "articleRef", "Article")
+        val (author, works) = link("Article", "author") opposite links("Author", "works")
         val entered = mutableListOf<String>()
         val publish = MigrationScript("publish") {
             entered += "publish"
-            val note = rows("LegacyNote").single()
-            val article = assertNotNull(note.linkedRow(noteArticle))
-            article.writeText("title", note.requireText("text"))
+            val note = query("LegacyNote").single()
+            val article = assertNotNull(note.getLink(noteArticle))
+            article.setString("title", note.getStringNotNull("text"))
             note.delete()
-            assertTrue(rows("LegacyNote").none())
-            val ada = assertNotNull(article.linkedRow(editor))
-            assertNull(article.linkedRow(author))
+            assertTrue(query("LegacyNote").none())
+            val ada = assertNotNull(article.getLink(editor))
+            assertNull(article.getLink(author))
             article.setLink(author, ada)
-            assertEquals(article.localId, ada.linkedRows(works).single().localId)
+            assertEquals(article.localId, ada.getLinks(works).single().localId)
         }
         var abort = true
         val summarize = MigrationScript("summarize") {
             entered += "summarize"
-            val article = rows("Article").single()
-            val ada = assertNotNull(article.linkedRow(author))
-            val bea = rows("Author").single { it.requireText("name") == "Bea" }
+            val article = query("Article").single()
+            val ada = assertNotNull(article.getLink(author))
+            val bea = query("Author").single { it.getStringNotNull("name") == "Bea" }
             article.setLink(editor, bea)
-            val value = listOf(article.requireText("title"), article.requireText("old"), ada.requireText("name"),
-                assertNotNull(article.linkedRow(editor)).requireText("name")).joinToString(":")
-            article.writeText("summary", value)
+            val value = listOf(article.getStringNotNull("title"), article.getStringNotNull("old"), ada.getStringNotNull("name"),
+                assertNotNull(article.getLink(editor)).getStringNotNull("name")).joinToString(":")
+            article.setString("summary", value)
             if (abort) error("abort cleanup upgrade")
         }
         val scripts = listOf(publish, summarize)
@@ -128,27 +128,31 @@ class RemovalLifecycleDiskTest : SchemaEvolutionTestBase() {
         }
     }
 
-    @Test fun explicitValueRemovalIsScopedAtomicAndDoesNotRequirePurge() = isolated {
+    @Test fun explicitNullRemovalIsAtomicAndDoesNotRequirePurge() = isolated {
         install(Original, Author)
         start(CREATE_ONLY) { store -> store.transactional {
             Original.new { title = "only"; old = "legacy"; tenant = "customer" }
         } }
         install(Middle, Author)
-        for (field in listOf("title", "tenant", "localEntityId")) {
-            val blocked = MigrationScript("explicit") {
-                val row = rows("Article").single()
-                row.removeObsoleteValue("old")
-                assertFalse(row.has("old"))
-                row.removeObsoleteValue(field)
-            }
-            val failure = rejectStart(MIGRATE_EXISTING, listOf(blocked), normal)
-            assertTrue(failure.message.orEmpty().contains("Not a removable"), "$failure")
-        }
+        var abort = true
         val remove = MigrationScript("explicit") {
-            val row = rows("Article").single()
-            row.writeText("title", row.requireText("old"))
-            row.removeObsoleteValue("old")
+            val row = query("Article").single()
+            row.setString("title", row.getStringNotNull("old"))
+            row.setString("old", null)
+            assertFalse(row.has("old"))
+            if (abort) error("abort explicit removal")
         }
+        assertTrue(generateSequence(rejectStart(MIGRATE_EXISTING, listOf(remove), normal)) { it.cause }
+            .any { it.message == "abort explicit removal" })
+        readDisk { session ->
+            assertEquals(listOf(remove.id), ScalarMigrationScripts(listOf(remove)).pendingIds(session))
+            session.activeTransaction.query("select from Article").use { result ->
+                val row = result.entityStream().iterator().asSequence().single() as EntityImpl
+                assertEquals("only", row.getProperty<String>("title"))
+                assertEquals("legacy", row.getProperty<String>("old"))
+            }
+        }
+        abort = false
         start(MIGRATE_EXISTING, listOf(remove), normal) {}
         start(OPEN_EXISTING, listOf(remove), normal) { store ->
             store.transactional { assertEquals("legacy", Middle.all().toList().single().title) }
@@ -201,8 +205,8 @@ class RemovalLifecycleDiskTest : SchemaEvolutionTestBase() {
         }
         install(Middle, Author)
         val script = MigrationScript("incomplete-delete") {
-            rows("LegacyNote").first().delete()
-            rows("Article").single().removeObsoleteValue("old")
+            query("LegacyNote").first().delete()
+            query("Article").single().setString("old", null)
         }
         assertContains(rejectStart(MIGRATE_EXISTING, listOf(script), normal).message.orEmpty(), "LegacyNote")
         readDisk { db ->
@@ -215,21 +219,21 @@ class RemovalLifecycleDiskTest : SchemaEvolutionTestBase() {
         }
     }
 
-    @Test fun purgeRunsOnlyAfterTheLastIntermediateConsumerAndDoesNotReplay() = isolated {
+    @Test fun purgeRunsAfterHistoricalWritersAndDoesNotReplay() = isolated {
         install(Middle)
         start(CREATE_ONLY) { store -> store.transactional { Middle.new { title = "original" } } }
         install(Final)
-        val field = MigrationIntermediateScalar("Article", "temporaryNote", String::class)
+        val field = "temporaryNote"
         val ran = mutableListOf<String>()
         val scripts = listOf(
-            MigrationScript("stage", produces = field) {
+            MigrationScript("stage") {
                 ran += "stage"
-                rows("Article").single().writeIntermediate(field, "transformed")
+                query("Article").single().setString(field, "transformed")
             },
-            MigrationScript("publish", consumes = field) {
+            MigrationScript("publish") {
                 ran += "publish"
-                val article = rows("Article").single()
-                article.writeText("summary", article.requireIntermediate(field))
+                val article = query("Article").single()
+                article.setString("summary", article.getStringNotNull(field))
             },
         )
         start(MIGRATE_EXISTING, scripts, purge) {}
@@ -237,9 +241,9 @@ class RemovalLifecycleDiskTest : SchemaEvolutionTestBase() {
             store.transactional { assertEquals("transformed", Final.all().toList().single().summary) }
         }
         readDisk { db ->
-            assertNull(db.schema.getClass("Article").getProperty(field.name))
+            assertNull(db.schema.getClass("Article").getProperty(field))
             db.activeTransaction.query("select from Article").use {
-                assertFalse((it.entityStream().iterator().asSequence().single() as EntityImpl).hasProperty(field.name))
+                assertFalse((it.entityStream().iterator().asSequence().single() as EntityImpl).hasProperty(field))
             }
         }
         assertEquals(listOf("stage", "publish"), ran)

@@ -137,7 +137,7 @@ class ClassPreparationGuardTest : SchemaEvolutionTestBase() {
         var ran = false
         val script = MigrationScript("guard-must-not-run") {
             ran = true
-            rows("GuardLedger").single().writeText("payload", "should-not-commit")
+            query("GuardLedger").single().setString("payload", "should-not-commit")
         }
         val failure = rejectStart(MIGRATE_EXISTING, listOf(script))
         assertFalse(ran, "Rejected class preparation ran a script")

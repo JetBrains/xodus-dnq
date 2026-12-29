@@ -31,8 +31,11 @@ Keep the same setting across starts unless changing automatic index coverage is 
 
 A declared link uses its declaring type in the edge name. For example, `Issue.reviewer` uses
 `Issue__reviewer_link` and `out_Issue__reviewer_link`; a subtype inheriting the link uses the
-same edge class. Distinct owners can reuse a link name. Recreate development stores created
-before this naming change; startup does not guess how to split earlier unqualified edges.
+same edge class. Migration descriptors resolve by declaring owner and stored name, not merely
+by a name shared with another type. Distinct owners can reuse a link name, but a conflicting
+target, width or relationship kind for the same stored end is rejected. Recreate development
+stores created before this naming change; startup does not guess how to split earlier
+unqualified edges.
 
 ## Recover from a failed startup
 
@@ -58,16 +61,20 @@ Do not attempt to open the store from inside the callback.
 
 ## Register migrations
 
-`writeText` and `writeValue` use the stored scalar type, even for properties with Kotlin
-validators such as `length`, `min`, `email` or `requireIf`. Scripts do not run those validators.
-Ensure the final data satisfies application rules before the batch completes. Native storage
-constraints, required-field checks and typed intermediate access still apply.
+`setString` and the other typed setters write native scalar values, even for properties with
+Kotlin validators such as `length`, `min`, `email` or `requireIf`. Scripts do not run those
+validators. Ensure the final data satisfies application rules before the batch completes.
+Native storage constraints and final required-field checks still apply.
 
 Scripts address stored names and exact native values: `String`, `Boolean`, `Byte`, `Short`,
-`Int`, `Long`, `Float`, and `Double`. Use `Long` epoch milliseconds for `DateTime`. A missing
-value reads as `null`, not a Kotlin delegate default; `has` tests presence. Writing `null`
-clears a field. Numeric coercion, scalar-set membership edits and TEXT/BLOB content writes are
-not part of this API. `text` reads an ordinary string, not a TEXT payload.
+`Int`, `Long`, `Float`, and `Double`. Use `Long` epoch milliseconds for `DateTime`.
+`query(type)` scans stored records (polymorphically by default); each `MigrationRecord`
+exposes `localId`, `has`, typed nullable and non-null getters, and typed setters.
+`get(name, type)`, `getNotNull(name, type)` and `set(name, type, value)` cover the same
+scalar types. A missing value reads as `null`, not a Kotlin delegate default; `has` tests
+presence. Writing `null` clears a compatible, unprotected field, including a retired
+field. Numeric coercion, scalar-set membership edits and TEXT/BLOB content writes are
+not part of this API. `getString` reads an ordinary string, not a TEXT payload.
 
 Pass named Kotlin objects directly to `withMigratedDiskStore` using `scripts = listOf(...)`.
 This example uses the same history ID as the display-name demo:
@@ -77,10 +84,10 @@ object PopulateDisplayName : Migration {
     override val id = "populate-person-display-name"
 
     override fun MigrationContext.migrate() {
-        for (person in rows("Person")) {
-            val first = person.requireText("firstName")
-            val last = person.requireText("lastName")
-            person.writeText("displayName", "$first $last")
+        for (person in query("Person")) {
+            val first = person.getStringNotNull("firstName")
+            val last = person.getStringNotNull("lastName")
+            person.setString("displayName", "$first $last")
         }
     }
 }
@@ -93,19 +100,19 @@ default to `1000`. Keep mutable execution state out of singleton objects.
 
 ## Create records in a script
 
-`create(type)` takes a stored class name. It returns a row immediately. Later scripts see it
-through `rows(type)` and can link it to other rows before commit. A scan already in progress
+`create(type)` takes a stored class name. It returns a record immediately. Later scripts see it
+through `query(type)` and can link it to other records before commit. A scan already in progress
 does not revisit its own inserts.
 
 ```kotlin
 val extract = MigrationScript("extract-contacts") {
-    for (person in rows("Person")) {
-        create("Contact").writeText("address", person.requireText("email"))
+    for (person in query("Person")) {
+        create("Contact").setString("address", person.getStringNotNull("email"))
     }
 }
 val promote = MigrationScript("promote-contacts") {
-    for (contact in rows("Contact")) {
-        create("Customer").writeText("email", contact.requireText("address"))
+    for (contact in query("Contact")) {
+        create("Customer").setString("email", contact.getStringNotNull("address"))
         contact.delete()
     }
 }
@@ -177,7 +184,7 @@ reviews=$(mktemp -d)
 
 ## Independent reviewer and project links
 
-Use a fresh directory. Both versions declare `Issue.reviewer` and `Issue.project` as independent optional directed links. The scripts use only a local `reviewer` descriptor.
+Use a fresh directory. Both versions declare `Issue.reviewer` and `Issue.project` as independent optional directed links. The scripts use ordinary stored-name link descriptors.
 
 ```sh
 links=$(mktemp -d)
@@ -189,9 +196,9 @@ links=$(mktemp -d)
 
 The failed launch observes the reviewer move and then rolls it back. V2 moves `ISSUE-42` from Kai to Sam and leaves all project assignments untouched, including unassigned issues. The launcher checks both relationships through ordinary DNQ reads. On restart neither script runs again.
 
-## Edit both installed links from local script descriptors
+## Edit both installed links from stored-name script descriptors
 
-Use a fresh directory. Both links already exist; there is no schema change and no catalog grant. V2 uses two ordinary scripts with local descriptors to move `ISSUE-42` from Kai/Core to Sam/Web. A later script sees both changes before commit.
+Use a fresh directory. Both links already exist; there is no schema change and no catalog grant. V2 uses two ordinary scripts with stored-name descriptors to move `ISSUE-42` from Kai/Core to Sam/Web. A later script sees both changes before commit.
 
 ```sh
 moves=$(mktemp -d)
@@ -237,9 +244,12 @@ backfill=$(mktemp -d)
 
 The failed launch rolls back the new relationship layout and assignments together. Retry links two issues to `core` and one to `web`, and leaves the unknown code unassigned. It refuses to guess if an issue's code matches more than one project. All original rows keep their identities and neither script runs on restart.
 
-## Add a project link from a local script descriptor
+## Add a project link from a stored-name script descriptor
 
-V1 has Issues and Projects but no relationship. V2 declares optional `Issue.project`. Its script passes a local descriptor to `setLink`; it does not declare a grant or link preparation in the script catalog. The first call creates the exact layout in the script transaction.
+V1 has Issues and Projects but no relationship. V2 declares optional `Issue.project`. Its script calls `setLink` with
+`link("Issue", "project", "Project")`; it does not declare a grant or link
+preparation in the script catalog. The first call creates the exact layout in
+the script transaction.
 
 ```sh
 first_use=$(mktemp -d)
@@ -282,7 +292,7 @@ stepped=$(mktemp -d)
 "$demo" required-project-leap compare "$direct" "$stepped"
 ```
 
-Both routes use the same ordinary `setLink` script. The V3 model requires the project; the script does not predeclare that requirement. The observer script checks all assignments, then DNQ applies the constraint in their transaction. The failed direct attempt leaves no project layout, assignments or completed scripts. Both success routes preserve row identities. Restart runs neither script.
+Both routes use the same ordinary `setLink` script. The V3 model requires the project; the descriptor describes only its single-link width, not the model minimum. The observer script checks all assignments, then DNQ checks required links on affected records before committing. The failed direct attempt leaves no project layout, assignments or completed scripts. Both success routes preserve row identities. Restart runs neither script.
 
 ## Many-to-many watcher membership changes
 
@@ -331,15 +341,16 @@ semantics even if a later application drops the inverse. Assigning a new
 approver also clears their previous issue. Do not write the reverse end separately.
 
 ```kotlin
-val approval = bidirectional(link0_1("Issue", "approver"), link0_1("Approver", "issue"))
+val approval = link("Issue", "approver") opposite link("Approver", "issue")
 val (approver, approvedIssue) = approval
 issue.setLink(approver, bob)
-check(bob.linkedRow(approvedIssue)?.localId == issue.localId)
+check(bob.getLink(approvedIssue)?.localId == issue.localId)
 ```
 
-`approval.forward` and `approval.reverse` are the same handles returned by
+`approval.left` and `approval.right` are the same handles returned by
 destructuring. Creating the definition does not access storage. Historical
-ends must still exist when the script uses them.
+ends are resolved by stored owner, name, target, width and relationship kind;
+incompatible definitions are rejected.
 
 ```sh
 approvals=$(mktemp -d)
@@ -369,17 +380,20 @@ V2 reassigns `ISSUE-42` from Kai to Sam and the next script reads the new owner.
 Use a fresh directory. `Folder.documents` is an optional child collection and `Document.folder` is a required parent.
 
 ```kotlin
-val (folder, documents) = aggregation(link1("Document", "folder"), link0_N("Folder", "documents"))
+val (folder, documents) = parent("Document", "folder") opposite children("Folder", "documents")
 document.setLink(folder, published)
 ```
 
-The child-to-parent end comes first. Use `link1` for `xdParent` and `link0_1` for
-each alternative `xdMultiParent` role. The inverse can be `link0_1`, `link1`,
-`link0_N` or `link1_N`. Moving a child disconnects its previous owner. Assigning
+The child-to-parent end comes first. Use `parent` for `xdParent` and for each
+alternative `xdMultiParent` role; use `child` for a single inverse or `children`
+for a collection. These descriptors specify width, not a minimum. Moving a
+child disconnects its previous owner. Assigning
 an occupied single-child slot detaches the displaced child without deleting it.
 A later script in the same batch can reassign or explicitly delete that child.
-When the batch finishes, each affected surviving child needs exactly one parent
-across its roles, and each required child end must be populated.
+When the batch finishes, each affected surviving child must satisfy the final
+model's parent minimum across its roles, and each required child end must be
+populated. An unrelated record not touched by the migration is not backfilled
+merely because its model gained a minimum.
 
 ```sh
 folders=$(mktemp -d)
@@ -393,7 +407,7 @@ V2 moves the Guide from Drafts to Published. The other documents keep their pare
 
 ## Skip V2: direct versus stepped scalar upgrade
 
-V2 adds and populates an optional `normalizedName`. V3's Kotlin model no longer declares that field, but its script needs it to populate required `displayName`. Both routes keep the intermediate field as historical data; neither erases it.
+V2 adds and populates an optional `normalizedName`. V3's Kotlin model no longer declares that field, but its script needs it to populate required `displayName`. The producer uses `setString("normalizedName", value)` and the consumer uses `getStringNotNull("normalizedName")`, with no intermediate registration. Direct V1 → V3 writes a native raw string without adding a field declaration. On a stepped upgrade V2's declaration may remain under `OPEN_EXISTING`. Both routes retain the stored values and allow the V3 public read.
 
 `SkippedScalarDemo.kt` passes a mixed list to the launcher. It lists the V3 lambda first, but the V2 `NormalizeName` migration has ordinal `900`, so it runs before the lambda (default `1000`). The explicit V2 ID preserves the completion history of the original lambda.
 
@@ -427,7 +441,7 @@ omitted=$(mktemp -d)
 
 ## Skip V2: read a historical reviewer link
 
-V2 moves `ISSUE-42` from Kai to Sam. V3 no longer declares `Issue.reviewer`, but its migration reads the retained link to populate required `Issue.reviewerName`. Both scripts define the link inside their bodies, with no advance declaration. The old relationship remains on disk even when neither script runs.
+V2 moves `ISSUE-42` from Kai to Sam. V3 no longer declares `Issue.reviewer`, but its migration reads the retained link to populate required `Issue.reviewerName`. Both scripts use the ordinary stored-name descriptor `link("Issue", "reviewer", "Reviewer")`, without any catalog grant. The old relationship remains on disk even when neither script runs.
 
 ```sh
 direct=$(mktemp -d)
@@ -450,7 +464,7 @@ The failed direct attempt leaves Kai assigned and both scripts pending. The fail
 
 Run the same direct/stepped commands as above with two fresh directories and `routing-leap` in place of `reviewer-leap`.
 
-V2 moves `ISSUE-42` to Sam and writes the optional `normalizedQueue` for every issue. V3 declares neither input, but reads both to populate required `routingLabel` (for example, `urgent / Sam`). After a failed V3 attempt, the direct store retains neither V2 data change; the stepped store retains both. Retry brings the stores to the same final state. Both historical inputs are retained as data, and restart does not rerun the scripts.
+V2 moves `ISSUE-42` to Sam and writes optional `normalizedQueue` for every issue using ordinary `setString`. V3 declares neither input, but reads both with ordinary `getLink` and `getStringNotNull` to populate required `routingLabel` (for example, `urgent / Sam`). Direct V1 → V3 stores the normalized strings without declaring the field; V2's declaration can remain on `OPEN_EXISTING` in the stepped route. After a failed V3 attempt, the direct store retains neither V2 data change; the stepped store retains both. Retry brings the stores to the same final values. Both historical inputs remain readable and restart does not rerun scripts.
 
 ## Schedule constraints and recover a partially built set of indexes
 
@@ -477,7 +491,8 @@ to drop. `OPEN_EXISTING` does not authorize index recovery.
 
 By default, `MIGRATE_EXISTING` removes unused scalar, set, TEXT/BLOB and relationship BAG declarations after scripts commit. Stored values, payloads and edges survive. Empty obsolete entity and edge classes are dropped. A populated obsolete entity class blocks migration unless scripts empty it or you explicitly request a purge.
 
-Use `row.removeObsoleteValue("oldCode")` for ordinary retired fields. `row.delete()` can
+Use the ordinary typed setter, for example `row.setString("oldCode", null)`, to clear
+a compatible unprotected retired field. `row.delete()` can
 also delete an individual record of a current or retired application type during migration.
 It removes incident edges without cascading to neighboring entities. Reconnect surviving
 peers that lost required links before the batch ends. Protected client data blocks explicit
@@ -488,7 +503,7 @@ A Kotlin override using the same stored link name reuses the inherited edge, inc
 its BY VALUE backing. Keep the same target type, cardinality, relationship kind, opposite
 end and deletion policies. Give a genuinely different relationship a distinct stored name.
 
-A fully described historical link can still read or edit retired edges without BAG declarations. An absent optional link reads as empty, and a first assignment can create the typed edge storage. This also applies when skipping the release that introduced the link. Check stored names carefully: a typo can describe a different historical relationship. Returning active relationships get their BAG declarations back before scripts run.
+A fully described historical link can still read or edit retired edges without BAG declarations. An absent optional link reads as empty, and a first assignment can create the typed edge storage. This also applies when skipping the release that introduced the link. Check the owner, stored name and target carefully: a different name denotes a different relationship, while a conflicting target or width for an existing end is rejected. Returning active relationships get their BAG declarations back before scripts run. A `link` permits at most one target and `links` permits a collection; neither imposes a per-script minimum. Final model minimums are checked on affected and newly created records.
 
 Pass a policy to `withMigratedDiskStore`:
 
@@ -502,7 +517,7 @@ val cleanup = MigrationCleanupPolicy(
 
 - Use the same `isClientProperty` policy on every launch. The predicate receives the declaring type and stored name. Client indexes protect their backing fields, including inherited ones. For a relationship, protecting either endpoint BAG protects the direction.
 - Set `removeObsoleteScalarDeclarations = false` to retain declarations with obsolete requirements relaxed. This does not disable cleanup of obsolete application indexes. Reusing a field name requires compatible data.
-- **Only set `purgeObsoleteData = true` on an intentional `MIGRATE_EXISTING` launch.** It scans application records and deletes obsolete values (including undeclared values retained by earlier migrations), unreferenced obsolete payloads, obsolete relationships and records belonging to removed types. Do not enable it until later releases no longer need those historical inputs. It does not securely erase storage pages.
+- **Only set `purgeObsoleteData = true` on an intentional `MIGRATE_EXISTING` launch.** After scripts, it scans application records and deletes obsolete values (including undeclared values retained by earlier migrations), unreferenced obsolete payloads, obsolete relationships and records belonging to removed types. A script can read or rewrite historical values before this purge. Do not enable it until later releases no longer need those historical inputs. It does not securely erase storage pages.
 - Pending scripts, data removal and completed IDs commit together. Declaration cleanup and index builds happen afterward. If those later steps fail, retry the same migration; committed scripts are not replayed.
 
 ```sh
@@ -518,7 +533,7 @@ The target adds required `project` and `scope` to existing issues. The script fi
 
 `repair` supplies a new script to split the duplicate. The original script stays complete. The launcher checks that the first index keeps its physical ID and that ordinary DNQ filters use both indexes after recovery. `open` reruns neither script.
 
-When a required scalar or directed link becomes optional, DNQ relaxes it before the scripts run, in their transaction. `writeText(name, null)` and `setLink(link, null)` can then clear the corresponding values. A later constraint failure rolls those edits and the relaxation back together.
+When a required scalar or directed link becomes optional, DNQ relaxes it before scripts run, in their transaction. `setString(name, null)` and `setLink(link, null)` can then clear the corresponding values. A later constraint failure rolls those edits and the relaxation back together.
 
 ## Fresh BY VALUE reviewer index
 

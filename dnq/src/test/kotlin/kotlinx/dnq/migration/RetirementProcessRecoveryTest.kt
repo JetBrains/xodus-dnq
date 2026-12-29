@@ -378,9 +378,9 @@ class RetirementProcessRecoveryTest : SchemaEvolutionTestBase() {
         private fun edgeIndex(label: String) = legacyIndexName(label, listOf("in", "out"), unique = true)
         private fun policy(purge: Boolean) = MigrationCleanupPolicy(purgeObsoleteData = purge)
         private fun update() = MigrationScript(UPDATE) {
-            val row = rows(KEEPER).single()
-            check(row.requireText("name") == "before" && row.requireText("legacy") == "retained scalar")
-            row.writeText("name", "after")
+            val row = query(KEEPER).single()
+            check(row.getStringNotNull("name") == "before" && row.getStringNotNull("legacy") == "retained scalar")
+            row.setString("name", "after")
         }
         private fun noReplay() = MigrationScript(UPDATE) { error("Replayed committed retirement script") }
 

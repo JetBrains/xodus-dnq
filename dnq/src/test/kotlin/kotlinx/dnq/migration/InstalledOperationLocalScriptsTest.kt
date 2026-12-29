@@ -18,6 +18,7 @@ package kotlinx.dnq.migration
 import com.jetbrains.youtrackdb.api.DatabaseType.DISK
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass.INDEX_TYPE.UNIQUE
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.STRING
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import jetbrains.exodus.entitystore.Entity
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
@@ -55,8 +56,7 @@ import kotlin.test.fail
 class InstalledOperationLocalScriptsTest {
     @Rule @JvmField val disk = historicalDisk()
 
-    private val project = directed(link0_1("Issue", "project"), "Project")
-    private val intermediate = MigrationIntermediateScalar(project.owner, TOKEN, String::class)
+    private val project = link("Issue", "project", "Project")
     private val projectType = TypeDeclaration(project.target, false, emptyList(), NATURAL)
     private val installed = candidateCapture(listOf(
         TypeDeclaration(project.owner, false, emptyList(), NATURAL, endpoints = listOf(
@@ -74,7 +74,7 @@ class InstalledOperationLocalScriptsTest {
     }
 
     @Test
-    fun omittedInstalledLinkAndIntermediateScalarShareTheWriter() = withPreparationHierarchy {
+    fun omittedInstalledLinkAndHistoricalScalarShareTheWriter() = withPreparationHierarchy {
         XdModel.registerNode(Issue)
         XdModel.registerNode(Project)
         val desired = MigrationSchemaPlan(XdModel.captureModelDeclarations())
@@ -85,6 +85,7 @@ class InstalledOperationLocalScriptsTest {
             candidateWrite {
                 candidateClass(project.owner, 1)
                 candidateClass(project.target, 2)
+                schema.getClass(project.owner).createProperty(TOKEN, STRING)
                 seedLink.prepareNewStore(this)
                 schema.getClass(LABEL).createIndex("${LABEL}_in_out_unique", UNIQUE, "in", "out")
                 ScalarMigrationScripts(emptyList()).initializeNewDatabase(this)
@@ -98,19 +99,21 @@ class InstalledOperationLocalScriptsTest {
             }
         }
 
-        val produce = MigrationScript(PRODUCE, produces = intermediate) {
-            val source = rows(project.owner).single()
-            source.writeIntermediate(intermediate, "project-2")
-            source.setLink(project, rows(project.target).single { it.localId == 2L })
+        val produce = MigrationScript(PRODUCE) {
+            val source = query(project.owner).single()
+            source.setString(TOKEN, "project-2")
+            source.setLink(project, query(project.target).single { it.localId == 2L })
         }
         var caught: Throwable? = null
-        fun consume(reject: Boolean) = MigrationScript(CONSUME, consumes = intermediate) {
-            val source = rows(project.owner).single()
-            assertEquals(2L, assertNotNull(source.linkedRow(project)).localId)
-            source.writeText(DISPLAY, source.requireIntermediate(intermediate))
-            source.setLink(project, rows(project.target).single { it.localId == 3L })
-            assertEquals(3L, assertNotNull(source.linkedRow(project)).localId)
-            if (reject) caught = assertNotNull(runCatching { source.linkedRow(directed(link1(project.owner, project.name), project.target)) }.exceptionOrNull())
+        fun consume(reject: Boolean) = MigrationScript(CONSUME) {
+            val source = query(project.owner).single()
+            assertEquals(2L, assertNotNull(source.getLink(project)).localId)
+            source.setString(DISPLAY, source.getStringNotNull(TOKEN))
+            source.setLink(project, query(project.target).single { it.localId == 3L })
+            assertEquals(3L, assertNotNull(source.getLink(project)).localId)
+            if (reject) caught = assertNotNull(runCatching {
+                source.getLinks(links(project.owner, project.name, project.target))
+            }.exceptionOrNull())
         }
         val scripts = ScalarMigrationScripts(listOf(produce, consume(false)))
         val ids = listOf(PRODUCE, CONSUME)
@@ -118,11 +121,13 @@ class InstalledOperationLocalScriptsTest {
             store.open(create = false) {
                 val (scope, plan) = candidateRead {
                     groups.acquireOriginal(this) to
-                        ScalarSchemaMigration.preflight(desired, this, historical = scripts.readState(this).intermediates)
+                        ScalarSchemaMigration.preflight(desired, this, allowCleanup = true)
                 }
                 candidateWrite { plan.prepare(this) }
                 candidateWrite {
-                    ScalarMigrationScripts(listOf(produce, consume(true))).runPending(this, plan.writableFields, operationLocalLink = scope)
+                    ScalarMigrationScripts(listOf(produce, consume(true))).runPending(this,
+                        plan.writableFields + (project.owner to (plan.writableFields.getValue(project.owner) + TOKEN)),
+                        operationLocalLink = scope)
                 }
             }
         }
@@ -134,11 +139,13 @@ class InstalledOperationLocalScriptsTest {
                 val state = scripts.readState(this)
                 assertEquals(ids, state.pendingIds)
                 groups.acquireOriginal(this) to
-                    ScalarSchemaMigration.preflight(desired, this, historical = state.intermediates)
+                    ScalarSchemaMigration.preflight(desired, this, allowCleanup = true)
             }
             candidateWrite {
                 val tx = activeTransaction
-                scripts.runPending(this, plan.writableFields, operationLocalLink = scope)
+                scripts.runPending(this,
+                    plan.writableFields + (project.owner to (plan.writableFields.getValue(project.owner) + TOKEN)),
+                    operationLocalLink = scope)
                 assertSame(tx, activeTransaction)
                 assertEquals(emptyList(), scripts.pendingIds(this))
                 plan.finalizeSchema(this)
@@ -153,8 +160,8 @@ class InstalledOperationLocalScriptsTest {
                 assertTrue(property.isMandatory && property.isNotNull)
             }
             val replay = ScalarMigrationScripts(listOf(
-                MigrationScript(PRODUCE, produces = intermediate) { fail("producer replayed") },
-                MigrationScript(CONSUME, consumes = intermediate) { fail("consumer replayed") },
+                MigrationScript(PRODUCE) { fail("producer replayed") },
+                MigrationScript(CONSUME) { fail("consumer replayed") },
             ))
             candidateWrite { replay.runPending(this, emptyMap()) }
         }

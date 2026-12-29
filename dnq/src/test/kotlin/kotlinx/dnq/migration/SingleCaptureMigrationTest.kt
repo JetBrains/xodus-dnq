@@ -119,9 +119,9 @@ class SingleCaptureMigrationTest : SchemaEvolutionTestBase() {
         // Empty text satisfies the native NOT NULL flag, so the script cannot rely on that flag alone.
         var wroteEmpty = false
         val clear = MigrationScript("clear-own-unique-component") {
-            val issue = rows("CaptureIssue").single { it.requireText("scope") == "alpha" }
-            issue.writeText("scope", "")
-            assertEquals("", issue.text("scope"))
+            val issue = query("CaptureIssue").single { it.getStringNotNull("scope") == "alpha" }
+            issue.setString("scope", "")
+            assertEquals("", issue.getString("scope"))
             wroteEmpty = true
         }
         val failure = rejectStart(OPEN_EXISTING, listOf(clear))

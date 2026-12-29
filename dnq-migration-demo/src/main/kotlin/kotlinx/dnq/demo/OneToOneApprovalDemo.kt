@@ -22,10 +22,9 @@ import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
-import kotlinx.dnq.migration.MigrationRows
+import kotlinx.dnq.migration.MigrationContext
 import kotlinx.dnq.migration.MigrationScript
-import kotlinx.dnq.migration.bidirectional
-import kotlinx.dnq.migration.link0_1
+import kotlinx.dnq.migration.link
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink0_1
 import kotlinx.dnq.xdRequiredStringProp
@@ -53,11 +52,11 @@ internal fun runOneToOneApprovalDemo(base: Path, phase: DemoPhase) {
         "Unexpected script history for the selected approval launch"
     }
 
-    val approval = bidirectional(link0_1("Issue", "approver"), link0_1("Approver", "issue"))
-    fun MigrationRows.checkApprovalLinks(expected: Map<String, String?>) {
+    val approval = link("Issue", "approver") opposite link("Approver", "issue")
+    fun MigrationContext.checkApprovalLinks(expected: Map<String, String?>) {
         val (approver, issue) = approval
-        val byIssue = rows("Issue").associate { it.requireText("name") to it.linkedRow(approver)?.requireText("name") }
-        val byApprover = rows("Approver").associate { it.requireText("name") to it.linkedRow(issue)?.requireText("name") }
+        val byIssue = query("Issue").associate { it.getStringNotNull("name") to it.getLink(approver)?.getStringNotNull("name") }
+        val byApprover = query("Approver").associate { it.getStringNotNull("name") to it.getLink(issue)?.getStringNotNull("name") }
         check(byIssue == expected && byApprover == invert(expected)) {
             "Migration script saw unexpected approval pairs: issues=$byIssue, approvers=$byApprover"
         }
@@ -69,9 +68,9 @@ internal fun runOneToOneApprovalDemo(base: Path, phase: DemoPhase) {
         MigrationScript(MOVE) {
             check(!repeat && ++moveRuns == 1) { "Unexpected execution of '$MOVE'" }
             checkApprovalLinks(seeded)
-            val issue = rows("Issue").single { it.requireText("name") == ISSUE }
-            val approver = rows("Approver").single { it.requireText("name") == DESTINATION }
-            issue.setLink(approval.forward, approver)
+            val issue = query("Issue").single { it.getStringNotNull("name") == ISSUE }
+            val approver = query("Approver").single { it.getStringNotNull("name") == DESTINATION }
+            issue.setLink(approval.left, approver)
         },
         MigrationScript(OBSERVE) {
             check(!repeat && ++observerRuns == 1) { "Unexpected execution of '$OBSERVE'" }

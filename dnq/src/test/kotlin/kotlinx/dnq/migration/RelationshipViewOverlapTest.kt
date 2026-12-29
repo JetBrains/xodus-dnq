@@ -108,15 +108,15 @@ class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
             }
         }
         install(DirectedBoard, UnpairedCard)
-        val current = directed(link0_N("OverlapBoard", "cards"), "OverlapCard")
-        val (paired, inverse) = bidirectional(link0_N("OverlapBoard", "cards"), link0_1("OverlapCard", "board"))
+        val current = links("OverlapBoard", "cards", "OverlapCard")
+        val (paired, inverse) = links("OverlapBoard", "cards") opposite link("OverlapCard", "board")
         val runs = mutableListOf<String>()
         val add = MigrationScript("paired-add") {
             runs += "paired-add"
             val board = row("OverlapBoard", "board")
             val floating = row("OverlapCard", "floating")
             board.addLink(paired, floating)
-            assertEquals("board", floating.linkedRow(inverse)?.requireText("code"))
+            assertEquals("board", floating.getLink(inverse)?.getStringNotNull("code"))
         }
         val mix = MigrationScript("mix-membership-views") {
             runs += "mix-membership-views"
@@ -139,7 +139,7 @@ class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
 
             board.removeLink(paired, floating)
             assertBoth("seeded")
-            assertNull(floating.linkedRow(inverse))
+            assertNull(floating.getLink(inverse))
             board.addLink(current, floating)
             assertEquals(listOf("floating", "seeded"), board.codes(current))
         }
@@ -179,7 +179,7 @@ class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
         val orphan = MigrationScript("reject-orphan-on-empty-inverse") {
             val floating = row("OverlapCard", "floating")
             readingEmptyInverse = true
-            floating.linkedRow(inverse)
+            floating.getLink(inverse)
             returned = true
         }
         rejectStart(OPEN_EXISTING, catalog + orphan)
@@ -191,8 +191,8 @@ class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
     @Test
     fun rejectsCollectionAddToAnOrphanedSingletonInTheSameAttemptAndOnColdOpen() = isolated {
         seedBoardPair()
-        val current = directed(link0_N("OverlapBoard", "cards"), "OverlapCard")
-        val paired = bidirectional(link0_N("OverlapBoard", "cards"), link0_1("OverlapCard", "board")).forward
+        val current = links("OverlapBoard", "cards", "OverlapCard")
+        val paired = (links("OverlapBoard", "cards") opposite link("OverlapCard", "board")).left
         var forwardRuns = 0
         var addAttempts = 0
         val orphan = MigrationScript("create-forward-only-membership") {
@@ -222,8 +222,8 @@ class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
     @Test
     fun rejectsSingletonSetSourceWhenTheReciprocalCountMatchesButThePeerDiffers() = isolated {
         seedBoardPair()
-        val current = directed(link0_N("OverlapBoard", "cards"), "OverlapCard")
-        val inverse = bidirectional(link0_N("OverlapBoard", "cards"), link0_1("OverlapCard", "board")).reverse
+        val current = links("OverlapBoard", "cards", "OverlapCard")
+        val inverse = (links("OverlapBoard", "cards") opposite link("OverlapCard", "board")).right
         val invalid = MigrationScript("reject-wrong-singleton-source-peer") {
             val left = row("OverlapBoard", "left")
             val right = row("OverlapBoard", "right")
@@ -250,15 +250,13 @@ class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
             }
         }
         install(DirectedRequest, UnpairedApprover)
-        val current = directed(link0_1("OverlapRequest", "approver"), "OverlapApprover")
-        val paired = bidirectional(
-            link0_1("OverlapRequest", "approver"), link0_1("OverlapApprover", "request"),
-        ).forward
+        val current = link("OverlapRequest", "approver", "OverlapApprover")
+        val paired = (link("OverlapRequest", "approver") opposite link("OverlapApprover", "request")).left
         val invalid = MigrationScript("reject-paired-singleton-destination") {
             val first = row("OverlapRequest", "first")
             val approver = row("OverlapApprover", "approver")
             first.setLink(current, approver)
-            assertEquals("approver", first.linkedRow(current)?.requireText("code"))
+            assertEquals("approver", first.getLink(current)?.getStringNotNull("code"))
             row("OverlapRequest", "second").setLink(paired, approver)
         }
         rejectInconsistentSingleton(listOf(invalid))
@@ -316,19 +314,19 @@ class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
             assertNull(child.getProperty(PARENT_TO_CHILD_FIELD))
             assertNull(child.getProperty(CHILD_TO_PARENT_FIELD))
         }
-        val current = directed(link1("OverlapDocument", "folder"), "OverlapFolder")
-        val (parent, children) = aggregation(link1("OverlapDocument", "folder"), link0_N("OverlapFolder", "documents"))
+        val current = link("OverlapDocument", "folder", "OverlapFolder")
+        val (parent, children) = parent("OverlapDocument", "folder") opposite children("OverlapFolder", "documents")
         var moves = 0
         val move = MigrationScript("move-retained-document") {
             moves++
             val document = row("OverlapDocument", "document")
             val left = row("OverlapFolder", "left")
             val right = row("OverlapFolder", "right")
-            assertEquals("left", document.linkedRow(current)?.requireText("code"))
+            assertEquals("left", document.getLink(current)?.getStringNotNull("code"))
             assertEquals(listOf("document"), left.codes(children))
             document.setLink(parent, right)
-            assertEquals("right", document.linkedRow(current)?.requireText("code"))
-            assertEquals("right", document.linkedRow(parent)?.requireText("code"))
+            assertEquals("right", document.getLink(current)?.getStringNotNull("code"))
+            assertEquals("right", document.getLink(parent)?.getStringNotNull("code"))
             assertEquals(emptyList(), left.codes(children))
             assertEquals(listOf("document"), right.codes(children))
         }
@@ -345,9 +343,9 @@ class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
         val bad = MigrationScript("wrong-aggregation-roles") {
             val document = row("OverlapDocument", "document")
             document.setLink(parent, row("OverlapFolder", "left"))
-            assertEquals("left", document.linkedRow(current)?.requireText("code"))
+            assertEquals("left", document.getLink(current)?.getStringNotNull("code"))
             // Same endpoint names and cardinalities do not make an ordinary pair an aggregation.
-            val (wrong, _) = bidirectional(link1("OverlapDocument", "folder"), link0_N("OverlapFolder", "documents"))
+            val (wrong, _) = link("OverlapDocument", "folder") opposite links("OverlapFolder", "documents")
             attempted = true
             document.setLink(wrong, row("OverlapFolder", "right"))
             returned = true
@@ -375,10 +373,10 @@ class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
         assertEquals(mapOf(CHILD_TO_PARENT_FIELD to "folder", PARENT_TO_CHILD_FIELD to "documents"), roles)
     }
 
-    private fun MigrationRows.row(type: String, code: String) = rows(type).single { it.requireText("code") == code }
+    private fun MigrationContext.row(type: String, code: String) = query(type).single { it.getStringNotNull("code") == code }
 
-    private fun MigrationRow.codes(link: MigrationLink<MigrationLink.Kind.Many>): List<String> =
-        linkedRows(link).map { it.requireText("code") }.sorted()
+    private fun MigrationRecord.codes(link: MigrationLink<MigrationLink.Kind.Many>): List<String> =
+        getLinks(link).map { it.getStringNotNull("code") }.sorted()
 
     private fun DatabaseSessionEmbedded.memberships(type: String, edge: String): Map<String, List<String>> =
         activeTransaction.query("select from $type").use { rows ->

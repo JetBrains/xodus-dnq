@@ -243,7 +243,7 @@ class MigrationProcessRecoveryTest : SchemaEvolutionTestBase() {
         val indexName = "CrashEntry_name_unique"
         setMarker(setOf(indexName))
         val repair = MigrationScript("repair-unique") {
-            rows("CrashEntry").last().writeText("name", "repaired")
+            query("CrashEntry").last().setString("name", "repaired")
         }
         assertTrue(rejectStart(DiskStartupMode.OPEN_EXISTING, completedCatalog() + repair) is IndexRecoveryRefused)
         start(DiskStartupMode.MIGRATE_EXISTING, completedCatalog() + repair) { store ->
@@ -362,17 +362,17 @@ class MigrationProcessRecoveryTest : SchemaEvolutionTestBase() {
         private val INDEX_NAMES = setOf("CrashEntry_name", "CrashEntry_tag")
 
         private fun update(afterWrite: () -> Unit) = MigrationScript(UPDATE) {
-            val entry = rows("CrashEntry").single()
-            check(entry.requireText("name") == "original")
-            entry.writeText("name", "updated")
+            val entry = query("CrashEntry").single()
+            check(entry.getStringNotNull("name") == "original")
+            entry.setString("name", "updated")
             afterWrite()
         }
 
         private fun indexUpdate() = MigrationScript(UPDATE) {
-            val entry = rows("CrashEntry").single()
-            check(entry.requireText("name") == "original")
-            entry.writeText("name", "updated")
-            entry.writeText("tag", "group")
+            val entry = query("CrashEntry").single()
+            check(entry.getStringNotNull("name") == "original")
+            entry.setString("name", "updated")
+            entry.setString("tag", "group")
         }
 
         /** Only the isolated child JVM halts. Normal cleanup would mask an interrupted transaction. */

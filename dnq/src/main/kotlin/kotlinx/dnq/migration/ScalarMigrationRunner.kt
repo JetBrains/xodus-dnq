@@ -60,7 +60,7 @@ internal class ScalarMigrationRunner(
         }
     }
 
-    private val schema = MigrationSchemaPlan(capture, scripts.retainedIntermediates(), autoIndex)
+    private val schema = MigrationSchemaPlan(capture, autoIndex)
     private val indexes get() = schema.indexes
     private val relationships get() = schema.relationships
     val linkLabels get() = schema.linkLabels
@@ -85,6 +85,7 @@ internal class ScalarMigrationRunner(
         val indexes: IndexChanges,
         val pairing: Map<String, String?>,
         val retirement: MigrationRetirement?,
+        val protectedSlots: Set<MigrationSlot>,
     ) : Preparation
 
     /** Only obsolete indexes are dropped. Client and surviving indexes remain live through scripts. */
@@ -184,12 +185,12 @@ internal class ScalarMigrationRunner(
             return preflight(session, history, extra).also { applyMigration(target, session, it) }
         }
         val pairing = if (reparents.isEmpty() && restores.isEmpty()) {
-            checkClassChanges(session, history, extra, additions.mapTo(hashSetOf()) { it.name })
+            checkClassChanges(session, extra, additions.mapTo(hashSetOf()) { it.name })
         } else null
         if (additions.isNotEmpty()) session.prepareNewEntityClasses(additions)
         if (reparents.isNotEmpty()) session.reparentEmptyClasses(reparents)
         if (restores.isNotEmpty()) session.restoreRetiredBags(restores)
-        return Rebind(history, extra, pairing ?: checkClassChanges(session, history, extra, emptySet()))
+        return Rebind(history, extra, pairing ?: checkClassChanges(session, extra, emptySet()))
     }
 
     private fun recoveryFailure(phase: String, failure: Exception): Exception =
@@ -284,10 +285,9 @@ internal class ScalarMigrationRunner(
     }
 
     private fun checkClassChanges(
-        session: DatabaseSessionEmbedded, history: ScalarMigrationScripts.HistoryState,
-        extra: ExtraIndexes, additions: Set<String>,
+        session: DatabaseSessionEmbedded, extra: ExtraIndexes, additions: Set<String>,
     ): Map<String, String?> {
-        val retained = ScalarSchemaMigration.checkClassExtension(schema, session, history.intermediates,
+        val retained = ScalarSchemaMigration.checkClassExtension(schema, session,
             cleanup, extra.obsolete, additions, extra.obsoleteTypes.keys)
 
         val relationships = extra.bindings.relationships
@@ -317,11 +317,12 @@ internal class ScalarMigrationRunner(
         val links = extra.bindings.relationships.acquireOriginal(session, admittedIndexes = changes.installed)
         for (edge in links.installedFootprint?.edgeLabels.orEmpty()) verifyEdgeIndex(session, edge)
         val scalars = ScalarSchemaMigration.preflight(
-            schema, session, state.intermediates, storedRelationship = links.installedFootprint,
+            schema, session, storedRelationship = links.installedFootprint,
             cleanup = cleanup, allowCleanup = allowRetirement, ignoredIndexes = changes.obsolete,
             obsoleteTypes = extra.obsoleteTypes.keys,
         )
         val retiring = scalars.retiringEdges
+        links.protectHistoricalEdges(scalars.protectedEdges)
         if (!allowRetirement) for (label in retiring) {
             val source = session.schema.getClass(label).getProperty("out").linkedClass
             check(source.getProperty("out_$label")?.isMandatory != true) {
@@ -331,7 +332,7 @@ internal class ScalarMigrationRunner(
         val retirement = if (allowRetirement) MigrationRetirement(schema, cleanup, extra.obsoleteTypes,
             extra.protectedSlots, retiring) else null
         return Preflight(state, scalars, links, changes,
-            pairing ?: relationships.pairingChanges(session, scalars.retainedEdges), retirement)
+            pairing ?: relationships.pairingChanges(session, scalars.retainedEdges), retirement, extra.protectedSlots)
     }
 
     private data class ExtraIndexes(
@@ -427,7 +428,8 @@ internal class ScalarMigrationRunner(
         }
         if (history.pendingIds.isNotEmpty()) {
             scripts.runPending(session, scalars.writableFields, operationLocalLink = links,
-                requiredFields = schema.requiredFields, retirement = retirement)
+                requiredFields = schema.requiredFields, retirement = retirement,
+                historical = HistoricalScalarAccess(schema, cleanup, plan.protectedSlots))
         } else if (links.requiresFinish) {
             links.open(session).finish()
         }

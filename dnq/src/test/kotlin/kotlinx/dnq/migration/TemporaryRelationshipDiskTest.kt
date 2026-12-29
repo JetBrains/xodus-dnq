@@ -43,21 +43,21 @@ class TemporaryRelationshipDiskTest : SchemaEvolutionTestBase() {
         val policy = MigrationCleanupPolicy(purgeObsoleteData = purge)
         val scriptId = "temporary-${if (outbound) "outbound" else "inbound"}"
         fun script(clear: Boolean) = MigrationScript(scriptId) {
-            val permanent = rows(PERMANENT).single()
-            val left = create(TEMPORARY).apply { writeText("name", "left") }
-            val right = create(TEMPORARY).apply { writeText("name", "right") }
-            left.setLink(peers.forward, right)
-            assertEquals(left.localId, right.linkedRow(peers.reverse)?.localId)
+            val permanent = query(PERMANENT).single()
+            val left = create(TEMPORARY).apply { setString("name", "left") }
+            val right = create(TEMPORARY).apply { setString("name", "right") }
+            left.setLink(peers.left, right)
+            assertEquals(left.localId, right.getLink(peers.right)?.localId)
             if (outbound) {
                 left.setLink(toPermanent, permanent)
-                assertEquals(permanent.localId, left.linkedRow(toPermanent)?.localId)
+                assertEquals(permanent.localId, left.getLink(toPermanent)?.localId)
                 if (clear) left.setLink(toPermanent, null)
             } else {
                 permanent.setLink(toTemporary, left)
-                assertEquals(left.localId, permanent.linkedRow(toTemporary)?.localId)
+                assertEquals(left.localId, permanent.getLink(toTemporary)?.localId)
                 if (clear) permanent.setLink(toTemporary, null)
             }
-            permanent.writeText("state", "changed")
+            permanent.setString("state", "changed")
         }
         val unclean = script(clear = false)
         val failure = rejectStart(MIGRATE_EXISTING, listOf(unclean), policy)
@@ -124,8 +124,8 @@ class TemporaryRelationshipDiskTest : SchemaEvolutionTestBase() {
         const val INBOUND_EDGE = "BoundaryPermanent__inbound_link"
         const val PEER_EDGE = "BoundaryTemporary__peer_link"
         const val PEER_BACK_EDGE = "BoundaryTemporary__peerBack_link"
-        val toPermanent = directed(link0_1(TEMPORARY, "outbound"), PERMANENT)
-        val toTemporary = directed(link0_1(PERMANENT, "inbound"), TEMPORARY)
-        val peers = bidirectional(link0_1(TEMPORARY, "peer"), link0_1(TEMPORARY, "peerBack"))
+        val toPermanent = link(TEMPORARY, "outbound", PERMANENT)
+        val toTemporary = link(PERMANENT, "inbound", TEMPORARY)
+        val peers = link(TEMPORARY, "peer") opposite link(TEMPORARY, "peerBack")
     }
 }

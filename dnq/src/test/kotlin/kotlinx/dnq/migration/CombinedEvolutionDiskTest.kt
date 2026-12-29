@@ -61,40 +61,40 @@ class CombinedEvolutionDiskTest : SchemaEvolutionTestBase() {
                     ParcelOld.all().toList().filter { it.code != "cancelled" }.associate { it.code to it.xdId }
             }
         }
-        val requiredAgent = directed(link1(JOB, "agent"), AGENT)
-        val (route, parcels) = aggregation(link1(PARCEL, "route"), link0_N(ROUTE, "parcels"))
+        val requiredAgent = link(JOB, "agent", AGENT)
+        val (route, parcels) = parent(PARCEL, "route") opposite children(ROUTE, "parcels")
         val normalize = MigrationScript("combined-normalize-service-level") {
-            rows(JOB).forEach { job ->
-                job.writeText("serviceLevel", if (job.requireText("code") == "expedite") "priority" else "regular")
+            query(JOB).forEach { job ->
+                job.setString("serviceLevel", if (job.getStringNotNull("code") == "expedite") "priority" else "regular")
             }
         }
         val consolidate = MigrationScript("combined-consolidate-dispatch") {
-            val jobs = rows(JOB).associateBy { it.requireText("code") }
-            jobs.getValue("unassigned").setLink(requiredAgent, rows(AGENT).single { it.requireText("name") == "Ada" })
+            val jobs = query(JOB).associateBy { it.getStringNotNull("code") }
+            jobs.getValue("unassigned").setLink(requiredAgent, query(AGENT).single { it.getStringNotNull("name") == "Ada" })
             jobs.values.forEach { job ->
-                job.writeValue("weight", Int::class, if (job.requireText("code") == "expedite") 20 else 10)
+                job.set("weight", Int::class, if (job.getStringNotNull("code") == "expedite") 20 else 10)
             }
-            val receipt = rows(RECEIPT).single()
+            val receipt = query(RECEIPT).single()
             val fresh = create(PARCEL)
-            fresh.writeText("code", "replacement-${receipt.requireText("code")}")
+            fresh.setString("code", "replacement-${receipt.getStringNotNull("code")}")
             // Deliberately leave this new current row without its required parent until the next script.
-            assertNull(fresh.linkedRow(route))
+            assertNull(fresh.getLink(route))
             val scratch = create("CombinedScratch")
             scratch.delete()
-            rows(PARCEL).single { it.requireText("code") == "cancelled" }.delete()
+            query(PARCEL).single { it.getStringNotNull("code") == "cancelled" }.delete()
             receipt.delete()
         }
         var fail = true
         val publish = MigrationScript("combined-publish-manifest") {
-            val routes = rows(ROUTE).associateBy { it.requireText("code") }
+            val routes = query(ROUTE).associateBy { it.getStringNotNull("code") }
             val north = routes.getValue("north")
             val south = routes.getValue("south")
-            val parcelRows = rows(PARCEL).associateBy { it.requireText("code") }
+            val parcelRows = query(PARCEL).associateBy { it.getStringNotNull("code") }
             parcelRows.getValue("replacement-express").setLink(route, south)
             parcelRows.getValue("express").setLink(route, south)
-            assertEquals(setOf("standard"), north.linkedRows(parcels).map { it.requireText("code") }.toSet())
+            assertEquals(setOf("standard"), north.getLinks(parcels).map { it.getStringNotNull("code") }.toSet())
             assertEquals(setOf("express", "replacement-express"),
-                south.linkedRows(parcels).map { it.requireText("code") }.toSet())
+                south.getLinks(parcels).map { it.getStringNotNull("code") }.toSet())
             if (fail) error("manifest publication interrupted")
         }
         val scripts = listOf(normalize, consolidate, publish)
