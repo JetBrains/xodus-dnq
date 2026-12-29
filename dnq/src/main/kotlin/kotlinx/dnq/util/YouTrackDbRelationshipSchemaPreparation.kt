@@ -82,8 +82,10 @@ internal class YouTrackDbRelationshipSchemaPreparation(
             schema.createClass(label, schema.getClass(edges.getValue(label)))
         }
         for (field in missingFields) {
-            val prop = schema.getClass(field.owner).createProperty(field.name, field.role.propertyType,
-                schema.getClass(requireNotNull(field.referent)))
+            val owner = schema.getClass(field.owner)
+            val referent = schema.getClass(requireNotNull(field.referent))
+            val prop = if (field.role.kind == LinkStorageKind.LINKBAG) owner.createRelationshipBag(field.name, referent)
+                else owner.createProperty(field.name, field.role.propertyType, referent)
             field.bounds?.let { bounds ->
                 prop.setMin(bounds.minimumLinks)
                 bounds.maximumLinks?.let { prop.setMax(it) }

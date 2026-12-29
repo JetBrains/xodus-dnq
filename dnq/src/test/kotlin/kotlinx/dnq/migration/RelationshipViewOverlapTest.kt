@@ -268,6 +268,47 @@ class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
         }
     }
 
+    @Test
+    fun protectedRetainedInverseBlocksEditsFromEitherEndButAllowsReads() = isolated {
+        seedBoardPair()
+        val inverse = "OverlapCard__board_link"
+        val policy = MigrationCleanupPolicy(isClientProperty = { owner, field ->
+            owner == "OverlapBoard" && field == "in_$inverse"
+        })
+        val (cards, board) = links("OverlapBoard", "cards") opposite link("OverlapCard", "board")
+        val read = MigrationScript("read-client-inverse") {
+            val card = row("OverlapCard", "seeded")
+            assertEquals("left", card.getLink(board)?.getStringNotNull("code"))
+            assertEquals(listOf("seeded"), row("OverlapBoard", "left").codes(cards))
+        }
+        start(MIGRATE_EXISTING, listOf(read), policy) {}
+        val edits = listOf(
+            MigrationScript("set-client-inverse") {
+                row("OverlapCard", "seeded").setLink(board, row("OverlapBoard", "right"))
+            },
+            MigrationScript("remove-through-current-end") {
+                row("OverlapBoard", "left").removeLink(cards, row("OverlapCard", "seeded"))
+            },
+            MigrationScript("add-through-current-end") {
+                row("OverlapBoard", "right").addLink(cards, row("OverlapCard", "floating"))
+            },
+        )
+        val rename = MigrationScript("rename-before-protected-edit") {
+            row("OverlapBoard", "left").setString("marker", "should roll back")
+        }
+        for (edit in edits) {
+            val scripts = listOf(read, rename, edit)
+            val failure = rejectStart(MIGRATE_EXISTING, scripts, policy)
+            assertTrue("client-owned historical relationship: $inverse" in failure.message.orEmpty(), "$failure")
+            assertSeededBoards(scripts, pending = listOf(rename.id, edit.id), forwardOnly = false)
+            readDisk { db ->
+                db.activeTransaction.query("select from OverlapBoard").use {
+                    assertTrue(it.vertexStream().noneMatch { row -> row.hasProperty("marker") })
+                }
+            }
+        }
+    }
+
     private fun seedBoardPair() {
         install(PairedBoard, PairedCard)
         start(CREATE_ONLY) { store ->

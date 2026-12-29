@@ -17,6 +17,7 @@ package kotlinx.dnq.migration
 
 import com.jetbrains.youtrackdb.internal.core.collate.DefaultCollate
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
@@ -111,6 +112,7 @@ internal class GeneratedStoragePlan(
         stored: YouTrackDbStoredScalarSchema,
         modeled: Set<String>,
         allowMissing: Boolean = true,
+        cleanup: MigrationCleanupPolicy = MigrationCleanupPolicy(),
     ): List<GeneratedStorageSlot> {
         if (effective.isEmpty()) return emptyList()
         val schema = session.schema
@@ -160,14 +162,32 @@ internal class GeneratedStoragePlan(
         for ((owner, fields) in byOwner) if (owner in modeled && PARENT_TO_CHILD_FIELD in fields) {
             requireTogether(aggregationRoleNames.map(fields::getValue))
         }
-        requireUnused(session, modeled, absent)
+        checkStoredValues(session, modeled, absent, cleanup)
         return absent.toList()
     }
 
-    /** Only changed layouts inspect values. Do not claim checked DDL rewrites old encoded fields. */
-    private fun requireUnused(session: DatabaseSessionEmbedded, modeled: Set<String>, absent: Set<GeneratedStorageSlot>) {
-        val missingPayloads = payloads.keys.filterTo(hashSetOf()) { slot ->
-            byOwner.getValue(slot.owner).getValue(blobSizeProperty(slot.name)) in absent
+    /** Complete retained families are distinguishable from ordinary dynamic fields without loading the bytes. */
+    private class RetainedPayload(val name: String, val text: Boolean) {
+        val size = blobSizeProperty(name)
+        val hash = blobHashProperty(name)
+
+        fun accepts(row: EntityImpl, key: String, value: Any?): Boolean = when (key) {
+            name -> value is RID && row.hasProperty(size) && row.hasProperty(hash) == text
+            size -> value is Long && value >= 0 && row.hasProperty(name)
+            hash -> text && value is Int && row.hasProperty(name)
+            else -> false
+        }
+    }
+
+    /** Only changed layouts inspect values. Restoration does not rewrite existing encoded fields. */
+    private fun checkStoredValues(
+        session: DatabaseSessionEmbedded, modeled: Set<String>, absent: Set<GeneratedStorageSlot>,
+        cleanup: MigrationCleanupPolicy,
+    ) {
+        val missingPayloads = payloads.mapNotNull { (slot, kind) ->
+            if (byOwner.getValue(slot.owner).getValue(blobSizeProperty(slot.name)) in absent)
+                slot.owner to RetainedPayload(slot.name, kind == ModelType.TEXT)
+            else null
         }
         val tx = session.activeTransaction
         for ((context, fields) in effective) {
@@ -176,13 +196,27 @@ internal class GeneratedStoragePlan(
             for (field in fields.values) if (field in absent) names.add(field.name.lowercase())
             if (names.isEmpty()) continue
             val cls = session.schema.getClass(context)
-            for (slot in missingPayloads) if (fields[blobSizeProperty(slot.name)]?.owner == slot.owner) {
-                names.add(slot.name.lowercase())
+            val restorable = mutableMapOf<String, RetainedPayload>()
+            for ((owner, payload) in missingPayloads) {
+                if (fields[payload.size]?.owner != owner) continue
+                names.add(payload.name.lowercase())
+                names.add(payload.hash.lowercase())
+                // Retirement drops the primary declaration last. A surviving declaration
+                // with missing helpers is a partial layout, not a retired payload.
+                if (cls.getProperty(payload.name) != null ||
+                    cleanup.isClientProperty(owner, payload.name) || cleanup.isClientProperty(owner, payload.size) ||
+                    cleanup.isClientProperty(owner, payload.hash)) continue
+                restorable[payload.name] = payload
+                restorable[payload.size] = payload
+                if (payload.text) restorable[payload.hash] = payload
             }
             for (row in session.migrationRecords(cls.collectionIds) { tx.loadVertexOrNull(it) as EntityImpl? }) {
                 check(row.schemaClassName == context) { "Unexpected generated field extent for $context" }
-                check(row.rawEntries.none { it.value.exists() && it.key.lowercase() in names }) {
-                    "Cannot install generated declarations over existing values on $context at ${row.identity}"
+                for ((name, entry) in row.rawEntries) {
+                    if (!entry.exists() || name.lowercase() !in names) continue
+                    check(restorable[name]?.accepts(row, name, entry.value) == true) {
+                        "Cannot install generated declarations over existing values on $context.$name at ${row.identity}"
+                    }
                 }
             }
         }

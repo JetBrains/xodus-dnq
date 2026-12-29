@@ -97,6 +97,112 @@ class FrozenScalarEvolutionDiskTest : SchemaEvolutionTestBase() {
     }
 
     @Test
+    fun v1CanLeapOverV2WithRawOnlyScalarsSurvivingAnApplicationWriteAndV4Retry() = isolated {
+        val db = Database("partial-leap")
+        seed(db)
+        val identity = db.inspect { it.withLeaf { row -> row.identity.toString() } }
+        val catalog = Catalog()
+        install(V3Root, V3Leaf)
+        db.start(MIGRATE_EXISTING, catalog.throughV3) {}
+        assertEquals(ORDER.take(2), catalog.calls)
+        db.inspect { session -> session.withLeaf { row ->
+            assertEquals(identity, row.identity.toString())
+            row.assertFields(AFTER_V3)
+            for (name in V2_VALUES.keys) assertNull(session.schema.getClass(LEAF).getProperty(name), name)
+        } }
+        db.start(OPEN_EXISTING, catalog.throughV3) { store -> store.transactional {
+            val leaf = V3Leaf.all().toList().single()
+            assertEquals("review:draft:original", leaf.review)
+            leaf.label = "edited"
+        } }
+        db.inspect { session -> session.withLeaf { row ->
+            assertEquals(identity, row.identity.toString())
+            assertEquals("edited", row.rawValue(LABEL))
+            row.assertFields(AFTER_V3)
+        } }
+
+        install(FinalRoot, FinalLeaf)
+        var abort = true
+        val afterWrites = MigrationScript("after-partial-leap", ordinal = 410) {
+            val leaf = query(LEAF, polymorphic = false).single()
+            assertEquals("edited", leaf.getStringNotNull(LABEL))
+            assertEquals(EXPECTED_RESULT, leaf.getStringNotNull(RESULT))
+            if (abort) error("intentional partial leap failure")
+        }
+        val release = catalog.all + afterWrites
+        val failure = assertFails {
+            db.start(MIGRATE_EXISTING, release) { error("Published failed startup") }
+        }
+        assertTrue(generateSequence(failure) { it.cause }.any {
+            "intentional partial leap failure" in it.message.orEmpty()
+        }, "$failure")
+        assertEquals(ORDER, catalog.calls)
+        db.inspect { session ->
+            assertEquals(listOf(catalog.v4.id, afterWrites.id), ScalarMigrationScripts(release).pendingIds(session))
+            session.withLeaf { row ->
+                assertEquals(identity, row.identity.toString())
+                assertEquals("edited", row.rawValue(LABEL))
+                assertNull(row.rawValue(RESULT))
+                row.assertFields(AFTER_V3)
+            }
+        }
+
+        abort = false
+        db.start(MIGRATE_EXISTING, release) {}
+        db.start(OPEN_EXISTING, release) { store -> store.transactional(readonly = true) {
+            val leaf = FinalLeaf.all().toList().single()
+            assertEquals("edited", leaf.label)
+            assertEquals(EXPECTED_RESULT, leaf.result)
+        } }
+        db.inspect { session ->
+            assertTrue(ScalarMigrationScripts(release).pendingIds(session).isEmpty())
+            session.withLeaf { row ->
+                assertEquals(identity, row.identity.toString())
+                row.assertFields(AFTER_V3)
+                for (name in AFTER_V3.keys) assertNull(session.schema.getClass(LEAF).getProperty(name), name)
+            }
+        }
+        assertEquals(ORDER + catalog.v4.id, catalog.calls)
+    }
+
+    @Test
+    fun purgingV3LegacyScalarsRejectsV4ConsumerWithoutReplayingCommittedHistory() = isolated {
+        val db = Database("purged-before-v4")
+        val catalog = Catalog()
+        seed(db)
+        val identity = db.inspect { it.withLeaf { row -> row.identity.toString() } }
+        install(V3Root, V3Leaf)
+        db.start(MIGRATE_EXISTING, catalog.throughV3,
+            MigrationCleanupPolicy(purgeObsoleteData = true)) { }
+        assertEquals(ORDER.take(2), catalog.calls)
+        db.inspect { session -> session.withLeaf { row ->
+            assertEquals(identity, row.identity.toString())
+            assertEquals("review:draft:original", row.rawValue(REVIEW))
+            for (name in V2_VALUES.keys) {
+                assertNull(session.schema.getClass(LEAF).getProperty(name), name)
+                assertFalse(row.hasProperty(name), name)
+            }
+        } }
+
+        install(FinalRoot, FinalLeaf)
+        repeat(2) {
+            val failure = assertFails {
+                db.start(MIGRATE_EXISTING, catalog.all) { error("Published failed consumer") }
+            }
+            assertTrue(generateSequence(failure) { it.cause }.any {
+                "Missing required String: $LEAF.$DRAFT" in it.message.orEmpty()
+            }, "$failure")
+            db.inspect { session -> session.withLeaf { row ->
+                assertEquals(identity, row.identity.toString())
+                assertEquals("review:draft:original", row.rawValue(REVIEW))
+                assertNull(row.rawValue(RESULT))
+                for (name in V2_VALUES.keys) assertFalse(row.hasProperty(name), name)
+            } }
+        }
+        assertEquals(ORDER.take(2) + listOf("frozen-v4", "frozen-v4"), catalog.calls)
+    }
+
+    @Test
     fun lateFailureRollsBackFrozenWritesAndCanRetryWithoutReplayAfterCommit() = isolated {
         val db = Database("rollback")
         val catalog = Catalog()
@@ -388,9 +494,9 @@ class FrozenScalarEvolutionDiskTest : SchemaEvolutionTestBase() {
             WEIGHT to PropertyType.FLOAT, PRICE to PropertyType.DOUBLE, REVIEW to PropertyType.STRING)
 
         fun MigrationRecord.render() = listOf(
-            getStringNotNull(DRAFT), checkNotNull(getInt(SCORE)), checkNotNull(getLong(SERIAL)),
-            checkNotNull(getBoolean(FLAG)), checkNotNull(getByte(GRADE)), checkNotNull(getShort(UNITS)),
-            checkNotNull(getFloat(WEIGHT)), checkNotNull(getDouble(PRICE)), getStringNotNull(REVIEW),
+            getStringNotNull(DRAFT), getIntNotNull(SCORE), getLongNotNull(SERIAL),
+            getBooleanNotNull(FLAG), getByteNotNull(GRADE), getShortNotNull(UNITS),
+            getFloatNotNull(WEIGHT), getDoubleNotNull(PRICE), getStringNotNull(REVIEW),
         ).joinToString("|")
 
         fun EntityImpl.rawValue(name: String): Any? = getPropertyInternal<Any>(name, false)

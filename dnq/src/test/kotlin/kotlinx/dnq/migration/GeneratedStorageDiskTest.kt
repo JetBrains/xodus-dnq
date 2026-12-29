@@ -183,6 +183,46 @@ class GeneratedStorageDiskTest : SchemaEvolutionTestBase() {
         readDisk { session -> assertNull(session.schema.getClass("GeneratedEvolution").getProperty(blobSizeProperty("text"))) }
     }
 
+    @Test
+    fun retainedBinaryAndTextCannotBeReinterpretedAsEachOther() = isolated {
+        install(Binary)
+        start(CREATE_ONLY) { store -> store.transactional {
+            Binary.new { text = byteArrayOf(1, 2).inputStream() }
+        } }
+        install(Plain)
+        start(MIGRATE_EXISTING) {}
+        install(Payload)
+        assertTrue("over existing values" in rejectStart(MIGRATE_EXISTING).message.orEmpty())
+        install(Binary)
+        start(MIGRATE_EXISTING) { store -> store.transactional {
+            val row = Binary.all().toList().single()
+            assertContentEquals(byteArrayOf(1, 2), row.text?.use { it.readBytes() })
+            row.delete()
+        } }
+
+        install(Plain)
+        start(MIGRATE_EXISTING) {}
+        install(Payload)
+        start(MIGRATE_EXISTING) { store -> store.transactional { Payload.new { text = "retained" } } }
+        install(Plain)
+        start(MIGRATE_EXISTING) {}
+        install(Binary)
+        assertTrue("over existing values" in rejectStart(MIGRATE_EXISTING).message.orEmpty())
+        install(Payload)
+        val policy = MigrationCleanupPolicy(isClientProperty = { owner, field ->
+            owner == "GeneratedEvolution" && field == blobSizeProperty("text")
+        })
+        assertTrue("over existing values" in rejectStart(MIGRATE_EXISTING, cleanup = policy).message.orEmpty())
+        start(MIGRATE_EXISTING) { store -> store.transactional(readonly = true) {
+            assertEquals("retained", Payload.all().toList().single().text)
+        } }
+    }
+
+    class Binary(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<Binary>("GeneratedEvolution")
+        var text by xdBlobProp()
+    }
+
     class Folder(entity: Entity) : XdEntity(entity) {
         companion object : XdNaturalEntityType<Folder>("GeneratedFolder")
         val children by xdChildren0_N(Record::folder, dbPropertyName = "storedChildren")

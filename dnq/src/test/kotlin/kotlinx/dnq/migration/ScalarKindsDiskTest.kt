@@ -31,9 +31,11 @@ import kotlinx.dnq.xdLongProp
 import kotlinx.dnq.xdNullableShortProp
 import kotlinx.dnq.xdRequiredStringProp
 import kotlinx.dnq.xdShortProp
+import kotlinx.dnq.xdStringProp
 import org.joda.time.DateTime
 import org.junit.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -133,6 +135,95 @@ class ScalarKindsDiskTest : SchemaEvolutionTestBase() {
                 assertEquals((-10).toShort(), unrated.discount)
             }
         }
+    }
+
+    @Test fun skippedFieldsDistinguishZeroAndFalseFromAbsentValues() = presence(stepped = false)
+    @Test fun installedFieldsDistinguishZeroAndFalseFromAbsentValues() = presence(stepped = true)
+
+    private fun presence(stepped: Boolean) = isolated {
+        install(Report)
+        start(CREATE_ONLY) { store -> store.transactional {
+            for (key in listOf("zero", "cleared", "untouched")) Report.new { label = key }
+        } }
+        val write = MigrationScript("store-explicit-defaults") {
+            val rows = query("Measurements").associateBy { it.getStringNotNull("label") }
+            rows.getValue("zero").apply {
+                setBoolean("active", false)
+                setLong("distance", 0L)
+                setShort("rating", 0)
+            }
+            rows.getValue("cleared").apply {
+                setBoolean("active", true)
+                setLong("distance", 5L)
+                setShort("rating", 1)
+                setBoolean("active", null)
+                setLong("distance", null)
+                setShort("rating", null)
+            }
+        }
+        val summarize = MigrationScript("report-stored-values") {
+            for (row in query("Measurements")) {
+                val active = row.getBoolean("active")
+                val distance = row.getLong("distance")
+                val rating = row.getShort("rating")
+                assertEquals(active != null, row.has("active"))
+                assertEquals(distance != null, row.has("distance"))
+                assertEquals(rating != null, row.has("rating"))
+                row.setString("summary", "$active/$distance/$rating")
+            }
+        }
+        val catalog = listOf(write, summarize)
+        if (stepped) {
+            install(Measurements)
+            start(MIGRATE_EXISTING, listOf(write)) { store -> store.transactional {
+                val rows = Measurements.all().toList().associateBy { it.label }
+                // The ordinary application getters deliberately collapse two of these distinctions.
+                for (row in rows.values) {
+                    assertFalse(row.active)
+                    assertEquals(0L, row.distance)
+                    assertEquals(if (row.label == "zero") 0.toShort() else null, row.rating)
+                }
+                Measurements.new { label = "application"; active = true; distance = 9L }
+            } }
+            install(Report)
+        }
+        val requireMissing = MigrationScript("require-missing-rating") {
+            val row = query("Measurements").single { it.getString("label") == "cleared" }
+            assertFailsWith<IllegalStateException> { row.getShortNotNull("rating") }
+        }
+        val attempt = catalog + requireMissing
+        val failure = rejectStart(MIGRATE_EXISTING, attempt)
+        assertTrue("Missing required Short: Measurements.rating" in failure.message.orEmpty(), "$failure")
+        readDisk { db ->
+            assertEquals(attempt.drop(if (stepped) 1 else 0).map { it.id }, ScalarMigrationScripts(attempt).pendingIds(db))
+            db.activeTransaction.query("select from Measurements").use { rows ->
+                assertTrue(rows.toList().all { it.getProperty<String>("summary") == null })
+            }
+        }
+
+        start(MIGRATE_EXISTING, catalog) {}
+        val expected = mutableMapOf<String, String?>(
+            "zero" to "false/0/0", "cleared" to "null/null/null", "untouched" to "null/null/null",
+        )
+        if (stepped) expected["application"] = "true/9/null"
+        start(OPEN_EXISTING, catalog) { store -> store.transactional(readonly = true) {
+            assertEquals(expected, Report.all().toList().associate { it.label to it.summary })
+        } }
+    }
+
+    class Report(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<Report>("Measurements")
+        var label by xdRequiredStringProp(indexed = false)
+        var summary by xdStringProp(indexed = false)
+    }
+
+    class Measurements(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<Measurements>()
+        var label by xdRequiredStringProp(indexed = false)
+        var summary by xdStringProp(indexed = false)
+        var active by xdBooleanProp(indexed = false)
+        var distance by xdLongProp(indexed = false)
+        var rating by xdNullableShortProp(indexed = false)
     }
 
     private fun assertCamera(camera: RecordV2, epoch: Long) {

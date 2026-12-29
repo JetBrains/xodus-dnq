@@ -322,7 +322,7 @@ internal class ScalarSchemaMigration private constructor(
             check(appNames.size == application.size && appNames == vertices) {
                 "Unsupported class roster: missing ${vertices - appNames}, extra ${appNames - vertices}"
             }
-            val addGenerated = generated.missing(session, stored, classes.keys)
+            val addGenerated = generated.missing(session, stored, classes.keys, cleanup = cleanup)
             val obsolete = linkedMapOf<MigrationSlot, Property>()
             val generatedFamilies = hashMapOf<MigrationSlot, Set<MigrationSlot>>()
             val client = hashSetOf<MigrationSlot>()

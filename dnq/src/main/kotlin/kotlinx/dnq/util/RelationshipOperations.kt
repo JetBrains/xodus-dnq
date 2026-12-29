@@ -230,6 +230,7 @@ internal class RelationshipOperations(
         link: MigrationLink<*>, source: VertexEntityImpl, target: VertexEntityImpl?, operation: Edit,
     ) {
         val group = resolve(link, multiple = operation != Edit.SET)
+        requireWritable(group)
         operand(source, link.owner)
         if (target != null) operand(target, link.target)
         val binding = group.binding(link)
@@ -242,6 +243,15 @@ internal class RelationshipOperations(
             detachOtherRole(if (binding === group.primary) source else target, group)
         }
         applyEdit(bound, source, target, binding, operation)
+    }
+
+    // A write from either end may change both physical directions, including a retained
+    // inverse of a current link. Check before allocating storage or displacing another owner.
+    private fun requireWritable(group: RelationshipGroup) {
+        if (protectedHistoricalEdges.isEmpty()) return
+        val protected = group.edgeLabels.firstOrNull { it in protectedHistoricalEdges } ?: return
+        val kind = if (group.ownership == null) "relationship" else "parent role"
+        error("Cannot modify a client-owned historical $kind: $protected")
     }
 
     /** Each bound view owns one reciprocal pair. Vacate an alternative parent role
@@ -265,9 +275,7 @@ internal class RelationshipOperations(
             check(boundGroups.size <= 1) { "Ambiguous previous parent role on ${child.identity}" }
             boundGroups.singleOrNull() ?: scriptGroup(historicalCatalog().recoverParent(type.ancestors + type.name, roles))
         }
-        check(previous.edgeLabels.none { it in protectedHistoricalEdges }) {
-            "Cannot displace a client-owned historical parent role on ${child.identity}"
-        }
+        requireWritable(previous)
         val bound = requireNotNull(bind(previous, create = false)) { "Missing previous parent storage on ${child.identity}" }
         bound.requireOccupiedParent(child, previous.primary)
         applyEdit(bound, child, null, previous.primary, Edit.SET)

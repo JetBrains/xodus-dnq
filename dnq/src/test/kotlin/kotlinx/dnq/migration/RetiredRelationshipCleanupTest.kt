@@ -29,6 +29,7 @@ import org.junit.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class RetiredRelationshipCleanupTest : SchemaEvolutionTestBase() {
     @Test
@@ -153,8 +154,17 @@ class RetiredRelationshipCleanupTest : SchemaEvolutionTestBase() {
         val original = readDisk { db -> assertNotNull(db.sharedContext.indexManager.getIndex(db, indexName)).indexId }
         install(SourceV2, Destination)
         val client: (String, String) -> Boolean = { owner, name -> owner == "Source" && name == "tenant" }
+        val policy = MigrationCleanupPolicy(isClientProperty = client)
         start(MIGRATE_EXISTING, cleanup = MigrationCleanupPolicy(purgeObsoleteData = true, isClientProperty = client)) {}
-        start(OPEN_EXISTING, cleanup = MigrationCleanupPolicy(isClientProperty = client)) {}
+        val clear = MigrationScript("clear-client-index-member") {
+            val source = query("Source").single()
+            val old = link("Source", "single", "Destination")
+            assertEquals("destination", source.getLink(old)?.getStringNotNull("name"))
+            source.setLink(old, null)
+        }
+        val refusal = rejectStart(OPEN_EXISTING, listOf(clear), policy)
+        assertTrue("client-owned historical relationship: Source__single_link" in refusal.message.orEmpty(), "$refusal")
+        start(OPEN_EXISTING, cleanup = policy) {}
         readDisk { db ->
             val source = db.activeTransaction.query("select from Source").use {
                 it.vertexStream().iterator().asSequence().single()
@@ -164,6 +174,7 @@ class RetiredRelationshipCleanupTest : SchemaEvolutionTestBase() {
             assertNotNull(db.schema.getClass("Destination").getProperty("in_Source__single_link"))
             val target = source.getVertices(com.jetbrains.youtrackdb.internal.core.db.record.record.Direction.OUT,
                 "Source__single_link").single()
+            assertEquals(listOf(clear.id), ScalarMigrationScripts(listOf(clear)).pendingIds(db))
             val index = assertNotNull(db.sharedContext.indexManager.getIndex(db, indexName))
             assertEquals(original, index.indexId)
             val key = com.jetbrains.youtrackdb.internal.core.index.CompositeKey("client", target.identity)

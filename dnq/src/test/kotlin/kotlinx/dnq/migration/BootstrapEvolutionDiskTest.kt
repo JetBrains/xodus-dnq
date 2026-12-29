@@ -98,6 +98,67 @@ class BootstrapEvolutionDiskTest : SchemaEvolutionTestBase() {
     }
 
     @Test
+    fun assigningAnEnumConstantIntroducedInASkippedReleaseRequiresItsBootstrap() =
+        needsIntermediateBootstrap(useEnum = true)
+
+    @Test
+    fun readingASingletonIntroducedInASkippedReleaseRequiresItsBootstrap() =
+        needsIntermediateBootstrap(useEnum = false)
+
+    private fun needsIntermediateBootstrap(useEnum: Boolean) = isolated {
+        install(PhaseV1, TicketV1)
+        val ticketId = start(CREATE_ONLY) { store -> store.transactional {
+            TicketV1.new { phase = PhaseV1.ACTIVE }.xdId
+        } }
+        // V2 adds a constant and a singleton. V3 is a data-only upgrade of the same model.
+        install(PhaseV2, SettingsV1, TicketV2)
+        val v2 = MigrationScript("initialize-audit") {
+            query("BootstrapTicket").single().setString("audit", "prepared")
+        }
+        val dependency = if (useEnum) "BootstrapPhase.NEW" else "BootstrapSettings"
+        val v3 = MigrationScript("use-$dependency") {
+            val ticket = query("BootstrapTicket").single()
+            assertEquals("prepared", ticket.getStringNotNull("audit"))
+            if (useEnum) {
+                val phase = query("BootstrapPhase").singleOrNull {
+                    it.getStringNotNull(XdEnumEntity.ENUM_CONST_NAME_FIELD) == "NEW"
+                } ?: error("Missing $dependency")
+                ticket.setLink(phaseLink, phase)
+            } else {
+                val settings = query("BootstrapSettings").singleOrNull() ?: error("Missing $dependency")
+                ticket.setString("audit", settings.getStringNotNull("marker"))
+            }
+        }
+        val catalog = listOf(v2, v3)
+        val failure = rejectStart(MIGRATE_EXISTING, catalog)
+        assertTrue(generateSequence(failure) { it.cause }.any { it.message == "Missing $dependency" }, "$failure")
+        readDisk { db ->
+            assertEquals(listOf(v2.id, v3.id), ScalarMigrationScripts(catalog).pendingIds(db))
+            assertEquals(2L, db.countClass("BootstrapPhase", false))
+            assertEquals(0L, db.countClass("BootstrapSettings", false))
+            db.activeTransaction.query("select from BootstrapTicket").use { rows ->
+                assertEquals(null, rows.toList().single().getProperty<String>("audit"))
+            }
+        }
+
+        // Boot the intermediate release, then run the very same consumer and verify a cold open.
+        start(MIGRATE_EXISTING, listOf(v2)) { store -> store.transactional(readonly = true) {
+            assertEquals("NEW", PhaseV2.NEW.name)
+            assertEquals("seed-settings", SettingsV1.get().marker)
+        } }
+        start(MIGRATE_EXISTING, catalog) {}
+        start(OPEN_EXISTING, catalog) { store -> store.transactional(readonly = true) {
+            val ticket = TicketV2.all().toList().single()
+            assertEquals(ticketId, ticket.xdId)
+            assertEquals(if (useEnum) "NEW" else "ACTIVE", ticket.phase.name)
+            assertEquals(if (useEnum) "prepared" else "seed-settings", ticket.audit)
+            assertEquals(1, SettingsV1.all().toList().size)
+            assertEquals(1, PhaseV2.all().toList().count { it.name == "NEW" })
+        } }
+        readDisk { assertTrue(ScalarMigrationScripts(catalog).pendingIds(it).isEmpty()) }
+    }
+
+    @Test
     fun retiresReferencedEnumConstantDirectly() = retireReferencedConstant(stepped = false)
 
     @Test

@@ -21,6 +21,7 @@ import kotlinx.dnq.util.ExpectedLinkStorage
 import kotlinx.dnq.util.LinkStorageKind
 import kotlinx.dnq.util.LinkStorageRole
 import kotlinx.dnq.util.RelationshipPlan
+import kotlinx.dnq.util.createRelationshipBag
 import kotlinx.dnq.util.maximumLinks
 import kotlinx.dnq.util.requiresLink
 
@@ -69,10 +70,7 @@ internal fun DatabaseSessionEmbedded.restoreRetiredBags(restores: List<RetiredBa
         val edge = checkNotNull(schema.getClass(restore.label))
         for (field in restore.fields) {
             val owner = schema.getClass(field.owner)
-            // One-step creation with a linked class rejects populated reserved edge names.
-            // Declare the BAG first, then set the referent in the same transaction.
-            val bag = owner.getProperty(field.name) ?: owner.createProperty(field.name, PropertyType.LINKBAG)
-                .setLinkedClass(edge)
+            val bag = owner.getProperty(field.name) ?: owner.createRelationshipBag(field.name, edge)
             if (field.role != LinkStorageRole.OUTGOING) continue
             val bounds = checkNotNull(field.bounds)
             if (bag.min == null) bag.setMin("0")

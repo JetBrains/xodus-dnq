@@ -16,6 +16,7 @@
 package kotlinx.dnq.util
 
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._1
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._1_n
@@ -53,6 +54,12 @@ internal fun installedRelationshipField(
 
 internal val LinkStorageRole.propertyType: PropertyType
     get() = if (kind == LinkStorageKind.LINK) PropertyType.LINK else PropertyType.LINKBAG
+
+// Even after dropping an empty edge class, vertices may retain empty BAGs. One-step
+// linked DDL reads their reserved names as ordinary properties and fails. Bind the
+// referent separately in the same schema transaction, just as for populated BAGs.
+internal fun SchemaClass.createRelationshipBag(name: String, edge: SchemaClass) =
+    createProperty(name, PropertyType.LINKBAG).setLinkedClass(edge)
 
 internal inline fun compareLinkPropertyShape(
     req: ExpectedLinkStorage, prop: Property, report: (LinkFinding, String?, String?) -> Unit

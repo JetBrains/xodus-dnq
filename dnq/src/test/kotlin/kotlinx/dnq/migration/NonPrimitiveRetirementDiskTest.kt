@@ -124,6 +124,44 @@ class NonPrimitiveRetirementDiskTest : SchemaEvolutionTestBase() {
         }
     }
 
+    @Test
+    fun scalarNullCannotEraseRetainedSetsOrPayloadsAfterDeclarationCleanup() = isolated {
+        install(DocumentV1)
+        start(CREATE_ONLY) { store -> store.transactional {
+            DocumentV1.new {
+                name = "original"
+                retiredTags = setOf("blue", "green")
+                retiredText = "retained text"
+                retiredBlob = "retained bytes".byteInputStream()
+            }
+        } }
+        install(DocumentV2)
+        start(MIGRATE_EXISTING) {}
+        val retired = listOf("retiredTags", "retiredText", "retiredBlob")
+        for (field in retired) {
+            val clear = MigrationScript("wrong-clear-$field") {
+                val row = query("PayloadDocument").single()
+                assertTrue(row.has(field))
+                row.setString("name", "partial")
+                row.setString(field, null)
+            }
+            val failure = rejectStart(MIGRATE_EXISTING, listOf(clear))
+            assertTrue("PayloadDocument.$field" in failure.message.orEmpty(), "$failure")
+            readDisk { db ->
+                assertNull(db.schema.getClass("PayloadDocument").getProperty(field))
+                assertEquals(listOf(clear.id), ScalarMigrationScripts(listOf(clear)).pendingIds(db))
+            }
+        }
+        install(DocumentV1)
+        start(MIGRATE_EXISTING) { store -> store.transactional(readonly = true) {
+            val row = DocumentV1.all().toList().single()
+            assertEquals("original", row.name)
+            assertEquals(setOf("blue", "green"), row.retiredTags)
+            assertEquals("retained text", row.retiredText)
+            assertEquals("retained bytes", row.retiredBlob?.use { it.readBytes().decodeToString() })
+        } }
+    }
+
     private fun DocumentV2.assertPreserved() {
         assertEquals("first", name)
         assertEquals(setOf("green", "keep"), liveTags)
