@@ -550,8 +550,11 @@ open class YTDBVertexEntity(
             .toList()
     }
 
-    private fun storedEdgeClassName(linkName: String): String =
-        store.declaredLinks.label(safeVertex { label() }, linkName)
+    private fun storedEdgeClassName(linkName: String): String {
+        val declared = store.declaredLinks
+        return if (declared === DeclaredLinkLabels.EMPTY) edgeClassName(linkName)
+        else declared.label(safeVertex { label() }, linkName)
+    }
 
     override fun compareTo(other: Entity) = id.compareTo(other.id)
 

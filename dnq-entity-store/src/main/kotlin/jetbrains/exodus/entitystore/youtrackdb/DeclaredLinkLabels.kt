@@ -37,7 +37,7 @@ fun isDeclaredEdgeClass(owner: String, label: String): Boolean {
     return label.startsWith(prefix) && label.endsWith(EDGE_CLASS_SUFFIX) && label.length > prefix.length + EDGE_CLASS_SUFFIX.length
 }
 
-/** Immutable startup bindings. Query steps can span multiple unrelated source types. */
+/** Immutable source bindings. Name-only query steps can span unrelated source types. */
 class DeclaredLinkLabels private constructor(
     private val bySource: Map<String, Map<String, String>>,
     private val byName: Map<String, Array<String>>,
@@ -45,11 +45,22 @@ class DeclaredLinkLabels private constructor(
 ) {
     fun label(source: String, name: String): String = bySource[source]?.get(name) ?: edgeClassName(name)
 
-    /** Raw names cannot reuse a declared logical name or resolve to a declared physical edge. */
-    fun conflictsWithDynamicName(name: String): Boolean =
-        byName.containsKey(name) || byLabel.containsKey(edgeClassName(name))
+    fun conflictsWithDynamicName(owner: String, name: String): Boolean =
+        bySource[owner]?.containsKey(name) == true || byLabel.containsKey(edgeClassName(name))
 
-    internal fun labels(name: String): Array<String> = byName[name] ?: arrayOf(edgeClassName(name))
+    @Volatile
+    private var traversalLabels = byName
+
+    /** Only a committed dynamic edge can extend the traversal for an existing logical name. */
+    @Synchronized
+    fun dynamicEdgeChanged(name: String, installed: Boolean) {
+        val fixed = byName[name] ?: return
+        val current = traversalLabels.getValue(name)
+        if ((current !== fixed) == installed) return
+        traversalLabels = traversalLabels + (name to if (installed) fixed + edgeClassName(name) else fixed)
+    }
+
+    internal fun labels(name: String): Array<String> = traversalLabels[name] ?: arrayOf(edgeClassName(name))
 
     internal fun logicalName(label: String): String? = byLabel[label]
 

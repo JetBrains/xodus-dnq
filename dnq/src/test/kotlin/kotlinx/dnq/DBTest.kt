@@ -152,7 +152,9 @@ abstract class DBTest {
     fun setup() {
         checkLifecycle()
         check(fixtureRoot == null)
+        // Installed extensions belong to the same hierarchy generation as their receivers.
         XdModel.hierarchy.clear()
+        XdModel.plugins.clear()
         registerEntityTypes()
 
         val parent = System.getProperty("exodus.tests.buildDirectory")?.let { Paths.get(it) }

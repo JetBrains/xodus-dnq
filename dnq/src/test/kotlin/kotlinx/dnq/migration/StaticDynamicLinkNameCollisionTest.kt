@@ -42,7 +42,7 @@ import kotlin.test.assertTrue
 
 class StaticDynamicLinkNameCollisionTest : SchemaEvolutionTestBase() {
     @Test
-    fun dynamicCollisionIsRejectedBeforeRegistrationWhileDistinctRawLinksRemainQueryable() = isolated {
+    fun unrelatedOwnersCanShareALogicalNameButNotOverwriteAnExistingEdge() = isolated {
         install(Car, Engine, Wheel)
         val store = StaticStoreContainer.init(folder.root, "collision", DatabaseType.MEMORY)
         try {
@@ -59,19 +59,19 @@ class StaticDynamicLinkNameCollisionTest : SchemaEvolutionTestBase() {
             }
 
             val forward = assertFailsWith<IllegalArgumentException> {
-                model.dynamic("Wheel", "Car", "car", null, AssociationType.Directed)
+                model.dynamic("Engine", "Car", "car", null, AssociationType.Directed)
             }
-            assertTrue(forward.message.orEmpty().contains("Wheel.car"))
+            assertTrue(forward.message.orEmpty().contains("Engine.car"))
             val reverse = assertFailsWith<IllegalArgumentException> {
-                model.dynamic("Wheel", "Car", "spare", "car", AssociationType.Undirected)
+                model.dynamic("Wheel", "Engine", "spare", "car", AssociationType.Undirected)
             }
-            assertTrue(reverse.message.orEmpty().contains("Car.car"))
+            assertTrue(reverse.message.orEmpty().contains("Engine.car"))
             assertFailsWith<IllegalArgumentException> {
                 model.dynamic("Wheel", "Car", "Engine__car", null, AssociationType.Directed)
             }
             assertTrue(!model.hasAssociation("Wheel", "Car", "Engine__car"))
             assertTrue(!model.hasAssociation("Wheel", "Car", "car"))
-            assertTrue(!model.hasAssociation("Wheel", "Car", "spare"))
+            assertTrue(!model.hasAssociation("Wheel", "Engine", "spare"))
             val metadata = checkNotNull(model.getEntityMetaData("Wheel"))
             assertNull(metadata.getAssociationEndMetaData("car"))
             assertNull(metadata.getAssociationEndMetaData("spare"))
@@ -79,27 +79,26 @@ class StaticDynamicLinkNameCollisionTest : SchemaEvolutionTestBase() {
                 session.schema.classes.map { it.name }.toSet()
             })
 
-            model.dynamic("Wheel", "Car", "spare", "wheels", AssociationType.Undirected)
+            model.dynamic("Wheel", "Car", "car", "wheels", AssociationType.Undirected)
             store.transactional {
                 val wheel = Wheel.all().toList().single()
-                wheel.entity.addLink("spare", car.entity)
+                wheel.entity.addLink("car", car.entity)
                 car.entity.addLink("wheels", wheel.entity)
             }
             store.transactional(readonly = true) {
                 val wheel = Wheel.all().toList().single()
-                assertEquals(listOf(car.entity), wheel.entity.getLinks("spare").toList())
+                assertEquals(listOf(car.entity), wheel.entity.getLinks("car").toList())
                 assertEquals(listOf(wheel.entity), car.entity.getLinks("wheels").toList())
                 assertEquals(listOf("engine"), Engine.filter { it.car eq car }.toList().map { it.name })
-                assertEquals(listOf("spare"), wheel.entity.getLinkNames())
+                assertEquals(listOf("car"), wheel.entity.getLinkNames())
                 val persistent = store.persistentStore as YTDBEntityStore
                 fun targets(from: Entity, block: GremlinBlock) =
                     YTDBEntityIterable.query(persistent, GremlinQuery.ByIds(listOf((from.id as YTDBEntityId).asOId()))
                         .then(block)).map { it.id }
                 val engine = Engine.all().toList().single()
                 assertEquals(listOf(car.entity.id), targets(engine.entity, GremlinBlock.OutLink("car")))
-                assertEquals(listOf(engine.entity.id), targets(car.entity, GremlinBlock.InLink("car")))
-                assertEquals(listOf(car.entity.id), targets(wheel.entity, GremlinBlock.OutLink("spare")))
-                assertEquals(listOf(wheel.entity.id), targets(car.entity, GremlinBlock.InLink("spare")))
+                assertEquals(listOf(car.entity.id), targets(wheel.entity, GremlinBlock.OutLink("car")))
+                assertEquals(setOf(engine.entity.id, wheel.entity.id), targets(car.entity, GremlinBlock.InLink("car")).toSet())
             }
         } finally {
             store.close()

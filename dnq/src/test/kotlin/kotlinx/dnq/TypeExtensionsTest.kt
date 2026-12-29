@@ -17,11 +17,17 @@ package kotlinx.dnq
 
 import com.google.common.truth.Truth.assertThat
 import jetbrains.exodus.entitystore.Entity
+import org.junit.After
 import org.junit.Test
 import java.util.*
 import kotlin.properties.Delegates
 
 class TypeExtensionsTest {
+    @After
+    fun clearModel() {
+        XdModel.plugins.clear()
+        XdModel.hierarchy.clear()
+    }
 
     @Test
     fun `extensions properties should be initialized in meta-model`() {

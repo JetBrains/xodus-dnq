@@ -261,7 +261,7 @@ class YTDBModelMetaData(
     }
 
     override fun validateDynamicAssociationEnd(owner: String, name: String) {
-        require(!declaredLinkLabels.conflictsWithDynamicName(name)) {
+        require(!declaredLinkLabels.conflictsWithDynamicName(owner, name)) {
             "Dynamic association '$owner.$name' conflicts with a declared link"
         }
     }
@@ -333,6 +333,9 @@ class YTDBModelMetaData(
                 session.buildIndexes(nonTransactionalAfterDdl, transactional = false)
             }
         }
+        if (declaredLinkLabels !== DeclaredLinkLabels.EMPTY) {
+            for (end in associations) declaredLinkLabels.dynamicEdgeChanged(end.association.name, installed = true)
+        }
         nativeIndexesChanged?.invoke(entitiesMetaData.toList())
     }
 
@@ -373,6 +376,7 @@ class YTDBModelMetaData(
         dbProvider.withSession { session ->
             session.removeAssociation(sourceTypeName, targetTypeName, associationName)
         }
+        declaredLinkLabels.dynamicEdgeChanged(associationName, installed = false)
     }
 
     override fun getOrCreateEdgeClass(
