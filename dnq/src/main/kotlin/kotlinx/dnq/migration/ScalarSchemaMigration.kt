@@ -555,33 +555,36 @@ internal class ScalarSchemaMigration private constructor(
 
         /** Reserved names prove no ownership by themselves. Bind the actual payload/role family. */
         private fun generatedFamily(owner: SchemaClass, name: String, property: SchemaProperty): Set<MigrationSlot>? {
-            fun checked(name: String, type: PropertyType): MigrationSlot {
+            fun checked(name: String, type: PropertyType, found: SchemaProperty): MigrationSlot {
                 val slot = GeneratedStorageSlot(owner.name, name, type)
-                val found = owner.getProperty(name)
-                check(found != null && slot.matches(found)) { "Incompatible retired generated field ${owner.name}.$name" }
+                check(slot.matches(found)) { "Incompatible retired generated field ${owner.name}.$name" }
                 return slot.key
             }
+            // Declaration drops are nontransactional. Only the surviving declarations are
+            // relevant to retirement; active generated families are checked separately.
             if (name.isAggregationRoleName()) {
                 check(name in aggregationRoleNames) { "Aliased aggregation role ${owner.name}.$name" }
-                return aggregationRoleNames.mapTo(linkedSetOf()) { checked(it, PropertyType.STRING) }
+                return aggregationRoleNames.mapNotNullTo(linkedSetOf()) { role ->
+                    owner.getProperty(role)?.let { checked(role, PropertyType.STRING, it) }
+                }
             }
             val decoded = name.generatedPayloadOwner()
             val payload = decoded ?: name.takeIf { property.type == PropertyType.LINK } ?: return null
             val size = blobSizeProperty(payload)
             val hash = blobHashProperty(payload)
             check(decoded == null || name == size || name == hash) { "Aliased payload companion ${owner.name}.$name" }
-            val hasSize = owner.getProperty(size) != null
-            val hasHash = owner.getProperty(hash) != null
-            if (decoded == null && !hasSize && !hasHash) return null
+            val sizeField = owner.getProperty(size)
+            val hashField = owner.getProperty(hash)
+            if (decoded == null && sizeField == null && hashField == null) return null
             val value = owner.getProperty(payload)
             check(value != null && value.name == payload && value.ownerClass.name == owner.name &&
-                value.type == PropertyType.LINK && NativeNonPrimitiveScalarTarget.matchesRetired(value) && hasSize) {
+                value.type == PropertyType.LINK && NativeNonPrimitiveScalarTarget.matchesRetired(value)) {
                 "Unproved payload companion ${owner.name}.$name"
             }
             return buildSet {
                 add(MigrationSlot(owner.name, payload))
-                add(checked(size, PropertyType.LONG))
-                if (hasHash) add(checked(hash, PropertyType.INTEGER))
+                sizeField?.let { add(checked(size, PropertyType.LONG, it)) }
+                hashField?.let { add(checked(hash, PropertyType.INTEGER, it)) }
             }
         }
 
