@@ -292,18 +292,9 @@ internal class HistoricalScriptEngine {
             private val run get() = this@Run
 
             override fun delete() {
-                val allocator = creation
-                if (allocator == null || !allocator.isTemporary(checkNotNull(row.schemaClassName))) {
-                    retire {
-                        val target = vertex()
-                        it.delete(session, target) { operationLocalOperations().beforeDelete(target) }
-                    }
-                } else {
-                    requireExecuting("Only the executing run can delete temporary rows")
-                    mutate {
-                        allocator.deleteTemporary(vertex())
-                        nativeWrite()
-                    }
+                retire {
+                    val target = vertex()
+                    it.delete(session, target, creation) { operationLocalOperations().beforeDelete(target) }
                 }
                 hasDeletions = true
                 undefinedRequired.remove(row.identity)

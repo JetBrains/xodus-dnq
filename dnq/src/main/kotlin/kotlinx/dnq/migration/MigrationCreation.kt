@@ -46,6 +46,9 @@ internal class MigrationCreation(
 
     fun isTemporary(name: String) = name in temporary
 
+    fun ownsTemporaryRow(row: VertexEntityImpl): Boolean =
+        row.schemaClassName in temporary && operations.isCreated(row)
+
     fun create(name: String): VertexEntityImpl {
         val type = scope.declaredTypes[name]
         val nextId = if (type != null) {
@@ -98,7 +101,7 @@ internal class MigrationCreation(
         }
     }
 
-    fun deleteTemporary(row: VertexEntityImpl) {
+    private fun discardTemporary(row: VertexEntityImpl) {
         val type = checkNotNull(row.schemaClassName)
         for (peer in row.getVertices(Direction.BOTH)) {
             val other = checkNotNull(peer.schemaClassName)
@@ -113,7 +116,7 @@ internal class MigrationCreation(
     fun finish() {
         if (temporary.isEmpty()) return
         operations.forEachCreated { row ->
-            if (row.schemaClassName in temporary) deleteTemporary(row)
+            if (row.schemaClassName in temporary) discardTemporary(row)
         }
         for (label in operations.temporaryEdgeLabels) session.schema.dropClass(label)
         for (name in temporary.keys) session.schema.dropClass(name)

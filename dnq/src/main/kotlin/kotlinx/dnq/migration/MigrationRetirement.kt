@@ -113,9 +113,11 @@ internal class MigrationRetirement(
         }
     }
 
-    fun delete(session: DatabaseSessionEmbedded, row: VertexEntityImpl, beforeDelete: () -> Unit) {
+    fun delete(session: DatabaseSessionEmbedded, row: VertexEntityImpl, creation: MigrationCreation?, beforeDelete: () -> Unit) {
         val type = checkNotNull(row.schemaClassName)
-        require(type in target.scalars || type in obsoleteTypes) { "Not an application row: $type" }
+        require(type in target.scalars || type in obsoleteTypes || creation?.ownsTemporaryRow(row) == true) {
+            "Not an application row: $type"
+        }
         val cls = session.schema.getClass(type)
         for ((name, entry) in row.rawEntries) {
             if (!entry.exists() || name.equals(LOCAL_ID, true) ||
