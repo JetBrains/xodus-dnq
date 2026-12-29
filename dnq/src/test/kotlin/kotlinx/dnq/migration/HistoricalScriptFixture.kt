@@ -55,7 +55,7 @@ internal class HistoricalScriptFixture(
 
     interface Scope : MigrationRows {
         override fun rows(type: String, includeDescendants: Boolean): Scan
-        fun create(type: String): Row
+        override fun create(type: String): Row
     }
 
     interface Scan : Iterable<Row> {

@@ -63,6 +63,37 @@ a shipped migration or replacing a lambda. Only IDs are stored, not ordinals. Lo
 values run first; equal values keep list order. Both objects and `MigrationScript` lambdas
 default to `1000`. Keep mutable execution state out of singleton objects.
 
+## Create records in a script
+
+`create(type)` takes a stored class name. It returns a row immediately. Later scripts see it
+through `rows(type)` and can link it to other rows before commit. A scan already in progress
+does not revisit its own inserts.
+
+```kotlin
+val extract = MigrationScript("extract-contacts") {
+    for (person in rows("Person")) {
+        create("Contact").writeText("address", person.requireText("email"))
+    }
+}
+val promote = MigrationScript("promote-contacts") {
+    for (contact in rows("Contact")) {
+        create("Customer").writeText("email", contact.requireText("address"))
+        contact.delete()
+    }
+}
+```
+
+If V2 models `Contact`, run `extract` there. V3 models `Customer` instead and supplies both
+scripts. On a stepped upgrade V3 skips `extract`; `promote` must empty the obsolete class
+unless data purge is enabled. On a direct V1 → V3 upgrade, `Contact` is absent from both
+storage and the target model. It is temporary for this script batch. Reading an absent type
+does not create it.
+
+Temporary records use per-class local IDs that must not escape the batch. DNQ removes them
+before commit even with data purge off. Disconnect temporary records from surviving permanent
+records in **both** directions first, or the batch fails. Existing classes are never made
+temporary. Permanent records use the ordinary local ID sequence; aborted attempts can leave gaps.
+
 ## Reciprocal Issue → Project move
 
 Use a fresh dedicated directory. This scenario uses an optional `Issue.project` link and the reciprocal `Project.issues` collection; it does not change the relationship declarations.

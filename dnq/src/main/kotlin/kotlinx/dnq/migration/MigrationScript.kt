@@ -69,6 +69,13 @@ class MigrationScript(
 interface MigrationRows {
     /** Reads by stored class name, independently of the current Kotlin model. */
     fun rows(type: String, includeDescendants: Boolean = true): Iterable<MigrationRow>
+
+    /**
+     * Create a row by stored class name. A class absent from storage and the final model
+     * is temporary: its rows are shared across this script batch only. Disconnect them
+     * from surviving rows before the batch ends. Never persist temporary identifiers.
+     */
+    fun create(type: String): MigrationRow
 }
 
 interface MigrationRow {
@@ -85,7 +92,7 @@ interface MigrationRow {
     /** Remove an obsolete ordinary field after reading it. Never removes a current or client-owned field. */
     fun removeObsoleteValue(name: String)
 
-    /** Delete this obsolete entity and its incident links, without cascading to other entities. */
+    /** Delete an obsolete or temporary entity. Never cascades to other entities. */
     fun delete()
 
     /** Read this script's declared input; missing or null input fails the attempt. */

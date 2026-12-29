@@ -20,6 +20,9 @@ import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.index.CompositeKey
 import com.jetbrains.youtrackdb.internal.core.index.Index
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
+import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME
 import jetbrains.exodus.query.metadata.legacyIndexName
 
 /** Only layout changes made by the operation-local writer are admitted into its endpoint views. */
@@ -31,6 +34,7 @@ internal class OwnedRelationshipSchema(private val session: DatabaseSessionEmbed
     val points by lazy(LazyThreadSafetyMode.NONE) { RelationshipPoints(session) }
     var editEpoch = 0L
         private set
+    private val createdVertices = mutableMapOf<String, Set<Int>>()
 
     fun changed() {
         check(isCurrent(session)) { "Relationship change lost the owned writer" }
@@ -50,6 +54,27 @@ internal class OwnedRelationshipSchema(private val session: DatabaseSessionEmbed
         check(ownsTransaction(session)) { "Relationship schema change lost the owned writer" }
         schemaState = session.txSchemaState
         changed()
+    }
+
+    fun createTemporaryVertex(name: String): SchemaClass {
+        check(isCurrent(session)) { "Temporary class requires the owned writer" }
+        var result: SchemaClass? = null
+        applyKnownChanges {
+            val cls = session.schema.createVertexClass(name)
+            cls.createProperty(LOCAL_ENTITY_ID_PROPERTY_NAME, PropertyType.LONG).setMandatory(true).setNotNull(true)
+            result = cls
+        }
+        val cls = checkNotNull(result)
+        createdVertices[name] = cls.collectionIds.toSet()
+        return cls
+    }
+
+    /** Only the exact class extents created through this writer may have provisional coordinates. */
+    fun ownsCreatedVertex(candidate: DatabaseSessionEmbedded, name: String, id: Int): Boolean {
+        if (!isCurrent(candidate) || id !in createdVertices[name].orEmpty()) return false
+        val classes = candidate.schema
+        return classes.getClassByCollectionId(id)?.name == name &&
+            classes.classes.singleOrNull { id in it.collectionIds }?.name == name
     }
 
     fun claimNewLayout(labels: Set<String>): OwnedNewRelationshipLayout {
@@ -73,14 +98,13 @@ internal class RelationshipPoints(private val session: DatabaseSessionEmbedded) 
 
     /** Return false when no stock index exists, so the caller may use its native BAG. */
     inline fun forEach(label: String, source: RID, target: RID, visit: (RID) -> Unit): Boolean {
-        val index = indexes[label] ?: openStockIndex(label)?.also { indexes[label] = it } ?: return false
-        if (pending.isNotEmpty()) {
-            val point = Point(label, source, target)
-            if (point in pending) {
-                pending[point]?.let { visit(it) }
-                return true
-            }
+        val point = Point(label, source, target)
+        if (point in pending) {
+            pending[point]?.let { visit(it) }
+            return true
         }
+        if (!source.isPersistent || !target.isPersistent) return false
+        val index = indexes[label] ?: openStockIndex(label)?.also { indexes[label] = it } ?: return false
         index.getRids(session, CompositeKey(target, source)).use { rows ->
             for (rid in rows.iterator()) visit(rid)
         }

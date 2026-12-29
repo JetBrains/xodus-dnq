@@ -128,6 +128,7 @@ internal class HistoricalScriptEngine {
         private val retirement: MigrationRetirement?,
     ) : MigrationRows {
         private var operations: RelationshipOperations? = null
+        private var creation: MigrationCreation? = null
         private val native = session.activeTransaction
         private val id = native.id
         private val operation = checkNotNull(native.atomicOperation) { "No writable native transaction" }
@@ -167,7 +168,10 @@ internal class HistoricalScriptEngine {
 
         fun finishRelationships() {
             if (operations != null || operationLocalLink?.requiresFinish == true) {
-                withRelationship { operationLocalOperations().finish() }
+                withRelationship {
+                    operationLocalOperations().finish()
+                    creation?.finish()
+                }
             }
         }
 
@@ -217,6 +221,20 @@ internal class HistoricalScriptEngine {
             return operation()
         }
 
+        override fun create(type: String): NativeRow {
+            requireExecuting("Only the executing run can create migration rows")
+            try {
+                val allocator = creation ?: MigrationCreation(
+                    session, checkNotNull(operationLocalLink), operationLocalOperations(), retirement,
+                ).also { creation = it }
+                val row = allocator.create(type)
+                nativeWrite()
+                return NativeRow(row)
+            } catch (failure: Throwable) {
+                throw invalidate(failure)
+            }
+        }
+
         override fun rows(type: String, includeDescendants: Boolean): Iterable<NativeRow> = read {
             Iterable {
                 checkActive()
@@ -243,7 +261,8 @@ internal class HistoricalScriptEngine {
         private fun collections(cls: SchemaClass, includeDescendants: Boolean): IntArray {
             val type = cls.name
             val classId = cls.getCustom(CLASS_ID_CUSTOM_PROPERTY_NAME)?.toIntOrNull()
-            check(cls is SchemaClassInternal && cls.isVertexType && classId != null && classId >= 0) {
+            check(cls is SchemaClassInternal && cls.isVertexType &&
+                (classId != null && classId >= 0 || creation?.isTemporary(type) == true)) {
                 "Not a historical DNQ vertex class: $type"
             }
             check(cls.isAbstract || cls.collectionIds.any { it != SchemaShared.ABSTRACT_COLLECTION_ID }) {
@@ -254,6 +273,7 @@ internal class HistoricalScriptEngine {
 
         fun complete() {
             checkActive()
+            creation?.checkCreated(requiredFields)
             check(undefinedRequired.isEmpty()) {
                 val (id, fields) = undefinedRequired.entries.first()
                 val row = native.loadVertex(id) as VertexEntityImpl
@@ -267,7 +287,18 @@ internal class HistoricalScriptEngine {
         inner class NativeRow(val row: EntityImpl) : MigrationRow {
             private val run get() = this@Run
 
-            override fun delete() = retire { it.delete(session, vertex()) }
+            override fun delete() {
+                val allocator = creation
+                if (allocator == null || !allocator.isTemporary(checkNotNull(row.schemaClassName))) {
+                    retire { it.delete(session, vertex()) }
+                    return
+                }
+                requireExecuting("Only the executing run can delete temporary rows")
+                mutate {
+                    allocator.deleteTemporary(vertex())
+                    nativeWrite()
+                }
+            }
 
             override fun removeObsoleteValue(name: String) = retire {
                 requireOrdinaryAccess(name)
@@ -434,13 +465,16 @@ internal class HistoricalScriptEngine {
                 if (name.equals(LOCAL_ID, ignoreCase = true)) {
                     throw invalidate(IllegalArgumentException(unapproved))
                 }
-                require(writableFields[type]?.contains(name) == true && isApplicationName(name) &&
-                    !row.hasProperty(blobHashProperty(name)) && !row.hasProperty(blobSizeProperty(name))
+                require(isApplicationName(name) && !row.hasProperty(blobHashProperty(name)) &&
+                    !row.hasProperty(blobSizeProperty(name)) &&
+                    (writableFields[type]?.contains(name) == true || creation?.isTemporary(type) == true ||
+                        operations?.isCreated(vertex()) == true && retirement?.canPopulateObsolete(session, type, name) == true)
                 ) { unapproved }
             }
 
             private fun requireDestination(name: String, nativeType: PropertyType) {
                 val type = checkNotNull(row.schemaClassName)
+                if (creation?.temporaryDestination(type, name, nativeType) == true) return
                 val fields = declarations(storedClass(type), name).toList()
                 require(fields.isNotEmpty() && fields.all { it.name == name && it.type == nativeType }) {
                     "No compatible storage type: $type.$name"

@@ -39,6 +39,11 @@ internal class MigrationRetirement(
 ) {
     val needsWriter get() = retired.isNotEmpty() || obsoleteTypes.isNotEmpty() || policy.purgeObsoleteData
 
+    fun willPurge(type: String) = policy.purgeObsoleteData && type in obsoleteTypes
+
+    fun canPopulateObsolete(session: DatabaseSessionEmbedded, type: String, name: String): Boolean =
+        type in obsoleteTypes && !protected(session, type, name)
+
     private fun labels(links: RelationshipScope) =
         if (links.createdHistoricalEdges.isEmpty()) retired else retired + links.createdHistoricalEdges
 

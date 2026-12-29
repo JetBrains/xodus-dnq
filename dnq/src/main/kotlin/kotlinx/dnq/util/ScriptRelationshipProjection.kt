@@ -29,7 +29,7 @@ import java.util.TreeMap
 
 /** Index model topology once for the operation-local writer, not once per historical descriptor. */
 internal class ScriptRelationshipProjection(capture: CompleteDeclarationCapture) {
-    private val types = capture.declarations.types
+    private val types = capture.declarations.types.toMutableMap()
     private val hierarchyTypes = hashMapOf<String, TypeDeclaration>()
     private val descendants = buildMap<String, MutableList<String>> {
         for ((name, type) in types) for (ancestor in type.ancestors) {
@@ -58,12 +58,21 @@ internal class ScriptRelationshipProjection(capture: CompleteDeclarationCapture)
         }
     }
 
+    fun registerTemporary(type: TypeDeclaration) {
+        require(type.name !in types && type.registrationCategory == NATURAL && !type.isAbstract &&
+            type.ancestors.isEmpty() && nativeClassNames[nativeClassName(type.name)] == null) {
+            "Competing temporary script class [${type.name}]"
+        }
+        types[type.name] = type
+        nativeClassNames[nativeClassName(type.name)] = 1
+    }
+
     /** Synthetic stored-name declarations are not evidence that either direction is installed. */
     fun forScriptRelationship(definition: ScriptRelationship): CompleteDeclarationCapture {
         val (forward, target, reverse) = definition
         require(types[forward.owner]?.registrationCategory == NATURAL &&
             types[target]?.registrationCategory == NATURAL) {
-            "Expected modeled natural endpoint classes for ${forward.owner}.${forward.name} -> $target"
+            "Expected registered natural endpoint classes for ${forward.owner}.${forward.name} -> $target"
         }
         val forwardLabel = declaredEdgeClassName(forward.owner, forward.name)
         val reverseLabel = reverse?.let { declaredEdgeClassName(it.owner, it.name) }
@@ -111,7 +120,7 @@ internal class ScriptRelationshipProjection(capture: CompleteDeclarationCapture)
     }
 
     private fun getType(name: String): TypeDeclaration = hierarchyTypes.getOrPut(name) {
-        val type = requireNotNull(types[name]) { "Missing modeled script relationship class [$name]" }
+        val type = requireNotNull(types[name]) { "Missing registered script relationship class [$name]" }
         require(type.name == name && nativeClassNames[nativeClassName(name)] == 1) {
             "Competing modeled script relationship class [$name]"
         }

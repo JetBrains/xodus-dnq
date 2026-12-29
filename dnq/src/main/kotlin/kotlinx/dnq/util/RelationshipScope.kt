@@ -24,6 +24,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.Storage
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
 import kotlinx.dnq.migration.RETIRED_BAG
 import kotlinx.dnq.migration.markRetiredRelationships
+import jetbrains.exodus.query.metadata.TypeDeclaration
 import jetbrains.exodus.query.metadata.legacyIndexName
 import kotlinx.dnq.util.LinkStorageRole.OUTGOING
 
@@ -43,6 +44,7 @@ internal class RelationshipScope private constructor(
     private val storage: Storage,
     private val admittedIndexes: Set<String>,
 ) {
+    val declaredTypes: Map<String, TypeDeclaration> get() = plan.capture.declarations.types
     val needsFinalization = layouts.any { it.tightening.isNotEmpty() }
     val needsRelaxation = layouts.any { it.relaxing.isNotEmpty() }
     val hasAbsent = layouts.any { !it.installed }
@@ -121,6 +123,7 @@ internal class RelationshipSchema(
     private val admittedIndexes: Set<String>,
     work: RelationshipWork? = null,
     private val preparing: Set<String> = emptySet(),
+    private val ownedSchema: OwnedRelationshipSchema? = null,
 ) {
     private val catalog = RelationshipCatalog(session, work)
 
@@ -220,7 +223,10 @@ internal class RelationshipSchema(
             if (name in group.edgeLabels) check(cls.isEdgeType && cls.collectionIds.isNotEmpty()) {
                 "Missing concrete relationship extent for [$name]"
             }
-            if (!cls.isAbstract) check(cls.collectionIds.all { it >= 0 && session.schema.getClassByCollectionId(it)?.name == name }) {
+            if (!cls.isAbstract) check(cls.collectionIds.all {
+                    (it >= 0 && session.schema.getClassByCollectionId(it)?.name == name) ||
+                        (name !in group.edgeLabels && ownedSchema?.ownsCreatedVertex(session, name, it) == true)
+                }) {
                 "Unknown relationship extent owner for [$name]"
             }
         }
@@ -240,7 +246,7 @@ internal fun OwnedRelationshipSchema.install(session: DatabaseSessionEmbedded, g
 
 /** Install only native typed edge endpoints; retired vertex bags are intentionally absent. */
 internal fun OwnedRelationshipSchema.installHistorical(
-    session: DatabaseSessionEmbedded, group: RelationshipGroup,
+    session: DatabaseSessionEmbedded, group: RelationshipGroup, temporary: Boolean,
 ): OwnedNewRelationshipLayout {
     applyKnownChanges {
         for (direction in group.directions) {
@@ -250,8 +256,12 @@ internal fun OwnedRelationshipSchema.installHistorical(
             val target = direction.use.target
             edge.createProperty(Edge.DIRECTION_OUT, LINK, session.schema.getClass(source))
             edge.createProperty(Edge.DIRECTION_IN, LINK, session.schema.getClass(target))
-            edge.createIndex(legacyIndexName(label, listOf(Edge.DIRECTION_IN, Edge.DIRECTION_OUT), unique = true),
-                SchemaClass.INDEX_TYPE.UNIQUE, Edge.DIRECTION_IN, Edge.DIRECTION_OUT)
+            // Temporary peers are resolved from the writer's pending pairs and BAGs. Creating
+            // and dropping an index with pending edits leaves a stale engine at YTDB commit.
+            if (!temporary) {
+                edge.createIndex(legacyIndexName(label, listOf(Edge.DIRECTION_IN, Edge.DIRECTION_OUT), unique = true),
+                    SchemaClass.INDEX_TYPE.UNIQUE, Edge.DIRECTION_IN, Edge.DIRECTION_OUT)
+            }
             edge.setCustom(RETIRED_BAG, if (direction.use.end.declaration.cardinality.isMultiple) "many" else "one")
         }
     }

@@ -17,9 +17,13 @@ package kotlinx.dnq.util
 
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
+import jetbrains.exodus.query.metadata.TypeDeclaration
+import java.util.Collections
+import java.util.IdentityHashMap
 import kotlinx.dnq.migration.MigrationLink
 import kotlinx.dnq.migration.MigrationLink.Kind.Many
 import kotlinx.dnq.migration.MigrationLink.Kind.One
@@ -44,6 +48,10 @@ internal class RelationshipOperations(
         }
     }
     private val projection by lazy(LazyThreadSafetyMode.NONE) { ScriptRelationshipProjection(capture) }
+    private val temporaryTypes = mutableMapOf<String, TypeDeclaration>()
+    private val created = Collections.newSetFromMap(IdentityHashMap<VertexEntityImpl, Boolean>())
+    private val temporaryEdges = linkedSetOf<String>()
+    val temporaryEdgeLabels: Set<String> get() = temporaryEdges
     private val scriptGroups = mutableMapOf<ScriptRelationship, RelationshipGroup>()
     private val bindings = mutableMapOf<RelationshipGroup, BoundGroup>()
     // A historical descriptor may edit the same physical direction as a current writer view.
@@ -99,18 +107,53 @@ internal class RelationshipOperations(
         require(!present || declared.edgeLabels.all { session.schema.getClass(it) != null }) {
             "Partially installed historical relationship ${declared.edgeLabels}"
         }
-        val stored = historicalSchema ?: RelationshipSchema(session, admittedIndexes).also { historicalSchema = it }
+        val stored = historicalSchema ?: RelationshipSchema(session, admittedIndexes, ownedSchema = schema)
+            .also { historicalSchema = it }
         stored.validate(declared, present)
         for (label in declared.edgeLabels) claims[label.lowercase()] = declared
         return declared
     }
 
+    fun registerCreated(row: VertexEntityImpl) {
+        guard()
+        require(row.boundedToSession === session && tx.loadRecord(row.identity) === row) {
+            "Foreign or stale created operand at ${row.identity}"
+        }
+        val name = row.getImmutableSchemaClass(session)?.name
+        val actual = capture.declarations.types[name] ?: temporaryTypes[name]
+        require(actual?.registrationCategory == NATURAL && !actual.isAbstract && actual.name == name) {
+            "Unregistered created endpoint class [$name]"
+        }
+        created.add(row)
+    }
+
+    fun isCreated(row: VertexEntityImpl): Boolean = row in created
+
+    /** Deleted records no longer resolve to their original transaction-local object. */
+    fun forEachCreated(action: (VertexEntityImpl) -> Unit) {
+        check(schema.isCurrent(session)) { "Created row enumeration lost the owned writer view" }
+        for (row in created) if (tx.loadVertexOrNull(row.identity) === row) action(row)
+    }
+
+    fun createTemporaryClass(name: String): SchemaClass {
+        guard()
+        require(name !in capture.declarations.types && name !in temporaryTypes &&
+            session.schema.getClass(name) == null) { "Temporary class already exists [$name]" }
+        val type = TypeDeclaration(name, false, emptyList(), NATURAL)
+        val cls = schema.createTemporaryVertex(name)
+        temporaryTypes[name] = type
+        projection.registerTemporary(type)
+        historicalSchema = null
+        return cls
+    }
+
     private fun operand(row: VertexEntityImpl, type: String) {
-        require(row.boundedToSession === session && row.identity.isPersistent && tx.loadRecord(row.identity) === row) {
+        require(row.boundedToSession === session &&
+            (row.identity.isPersistent || row in created) && tx.loadRecord(row.identity) === row) {
             "Foreign or stale operation-local operand at ${row.identity}"
         }
         val name = row.getImmutableSchemaClass(session)?.name
-        val actual = capture.declarations.types[name]
+        val actual = capture.declarations.types[name] ?: temporaryTypes[name]
         require(actual?.registrationCategory == NATURAL && !actual.isAbstract &&
             (type == actual.name || type in actual.ancestors)) {
             "Wrong-type operation-local operand at ${row.identity}; expected [$type]"
@@ -124,8 +167,9 @@ internal class RelationshipOperations(
         if (historicalAbsent && !create) return null
         val layout = if (historicalAbsent) {
             historicalSchema = null
-            schema.installHistorical(session, group).also {
-                createdHistoricalEdges.addAll(group.edgeLabels)
+            val temporary = group.directions.any { it.use.source in temporaryTypes || it.use.target in temporaryTypes }
+            schema.installHistorical(session, group, temporary).also {
+                if (temporary) temporaryEdges.addAll(group.edgeLabels) else createdHistoricalEdges.addAll(group.edgeLabels)
                 guard()
             }
         } else if (declared != null && !declared.installed) {
@@ -188,12 +232,31 @@ internal class RelationshipOperations(
 
     fun finish() {
         guard()
+        val requiredBySource = if (created.isEmpty()) null else
+            mutableMapOf<String, MutableList<Pair<RelationshipGroup, ExpectedRelationshipBinding>>>()
         for (layout in original.values) {
             if (!layout.installed) bind(layout.group, create = true)
-            for (end in layout.group.directions) {
-                val touched = changedSources[end.label] ?: continue
-                if (touched.isNotEmpty()) checkNotNull(bind(layout.group, create = true)).checkChangedSources(end, touched)
+            for (end in layout.finalGroup.directions) {
+                if (!end.use.end.declaration.cardinality.requiresLink) continue
+                if (requiredBySource != null) {
+                    requiredBySource.getOrPut(end.use.source) { arrayListOf() }.add(layout.group to end)
+                }
+                for (row in changedSources[end.label].orEmpty()) {
+                    if (row !in created && tx.loadVertexOrNull(row.identity) === row) {
+                        checkNotNull(bind(layout.group, create = true)).checkRequired(row, end)
+                    }
+                }
             }
+        }
+        if (!requiredBySource.isNullOrEmpty()) forEachCreated { row ->
+            val type = capture.declarations.types[row.schemaClassName] ?: return@forEachCreated
+            fun checkOwner(owner: String) {
+                for ((group, end) in requiredBySource[owner].orEmpty()) {
+                    checkNotNull(bind(group, create = true)).checkRequired(row, end)
+                }
+            }
+            checkOwner(type.name)
+            for (ancestor in type.ancestors) checkOwner(ancestor)
         }
         finished = true
         for (layout in original.values) if (layout.tightening.isNotEmpty()) {
@@ -261,12 +324,11 @@ internal class RelationshipOperations(
             return edit
         }
 
-        fun checkChangedSources(end: ExpectedRelationshipBinding, touched: Set<VertexEntityImpl>) {
+        fun checkRequired(row: VertexEntityImpl, end: ExpectedRelationshipBinding) {
             val slot = end.use.end.slot
-            for (row in touched) {
-                check(view.countUpTo(row, slot, 1) != 0) { "Missing required link $slot on ${row.identity}" }
-            }
+            check(view.countUpTo(row, slot, 1) != 0) { "Missing required link $slot on ${row.identity}" }
         }
+
     }
 }
 
