@@ -161,11 +161,9 @@ internal class YouTrackDbRelationshipEditPlan private constructor(
             }
             for (key in affected) {
                 val endState = occupied.getValue(key)
-                val end = endState.binding.expected.use.end.declaration
-                val bounds = end.cardinality
-                // An ownership swap may span scripts. Never relax the maximum, even transiently.
-                val required = bounds.requiresLink &&
-                    !(view.batchEdits && (end.endType == ChildEnd || end.endType == ParentEnd))
+                val bounds = endState.binding.expected.use.end.declaration.cardinality
+                // Owned migration batches check current minima after all scripts, but always enforce width.
+                val required = bounds.requiresLink && !view.batchEdits
                 if (bounds.isMultiple) {
                     require(!required || endState.additions != 0 ||
                         view.countUpTo(endState.source, endState.slot, endState.removals + 1) > endState.removals) {

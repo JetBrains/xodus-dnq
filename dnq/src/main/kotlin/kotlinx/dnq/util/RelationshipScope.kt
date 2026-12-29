@@ -22,6 +22,14 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeIntern
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.storage.Storage
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
+import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
+import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_n
+import jetbrains.exodus.query.metadata.AssociationEndType.ChildEnd
+import jetbrains.exodus.query.metadata.AssociationEndType.ParentEnd
+import jetbrains.exodus.entitystore.youtrackdb.declaredEdgeClassName
+import kotlinx.dnq.migration.OPPOSITE
+import kotlinx.dnq.migration.ScriptRelationship
+import kotlinx.dnq.migration.ScriptRelationshipEnd
 import kotlinx.dnq.migration.RETIRED_BAG
 import kotlinx.dnq.migration.markRetiredRelationships
 import jetbrains.exodus.query.metadata.TypeDeclaration
@@ -53,6 +61,12 @@ internal class RelationshipScope private constructor(
         layouts.filter { it.installed }.map { it.group }.takeIf { it.isNotEmpty() }?.let { RelationshipPlan.footprint(it) }
     private var preparedSchema: OwnedRelationshipSchema? = null
     private val historicalEdges = linkedSetOf<String>()
+    private var protectedHistoricalEdges: Set<String> = emptySet()
+
+    fun protectHistoricalEdges(labels: Set<String>) {
+        protectedHistoricalEdges = labels
+    }
+
     val createdHistoricalEdges: Set<String> get() = historicalEdges
 
     companion object {
@@ -113,7 +127,7 @@ internal class RelationshipScope private constructor(
         val schema = owned ?: OwnedRelationshipSchema(session)
         schema.work = work
         historicalEdges.clear()
-        return RelationshipOperations(plan, layouts, session, schema, admittedIndexes, historicalEdges)
+        return RelationshipOperations(plan, layouts, session, schema, admittedIndexes, historicalEdges, protectedHistoricalEdges)
     }
 }
 
@@ -153,7 +167,58 @@ internal class RelationshipSchema(
         return RelationshipLayout(writer, present, group, tightening.keys, relaxing.keys)
     }
 
-    /** Historical descriptors bind only already-installed directions and can never request DDL. */
+    /** Historical descriptions supply width; an active BAG supplies its exact installed minimum. */
+    fun bindHistorical(group: RelationshipGroup, present: Boolean): RelationshipGroup {
+        val installed = if (!present) group else group.withBounds(buildMap {
+            for (end in group.directions) {
+                val outgoing = end.edge.storage.single { it.role == OUTGOING }
+                val storage = catalog.facts.classes[outgoing.owner]?.declared?.get(outgoing.name)
+                if (storage?.min == "1") {
+                    put(end.label, checkNotNull(outgoing.bounds).withRequiredLink(true))
+                }
+            }
+        })
+        validate(installed, present)
+        return installed
+    }
+
+    /** Resolve at most one exact label in the child's lineage. The caller must check the actual pair on the child. */
+    fun recoverParent(owners: List<String>, roles: ParentLinks): ScriptRelationship {
+        val schema = session.schema
+        val owner = owners.singleOrNull {
+            schema.getClass(declaredEdgeClassName(it, roles.childToParent)) != null
+        }
+        check(owner != null) { "Missing or ambiguous historical parent role [${roles.childToParent}]" }
+        val label = declaredEdgeClassName(owner, roles.childToParent)
+        val edge = checkNotNull(schema.getClass(label))
+        val parent = checkNotNull(edge.getProperty(Edge.DIRECTION_IN)?.linkedClass?.name) {
+            "Missing declaring class for historical parent role [$label]"
+        }
+        val inverseLabel = declaredEdgeClassName(parent, roles.parentToChild)
+        val inverse = checkNotNull(schema.getClass(inverseLabel)) { "Missing historical parent inverse [$inverseLabel]" }
+        check(edge.getCustom(OPPOSITE)?.let { it == "$ChildEnd:$inverseLabel" } != false &&
+            inverse.getCustom(OPPOSITE)?.let { it == "$ParentEnd:$label" } != false) {
+            "Incompatible historical parent pairing [$label, $inverseLabel]"
+        }
+        val width = when (inverse.getCustom(RETIRED_BAG)) {
+            "one" -> _0_1
+            "many" -> _0_n
+            null -> {
+                val out = checkNotNull(catalog.facts.classes[parent]?.declared?.get("out_$inverseLabel")) {
+                    "Missing historical parent inverse BAG [$inverseLabel]"
+                }
+                when (out.max) {
+                    "1" -> _0_1
+                    null -> _0_n
+                    else -> error("Incompatible historical parent inverse width [$inverseLabel]")
+                }
+            }
+            else -> error("Unknown historical parent inverse width [$inverseLabel]")
+        }
+        return ScriptRelationship(ScriptRelationshipEnd(owner, roles.childToParent, _0_1), parent,
+            ScriptRelationshipEnd(parent, roles.parentToChild, width), aggregation = true)
+    }
+
     fun validate(group: RelationshipGroup, present: Boolean = true) {
         val facts = catalog.facts
         // New descendants do not have committed extents yet. An installed edge, however,

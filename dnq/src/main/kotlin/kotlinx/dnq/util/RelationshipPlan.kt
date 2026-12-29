@@ -94,7 +94,7 @@ internal class RelationshipGroup(
         fun matchesEnd(end: ScriptRelationshipEnd, target: String) = directions.any {
             val declaration = it.use.end.declaration
             it.use.source == end.owner && it.use.target == target && declaration.databaseName == end.name &&
-                declaration.cardinality == end.cardinality && declaration.endType == definition.role(end)
+                declaration.cardinality.isMultiple == end.cardinality.isMultiple && declaration.endType == definition.role(end)
         }
         val reverse = definition.reverse
         return (reverse == null) == (reciprocal == null) && matchesEnd(definition.forward, definition.target) &&
@@ -107,7 +107,13 @@ internal class RelationshipGroup(
         val active = current.primary
         return directions.any { end ->
             end.label == active.label && end.storedLink() == active.storedLink() &&
-                end.use.effectiveSources == active.use.effectiveSources && end.edge.storage == active.edge.storage
+                end.use.effectiveSources == active.use.effectiveSources &&
+                end.edge.storage.size == active.edge.storage.size &&
+                end.edge.storage.indices.all { i ->
+                    val left = end.edge.storage[i]
+                    val right = active.edge.storage[i]
+                    left.bounds?.isMultiple == right.bounds?.isMultiple && left.copy(bounds = right.bounds) == right
+                }
         }
     }
 }

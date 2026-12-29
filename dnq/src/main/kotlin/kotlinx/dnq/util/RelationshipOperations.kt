@@ -19,7 +19,6 @@ import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
-import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
 import jetbrains.exodus.query.metadata.TypeDeclaration
 import java.util.Collections
@@ -28,6 +27,7 @@ import kotlinx.dnq.migration.MigrationLink
 import kotlinx.dnq.migration.MigrationLink.Kind.Many
 import kotlinx.dnq.migration.MigrationLink.Kind.One
 import kotlinx.dnq.migration.ScriptRelationship
+import kotlinx.dnq.migration.ScriptRelationshipEnd
 
 /** One transaction, with a logical view for each script definition over shared physical edits. */
 internal class RelationshipOperations(
@@ -37,6 +37,7 @@ internal class RelationshipOperations(
     private val schema: OwnedRelationshipSchema,
     private val admittedIndexes: Set<String>,
     private val createdHistoricalEdges: MutableSet<String>,
+    private val protectedHistoricalEdges: Set<String>,
 ) {
     private val tx = session.activeTransaction
     private val capture = plan.capture
@@ -86,7 +87,17 @@ internal class RelationshipOperations(
         require(link.cardinality.isMultiple == multiple) {
             "Wrong cardinality for typed relationship [${link.owner}.${link.name}]"
         }
-        return scriptGroups.getOrPut(link.definition) { selectScript(canonical(link.definition)) }
+        return scriptGroup(canonical(link.definition))
+    }
+
+    private fun scriptGroup(definition: ScriptRelationship): RelationshipGroup {
+        fun ScriptRelationshipEnd.withoutMinimum() =
+            if (cardinality.requiresLink) copy(cardinality = cardinality.withRequiredLink(false)) else this
+        val forward = definition.forward.withoutMinimum()
+        val reverse = definition.reverse?.withoutMinimum()
+        val shape = if (forward === definition.forward && reverse === definition.reverse) definition
+            else definition.copy(forward = forward, reverse = reverse)
+        return scriptGroups.getOrPut(shape) { selectScript(shape) }
     }
 
     private fun declaringOwner(owner: String, name: String): String =
@@ -109,14 +120,13 @@ internal class RelationshipOperations(
     private fun selectScript(definition: ScriptRelationship): RelationshipGroup {
         val (owner, name) = definition.forward
         val candidate = current[StoredLink(owner, name, definition.target)]
-        if (candidate != null && (candidate.matches(definition) ||
-                original.getValue(candidate).finalGroup.matches(definition))) return candidate
+        if (candidate?.matches(definition) == true) return candidate
 
         val declared = RelationshipPlan.create(projection.forScriptRelationship(definition)).groups.single()
         val overlaps = declared.edgeLabels.mapNotNull { claims[it.lowercase()] }
         if (overlaps.isNotEmpty()) {
             val surviving = overlaps.singleOrNull()?.let { original[it] }
-            require(surviving != null && surviving.installed && surviving.relaxing.isEmpty() &&
+            require(surviving != null && surviving.installed &&
                 declared.extendsDirectedEnd(surviving.group)) {
                 "Script relationship conflicts with current ownership of ${declared.edgeLabels}"
             }
@@ -125,12 +135,13 @@ internal class RelationshipOperations(
         require(!present || declared.edgeLabels.all { session.schema.getClass(it) != null }) {
             "Partially installed historical relationship ${declared.edgeLabels}"
         }
-        val stored = historicalSchema ?: RelationshipSchema(session, admittedIndexes, ownedSchema = schema)
-            .also { historicalSchema = it }
-        stored.validate(declared, present)
-        for (label in declared.edgeLabels) claims[label.lowercase()] = declared
-        return declared
+        val installed = historicalCatalog().bindHistorical(declared, present)
+        for (label in installed.edgeLabels) claims[label.lowercase()] = installed
+        return installed
     }
+
+    private fun historicalCatalog(): RelationshipSchema =
+        historicalSchema ?: RelationshipSchema(session, admittedIndexes, ownedSchema = schema).also { historicalSchema = it }
 
     fun registerCreated(row: VertexEntityImpl) {
         guard()
@@ -209,11 +220,7 @@ internal class RelationshipOperations(
     ): Collection<BoundRelationshipEdge> {
         val group = resolve(link, multiple)
         operand(source, link.owner)
-        val bound = bind(group, create = false)
-        if (bound == null) {
-            check(group.ownership != null || !link.cardinality.requiresLink) { "Missing required link [${link.owner}.${link.name}]" }
-            return emptyList()
-        }
+        val bound = bind(group, create = false) ?: return emptyList()
         return bound.read(source, group.binding(link))
     }
 
@@ -224,14 +231,13 @@ internal class RelationshipOperations(
     ) {
         val group = resolve(link, multiple = operation != Edit.SET)
         operand(source, link.owner)
-        if (target == null) {
-            require(operation == Edit.SET && (group.ownership != null ||
-                link.cardinality == _0_1 && original[group]?.installed != false)) {
-                "Clearing requires an aggregation or an installed optional singleton [${link.owner}.${link.name}]"
-            }
-        } else operand(target, link.target)
-        val bound = bind(group, create = target != null && operation != Edit.REMOVE) ?: return
+        if (target != null) operand(target, link.target)
         val binding = group.binding(link)
+        val bound = bind(group, create = target != null && operation != Edit.REMOVE)
+        if (bound == null) {
+            checks.affected(binding.label, source)
+            return
+        }
         if (group.ownership != null && target != null && operation != Edit.REMOVE) {
             detachOtherRole(if (binding === group.primary) source else target, group)
         }
@@ -241,17 +247,29 @@ internal class RelationshipOperations(
     /** Each bound view owns one reciprocal pair. Vacate an alternative parent role
      * through its own writer before the new pair touches the child's ownership fields. */
     private fun detachOtherRole(child: VertexEntityImpl, next: RelationshipGroup) {
-        val name = child.getProperty<String>(CHILD_TO_PARENT_FIELD) ?: return
-        if (name == next.ownership?.childToParent) return
-        val inverse = checkNotNull(child.getProperty<String>(PARENT_TO_CHILD_FIELD)) {
-            "Incomplete containment hints on ${child.identity}"
-        }
+        val name = child.getProperty<String>(CHILD_TO_PARENT_FIELD)
+        val inverse = child.getProperty<String>(PARENT_TO_CHILD_FIELD)
+        if (name == null && inverse == null) return
+        require(name != null && inverse != null) { "Incomplete containment hints on ${child.identity}" }
         val roles = ParentLinks(inverse, name)
-        val previous = checks.parentGroup(child, roles) ?: scriptGroups.values.firstOrNull {
-            it.ownership == roles && child.schemaClassName in it.primary.use.effectiveSources
+        if (roles == next.ownership) return
+        require(roles.childToParent != next.ownership?.childToParent) {
+            "Containment hints disagree with selected parent role on ${child.identity}"
         }
-        require(previous != null) { "Containment hints disagree with available parent roles on ${child.identity}" }
+        verifyParent(child, roles)
+        val type = checkNotNull(capture.declarations.types[child.schemaClassName] ?: temporaryTypes[child.schemaClassName])
+        val previous = checks.parentGroup(child, roles) ?: run {
+            val boundGroups = scriptGroups.values.filterTo(linkedSetOf()) {
+                it.ownership == roles && type.name in it.primary.use.effectiveSources
+            }
+            check(boundGroups.size <= 1) { "Ambiguous previous parent role on ${child.identity}" }
+            boundGroups.singleOrNull() ?: scriptGroup(historicalCatalog().recoverParent(type.ancestors + type.name, roles))
+        }
+        check(previous.edgeLabels.none { it in protectedHistoricalEdges }) {
+            "Cannot displace a client-owned historical parent role on ${child.identity}"
+        }
         val bound = requireNotNull(bind(previous, create = false)) { "Missing previous parent storage on ${child.identity}" }
+        bound.requireOccupiedParent(child, previous.primary)
         applyEdit(bound, child, null, previous.primary, Edit.SET)
     }
 
@@ -302,7 +320,7 @@ internal class RelationshipOperations(
 
         fun read(row: VertexEntityImpl, end: ExpectedRelationshipBinding): Collection<BoundRelationshipEdge> {
             val roles = group.ownership
-            val edges = if (roles == null) view.readOutgoing(row, end.use.end.slot) else view.outgoing(row, end.use.end.slot)
+            val edges = view.outgoing(row, end.use.end.slot)
             if (roles != null && end === group.primary && edges.isNotEmpty()) verifyParent(row, roles)
             // Current pairs are maintained by the writer. A retained inverse might instead have
             // been left behind by a later, independently directed edit.
@@ -317,6 +335,13 @@ internal class RelationshipOperations(
             }
             if (roles != null && end !== group.primary) for (edge in edges) verifyParent(edge.target, roles)
             return edges
+        }
+
+        fun requireOccupiedParent(child: VertexEntityImpl, end: ExpectedRelationshipBinding) {
+            check(view.countUpTo(child, end.use.end.slot, 2) == 1) {
+                "Containment hints disagree with previous parent on ${child.identity}"
+            }
+            read(child, end)
         }
 
         // Peer checks alone miss an orphaned inverse when a directed script cleared the last link.
