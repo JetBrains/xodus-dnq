@@ -28,7 +28,20 @@ import kotlinx.dnq.util.RelationshipPlan
 import kotlinx.dnq.util.verifyParent
 
 /** Which logical opposite, if any, is currently maintained for a physical edge class. */
-private const val OPPOSITE = "dnqOpposite"
+internal const val OPPOSITE = "dnqOpposite"
+
+private fun ExpectedRelationshipBinding.oppositeMetadata(opposite: ExpectedRelationshipBinding): String =
+    "${use.end.declaration.endType}:${opposite.label}"
+
+/** Fresh stores have no predecessor pair. Import validates source reciprocity only when requested. */
+internal fun RelationshipPlan.freshPairingMetadata(): Map<String, String?> = buildMap {
+    for (group in groups) {
+        val first = group.primary
+        val second = group.reciprocal ?: continue
+        put(first.label, first.oppositeMetadata(second))
+        put(second.label, second.oppositeMetadata(first))
+    }
+}
 
 /**
  * Schema metadata, not a record of script execution. A directed release can update one side
@@ -51,8 +64,8 @@ internal fun RelationshipPlan.pairingChanges(
         }
         val left = schema.getClass(first.label)
         val right = schema.getClass(second.label)
-        val forward = "${first.use.end.declaration.endType}:${second.label}"
-        val reverse = "${second.use.end.declaration.endType}:${first.label}"
+        val forward = first.oppositeMetadata(second)
+        val reverse = second.oppositeMetadata(first)
         if (left?.getCustom(OPPOSITE) == forward && right?.getCustom(OPPOSITE) == reverse) continue
         if (left != null && right != null) {
             session.requireReciprocal(first, second, group.ownership)

@@ -40,12 +40,26 @@ import kotlinx.dnq.util.initMetaData
 import java.io.Closeable
 import java.io.File
 import java.nio.file.Path
+import java.util.concurrent.locks.ReentrantLock
 
 object StaticStoreContainer : StoreContainer {
     private var _store: TransientEntityStore? = null
     var dbProvider: YTDBDatabaseProvider? = null
     var db: YouTrackDB? = null
     private val initializingMigratedStore = ThreadLocal<TransientEntityStoreImpl>()
+    private val startup = ReentrantLock()
+
+    internal fun <T> withStartupCustody(requireIdle: Boolean = true, operation: () -> T): T {
+        check(!startup.isHeldByCurrentThread && startup.tryLock()) { "XD-1293: static DNQ startup is already in progress" }
+        try {
+            if (requireIdle) check(_store == null && dbProvider == null && db == null && initializingMigratedStore.get() == null) {
+                "XD-1293: static DNQ container is already in use"
+            }
+            return operation()
+        } finally {
+            startup.unlock()
+        }
+    }
 
     override var store: TransientEntityStore
         get() {
@@ -69,7 +83,7 @@ object StaticStoreContainer : StoreContainer {
         entityStoreName: String,
         databaseType: DatabaseType = DatabaseType.MEMORY,
         configure: YouTrackDBConfigBuilder.() -> Unit = {}
-    ): TransientEntityStoreImpl {
+    ): TransientEntityStoreImpl = withStartupCustody(requireIdle = false) {
         check(databaseType != DatabaseType.DISK || !java.lang.Boolean.getBoolean("dnq.skipSchemaApplication")) {
             "XD-1293: dnq.skipSchemaApplication cannot bypass DISK startup readiness in StaticStoreContainer.init"
         }
@@ -102,7 +116,7 @@ object StaticStoreContainer : StoreContainer {
             db = manager
             dbProvider = provider
             store = runtime
-            return runtime
+            runtime
         } catch (failure: Throwable) {
             try {
                 manager.close()
@@ -149,14 +163,11 @@ object StaticStoreContainer : StoreContainer {
         cleanup: MigrationCleanupPolicy = MigrationCleanupPolicy(),
         autoIndexSimpleProperties: Boolean = YTDBDatabaseParams.defaultAutoIndexSimpleProperties,
         services: (TransientEntityStoreImpl) -> T,
-    ): T {
-        check(_store == null && dbProvider == null && db == null && initializingMigratedStore.get() == null) {
-            "XD-1293: static DNQ container is already in use"
-        }
+    ): T = withStartupCustody {
         val catalog = ScalarMigrationScripts(scripts)
         val capture = XdModel.captureMigrationDeclarations()
         val runner = ScalarMigrationRunner(capture, catalog, mode, cleanup, autoIndex = autoIndexSimpleProperties)
-        return withDiskMigrationTarget(baseDirectory, databaseName, user, password, mode, assurances) { target ->
+        withDiskMigrationTarget(baseDirectory, databaseName, user, password, mode, assurances) { target ->
             runner.prepareForRuntime(target)
             val provider = target.openVerifiedRuntimeProvider()
             Closeable(provider::close).use {

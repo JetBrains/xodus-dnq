@@ -17,49 +17,28 @@ package jetbrains.exodus.migrate
 
 import org.junit.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class MigrationExecutionOptionsTest {
-    private fun assertOptions(batch: String?, validation: String?, expectedBatch: Int, expectedValidation: Boolean) {
-        val properties = mapOf("entitiesPerTransaction" to batch, "validateDataAfterMigration" to validation)
-        val options = MigrationExecutionOptions(properties::get)
-        assertEquals(batch, options.entitiesPerTransactionStr)
-        assertEquals(validation, options.validateDataAfterMigrationStr)
-        assertEquals(expectedBatch, options.entitiesPerTransaction)
-        assertEquals(expectedValidation, options.validateDataAfterMigration)
+    @Test fun `application import defaults retain source comparison without implicit preflight or reciprocal audit`() {
+        val options = XodusImportOptions()
+        assertEquals(100, options.entitiesPerTransaction)
+        assertTrue(options.validateDataAfterMigration)
+        assertFalse(options.preflight)
+        assertFalse(options.skipObsoleteData)
+        assertFalse(options.verifyReciprocalLinks)
     }
 
-    @Test
-    fun `absent properties use defaults`() {
-        assertOptions(null, null, 100, true)
-    }
-
-    @Test
-    fun `custom batch is independent of validation`() {
-        assertOptions("1000", null, 1000, true)
-        assertOptions("1000", "true", 1000, true)
-        assertOptions("1000", "false", 1000, false)
-        assertOptions("1000", "250", 1000, true)
-        assertOptions(null, "250", 100, true)
-    }
-
-    @Test
-    fun `absent and invalid batch use default without changing validation`() {
-        for (batch in listOf(null, "", "invalid", " 250", "250 ", "2147483648", "-2147483649")) {
-            assertOptions(batch, "false", 100, false)
-        }
-    }
-
-    @Test
-    fun `zero negative and integer bounds retain parsed values`() {
-        for ((batch, expected) in listOf("0" to 0, "-7" to -7, "2147483647" to 2147483647, "-2147483648" to -2147483648)) {
-            assertOptions(batch, "false", expected, false)
-        }
-    }
-
-    @Test
-    fun `invalid validation retains strict default without changing batch`() {
-        for (validation in listOf("", "invalid", "FALSE", "TRUE", " false", "false ", "1")) {
-            assertOptions("250", validation, 250, true)
+    @Test fun `batch and independent comparison toggles have explicit values`() {
+        val options = XodusImportOptions(entitiesPerTransaction = 1,
+            validateDataAfterMigration = false, verifyReciprocalLinks = true)
+        assertEquals(1, options.entitiesPerTransaction)
+        assertFalse(options.validateDataAfterMigration)
+        assertTrue(options.verifyReciprocalLinks)
+        for (invalid in listOf(0, -1)) {
+            assertFailsWith<IllegalArgumentException> { XodusImportOptions(entitiesPerTransaction = invalid) }
         }
     }
 }

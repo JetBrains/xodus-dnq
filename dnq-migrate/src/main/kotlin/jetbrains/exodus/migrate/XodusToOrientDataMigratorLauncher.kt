@@ -15,312 +15,123 @@
  */
 package jetbrains.exodus.migrate
 
-import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
-import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProvider
-import jetbrains.exodus.entitystore.youtrackdb.YTDBPersistentEntityStore
-import jetbrains.exodus.entitystore.youtrackdb.YTDBSchemaBuddyImpl
-import jetbrains.exodus.query.metadata.YTDBModelMetaData
 import jetbrains.shaded.exodus.entitystore.PersistentEntityStores
 import jetbrains.shaded.exodus.env.EnvironmentUtil.Companion.newEnvironmentConfig
 import jetbrains.shaded.exodus.env.Environments
-import jetbrains.shaded.exodus.log.BackupMetadata
-import jetbrains.shaded.exodus.log.StartupMetadata
-import mu.KotlinLogging
-import org.apache.commons.io.FileUtils
-import java.io.File
-import kotlin.time.measureTimedValue
+import kotlinx.dnq.migration.FreshImportOptions
+import kotlinx.dnq.migration.FreshImportReport
+import kotlinx.dnq.migration.ImportPreflightReport
+import kotlinx.dnq.migration.Migration
+import kotlinx.dnq.migration.importFreshDisk
+import kotlinx.dnq.migration.preflightFreshImport
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
 
-private val log = KotlinLogging.logger { }
+typealias FreshDiskTarget = kotlinx.dnq.migration.FreshDiskTarget
+typealias XodusImportOptions = FreshImportOptions
 
-/**
- * Configuration for migrating to OrientDB from another system.
- *
- * @param databaseProvider Provides database connections.
- * @param orientConfig Configuration settings specific to the OrientDB database.
- * @param closeOnFinish Flag indicating whether to close the database upon completion of migration.
- */
-data class MigrateToOrientConfig(
-    val databaseProvider: YTDBDatabaseProvider,
-    val orientConfig: YTDBDatabaseParams,
-    val closeOnFinish: Boolean = false
-)
-
-/**
- * Configuration for migrating from Xodus to another system.
- *
- * @param databaseDirectory The directory where the Xodus database is located.
- * @param storeName The name of the store within the Xodus database.
- * @param cipherKey Optional cipher key used for encrypting the database.
- * @param cipherIV The initialization vector used for encryption if a cipher key is provided.
- * @param memoryUsagePercentage Percentage of memory that can be used by the process.
- * @param dropOldDatabaseAfterMigration Flag indicating whether the old database should be deleted after migration.
- */
-data class MigrateFromXodusConfig(
-    val databaseDirectory: String,
+/** Open a quiescent working snapshot; opening Xodus can alter even a preflight snapshot. */
+data class XodusSource(
+    val directory: Path,
     val storeName: String,
-    val cipherKey: String?,
-    val cipherIV: Long,
-    val memoryUsagePercentage: Int,
-    val dropOldDatabaseAfterMigration: Boolean = false
-)
-
-/**
- * Migrates a Xodus database into YouTrackDB.
- *
- * [mapPropertyName] is an identity-defaulted pure, deterministic ordinary-property name mapper.
- * The same function is used for copying and requested checking, including its filtering.
- * Blob, link and type names are unchanged. Per-entity ordinary destination collisions and
- * renamed outputs reaching blob/internal fields refuse even when validation is disabled.
- * Mapping failures propagate and block source cleanup. Partial targets remain ineligible for retry.
- *
- * **XD-1283:** the migrator creates the classes and data but **no indices at all**, so the
- * application's first schema pass builds every index (including each `<class>_localEntityId`)
- * over fully populated classes. The index-mode preflight routes those owners through YTDB's
- * supported non-transactional create-and-fill path, while retaining transactional creation for
- * owners that are empty. This avoids YTDB-1064 without requiring a migration-specific setting.
- */
-class XodusToOrientDataMigratorLauncher(
-    val orient: MigrateToOrientConfig,
-    val xodus: MigrateFromXodusConfig,
-    val validateDataAfterMigration: Boolean,
-    val entitiesPerTransaction: Int,
-    val mapPropertyName: (String) -> String = { it },
+    val proceedDataRestoreAtAnyCost: Boolean = true,
+    val cipherKey: String? = null,
+    val cipherIV: Long = 0,
+    val memoryUsagePercentage: Int = 50,
 ) {
-    fun migrate() = migrate(::cleanUpXodusDB)
+    override fun toString(): String = "XodusSource(directory=$directory, storeName=$storeName)"
+}
 
-    // The cleanup boundary is internal so tests can observe eligibility without moving source files.
-    internal fun migrate(cleanup: (Boolean) -> Unit) = runMigrationLifecycle(
-        closeTarget = if (orient.closeOnFinish) orient.databaseProvider::close else null,
-        cleanup = { cleanup(xodus.dropOldDatabaseAfterMigration) }
-    ) {
-        // 0. Check if migration is already done
-        // 0.0 No xodus directory or empty one -> no migration needed
-        val xodusDir = File(xodus.databaseDirectory)
-        if (!xodusDir.exists() || !xodusDir.isDirectory || xodusDir.list() == null || xodusDir.list()
-                ?.isEmpty() == true || xodusDir.list { _, name -> name.endsWith(".xd", true) }
-                ?.isEmpty() == true
-        ) {
-            log.info { "No xodus database found, migration not needed" }
-            return@runMigrationLifecycle false
-        }
-        // Inspect before source startup and before any migration-owned preparation.
-        val dbProvider = orient.databaseProvider
-        val dbName = orient.orientConfig.databaseName
-        dbProvider.withSession(XodusMigrationTargetFreshness::inspect)
+/** Copy and baseline committed, but releasing the source failed. Reopen, do not reimport. */
+class XodusImportReleaseException(val report: FreshImportReport, cause: Throwable) :
+    IllegalStateException("Xodus import baseline committed but source release failed", cause)
 
-
-        // 2. Where we migrate the data from
-
-        // 2.1 Create PersistentEntityStoreImpl
-        log.info { "2. Open Xodus" }
-        val env = own(Environments.newInstance(xodus.databaseDirectory, newEnvironmentConfig {
-            isLogProceedDataRestoredAtAnyCost = true
-            isGcEnabled = false
-            if (xodus.cipherKey != null) {
-                setCipherId("jetbrains.exodus.crypto.streamciphers.JBChaChaStreamCipherProvider")
-                setCipherKey(xodus.cipherKey)
-                cipherBasicIV = xodus.cipherIV
-            } else {
-                require(cipherKey == null) { "Provided Xodus cipherKey is null, but there is not null cipherKey in the default config. Most probably, somebody again left a cipherKey in the gradle config. Delete it or nothing will work." }
-            }
-            memoryUsagePercentage = xodus.memoryUsagePercentage
-        })) { it.close() }
-        val xEntityStore = own(PersistentEntityStores.newInstance(env, xodus.storeName)) { it.close() }
-
-        // 1.2 Create OModelMetadata
-        // it is important to disable autoInitialize for the schemaBuddy,
-        // dataMigrator does not like anything existing in the database before it migrated the data
-        val schemaBuddy = YTDBSchemaBuddyImpl(dbProvider, autoInitialize = false)
-        val oModelMetadata = YTDBModelMetaData(dbProvider, schemaBuddy)
-
-        // 1.3 Create OPersistentEntityStore
-        // it is important to pass the oModelMetadata to the entityStore as schemaBuddy.
-        // it (oModelMetadata) must handle all the schema-related logic.
-        val oEntityStore = own(YTDBPersistentEntityStore(dbProvider, dbName, schemaBuddy = oModelMetadata)) {
-            it.close()
-        }
-
-        // 1.4 Create TransientEntityStore
-        // val oTransientEntityStore = TransientEntityStoreImpl(oModelMetadata, oEntityStore)
-
-        run {
-            xEntityStore.withReadonlyTx { tx ->
-                require(tx.entityTypes.size > 0) { "The Xodus database contains 0 entity types. Looks like a misconfiguration." }
-            }
-
-            // 3. Migrate the data
-            val (migrateDataStats, migrateDataDuration) = measureTimedValue {
-                XodusToOrientDataMigrator(
-                    xEntityStore,
-                    oEntityStore,
-                    dbProvider,
-                    oModelMetadata,
-                    entitiesPerTransaction,
-                    mapPropertyName = mapPropertyName
-                ).migrate()
-            }
-            dbProvider.withSession {
-                schemaBuddy.initialize(it)
-            }
-
-            // 4. Check data is the same
-            val (checkDataStats, validateDataDuration) = measureTimedValue {
-                if (validateDataAfterMigration) {
-                    checkDataIsSame(
-                        xEntityStore, oEntityStore, migrateDataStats.xEntityIdToOEntityId, mapPropertyName
-                    )
-                } else null
-            }
-            log.info { migrationCompletionMessage(validateDataAfterMigration) }
-            with(migrateDataStats) {
-                log.info {
-                    """
-                Data Migration stats
-                    total duration: $migrateDataDuration
-                        entity classes: $entityClasses
-                        create entity classes duration: $createEntityClassesDuration ${
-                        percent(
-                            createEntityClassesDuration / migrateDataDuration
-                        )
-                    }
-                        
-                        entities: $entities
-                        properties: $properties
-                        blobs: $blobs
-                        transactions: $copyEntitiesPropertiesAndBlobsTransactions
-                        copy entities properties and blobs duration: $copyEntitiesPropertiesAndBlobsDuration ${
-                        percent(
-                            copyEntitiesPropertiesAndBlobsDuration / migrateDataDuration
-                        )
-                    }
-                            create entities duration: $createEntitiesDuration ${percent(createEntitiesDuration / copyEntitiesPropertiesAndBlobsDuration)}
-                            copy properties duration: $copyPropertiesDuration ${percent(copyPropertiesDuration / copyEntitiesPropertiesAndBlobsDuration)}
-                            copy blobs duration: $copyBlobsDuration ${percent(copyBlobsDuration / copyEntitiesPropertiesAndBlobsDuration)}
-                            commits duration: $commitEntitiesPropertiesAndBlobsDuration ${
-                        percent(
-                            commitEntitiesPropertiesAndBlobsDuration / copyEntitiesPropertiesAndBlobsDuration
-                        )
-                    }
-                            single commit duration: ${commitEntitiesPropertiesAndBlobsDuration / copyEntitiesPropertiesAndBlobsTransactions.toInt()}
-
-                        edge classes: $edgeClasses
-                        create edge classes duration: $createEdgeClassesDuration ${percent(createEdgeClassesDuration / migrateDataDuration)}
-                        
-                        processed links: $processedLinks
-                        copied links: $copiedLinks
-                        transactions: $copyLinksTransactions
-                        copy links total duration: $copyLinksTotalDuration ${percent(copyLinksTotalDuration / migrateDataDuration)}
-                            copy links duration: $copyLinksDuration ${percent(copyLinksDuration / copyLinksTotalDuration)}
-                            commits duration: $commitLinksDuration ${percent(commitLinksDuration / copyLinksTotalDuration)}
-                            single commit duration: ${commitLinksDuration / copyLinksTransactions.toInt()}
-            """.trimIndent()
-                }
-            }
-
-            if (checkDataStats != null) {
-                with(checkDataStats) {
-                    log.info {
-                        """
-                        Validation data stats
-                            total duration: $validateDataDuration
-                                check entity types duration: $checkEntityTypesDuration ${
-                            percent(
-                                checkEntityTypesDuration / validateDataDuration
-                            )
-                        }
-                                
-                                check entities duration: $checkEntitiesDuration ${percent(checkEntitiesDuration / validateDataDuration)}
-                                    find entities duration:  $findEntitiesDuration ${percent(findEntitiesDuration / checkEntitiesDuration)}
-                                    check properties duration: $checkPropertiesDuration ${
-                            percent(
-                                checkPropertiesDuration / checkEntitiesDuration
-                            )
-                        }
-                                    check blobs duration: $checkBlobsDuration ${percent(checkBlobsDuration / checkEntitiesDuration)}
-                                    check links duration: $checkLinksDuration ${percent(checkLinksDuration / checkEntitiesDuration)}
-                    """.trimIndent()
-                    }
-                }
-            }
-            true
-        }
+/** The application must register its model before invoking either operation. */
+fun importXodus(
+    source: XodusSource,
+    target: FreshDiskTarget,
+    scripts: List<Migration> = emptyList(),
+    options: XodusImportOptions = XodusImportOptions(),
+    mapPropertyName: (String) -> String = { it },
+): FreshImportReport {
+    val sourcePath = source.directory.toRealPath()
+    val targetBase = target.directory.toRealPath()
+    val targetPath = targetBase.resolve(target.databaseName).normalize()
+    val blobVault = sourcePath.resolve("blobs")
+    val inputs = if (Files.exists(blobVault, LinkOption.NOFOLLOW_LINKS)) listOf(sourcePath, blobVault.toRealPath())
+        else listOf(sourcePath)
+    require(inputs.none { it.startsWith(targetPath) || targetPath.startsWith(it) }) {
+        "Xodus source, blob vault and target paths must not overlap"
     }
-
-    private fun cleanUpXodusDB(delete: Boolean) {
-        val xodusSystemFilenames = hashSetOf(
-            StartupMetadata.ZERO_FILE_NAME,
-            StartupMetadata.FIRST_FILE_NAME,
-            BackupMetadata.BACKUP_METADATA_FILE_NAME,
-            BackupMetadata.START_BACKUP_METADATA_FILE_NAME,
-            "xd.lck"
-        )
-        if (delete) {
-            log.info("Removing blobs...")
-            val blobsDir = File(xodus.databaseDirectory, "blobs")
-            if (blobsDir.exists()) {
-                FileUtils.deleteDirectory(blobsDir)
-            }
-            log.info("Blobs removed")
-
-            log.info("Deleting compactTemp files...")
-            File(xodus.databaseDirectory)
-                .listFiles { file -> file.isDirectory && file.name.startsWith("compactTemp") }
-                ?.forEach { FileUtils.deleteDirectory(it) }
-
-            log.info("Removing text index...")
-            val textIndex = File(xodus.databaseDirectory, "textindex")
-            if (textIndex.exists()) {
-                FileUtils.deleteDirectory(textIndex)
-            }
-            log.info("Text index removed...")
-
-            log.info("Cleanup xd files...")
-            val dbDirectory = File(xodus.databaseDirectory)
-            if (dbDirectory.exists() && dbDirectory.isDirectory) {
-                dbDirectory.listFiles { file ->
-                    val name = file.name
-                    name.endsWith(".xd") || name.endsWith(".del") || xodusSystemFilenames.contains(name)
-                }?.forEach {
-                    it.delete()
-                }
-            }
-            log.info("DB Files cleanup finished...")
-        } else {
-            log.info("Moving xodus files to backup directory")
-            val newRoot = File(xodus.databaseDirectory, "xodus_backup")
-            log.info("Moving blobs...")
-            val blobsDir = File(xodus.databaseDirectory, "blobs")
-            if (blobsDir.exists() && blobsDir.isDirectory) {
-                FileUtils.moveDirectory(blobsDir, File(newRoot, "blobs"))
-            }
-            log.info("Moving text-index...")
-            val textIndex = File(xodus.databaseDirectory, "textindex")
-            if (textIndex.exists()) {
-                FileUtils.moveDirectory(textIndex, File(newRoot, "textIndex"))
-            }
-
-            log.info("Deleting compactTemp files...")
-            File(xodus.databaseDirectory)
-                .listFiles { file -> file.isDirectory && file.name.startsWith("compactTemp") }
-                ?.forEach { FileUtils.deleteDirectory(it) }
-
-            log.info("Moving xd files...")
-            val dbDirectory = File(xodus.databaseDirectory)
-            if (dbDirectory.exists() && dbDirectory.isDirectory) {
-                dbDirectory.listFiles { file ->
-                    val name = file.name
-                    name.endsWith(".xd") || name.endsWith(".del") || xodusSystemFilenames.contains(name)
-                }?.forEach {
-                    FileUtils.moveFile(it, File(newRoot, it.name))
-                }
-            }
-            log.info("DB files moved")
-        }
+    return withXodusSource(source, mapPropertyName) { adapter ->
+        importFreshDisk(adapter, target, scripts, options)
     }
 }
 
-internal fun migrationCompletionMessage(validated: Boolean): String =
-    if (validated) "Xodus -> OrientDB copy and requested validation completed"
-    else "Xodus -> OrientDB copy completed, validation skipped"
+/** Source-only advisory report; it never creates or grants access to a destination. */
+fun preflightXodus(
+    source: XodusSource,
+    options: XodusImportOptions = XodusImportOptions(),
+    mapPropertyName: (String) -> String = { it },
+): ImportPreflightReport = withXodusSource(source, mapPropertyName) { adapter ->
+    preflightFreshImport(adapter, options)
+}
 
-private fun percent(value: Double): String = "%.${2}f".format(value * 100) + "%"
+private fun <T> withXodusSource(
+    source: XodusSource,
+    mapPropertyName: (String) -> String,
+    action: (XodusToOrientDataMigrator) -> T,
+): T {
+    require(source.storeName.isNotBlank()) { "Xodus store name must not be blank" }
+    require(Files.isDirectory(source.directory, LinkOption.NOFOLLOW_LINKS)) {
+        "Xodus source directory is absent or not a directory: ${source.directory}"
+    }
+    // Reject absent environments before Environments.newInstance can create one.
+    Files.newDirectoryStream(source.directory).use { files ->
+        require(files.any {
+            it.fileName.toString().endsWith(".xd", ignoreCase = true) && Files.isRegularFile(it, LinkOption.NOFOLLOW_LINKS)
+        }) {
+            "Xodus source directory contains no environment log: ${source.directory}"
+        }
+    }
+    val resources = MigrationResources()
+    var failure: Throwable? = null
+    var result: T? = null
+    try {
+        val environment = resources.own(Environments.newInstance(source.directory.toString(), newEnvironmentConfig {
+            isLogProceedDataRestoredAtAnyCost = source.proceedDataRestoreAtAnyCost
+            isGcEnabled = false
+            if (source.cipherKey != null) {
+                setCipherId("jetbrains.exodus.crypto.streamciphers.JBChaChaStreamCipherProvider")
+                setCipherKey(source.cipherKey)
+                cipherBasicIV = source.cipherIV
+            } else {
+                require(cipherKey == null) { "Unexpected Xodus cipher key in environment defaults" }
+            }
+            memoryUsagePercentage = source.memoryUsagePercentage
+        })) { it.close() }
+        val transaction = environment.beginReadonlyTransaction()
+        try {
+            require(environment.storeExists("${source.storeName}.entity.types", transaction)) {
+                "Xodus named store is absent: ${source.storeName}"
+            }
+        } finally {
+            transaction.abort()
+        }
+        val store = resources.own(PersistentEntityStores.newInstance(environment, source.storeName)) { it.close() }
+        store.withReadonlyTx { tx ->
+            require(tx.entityTypes.isNotEmpty()) { "Xodus named store has no entity types: ${source.storeName}" }
+        }
+        result = action(XodusToOrientDataMigrator(store, mapPropertyName))
+    } catch (problem: Throwable) {
+        failure = problem
+    }
+    resources.release(failure)?.let {
+        val completed = result as? FreshImportReport
+        if (failure == null && completed?.baselineCommitted == true) throw XodusImportReleaseException(completed, it)
+        throw it
+    }
+    @Suppress("UNCHECKED_CAST")
+    return result as T
+}

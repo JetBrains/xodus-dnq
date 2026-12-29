@@ -46,6 +46,8 @@ import jetbrains.exodus.util.UTFUtil
 import mu.KLogging
 import org.apache.tinkerpop.gremlin.structure.Direction
 import java.io.ByteArrayInputStream
+import java.io.DataInputStream
+import java.io.EOFException
 import java.io.File
 import java.io.InputStream
 
@@ -64,6 +66,25 @@ open class YTDBVertexEntity(
 
         fun blobHashProperty(propertyName: String) =
             "_$propertyName$STRING_BLOB_HASH_PROPERTY_NAME_SUFFIX"
+
+        /** Decode every modified-UTF chunk; DataInputStream.readUTF rejects incomplete chunks. */
+        private fun decodeBlobStringExact(bytes: ByteArray, length: Int): String = buildString {
+            readTextChunks(bytes, length) { append(it) }
+        }
+
+        /** Compute String.hashCode over the decoded contents without retaining the whole string. */
+        fun hashBlobStringExact(bytes: ByteArray): Int {
+            var hash = 0
+            readTextChunks(bytes, bytes.size) { chunk -> for (char in chunk) hash = 31 * hash + char.code }
+            return hash
+        }
+
+        private inline fun readTextChunks(bytes: ByteArray, length: Int, read: (String) -> Unit) {
+            if (length == 0) throw EOFException("Missing modified UTF chunk")
+            val stream = ByteArrayInputStream(bytes, 0, length)
+            val input = DataInputStream(stream)
+            while (stream.available() > 0) read(input.readUTF())
+        }
 
         // Backward compatible EntityId
 
@@ -251,7 +272,14 @@ open class YTDBVertexEntity(
     override fun getBlobString(blobName: String): String? {
         requireActiveTx()
         val blob = safeVertex { property<RecordBytes>(blobName) }.orElse(null) ?: return null
-        return UTFUtil.readUTF(ByteArrayInputStream(blob.toStream()))
+        val bytes = blob.toStream()
+        // Older DNQ writes stored the full backing buffer, but tracked the encoded length in the size field.
+        val encoded = getBlobSize(blobName)
+        if (encoded == -1L || encoded == bytes.size.toLong()) return decodeBlobStringExact(bytes, bytes.size)
+        check(encoded in 0 until bytes.size.toLong() && (encoded.toInt() until bytes.size).all { bytes[it] == 0.toByte() }) {
+            "Invalid TEXT length for $blobName"
+        }
+        return decodeBlobStringExact(bytes, encoded.toInt())
     }
 
     override fun setBlob(blobName: String, file: File) {
@@ -264,7 +292,6 @@ open class YTDBVertexEntity(
     override fun setBlobString(blobName: String, blobString: String): Boolean {
         requireActiveWritableTransaction()
 
-        // toByteArray() will not copy data
         val baos = LightByteArrayOutputStream(blobString.length)
         UTFUtil.writeUTF(baos, blobString)
 
@@ -279,7 +306,9 @@ open class YTDBVertexEntity(
             safeVertex { removeProperty(blobName) }
         }
 
-        val oBlob = store.requireActiveTransaction().newBlob(baos.toByteArray())
+        val buffer = baos.toByteArray()
+        val bytes = if (buffer.size == baos.size()) buffer else buffer.copyOf(baos.size())
+        val oBlob = store.requireActiveTransaction().newBlob(bytes)
         safeVertex { property(blobName, oBlob) }
         safeVertex { property(blobHashProperty(blobName), blobString.hashCode()) }
         safeVertex { property(blobSizeProperty(blobName), baos.size().toLong()) }

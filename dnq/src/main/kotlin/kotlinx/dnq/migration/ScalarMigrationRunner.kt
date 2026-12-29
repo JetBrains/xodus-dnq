@@ -328,14 +328,6 @@ internal class ScalarMigrationRunner(
         if (duplicate != null) throw duplicate
     }
 
-    private fun verifySetIndex(session: DatabaseSessionEmbedded, request: DeferredIndex) {
-        val index = checkNotNull(session.sharedContext.indexManager.getIndex(session, request.indexName))
-        val definition = index.definition
-        check(definition?.className == request.ownerVertexName && index.type == SchemaClass.INDEX_TYPE.NOTUNIQUE.name &&
-            !index.isRebuilding && definition.isAutomatic && definition.properties.singleOrNull() == request.properties.single()
-        ) { "Incompatible set index ${request.indexName}" }
-    }
-
     /** Called only after every requested backing is ready. */
     fun admitNativeLookup(store: YTDBPersistentEntityStore) {
         indexes?.let { store.admitNativeLinkIndexLookups(it.lookups) }
@@ -352,10 +344,10 @@ internal class ScalarMigrationRunner(
         target.inTransaction { session ->
             session.createFreshSchema(schema, types.values)
         }
-        indexes?.let { plan -> target.withSession { plan.createMissing(it, plan.names) } }
+        target.buildFreshIndexes(schema)
         // Do not publish a baseline until all of its application backings are confirmed.
         target.inTransaction { session ->
-            indexes?.inspect(session, allowMissing = false, ignoredIndexes = schema.setIndexes.keys)
+            session.confirmFreshApplicationIndexes(schema)
             scripts.initializeNewDatabase(session)
         }
     }
@@ -397,27 +389,25 @@ internal class ScalarMigrationRunner(
         return missing
     }
 
-    private fun verifyEdgeIndex(session: DatabaseSessionEmbedded, edge: String) {
-        val indexName = legacyIndexName(edge, EDGE_KEYS, unique = true)
-        val index = session.sharedContext.indexManager.getIndex(session, indexName)
-        val definition = index?.definition
-        check(index?.type == SchemaClass.INDEX_TYPE.UNIQUE.name && definition?.className == edge &&
-            definition.properties == EDGE_FIELDS && definition.types.size == EDGE_FIELDS.size &&
-            definition.types.all { it == PropertyTypeInternal.LINK }) {
-            "XD-1293: missing or incompatible DNQ relationship index $indexName"
-        }
-    }
-
     private companion object {
         val APPLICATION_INDEX_TYPES = setOf(SchemaClass.INDEX_TYPE.UNIQUE.name, SchemaClass.INDEX_TYPE.NOTUNIQUE.name)
-        val EDGE_FIELDS = listOf(Edge.DIRECTION_IN, Edge.DIRECTION_OUT)
-        val EDGE_KEYS = EDGE_FIELDS.toSet()
     }
 }
 
 internal fun <T> DiskMigrationTarget.inTransaction(operation: (DatabaseSessionEmbedded) -> T): T =
-    withSession { session ->
-        val tx = session.begin()
+    inTransaction(operation) { it }
+
+internal fun <T, R> DiskMigrationTarget.inTransaction(operation: (DatabaseSessionEmbedded) -> T, committed: (T) -> R): R =
+    ownedTransaction(readOnly = false, operation, committed)
+
+internal fun <T> DiskMigrationTarget.readTransaction(operation: (DatabaseSessionEmbedded) -> T): T =
+    ownedTransaction(readOnly = true, operation) { it }
+
+private fun <T, R> DiskMigrationTarget.ownedTransaction(
+    readOnly: Boolean, operation: (DatabaseSessionEmbedded) -> T, committed: (T) -> R,
+): R = withSession { session ->
+        if (readOnly) session.beginReadOnly() else session.begin()
+        val tx = session.activeTransaction
         val result = try {
             val originalOperation = tx.atomicOperation
             fun requireOwner() {
@@ -432,7 +422,7 @@ internal fun <T> DiskMigrationTarget.inTransaction(operation: (DatabaseSessionEm
             requireOwner()
             val result = operation(session)
             requireOwner()
-            tx.commit()
+            if (readOnly) tx.rollback() else tx.commit()
             result
         } catch (failure: Throwable) {
             // Never finish a replacement transaction and never retry a script or uncertain commit.
@@ -446,5 +436,5 @@ internal fun <T> DiskMigrationTarget.inTransaction(operation: (DatabaseSessionEm
             throw failure
         }
         check(session.activeTransactionOrNull == null) { "XD-1293: startup transaction did not finish" }
-        result
+        committed(result)
     }

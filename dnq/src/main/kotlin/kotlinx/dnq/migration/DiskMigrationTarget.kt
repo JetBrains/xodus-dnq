@@ -145,6 +145,11 @@ internal fun <T> withDiskMigrationTarget(
     }
 }
 
+/** This scope alone grants fresh import authority: it neither accepts an opened target nor retries. */
+internal fun <T> withFreshDiskImportTarget(request: FreshDiskTarget, import: (DiskMigrationTarget) -> T): T =
+    withDiskMigrationTarget(request.directory, request.databaseName, request.user, request.password,
+        DiskStartupMode.CREATE_ONLY, request.assurances, import)
+
 private fun Path.attributesOrNull(): BasicFileAttributes? = try {
     Files.readAttributes(this, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
 } catch (_: NoSuchFileException) {

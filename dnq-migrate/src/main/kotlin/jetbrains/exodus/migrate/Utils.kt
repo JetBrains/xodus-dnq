@@ -15,12 +15,10 @@
  */
 package jetbrains.exodus.migrate
 
-import jetbrains.exodus.entitystore.youtrackdb.YTDBPersistentEntityStore
-import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransaction
 import jetbrains.shaded.exodus.entitystore.PersistentEntityStore
 import jetbrains.shaded.exodus.entitystore.StoreTransaction
 
-/** Releases owned resources in reverse acquisition order and keeps every failure observable. */
+/** Releases owned handles in reverse order while retaining every failure. */
 internal class MigrationResources {
     private val releases = ArrayDeque<() -> Unit>()
 
@@ -43,49 +41,18 @@ internal class MigrationResources {
     }
 }
 
-/** A no-op returns false. Only successful work followed by successful release permits cleanup. */
-internal fun runMigrationLifecycle(
-    closeTarget: (() -> Unit)?,
-    cleanup: () -> Unit,
-    work: MigrationResources.() -> Boolean
-) {
-    val resources = MigrationResources()
-    if (closeTarget != null) resources.own(closeTarget) { it() }
-    var completed = false
-    var failure: Throwable? = null
-    try {
-        completed = resources.work()
-    } catch (primary: Throwable) {
-        failure = primary
-    }
-    resources.release(failure)?.let { throw it }
-    if (completed) cleanup()
-}
-
 fun <R> PersistentEntityStore.withReadonlyTx(block: (StoreTransaction) -> R): R {
-    val tx = this.beginReadonlyTransaction()
+    val tx = beginReadonlyTransaction()
     try {
         val result = block(tx)
         tx.abort()
         return result
-    } catch (e: Throwable) {
-        if (!tx.isFinished) {
+    } catch (error: Throwable) {
+        if (!tx.isFinished) try {
             tx.abort()
+        } catch (abortFailure: Throwable) {
+            if (abortFailure !== error) error.addSuppressed(abortFailure)
         }
-        throw e
-    }
-}
-
-fun <R> YTDBPersistentEntityStore.withReadonlyTx(block: (YTDBStoreTransaction) -> R): R {
-    val tx = this.beginReadonlyTransaction()
-    try {
-        val result = block(tx)
-        tx.abort()
-        return result
-    } catch (e: Throwable) {
-        if (!tx.isFinished) {
-            tx.abort()
-        }
-        throw e
+        throw error
     }
 }

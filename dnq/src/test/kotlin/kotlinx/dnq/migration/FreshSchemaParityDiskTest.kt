@@ -69,7 +69,7 @@ class FreshSchemaParityDiskTest : SchemaEvolutionTestBase() {
                     property.isMandatory, property.isNotNull, property.min, property.max)
             }.sortedBy { it.name })
         }
-        assertEquals(setOf("localEntityId", "title", "note", "rank", "tags", "payload"),
+        assertEquals(setOf("localEntityId", "title", "note", "rank", "tags", "payload", "_payload_blob_size"),
             classes.getValue("ParityRoot").properties.mapTo(hashSetOf()) { it.name })
         assertEquals(setOf("score", "out_ParityLeaf__group_link", "in_ParityGroup__leaf_link"),
             classes.getValue("ParityLeaf").properties.mapTo(hashSetOf()) { it.name })
@@ -95,6 +95,7 @@ class FreshSchemaParityDiskTest : SchemaEvolutionTestBase() {
         assertEquals(PropertyType.EMBEDDEDSET, classes.getValue("ParityRoot").property("tags").type)
         assertEquals(PropertyType.STRING, classes.getValue("ParityRoot").property("tags").linkedType)
         assertEquals(PropertyType.LINK, classes.getValue("ParityRoot").property("payload").type)
+        assertEquals(PropertyType.LONG, classes.getValue("ParityRoot").property("_payload_blob_size").type)
         assertEquals(PropertyType.INTEGER, classes.getValue("ParityLeaf").property("score").type)
         assertEquals(true, classes.getValue("ParityLeaf").property("score").mandatory)
         assertEquals(true, classes.getValue("ParityLeaf").property("score").notNull)

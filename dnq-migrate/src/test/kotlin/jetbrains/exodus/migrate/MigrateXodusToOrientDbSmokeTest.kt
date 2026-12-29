@@ -15,173 +15,180 @@
  */
 package jetbrains.exodus.migrate
 
-import YTDBDatabaseProviderFactory
-import YouTrackDBFactory
-import com.jetbrains.youtrackdb.api.DatabaseType
-import com.jetbrains.youtrackdb.internal.core.db.record.record.Direction
-import com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex
-import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
-import jetbrains.exodus.TestUtil
-import jetbrains.exodus.entitystore.youtrackdb.*
-import jetbrains.exodus.query.metadata.*
-import jetbrains.shaded.exodus.entitystore.PersistentEntityStoreImpl
-import jetbrains.shaded.exodus.entitystore.PersistentEntityStores
+import kotlinx.dnq.migration.DiskStartupMode
+import kotlinx.dnq.migration.ImportCheckStatus
+import kotlinx.dnq.migration.MigrationScript
+import com.jetbrains.youtrackdb.internal.core.id.RecordIdInternal
+import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
+import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
+import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity
+import jetbrains.shaded.exodus.bindings.ComparableSet
+import kotlinx.dnq.query.eq
+import kotlinx.dnq.query.filter
+import kotlinx.dnq.query.toList
+import kotlinx.dnq.store.container.StaticStoreContainer
+import org.junit.Rule
 import org.junit.Test
-import java.io.File
+import org.junit.rules.TemporaryFolder
 import kotlin.test.assertEquals
+import kotlin.test.assertFails
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class MigrateXodusToOrientDbSmokeTest {
+    @get:Rule val temporary = TemporaryFolder()
 
-    @Test
-    fun `migrate data and schema from Xodus to OrientDB`() {
-
-        // 1. Where we migrate the data to
-
-        // 1.1 Create ODatabaseProvider
-        // params you need to provide through configs
-        val username = "admin"
-        val password = "password"
-        val dbName = "testDB"
-
-        // XD-1283: migration is index-after-data by construction. The index-mode preflight
-        // routes populated owners through the supported non-transactional create-and-fill path.
-        val params = YTDBDatabaseParams.builder()
-            .withAppUser(username, password)
-            .withDatabaseType(DatabaseType.MEMORY)
-            .withDatabasePath("")
-            .withDatabaseName("MEMORY")
-            .build()
-
-        val db = YouTrackDBFactory.createEmbedded(params) as YouTrackDBImpl
-        db.create(dbName, DatabaseType.MEMORY, username, password, "admin")
-        // create a provider
-        val dbProvider = YTDBDatabaseProviderFactory.createProvider(params, db)
-
-        // 1.2 Create OModelMetadata
-        // it is important to disable autoInitialize for the schemaBuddy,
-        // dataMigrator does not like anything existing in the database before it migrated the data
-        val oModelMetadata = YTDBModelMetaData(dbProvider, YTDBSchemaBuddyImpl(dbProvider, autoInitialize = false))
-
-        // 1.3 Create OPersistentEntityStore
-        // it is important to pass the oModelMetadata to the entityStore as schemaBuddy.
-        // it (oModelMetadata) must handle all the schema-related logic.
-        val oEntityStore = YTDBPersistentEntityStore(dbProvider, dbName, schemaBuddy = oModelMetadata)
-
-        // 1.4 Create TransientEntityStore
-        // val oTransientEntityStore = TransientEntityStoreImpl(oModelMetadata, oEntityStore)
-
-
-        // 2. Where we migrate the data from
-
-        // 2.1 Create PersistentEntityStoreImpl
-        val fromDatabaseFolder = File(TestUtil.createTempDir().absolutePath)
-        val xEntityStore = PersistentEntityStores.newInstance(fromDatabaseFolder)
-        // for the test purposes
-        val entities = xEntityStore.createTestData()
-
-
-        // 3. Migrate the data
-        migrateDataFromXodusToOrientDb(xEntityStore, dbProvider)
-
-
-        // 4. Initialize the schema
-        // initMetaData(XdModel.hierarchy, oTransientEntityStore)
-        // we do not have here neither TransientEntityStore nor initMetaData(...),
-        // so we will apply the schema directly
-        oModelMetadata.createTestSchema()
-        oModelMetadata.prepare()
-
-        // quick validations
-        oEntityStore.checkContainsAllTheEntities(entities)
-        oEntityStore.checkLinksWork()
-        dbProvider.checkSchemaCreated()
-
-        // cleanup
-        xEntityStore.close()
-        fromDatabaseFolder.deleteRecursively()
-        db.close()
-    }
-
-    private fun YTDBPersistentEntityStore.checkContainsAllTheEntities(entities: PileOfEntities) {
-        executeInTransaction { tx ->
-            (tx as YTDBStoreTransaction).assertOrientContainsAllTheEntities(entities)
-        }
-    }
-
-    private fun YTDBDatabaseProvider.checkSchemaCreated() {
-        withSession { session ->
-            val type1 = session.schema.getClass("type1")!!
-            val type2 = session.schema.getClass("type2")!!
-
-            assertTrue(type1.existsProperty("prop4"))
-            assertTrue(type1.existsProperty(Vertex.getEdgeLinkFieldName(Direction.IN, "link1".asEdgeClass)))
-            assertTrue(type1.existsProperty(Vertex.getEdgeLinkFieldName(Direction.OUT, "link1".asEdgeClass)))
-
-            assertTrue(type2.existsProperty("pop4"))
-            assertTrue(type2.existsProperty(Vertex.getEdgeLinkFieldName(Direction.OUT, "link1".asEdgeClass)))
-        }
-    }
-
-    private fun YTDBPersistentEntityStore.checkLinksWork() {
-        executeInTransaction { tx ->
-            for (entity in tx.getAll("type2")) {
-                if (entity.getProperty("id") == 7) {
-                    val targetEntity = entity.getLink("link1")!!
-
-                    assertEquals(6, targetEntity.getProperty("id"))
-                    assertEquals("type1", targetEntity.type)
+    @Test fun `shaded Xodus rows links payloads and sets survive DISK import and cold reopen`() =
+        withImportModel(ImportedItem, ImportedExtra) {
+            ApplicationImportFixture(temporary).use { f ->
+                f.write { tx ->
+                    val first = tx.newEntity("Item")
+                    val second = tx.newEntity("Item")
+                    first.setProperty("title", "original")
+                    first.setProperty("count", 42)
+                    first.setProperty("enabled", false)
+                    first.setProperty("tags", ComparableSet(setOf("red", "blue")))
+                    first.setBlobString("text", "a\u0000Ω and some more text")
+                    first.setBlob("binary", byteArrayOf(0, 1, -1, 42).inputStream())
+                    first.addLink("next", second)
+                    second.setProperty("title", "destination")
                 }
-            }
-            for (entity in tx.getAll("type1")) {
-                if (entity.getProperty("id") == 6) {
-                    val targetEntity = entity.getLink("link1")!!
-
-                    assertEquals(2, targetEntity.getProperty("id"))
-                    assertEquals("type1", targetEntity.type)
+                val report = f.import(XodusImportOptions(entitiesPerTransaction = 1, autoIndexSimpleProperties = false))
+                assertEquals(2L, report.rows)
+                assertEquals(1L, report.edges)
+                assertEquals(2L, report.vertexBatches)
+                assertEquals(ImportCheckStatus.PASSED, report.comparison)
+                assertTrue(report.baselineCommitted)
+                f.assertSourceRemains()
+                f.withRuntime { store ->
+                    StaticStoreContainer.dbProvider!!.withSession { session ->
+                        session.beginReadOnly()
+                        try {
+                            val item = session.schema.getClass("Item")!!
+                            assertTrue(item.getProperty(YTDBVertexEntity.blobSizeProperty("binary")) != null)
+                            assertTrue(item.getProperty(YTDBVertexEntity.blobSizeProperty("text")) != null)
+                            assertTrue(item.getProperty(YTDBVertexEntity.blobHashProperty("text")) != null)
+                            assertTrue(item.getProperty("out_Item__next_link") != null)
+                            assertFalse(item.getProperty("out_Item__next_link")!!.isMandatory)
+                            val id = session.query("select @rid as rid from Item where title = 'original'").use {
+                                it.next().getProperty<RID>("rid")!!
+                            }
+                            val row = session.activeTransaction.loadVertex(id) as EntityImpl
+                            val bytes = session.storage.readRecord(row.identity as RecordIdInternal,
+                                session.activeTransaction.atomicOperation).toRawBuffer().buffer()
+                            val names = session.serializer.getFieldNames(session, row, bytes).toSet()
+                            val expected = setOf("localEntityId", "title", "count", "enabled", "tags",
+                                "binary", "text", YTDBVertexEntity.blobSizeProperty("binary"),
+                                YTDBVertexEntity.blobSizeProperty("text"),
+                                YTDBVertexEntity.blobHashProperty("text"), "out_Item__next_link")
+                            assertTrue(names.containsAll(expected), "Physical row lacks declared fields: ${expected - names}")
+                            val raw = bytes.toString(Charsets.ISO_8859_1)
+                            for (name in expected - "text") {
+                                assertFalse(name in raw, "Physical row contains literal field key $name")
+                            }
+                        } finally { session.activeTransaction.rollback() }
+                    }
+                    store.transactional(readonly = true) {
+                        val rows = ImportedItem.all().toList()
+                        assertEquals(2, rows.size)
+                        val first = rows.single { it.title == "original" }
+                        assertEquals(42, first.count)
+                        assertEquals(false, first.enabled)
+                        assertEquals(setOf("red", "blue"), first.tags.toSet())
+                        assertTrue(first.binary!!.readBytes().contentEquals(byteArrayOf(0, 1, -1, 42)))
+                        assertEquals("a\u0000Ω and some more text", first.text)
+                        assertEquals("destination", first.next?.title)
+                        assertEquals(first, ImportedItem.filter { it.title eq "original" }.toList().single())
+                    }
+                }
+                f.withRuntime { store ->
+                    store.transactional { ImportedItem.all().toList().single { it.title == "original" }.text = "updated" }
+                    store.transactional(readonly = true) {
+                        assertEquals("updated", ImportedItem.all().toList().single { it.title == "original" }.text)
+                    }
+                    StaticStoreContainer.dbProvider!!.withSession { session ->
+                        val tx = session.begin()
+                        val control = tx.newVertex("V")
+                        control.setProperty("controlLiteralKey", "unrelated value")
+                        tx.commit()
+                        session.beginReadOnly()
+                        try {
+                            val row = session.activeTransaction.loadVertex(control.identity) as EntityImpl
+                            val bytes = session.storage.readRecord(row.identity as RecordIdInternal,
+                                session.activeTransaction.atomicOperation).toRawBuffer().buffer()
+                            assertTrue("controlLiteralKey" in bytes.toString(Charsets.ISO_8859_1),
+                                "Unbound control must contain its literal key in the pinned encoder")
+                        } finally { session.activeTransaction.rollback() }
+                    }
                 }
             }
         }
-    }
 
-    private fun YTDBModelMetaData.createTestSchema() {
-        entity("type1") {
-            property("prop1", "string")
-            property("prop2", "boolean")
-            property("prop3", "double")
-            property("prop4", "string")
+    @Test fun `empty source entity is retained with exact ID and no inferred properties`() =
+        withImportModel(ImportedItem) {
+            ApplicationImportFixture(temporary).use { f ->
+                f.write { tx ->
+                    tx.newEntity("Item")
+                    tx.newEntity("Item").setProperty("title", "populated")
+                }
+                val report = f.import(XodusImportOptions(entitiesPerTransaction = 1,
+                    validateDataAfterMigration = false, autoIndexSimpleProperties = false))
+                assertEquals(2L, report.rows)
+                assertEquals(2L, report.vertexBatches)
+                assertEquals(ImportCheckStatus.SKIPPED, report.comparison)
+                f.withRuntime { store -> store.transactional(readonly = true) {
+                    val rows = ImportedItem.all().toList()
+                    assertEquals(2, rows.size)
+                    assertEquals(setOf(0L, 1L), rows.map { it.entity.id.localId }.toSet())
+                    assertEquals(null, rows.single { it.entity.id.localId == 0L }.title)
+                    assertEquals("populated", rows.single { it.entity.id.localId == 1L }.title)
+                } }
+            }
         }
-        entity("type2") {
-            property("pop1", "string")
-            property("pop2", "boolean")
-            property("pop3", "double")
-            property("pop4", "string")
+
+    @Test fun `baseline records supplied scripts without running them and later script runs once`() =
+        withImportModel(ImportedItem) {
+            ApplicationImportFixture(temporary).use { f ->
+                f.write { it.newEntity("Item").setProperty("title", "before") }
+                val baseline = MigrationScript("historical") { error("Historical script must not execute during import") }
+                assertTrue(f.import(scripts = listOf(baseline)).baselineCommitted)
+                f.withRuntime(listOf(baseline)) { store ->
+                    store.transactional(readonly = true) {
+                        assertEquals("before", ImportedItem.all().toList().single().title)
+                    }
+                }
+                val upgrade = MigrationScript("later") {
+                    rows("Item").single().writeText("title", "after")
+                }
+                repeat(2) {
+                    f.withRuntime(listOf(baseline, upgrade)) { store ->
+                        store.transactional(readonly = true) {
+                            assertEquals("after", ImportedItem.all().toList().single().title)
+                        }
+                    }
+                }
+            }
         }
 
-        association("type1","link1", "type1", AssociationEndCardinality._0_n)
-        association("type2","link1", "type1", AssociationEndCardinality._0_n)
-    }
-
-    private fun PersistentEntityStoreImpl.createTestData(): PileOfEntities {
-        val entities = pileOfEntities(
-            eProps("type1", 1, "prop1" to "one", "prop2" to true, "prop3" to 1.1),
-            eProps("type1", 2, "prop1" to "two", "prop2" to true, "prop3" to 2.2),
-            eProps("type1", 3, "prop1" to "three", "prop2" to true, "prop3" to 3.3),
-
-            eProps("type2", 2, "pop1" to "four", "pop2" to true, "pop3" to 2.2),
-            eProps("type2", 4, "pop1" to "five", "pop2" to true, "pop3" to 3.3),
-            eProps("type2", 5, "pop1" to "six", "pop2" to true, "pop3" to 4.4),
-
-            eLinks("type1", 6,
-                Link("link1", "type1", 2)
-            ),
-            eLinks("type2", 7,
-                Link("link1", "type1", 6),
-            )
-        )
-        computeInTransaction { tx ->
-            tx.createEntities(entities)
+    @Test fun `failed late copy cannot publish history or open as initialized`() = withImportModel(ImportedItem) {
+        ApplicationImportFixture(temporary).use { f ->
+            f.write { tx ->
+                tx.newEntity("Item").setProperty("title", "committed first")
+                tx.newEntity("Item").setProperty("unknown", "never declare from Xodus")
+            }
+            assertFails {
+                f.import(XodusImportOptions(entitiesPerTransaction = 1, autoIndexSimpleProperties = false))
+            }
+            f.assertSourceRemains()
+            assertTrue(java.nio.file.Files.exists(f.targetPath), "Earlier committed batches must remain for diagnosis")
+            var services = false
+            assertFails { f.withRuntime { services = true } }
+            assertFalse(services)
+            assertFails {
+                StaticStoreContainer.withMigratedDiskStore(f.targetDirectory, f.databaseName, "admin", "password",
+                    DiskStartupMode.CREATE_ONLY, ApplicationImportFixture.assurances) { services = true }
+            }
+            assertFalse(services)
         }
-        return entities
     }
 }
