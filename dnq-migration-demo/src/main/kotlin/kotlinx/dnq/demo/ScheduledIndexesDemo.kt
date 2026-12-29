@@ -25,7 +25,7 @@ import kotlinx.dnq.migration.DiskStartupMode.MIGRATE_EXISTING
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.migration.directed
-import kotlinx.dnq.migration.requiredOne
+import kotlinx.dnq.migration.link1
 import kotlinx.dnq.query.and
 import kotlinx.dnq.query.eq
 import kotlinx.dnq.query.filter
@@ -42,7 +42,7 @@ private const val ASSIGN = "assign-project-and-scope"
 private const val REPAIR = "split-project-scope"
 private const val REVIEW_INDEX = "Issue_out_Issue__reviewer_link_scope_unique"
 private const val PROJECT_INDEX = "Issue_out_Issue__project_link_scope_unique"
-private val projectLink = directed(requiredOne("Issue", "project"), "Project")
+private val projectLink = directed(link1("Issue", "project"), "Project")
 
 internal fun runScheduledIndexesDemo(base: Path, phase: IndexRecoveryPhase) {
     XdModel.registerNodes(Reviewer, IndependentLinkProject)

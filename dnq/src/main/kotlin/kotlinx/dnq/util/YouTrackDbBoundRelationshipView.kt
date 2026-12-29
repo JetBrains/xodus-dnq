@@ -52,6 +52,8 @@ internal class YouTrackDbBoundRelationshipView private constructor(
     val contexts = capture.schemaContexts
     private val binder = YouTrackDbRelationshipOperationBinding(capture, mapping)
     private val selected = selections.associateBy { it.slot }
+    val batchEdits: Boolean get() = ownedSchema != null
+    fun selects(slot: LinkSlotId): Boolean = slot in selected
     private data class Context(val slot: LinkSlotId, val source: String, val target: String?)
     private val bindings = mutableMapOf<Context, Prepared>()
     private val points by lazy(LazyThreadSafetyMode.NONE) { ownedSchema?.points ?: RelationshipPoints(session) }

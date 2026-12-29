@@ -31,7 +31,7 @@ import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.DiskStartupMode.MIGRATE_EXISTING
 import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.migration.directed
-import kotlinx.dnq.migration.optionalOne
+import kotlinx.dnq.migration.link0_1
 import kotlinx.dnq.query.and
 import kotlinx.dnq.query.eq
 import kotlinx.dnq.query.filter
@@ -52,7 +52,7 @@ private const val OBSERVE_BACKFILL = "verify-native-reviewer-population"
 private const val LOCAL_BACKFILL = "set-native-reviewer-links"
 private const val OBSERVE_LOCAL_BACKFILL = "check-local-native-reviewer-links"
 private const val OUTGOING = "out_Issue__reviewer_link"
-private val reviewerLink = directed(optionalOne("Issue", "reviewer"), "Reviewer")
+private val reviewerLink = directed(link0_1("Issue", "reviewer"), "Reviewer")
 private const val ISSUE = "ISSUE-42"
 private const val CLEANUP_ISSUE = "ISSUE-17"
 private const val REMAINING_DUPLICATE = "ISSUE-77"

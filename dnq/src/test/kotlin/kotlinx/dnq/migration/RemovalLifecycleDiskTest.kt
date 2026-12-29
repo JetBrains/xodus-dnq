@@ -47,9 +47,9 @@ class RemovalLifecycleDiskTest : SchemaEvolutionTestBase() {
                 article.xdId
             }
         }
-        val editor = directed(optionalOne("Article", "editor"), "Author")
-        val noteArticle = directed(optionalOne("LegacyNote", "articleRef"), "Article")
-        val (author, works) = bidirectional(optionalOne("Article", "author"), zeroOrMany("Author", "works"))
+        val editor = directed(link0_1("Article", "editor"), "Author")
+        val noteArticle = directed(link0_1("LegacyNote", "articleRef"), "Article")
+        val (author, works) = bidirectional(link0_1("Article", "author"), link0_N("Author", "works"))
         val entered = mutableListOf<String>()
         val publish = MigrationScript("publish") {
             entered += "publish"

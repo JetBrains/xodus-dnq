@@ -61,7 +61,7 @@ class RestoreRetiredRelationshipsDiskTest : SchemaEvolutionTestBase() {
         }
         install(LinkedBoard, LinkedCard)
         val aborted = rejectStart(MIGRATE_EXISTING, listOf(MigrationScript("abort-restoration") {
-            val (board, _) = bidirectional(optionalOne("RestoreCard", "board"), zeroOrMany("RestoreBoard", "cards"))
+            val (board, _) = bidirectional(link0_1("RestoreCard", "board"), link0_N("RestoreBoard", "cards"))
             rows("RestoreCard").single { it.requireText("name") == "first" }.setLink(board, null)
             error("abort restoration after schema preparation")
         }))

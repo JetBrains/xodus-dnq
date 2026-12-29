@@ -81,10 +81,10 @@ class RelationshipMemberSelectionTest {
         }
     }
 
-    @Test fun explicitBaseAndOverridingReferenceReadDifferentPhysicalEdgesOnOneLeaf() = model {
+    @Test fun explicitBaseAndCompatibleOverridingReferencesReadOnePhysicalEdgeOnALeaf() = model {
         val batch = RelationshipMemberSelection.capture(Leaf, listOf(Base::target, Leaf::target, Child::target))
         val ends = batch.bindings.map { it.use.end }
-        assertEquals(listOf("MemberBase", "MemberChild", "MemberChild"), ends.map { it.slot.host })
+        assertEquals(listOf("MemberBase", "MemberBase", "MemberBase"), ends.map { it.slot.host })
         for (end in ends) assertEquals(DeclarationPropertyId(end.slot.host, "target"), end.declaration.property)
         val selections = ends.distinct().map { RelationshipSchemaSelection(it.declaration.property, it.slot) }
         val store = RelationshipCandidateStore(folder.newFolder(), DISK)
@@ -99,21 +99,18 @@ class RelationshipMemberSelectionTest {
                 YouTrackDbRelationshipSchemaPreparation(batch.capture, selections).prepareNewStore(this)
                 val leaf = candidateVertex("MemberLeaf", 1, "leaf")
                 leaf.addEdge(candidateVertex("MemberTarget", 3, "base"), "MemberBase__Same/Name_link")
-                leaf.addEdge(candidateVertex("MemberTarget", 2, "child"), "MemberChild__Same/Name_link")
             }
         }
         store.open(create = false) {
             candidateRead {
                 val leaf = candidateRow("MemberLeaf", "leaf")
                 val base = candidateRow("MemberTarget", "base").identity
-                val child = candidateRow("MemberTarget", "child").identity
                 assertCandidateGraph(batch.capture, selections,
-                    CandidateEdge("MemberBase__Same/Name_link", leaf.identity, base),
-                    CandidateEdge("MemberChild__Same/Name_link", leaf.identity, child))
+                    CandidateEdge("MemberBase__Same/Name_link", leaf.identity, base))
                 val query = YouTrackDbRelationshipQueries(
                     YouTrackDbBoundRelationshipView.prepare(this, batch.capture, selections), batch.capture, selections)
-                assertEquals(listOf(base, child, child), ends.map { query.forward(leaf, it.slot).single().asOId() })
-                assertFailsWith<IllegalStateException> { query.forward(leaf, "Same/Name") }
+                assertEquals(listOf(base, base, base), ends.map { query.forward(leaf, it.slot).single().asOId() })
+                assertEquals(base, query.forward(leaf, "Same/Name").single().asOId())
             }
         }
     }

@@ -33,8 +33,9 @@ internal data class ScriptRelationship(
 ) {
     init {
         require(target.isNotBlank() && (reverse == null || reverse.owner == target)) { "Invalid relationship target [$target]" }
-        require(!aggregation || (forward.cardinality == AssociationEndCardinality._1 &&
-            reverse?.cardinality == AssociationEndCardinality._0_n)) { "Expected a required parent and optional-many children" }
+        require(!aggregation || (!forward.cardinality.isMultiple && reverse != null)) {
+            "An aggregation needs a single parent role and its reciprocal child end"
+        }
     }
 
     fun role(end: ScriptRelationshipEnd) = when {

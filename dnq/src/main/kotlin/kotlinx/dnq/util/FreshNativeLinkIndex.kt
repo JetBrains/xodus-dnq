@@ -65,10 +65,13 @@ internal class NativeLinkIndexes private constructor(
      * Neither selection nor DDL opens a transaction; the caller must inspect the committed
      * catalog once afterward, even if a duplicate fill fails.
      */
-    internal fun createMissing(session: DatabaseSessionEmbedded, missing: Set<String>) {
+    internal fun createMissing(
+        session: DatabaseSessionEmbedded, missing: Set<String>, beforeCreate: (String) -> Unit = {},
+    ) {
         check(!session.isTxActive) { "Non-transactional index creation requires no active transaction" }
         require(names.containsAll(missing)) { "Unknown native index names: ${missing - names}" }
-        phases.createMissing(session, entries.filter { it.name in missing }.map(Entry::definition))
+        val batch = entries.mapNotNullTo(ArrayList(missing.size)) { if (it.name in missing) it.definition else null }
+        phases.createMissing(session, batch, beforeCreate)
     }
 
     /** Metadata only. Independent schema preflight must authorize preparation of any absent or weaker input. */

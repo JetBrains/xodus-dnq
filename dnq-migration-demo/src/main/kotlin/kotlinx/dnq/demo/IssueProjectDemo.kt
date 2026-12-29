@@ -25,8 +25,8 @@ import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.MigrationRows
 import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.migration.bidirectional
-import kotlinx.dnq.migration.optionalOne
-import kotlinx.dnq.migration.zeroOrMany
+import kotlinx.dnq.migration.link0_1
+import kotlinx.dnq.migration.link0_N
 import kotlinx.dnq.query.XdMutableQuery
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink0_1
@@ -44,7 +44,7 @@ private const val OBSERVE = "check-issue-42-move"
 private val seeded = mapOf("ISSUE-17" to TRIAGE, ISSUE to TRIAGE, "ISSUE-99" to DELIVERY)
 private val moved = seeded + (ISSUE to DELIVERY)
 private val projects = listOf(DELIVERY, TRIAGE)
-private val projectMembership = bidirectional(optionalOne("Issue", "project"), zeroOrMany("Project", "issues"))
+private val projectMembership = bidirectional(link0_1("Issue", "project"), link0_N("Project", "issues"))
 
 internal fun runIssueProjectDemo(base: Path, phase: DemoPhase) {
     XdModel.registerNode(Issue)

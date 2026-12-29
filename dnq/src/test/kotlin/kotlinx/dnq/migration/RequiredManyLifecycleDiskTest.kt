@@ -57,7 +57,7 @@ class RequiredManyLifecycleDiskTest : SchemaEvolutionTestBase() {
                 }
             }
         }
-        val required = directed(oneOrMany(SOURCE, STORED), MEMBER)
+        val required = directed(link1_N(SOURCE, STORED), MEMBER)
         val fill = MigrationScript("assign-empty-support-team") {
             val source = rows(SOURCE).single { it.requireText("code") == "empty" }
             val gamma = rows(MEMBER).single { it.requireText("code") == "gamma" }

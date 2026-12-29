@@ -92,7 +92,9 @@ interface MigrationRow {
     /** Remove an obsolete ordinary field after reading it. Never removes a current or client-owned field. */
     fun removeObsoleteValue(name: String)
 
-    /** Delete an obsolete or temporary entity. Never cascades to other entities. */
+    /** Delete a current, obsolete, or temporary entity explicitly. Never cascades to other entities;
+     * required links on surviving peers must be repaired before the batch completes.
+     */
     fun delete()
 
     /** Read this script's declared input; missing or null input fails the attempt. */

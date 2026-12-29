@@ -233,7 +233,8 @@ internal data class CompleteDeclarationCapture(
     val inheritedScalarIndexes: Map<String, List<CapturedInheritedScalarIndex>>,
     val indexKeys: Map<String, List<List<String>>>,
     val indexLinkSlots: Map<IndexFieldAddress, LinkSlotId> = emptyMap(),
-    val originalInheritedGetters: Map<String, Set<ScalarSlotId>> = emptyMap()
+    val originalInheritedGetters: Map<String, Set<ScalarSlotId>> = emptyMap(),
+    val inheritedLinkOrigins: Map<LinkSlotId, LinkSlotId> = emptyMap()
 ) {
     // Only immutable declaration facts are shared. Copies and historical projections
     // have their own topology; session bindings and pending edits stay on the view.
@@ -450,6 +451,13 @@ private class TypeCapture(
         }
     }
 
+    private fun inheritedLinkSlots(nodes: Map<String, XdHierarchyNode>): Map<LinkSlotId, LinkSlotId> = buildMap {
+        for ((name, node) in nodes) for ((key, slot) in node.linkProperties) {
+            val root = node.inheritedLinkOrigin(key, slot) ?: continue
+            put(LinkSlotId(name, key), LinkSlotId(typeName(root), key))
+        }
+    }
+
     fun planLiveIndexes(nodes: Map<String, XdHierarchyNode>, autoIndex: Boolean): DeclarationIndexPlan {
         val natural = nodes.filterValues { it.entityType is XdNaturalEntityType<*> }
         val names = natural.entries.associate { (name, node) ->
@@ -457,6 +465,7 @@ private class TypeCapture(
             node to name
         }
         val indexLinkSlots = LinkedHashMap<IndexFieldAddress, LinkSlotId>()
+        val inheritedSlots = inheritedLinkSlots(natural)
         val types = natural.mapValues { (name, node) ->
             val ancestors = ArrayList<String>()
             val visited = hashSetOf(node)
@@ -471,11 +480,17 @@ private class TypeCapture(
             }
             val indexMembers = indexMembers(node)
             val indexes = indexes(node, name, scalars, indexMembers) { index, position, host, key ->
-                indexLinkSlots[IndexFieldAddress(name, index, position)] = LinkSlotId(names.getValue(host), key)
+                val local = LinkSlotId(names.getValue(host), key)
+                indexLinkSlots[IndexFieldAddress(name, index, position)] = inheritedSlots[local] ?: local
             }
-            DeclarationIndexType(ancestors.asReversed(), scalars.values.toList(),
-                node.linkProperties.mapValues { (key, slot) -> slot.delegate.dbPropertyName ?: key },
-                indexes, indexMembers.map { it.keys })
+            val links = buildMap {
+                for ((key, slot) in node.linkProperties) {
+                    if (inheritedSlots.isEmpty() || LinkSlotId(name, key) !in inheritedSlots) {
+                        put(key, slot.delegate.dbPropertyName ?: key)
+                    }
+                }
+            }
+            DeclarationIndexType(ancestors.asReversed(), scalars.values.toList(), links, indexes, indexMembers.map { it.keys })
         }
         val pins = types.mapValues { (name, type) ->
             captureInheritedScalarIndexes(natural, name, type.ancestors) { types.getValue(it).scalars }
@@ -592,8 +607,38 @@ private class TypeCapture(
             }
             declaration.copy(endpoints = endpoints, installedExtensions = installedExtensions)
         }
+        // Normalize only proven Kotlin overrides that reuse the ancestor's physical slot.
+        // Keep distinct-storage overrides as independent declarations.
+        val inheritedSlots = inheritedLinkSlots(model.hierarchy)
+        val inheritedOrigins = inheritedSlots.entries.associate { (local, root) ->
+            DeclarationPropertyId(local.host, local.key) to DeclarationPropertyId(root.host, root.key)
+        }
+        if (inheritedOrigins.isNotEmpty()) for ((name, type) in types) for (end in type.endpoints) {
+            val origin = inheritedOrigins[end.property] ?: continue
+            val base = types.getValue(origin.owner).endpoints.single { it.property == origin }
+            val normalizedOpposite = end.oppositeProperty?.let { inheritedOrigins[it] ?: it }
+            require(end.databaseName == base.databaseName &&
+                end.oppositeType == base.oppositeType &&
+                normalizedOpposite == base.oppositeProperty?.let { inheritedOrigins[it] ?: it } &&
+                end.cardinality == base.cardinality && end.endType == base.endType &&
+                end.onDelete == base.onDelete && end.onTargetDelete == base.onTargetDelete &&
+                end.oppositeDatabaseNameOverride == base.oppositeDatabaseNameOverride
+            ) { "Incompatible relationship override $name::${end.property.kotlinName} of ${origin.owner}::${origin.kotlinName}" }
+        }
+        val normalized = if (inheritedOrigins.isEmpty()) types else types.mapValues { (_, type) ->
+            if (type.endpoints.none { it.property in inheritedOrigins || it.oppositeProperty in inheritedOrigins }) type
+            else type.copy(endpoints = type.endpoints.mapNotNull { end ->
+                if (end.property in inheritedOrigins) return@mapNotNull null
+                val opposite = end.oppositeProperty?.let(inheritedOrigins::get)
+                if (opposite == null) end else end.copy(oppositeProperty = opposite)
+            })
+        }
+        if (inheritedSlots.isNotEmpty()) {
+            links.keys.removeAll(inheritedSlots.keys)
+            indexLinkSlots.replaceAll { _, slot -> inheritedSlots[slot] ?: slot }
+        }
         val visits = captureVisits(model.plugins, traversal, candidates, names)
-        val natural = types.filterValues { it.registrationCategory == RegistrationCategory.NATURAL }
+        val natural = normalized.filterValues { it.registrationCategory == RegistrationCategory.NATURAL }
         val inheritedScalarIndexes = natural.mapValues { (name, type) ->
             captureInheritedScalarIndexes(model.hierarchy, name, type.ancestors) { types.getValue(it).scalars }
         }
@@ -602,10 +647,12 @@ private class TypeCapture(
             types.getValue(it).scalars
         }
         return CompleteDeclarationCapture(
-            ModelDeclarations(types), Collections.unmodifiableMap(links), visits,
+            ModelDeclarations(normalized), Collections.unmodifiableMap(links), visits,
             Collections.unmodifiableList(model.plugins.map { it.javaClass.name }),
             Collections.unmodifiableMap(scalarInstallers), Collections.unmodifiableMap(inheritedScalarIndexes),
-            Collections.unmodifiableMap(indexKeys), Collections.unmodifiableMap(indexLinkSlots), originalGetters
+            Collections.unmodifiableMap(indexKeys),
+            Collections.unmodifiableMap(indexLinkSlots),
+            originalGetters, Collections.unmodifiableMap(inheritedSlots)
         )
     }
 

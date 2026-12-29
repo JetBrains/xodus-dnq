@@ -24,7 +24,7 @@ import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.migration.directed
-import kotlinx.dnq.migration.optionalOne
+import kotlinx.dnq.migration.link0_1
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink0_1
 import kotlinx.dnq.xdRequiredStringProp
@@ -42,8 +42,8 @@ private const val KAI = "Kai"
 private const val SAM = "Sam"
 private const val CORE = "Core"
 private const val WEB = "Web"
-private val reviewerLink = directed(optionalOne("Issue", "reviewer"), "Reviewer")
-private val projectLink = directed(optionalOne("Issue", "project"), "Project")
+private val reviewerLink = directed(link0_1("Issue", "reviewer"), "Reviewer")
+private val projectLink = directed(link0_1("Issue", "project"), "Project")
 private data class Assignments(val reviewer: String?, val project: String?)
 private val seeded = sortedMapOf(
     "ISSUE-00" to Assignments(null, WEB),

@@ -46,7 +46,7 @@ import kotlin.test.fail
 class HistoricalDirectedMembershipScriptTest {
     @Rule @JvmField val disk = historicalDisk()
 
-    private val watchersLink = directed(zeroOrMany(ISSUE, WATCHERS), WATCHER)
+    private val watchersLink = directed(link0_N(ISSUE, WATCHERS), WATCHER)
     private val capture = candidateCapture(listOf(
         TypeDeclaration(ISSUE, false, emptyList(), NATURAL, endpoints = listOf(
             EndpointDeclaration(DeclarationPropertyId(ISSUE, WATCHERS), WATCHERS, null, WATCHER, null, null,

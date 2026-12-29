@@ -293,22 +293,17 @@ class DeclarationIndexPlanningTest {
         val scalarAddress = IndexFieldAddress("Index_Child", 0, 0)
         val localSlot = LinkSlotId("Index_Child", "target")
         val inheritedSlot = LinkSlotId("Index_Base", "target")
-        for ((slot, routes) in listOf(
-            localSlot to listOf(localLive, local.planIndexes(false)),
-            inheritedSlot to listOf(inheritedLive, inherited.planIndexes(false))
-        )) {
-            for (route in routes) {
-                assertEquals(mapOf(address to slot), route.indexLinkSlots)
-                val visited = mutableListOf<Pair<IndexFieldAddress, LinkSlotId>>()
-                val definition = route.lowerPhysicalIndexes { found, registered ->
-                    visited += found to registered
-                    "candidate"
-                }.single()
-                assertEquals(listOf(address to slot), visited)
-                assertEquals(listOf("code", "candidate"), definition.keys)
-                assertEquals(IndexFieldDeclaration("db_link", false), definition.backing.fields[1].field)
-                assertFalse(definition.backing.fields[1].resolved)
-            }
+        for (route in listOf(localLive, local.planIndexes(false), inheritedLive, inherited.planIndexes(false))) {
+            assertEquals(mapOf(address to inheritedSlot), route.indexLinkSlots)
+            val visited = mutableListOf<Pair<IndexFieldAddress, LinkSlotId>>()
+            val definition = route.lowerPhysicalIndexes { found, registered ->
+                visited += found to registered
+                "candidate"
+            }.single()
+            assertEquals(listOf(address to inheritedSlot), visited)
+            assertEquals(listOf("code", "candidate"), definition.keys)
+            assertEquals(IndexFieldDeclaration("db_link", false), definition.backing.fields[1].field)
+            assertFalse(definition.backing.fields[1].resolved)
         }
         for (route in listOf(shadowLive, shadow.planIndexes(false),
             shadow.copy(indexLinkSlots = mapOf(address to localSlot)).planIndexes(false))) {
@@ -319,7 +314,7 @@ class DeclarationIndexPlanningTest {
 
         val malformed = listOf(
             emptyMap(),
-            mapOf(address to inheritedSlot), // Both slots exist. Only the local override supplies this occurrence.
+            mapOf(address to localSlot), // The compatible override does not own another physical slot.
             mapOf(address to LinkSlotId("Index_Child", "wrong")),
             mapOf(IndexFieldAddress("Index_Base", 0, 1) to localSlot),
             mapOf(IndexFieldAddress("Index_Child", 1, 1) to localSlot),
@@ -335,17 +330,17 @@ class DeclarationIndexPlanningTest {
 
         val withStrayScalar = local.copy(indexLinkSlots = local.indexLinkSlots + (scalarAddress to inheritedSlot))
         val route = withStrayScalar.planIndexes(false)
-        assertEquals(mapOf(address to localSlot), route.indexLinkSlots)
+        assertEquals(mapOf(address to inheritedSlot), route.indexLinkSlots)
         assertEquals(listOf("code", "candidate"), route.lowerPhysicalIndexes { found, slot ->
             assertEquals(address, found)
-            assertEquals(localSlot, slot)
+            assertEquals(inheritedSlot, slot)
             "candidate"
         }.single().keys)
 
-        val localType = local.declarations.types.getValue("Index_Child")
-        val changedEndpoint = localType.copy(endpoints = localType.endpoints.map { it.copy(databaseName = "other_db") })
+        val baseType = local.declarations.types.getValue("Index_Base")
+        val changedEndpoint = baseType.copy(endpoints = baseType.endpoints.map { it.copy(databaseName = "other_db") })
         val contradictory = local.copy(declarations = ModelDeclarations(
-            local.declarations.types + ("Index_Child" to changedEndpoint)
+            local.declarations.types + ("Index_Base" to changedEndpoint)
         )).planIndexes(false)
         assertEquals(emptyMap(), contradictory.indexLinkSlots)
         assertNull(contradictory.lowerPhysicalIndexes { _, _ -> error("Contradictory endpoint") }.single().name)

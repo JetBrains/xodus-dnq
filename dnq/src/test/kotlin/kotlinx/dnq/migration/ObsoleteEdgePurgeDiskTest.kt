@@ -118,6 +118,47 @@ class ObsoleteEdgePurgeDiskTest : SchemaEvolutionTestBase() {
     }
 
     @Test
+    fun deletingAnOwnerLeavesItsChildForAnotherScriptAndRejectsAnUnrepairedOrphan() = isolated {
+        install(FolderKept, DocumentKept)
+        val childId = start(CREATE_ONLY) { store ->
+            store.transactional {
+                val old = FolderKept.new { code = "old" }
+                FolderKept.new { code = "new" }
+                DocumentKept.new { code = "child"; folder = old }.xdId
+            }
+        }
+        val (folder, documents) = aggregation(link1("PurgeDocument", "folder"), link0_N("PurgeFolder", "documents"))
+        var detached = false
+        val remove = MigrationScript("retire-owner") {
+            rows("PurgeFolder").single { it.requireText("code") == "old" }.delete()
+            assertNull(rows("PurgeDocument").single().linkedRow(folder))
+            detached = true
+        }
+        val failure = rejectStart(MIGRATE_EXISTING, listOf(remove))
+        assertTrue(detached && "Missing required link" in failure.message.orEmpty(), "$failure")
+        start(OPEN_EXISTING) { store ->
+            store.transactional(readonly = true) {
+                assertEquals("old", DocumentKept.all().toList().single().folder.code)
+            }
+        }
+        val repair = MigrationScript("relocate-child") {
+            val parent = rows("PurgeFolder").single()
+            parent.addLink(documents, rows("PurgeDocument").single())
+            assertEquals("new", rows("PurgeDocument").single().linkedRow(folder)?.requireText("code"))
+        }
+        val catalog = listOf(remove, repair)
+        start(MIGRATE_EXISTING, catalog) { }
+        start(OPEN_EXISTING, catalog) { store ->
+            store.transactional(readonly = true) {
+                val child = DocumentKept.all().toList().single()
+                assertEquals(childId, child.xdId)
+                assertEquals("new", child.folder.code)
+                assertEquals(child, FolderKept.all().toList().single().documents.toList().single())
+            }
+        }
+    }
+
+    @Test
     fun restoredOwnershipCascadesOnlyToTheDeletedFoldersChildren() = isolated {
         install(FolderKept, DocumentKept)
         start(CREATE_ONLY) { store ->

@@ -124,8 +124,8 @@ class TemporaryRelationshipDiskTest : SchemaEvolutionTestBase() {
         const val INBOUND_EDGE = "BoundaryPermanent__inbound_link"
         const val PEER_EDGE = "BoundaryTemporary__peer_link"
         const val PEER_BACK_EDGE = "BoundaryTemporary__peerBack_link"
-        val toPermanent = directed(optionalOne(TEMPORARY, "outbound"), PERMANENT)
-        val toTemporary = directed(optionalOne(PERMANENT, "inbound"), TEMPORARY)
-        val peers = bidirectional(optionalOne(TEMPORARY, "peer"), optionalOne(TEMPORARY, "peerBack"))
+        val toPermanent = directed(link0_1(TEMPORARY, "outbound"), PERMANENT)
+        val toTemporary = directed(link0_1(PERMANENT, "inbound"), TEMPORARY)
+        val peers = bidirectional(link0_1(TEMPORARY, "peer"), link0_1(TEMPORARY, "peerBack"))
     }
 }

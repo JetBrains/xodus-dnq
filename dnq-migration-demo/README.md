@@ -309,7 +309,7 @@ semantics even if a later application drops the inverse. Assigning a new
 approver also clears their previous issue. Do not write the reverse end separately.
 
 ```kotlin
-val approval = bidirectional(optionalOne("Issue", "approver"), optionalOne("Approver", "issue"))
+val approval = bidirectional(link0_1("Issue", "approver"), link0_1("Approver", "issue"))
 val (approver, approvedIssue) = approval
 issue.setLink(approver, bob)
 check(bob.linkedRow(approvedIssue)?.localId == issue.localId)
@@ -345,6 +345,19 @@ V2 reassigns `ISSUE-42` from Kai to Sam and the next script reads the new owner.
 ## Parent–child document move
 
 Use a fresh directory. `Folder.documents` is an optional child collection and `Document.folder` is a required parent.
+
+```kotlin
+val (folder, documents) = aggregation(link1("Document", "folder"), link0_N("Folder", "documents"))
+document.setLink(folder, published)
+```
+
+The child-to-parent end comes first. Use `link1` for `xdParent` and `link0_1` for
+each alternative `xdMultiParent` role. The inverse can be `link0_1`, `link1`,
+`link0_N` or `link1_N`. Moving a child disconnects its previous owner. Assigning
+an occupied single-child slot detaches the displaced child without deleting it.
+A later script in the same batch can reassign or explicitly delete that child.
+When the batch finishes, each affected surviving child needs exactly one parent
+across its roles, and each required child end must be populated.
 
 ```sh
 folders=$(mktemp -d)
@@ -433,7 +446,18 @@ New application indexes are built outside a transaction after the script batch c
 
 ### Retire schema or purge obsolete data
 
-By default, `MIGRATE_EXISTING` removes unused scalar, set, TEXT/BLOB and relationship BAG declarations after scripts commit. Stored values, payloads and edges survive. Empty obsolete entity and edge classes are dropped. A populated obsolete entity class blocks migration unless scripts empty it or you explicitly request a purge. A script can call `row.removeObsoleteValue("oldCode")` for ordinary retired fields or `row.delete()` for an obsolete entity. Deletion removes incident edges, not neighboring entities. Use the purge option for rows containing payloads.
+By default, `MIGRATE_EXISTING` removes unused scalar, set, TEXT/BLOB and relationship BAG declarations after scripts commit. Stored values, payloads and edges survive. Empty obsolete entity and edge classes are dropped. A populated obsolete entity class blocks migration unless scripts empty it or you explicitly request a purge.
+
+Use `row.removeObsoleteValue("oldCode")` for ordinary retired fields. `row.delete()` can
+also delete an individual record of a current or retired application type during migration.
+It removes incident edges without cascading to neighboring entities. Reconnect surviving
+peers that lost required links before the batch ends. Protected client data blocks explicit
+deletion. If deleted records contained payloads, DNQ checks for surviving references before
+removing the payloads. This can require a scan even when automatic purge is off.
+
+A Kotlin override using the same stored link name reuses the inherited edge, including
+its BY VALUE backing. Keep the same target type, cardinality, relationship kind, opposite
+end and deletion policies. Give a genuinely different relationship a distinct stored name.
 
 A fully described historical link can still read or edit retired edges without BAG declarations. An absent optional link reads as empty, and a first assignment can create the typed edge storage. This also applies when skipping the release that introduced the link. Check stored names carefully: a typo can describe a different historical relationship. Returning active relationships get their BAG declarations back before scripts run.
 

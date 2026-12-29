@@ -28,7 +28,7 @@ import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.MigrationRows
 import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.migration.directed
-import kotlinx.dnq.migration.requiredOne
+import kotlinx.dnq.migration.link1
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink1
 import kotlinx.dnq.xdRequiredStringProp
@@ -44,7 +44,7 @@ private const val OBSERVE = "check-required-owner-reassignment"
 private val owners = listOf(OLD_OWNER, NEW_OWNER)
 private val seeded = mapOf("ISSUE-17" to OLD_OWNER, ISSUE to OLD_OWNER, "ISSUE-99" to NEW_OWNER)
 private val moved = seeded + (ISSUE to NEW_OWNER)
-private val ownerLink = directed(requiredOne("Issue", "owner"), "Owner")
+private val ownerLink = directed(link1("Issue", "owner"), "Owner")
 
 internal fun runRequiredOwnerDemo(base: Path, phase: DemoPhase) {
     XdModel.registerNode(OwnedIssue)

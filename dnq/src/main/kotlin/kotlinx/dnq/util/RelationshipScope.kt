@@ -129,8 +129,8 @@ internal class RelationshipSchema(
 
     fun inspect(group: RelationshipGroup): RelationshipLayout {
         val present = group.edgeLabels.any { session.schema.getClass(it) != null }
-        // Keep aggregation bounds exact, and preserve the install path for wholly new pairs.
-        if (group.ownership != null || !present && !group.directedSingleton) {
+        // New pairs are installed together; existing pairs may change their minima independently.
+        if (!present && !group.directedSingleton) {
             validate(group, present)
             return RelationshipLayout(group, present)
         }

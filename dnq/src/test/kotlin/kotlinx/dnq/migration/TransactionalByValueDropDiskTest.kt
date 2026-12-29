@@ -47,7 +47,7 @@ class TransactionalByValueDropDiskTest : SchemaEvolutionTestBase() {
         }
         val stockId = readDisk { it.stockIndexId() }
         install(PlainIssue, Project)
-        val link = directed(optionalOne("Issue", "project"), "Project")
+        val link = directed(link0_1("Issue", "project"), "Project")
         val failure = IllegalStateException("abort after duplicate assignment")
         var abort = true
         var runs = 0

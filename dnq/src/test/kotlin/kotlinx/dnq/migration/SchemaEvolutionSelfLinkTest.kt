@@ -73,8 +73,8 @@ class SchemaEvolutionSelfLinkTest : SchemaEvolutionTestBase() {
             store.transactional { listOf("Ada", "Bea", "Cyd").forEach { PersonV1.new { code = it } } }
         }
         install(PairedPerson)
-        val (next, previous) = bidirectional(optionalOne("SelfPerson", "next"), optionalOne("SelfPerson", "previous"))
-        val (previousAgain, nextAgain) = bidirectional(optionalOne("SelfPerson", "previous"), optionalOne("SelfPerson", "next"))
+        val (next, previous) = bidirectional(link0_1("SelfPerson", "next"), link0_1("SelfPerson", "previous"))
+        val (previousAgain, nextAgain) = bidirectional(link0_1("SelfPerson", "previous"), link0_1("SelfPerson", "next"))
         val script = MigrationScript("link-self-pair") {
             val people = rows("SelfPerson").associateBy { it.requireText("code") }
             people.getValue("Bea").setLink(previous, people.getValue("Ada"))
@@ -104,10 +104,10 @@ class SchemaEvolutionSelfLinkTest : SchemaEvolutionTestBase() {
     @Test
     fun refusesAmbiguousReciprocalSlotsOnTheSameClass() {
         assertFailsWith<IllegalArgumentException> {
-            bidirectional(optionalOne("SelfPerson", "peer"), optionalOne("SelfPerson", "peer"))
+            bidirectional(link0_1("SelfPerson", "peer"), link0_1("SelfPerson", "peer"))
         }
         assertFailsWith<IllegalArgumentException> {
-            bidirectional(optionalOne("SelfPerson", "Peer"), optionalOne("SelfPerson", "peer"))
+            bidirectional(link0_1("SelfPerson", "Peer"), link0_1("SelfPerson", "peer"))
         }
     }
 

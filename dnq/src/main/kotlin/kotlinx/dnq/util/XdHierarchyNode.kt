@@ -32,6 +32,7 @@ import kotlin.reflect.KProperty1
 import kotlin.reflect.full.declaredMemberProperties
 import kotlin.reflect.full.getExtensionDelegate
 import kotlin.reflect.jvm.isAccessible
+import kotlin.reflect.jvm.javaGetter
 
 
 class XdHierarchyNode(val entityType: XdEntityType<*>, val parentNode: XdHierarchyNode?) {
@@ -59,6 +60,31 @@ class XdHierarchyNode(val entityType: XdEntityType<*>, val parentNode: XdHierarc
     val children = mutableListOf<XdHierarchyNode>()
     val simpleProperties = LinkedHashMap<String, SimpleProperty>()
     val linkProperties = LinkedHashMap<String, LinkProperty>()
+
+    /**
+     * Only an actual JVM override of an ancestor's delegated link, using the same physical
+     * name, shares its storage. A same-named extension or a separately named override does not.
+     */
+    internal fun inheritedLinkOrigin(key: String, slot: LinkProperty): XdHierarchyNode? {
+        if (parentNode == null || linkProperties[key] !== slot) return null
+        var ancestor = parentNode
+        while (ancestor != null) {
+            val inherited = ancestor.linkProperties[key]
+            if (inherited != null) {
+                if (inherited.dbPropertyName != slot.dbPropertyName) return null
+                val getter = slot.property.javaGetter ?: return null
+                val parentGetter = inherited.property.javaGetter ?: return null
+                if (java.lang.reflect.Modifier.isStatic(getter.modifiers) ||
+                    java.lang.reflect.Modifier.isStatic(parentGetter.modifiers) ||
+                    java.lang.reflect.Modifier.isPrivate(parentGetter.modifiers) ||
+                    parentGetter.name != getter.name || !parentGetter.parameterTypes.contentEquals(getter.parameterTypes) ||
+                    !parentGetter.declaringClass.isAssignableFrom(getter.declaringClass)) return null
+                return ancestor.inheritedLinkOrigin(key, inherited) ?: ancestor
+            }
+            ancestor = ancestor.parentNode
+        }
+        return null
+    }
 
     // Only ordinary delegated registration records the member it selected for each local slot kind.
     private val declaredScalarOrigins = HashMap<String, KProperty1<*, *>>()

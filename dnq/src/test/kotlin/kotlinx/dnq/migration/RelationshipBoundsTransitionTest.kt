@@ -62,10 +62,10 @@ class RelationshipBoundsTransitionTest : SchemaEvolutionTestBase() {
         val backing = readState(emptyList(), emptyList(), false, seedIssues, seedProjects)
 
         val (optionalIssues, optionalProject) = bidirectional(
-            zeroOrMany("BoundsProject", "issues"), optionalOne("BoundsIssue", "project"),
+            link0_N("BoundsProject", "issues"), link0_1("BoundsIssue", "project"),
         )
         val (requiredIssues, requiredProject) = bidirectional(
-            oneOrMany("BoundsProject", "issues"), requiredOne("BoundsIssue", "project"),
+            link1_N("BoundsProject", "issues"), link1("BoundsIssue", "project"),
         )
         install(RequiredProject, RequiredIssue)
         var moved = false
@@ -132,9 +132,9 @@ class RelationshipBoundsTransitionTest : SchemaEvolutionTestBase() {
             }
         }
         val (historicDesk, historicTicket) = bidirectional(
-            optionalOne("BoundsTicket", "desk"), optionalOne("BoundsDesk", "ticket"),
+            link0_1("BoundsTicket", "desk"), link0_1("BoundsDesk", "ticket"),
         )
-        val currentDesk = directed(requiredOne("BoundsTicket", "desk"), "BoundsDesk")
+        val currentDesk = directed(link1("BoundsTicket", "desk"), "BoundsDesk")
         var moved = false
         val displace = MigrationScript("displace-ticket") {
             val left = row("BoundsDesk", "left")
@@ -190,8 +190,8 @@ class RelationshipBoundsTransitionTest : SchemaEvolutionTestBase() {
             }
         }
         install(DirectedDesk, RequiredDirectedTicket)
-        val current = directed(requiredOne("BoundsTicket", "desk"), "BoundsDesk")
-        val (historical, _) = bidirectional(optionalOne("BoundsTicket", "desk"), optionalOne("BoundsDesk", "ticket"))
+        val current = directed(link1("BoundsTicket", "desk"), "BoundsDesk")
+        val (historical, _) = bidirectional(link0_1("BoundsTicket", "desk"), link0_1("BoundsDesk", "ticket"))
         var installed = false
         val attempt = MigrationScript("provisional-direction") {
             val ticket = row("BoundsTicket", "ticket")

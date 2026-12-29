@@ -122,8 +122,8 @@ internal class DeclarationIndexPhases(
     }
 
     /** DDL for the names already selected and proved absent by the readiness inspection. */
-    fun createMissing(session: DatabaseSessionEmbedded, indexes: List<BoundPhaseIndex>) {
-        session.createKnownMissingIndexes(indexes, duplicate = ::duplicate)
+    fun createMissing(session: DatabaseSessionEmbedded, indexes: List<BoundPhaseIndex>, beforeCreate: (String) -> Unit) {
+        session.createKnownMissingIndexes(indexes, beforeCreate, duplicate = ::duplicate)
     }
 
     private fun duplicate(declaration: ModelIndexDefinition, failure: com.jetbrains.youtrackdb.api.exception.RecordDuplicatedException): Throwable {

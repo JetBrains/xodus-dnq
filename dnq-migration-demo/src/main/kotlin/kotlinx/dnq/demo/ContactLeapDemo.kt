@@ -27,8 +27,8 @@ import kotlinx.dnq.migration.DiskStartupMode.MIGRATE_EXISTING
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.migration.bidirectional
-import kotlinx.dnq.migration.requiredOne
-import kotlinx.dnq.migration.zeroOrMany
+import kotlinx.dnq.migration.link1
+import kotlinx.dnq.migration.link0_N
 import kotlinx.dnq.query.and
 import kotlinx.dnq.query.eq
 import kotlinx.dnq.query.filter
@@ -148,7 +148,7 @@ internal fun runContactLeap(base: Path, phase: DemoPhase) {
     val promote = MigrationScript(PROMOTE) {
         executions += PROMOTE
         val members = rows("Member").associateBy { it.requireText("name") }
-        val owner = bidirectional(requiredOne("Customer", "member"), zeroOrMany("Member", "customers")).forward
+        val owner = bidirectional(link1("Customer", "member"), link0_N("Member", "customers")).forward
         for (contact in rows("Contact")) {
             val customer = create("Customer")
             customer.writeText("address", contact.requireText("address"))

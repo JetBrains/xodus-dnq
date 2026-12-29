@@ -49,7 +49,7 @@ import kotlin.test.fail
 class HistoricalMembershipRemovalScriptTest {
     @Rule @JvmField val disk = historicalDisk()
 
-    private val relationship = bidirectional(zeroOrMany("Article", "tags"), zeroOrMany("Tag", "articles"))
+    private val relationship = bidirectional(link0_N("Article", "tags"), link0_N("Tag", "articles"))
     private val tags = DeclarationPropertyId("Article", "tagRefs")
     private val articles = DeclarationPropertyId("Tag", "articleRefs")
     private val selections = listOf(tags, articles).map { RelationshipSchemaSelection(it, LinkSlotId(it.owner, it.kotlinName)) }

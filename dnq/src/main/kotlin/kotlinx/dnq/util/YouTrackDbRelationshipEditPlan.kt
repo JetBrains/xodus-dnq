@@ -161,16 +161,20 @@ internal class YouTrackDbRelationshipEditPlan private constructor(
             }
             for (key in affected) {
                 val endState = occupied.getValue(key)
-                val bounds = endState.binding.expected.use.end.declaration.cardinality
+                val end = endState.binding.expected.use.end.declaration
+                val bounds = end.cardinality
+                // An ownership swap may span scripts. Never relax the maximum, even transiently.
+                val required = bounds.requiresLink &&
+                    !(view.batchEdits && (end.endType == ChildEnd || end.endType == ParentEnd))
                 if (bounds.isMultiple) {
-                    require(!bounds.requiresLink || endState.additions != 0 ||
+                    require(!required || endState.additions != 0 ||
                         view.countUpTo(endState.source, endState.slot, endState.removals + 1) > endState.removals) {
                         "Final cardinality $bounds at ${endState.slot} on ${endState.source.identity}: 0"
                     }
                 } else {
                     val count = view.countUpTo(endState.source, endState.slot, endState.removals + 2) -
                         endState.removals + endState.additions
-                    require(count in (if (bounds.requiresLink) 1 else 0)..1) {
+                    require(count in (if (required) 1 else 0)..1) {
                         "Final cardinality $bounds at ${endState.slot} on ${endState.source.identity}: $count"
                     }
                 }
@@ -328,7 +332,7 @@ internal class YouTrackDbRelationshipEditPlan private constructor(
             val name = view.type(child)
             val ancestry = view.contexts.classes.getValue(name).type.ancestors + name
             return ancestry.flatMap { host -> view.contexts.classes.getValue(host).type.endpoints.mapNotNull { end ->
-                if (end.endType == ChildEnd) LinkSlotId(host, end.property.kotlinName) else null
+                if (end.endType == ChildEnd) LinkSlotId(host, end.property.kotlinName).takeIf(view::selects) else null
             } }
         }
 

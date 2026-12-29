@@ -36,10 +36,10 @@ internal fun DatabaseSessionEmbedded.purgeObsoleteValues(
     obsoleteTypes: Set<String>,
     cleanup: MigrationCleanupPolicy,
     protectedSlots: Set<MigrationSlot>,
+    retiredBlobs: MutableSet<RID> = hashSetOf(),
 ) {
     check(cleanup.purgeObsoleteData) { "Value purge requires explicit cleanup policy" }
     val native = activeTransaction
-    val retiredBlobs = hashSetOf<RID>()
     for (type in target.keys + obsoleteTypes) {
         val cls = checkNotNull(schema.getClass(type)) { "Missing purge class: $type" }
         check(cls.name == type && cls.isVertexType) { "Unexpected purge class: $type" }
@@ -58,20 +58,26 @@ internal fun DatabaseSessionEmbedded.purgeObsoleteValues(
             inspectPurgeRow(row, cls, doomed, ::retained, ::client, ::protected, retiredBlobs)
         }
     }
-    // Track only deletion candidates, not every live payload in the store. A surviving
-    // reference anywhere in the final data wins, even if visited before the retired field.
-    if (retiredBlobs.isEmpty()) return
-    for (type in target.keys) {
+    deleteUnreferencedMigrationBlobs(retiredBlobs, target.keys)
+}
+
+/** A deleted row contributes only payload candidates; surviving payload owners are authoritative. */
+internal fun DatabaseSessionEmbedded.deleteUnreferencedMigrationBlobs(
+    candidates: MutableSet<RID>, survivingTypes: Set<String>,
+) {
+    if (candidates.isEmpty()) return
+    val native = activeTransaction
+    for (type in survivingTypes) {
         val ids = schema.getClass(type).collectionIds
         for (row in migrationRecords(ids) { native.loadVertexOrNull(it) as EntityImpl? }) {
             for ((_, entry) in row.rawEntries) {
                 if (!entry.exists()) continue
                 val value = entry.value as? Identifiable ?: continue
-                if (retiredBlobs.remove(value.identity) && retiredBlobs.isEmpty()) return
+                if (candidates.remove(value.identity) && candidates.isEmpty()) return
             }
         }
     }
-    for (rid in retiredBlobs) native.loadBlob(rid).delete()
+    for (rid in candidates) native.loadBlob(rid).delete()
 }
 
 private val ordinaryTypes = setOf(PropertyType.BOOLEAN, PropertyType.STRING, PropertyType.BYTE,

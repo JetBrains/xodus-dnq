@@ -22,8 +22,8 @@ internal class YouTrackDbRelationshipWriter(private val session: DatabaseSession
     fun apply(plan: YouTrackDbRelationshipEditPlan) {
         plan.claim(session)
         val tx = session.activeTransaction
-        // Vacate both ends of a singleton before installing either replacement. The final bounds
-        // have already been checked on the complete plan, including any displaced partners.
+        // Vacate both singleton ends before installing either replacement. The batch
+        // checks ownership minima after later scripts have had a chance to repair them.
         for (edge in plan.removals) {
             tx.loadEdge(edge.rid).delete()
             plan.recordRemoval(edge)

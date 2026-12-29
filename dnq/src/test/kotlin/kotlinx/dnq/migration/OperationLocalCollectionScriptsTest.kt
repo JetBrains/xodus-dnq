@@ -65,8 +65,8 @@ class OperationLocalCollectionScriptsTest {
         XdModel.registerNode(Watcher)
         XdModel.registerNode(Project)
         val groups = assertNotNull(RelationshipPlan.create(XdModel.captureModelDeclarations()))
-        val watchers = directed(zeroOrMany("Issue", "watchers"), "Watcher")
-        val project = directed(optionalOne("Issue", "project"), "Project")
+        val watchers = directed(link0_N("Issue", "watchers"), "Watcher")
+        val project = directed(link0_1("Issue", "project"), "Project")
         val store = RelationshipCandidateStore(disk.newFolder(), DISK)
         store.open {
             candidateWrite {
@@ -103,7 +103,7 @@ class OperationLocalCollectionScriptsTest {
             assertEquals(2L, assertNotNull(source.linkedRow(project)).localId)
             source.removeLink(watchers, pending.single { it.localId == 1L })
             assertEquals(listOf(2L), source.linkedRows(watchers).map { it.localId })
-            if (reject) caught = assertNotNull(runCatching { source.linkedRows(directed(oneOrMany(watchers.owner, watchers.name), watchers.target)) }.exceptionOrNull())
+            if (reject) caught = assertNotNull(runCatching { source.linkedRows(directed(link1_N(watchers.owner, watchers.name), watchers.target)) }.exceptionOrNull())
         }
         val success = ScalarMigrationScripts(listOf(add, remove(false)))
         val failure = assertFails {

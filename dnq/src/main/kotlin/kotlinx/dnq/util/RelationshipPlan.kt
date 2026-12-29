@@ -219,7 +219,6 @@ internal class RelationshipPlan private constructor(
             val reverse = reciprocal.use.end.declaration
             // A modeled child has one parent at most; its parent end may have any of
             // DNQ's single or collection widths, independently of whether either end is required.
-            // Script aggregations keep their narrower shape in ScriptRelationship.
             val aggregation = forward.endType == ChildEnd && !forward.cardinality.isMultiple &&
                 reverse.endType == ParentEnd
             val ordinary = forward.endType == UndirectedAssociationEnd && reverse.endType == UndirectedAssociationEnd

@@ -46,7 +46,7 @@ import kotlin.test.assertTrue
 class PreparedLinkScriptsTest {
     @Rule @JvmField val disk = historicalDisk()
 
-    private val project = directed(optionalOne("Issue", "project"), "Project")
+    private val project = directed(link0_1("Issue", "project"), "Project")
     private val capture = candidateCapture(listOf(
         TypeDeclaration(project.owner, false, emptyList(), NATURAL, endpoints = listOf(
             EndpointDeclaration(DeclarationPropertyId(project.owner, project.name), project.name, null, project.target,
@@ -98,9 +98,9 @@ class PreparedLinkScriptsTest {
         var caught: Throwable? = null
         val wrongDescriptor = MigrationScript(OBSERVE) {
             assertAssignments()
-            val absent = directed(optionalOne(project.owner, "different"), project.target)
+            val absent = directed(link0_1(project.owner, "different"), project.target)
             assertNull(issue("a").linkedRow(absent))
-            val wrongTarget = directed(optionalOne(project.owner, project.name), project.owner)
+            val wrongTarget = directed(link0_1(project.owner, project.name), project.owner)
             caught = assertFails { issue("a").linkedRow(wrongTarget) }
         }
         val scripts = ScalarMigrationScripts(listOf(assign, observe))

@@ -26,8 +26,8 @@ import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.migration.directed
-import kotlinx.dnq.migration.optionalOne
-import kotlinx.dnq.migration.zeroOrMany
+import kotlinx.dnq.migration.link0_1
+import kotlinx.dnq.migration.link0_N
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink0_1
 import kotlinx.dnq.xdLink0_N
@@ -38,9 +38,9 @@ private const val DATABASE = "mixed-links"
 private const val MARKER = "xd-1293-mixed-links"
 private const val ASSIGN = "assign-project-and-review-team"
 private const val SUMMARIZE = "summarize-review-team"
-private val reviewerLink = directed(optionalOne("Issue", "reviewer"), "Reviewer")
-private val projectLink = directed(optionalOne("Issue", "project"), "Project")
-private val watchersLink = directed(zeroOrMany("Issue", "watchers"), "Watcher")
+private val reviewerLink = directed(link0_1("Issue", "reviewer"), "Reviewer")
+private val projectLink = directed(link0_1("Issue", "project"), "Project")
+private val watchersLink = directed(link0_N("Issue", "watchers"), "Watcher")
 private val completed = setOf(ASSIGN, SUMMARIZE)
 private val before = mapOf("ISSUE-42" to "Kai / - / Ada, Bea", "ISSUE-17" to "Sam / - / Bea, Cam")
 private val after = before + ("ISSUE-42" to "Sam / Core / Ada, Cam")

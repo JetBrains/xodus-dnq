@@ -34,7 +34,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class ScriptCreationDiskTest : SchemaEvolutionTestBase() {
-    private val ownership = bidirectional(requiredOne("CreationChild", "owner"), zeroOrMany("CreationPeer", "children"))
+    private val ownership = bidirectional(link1("CreationChild", "owner"), link0_N("CreationPeer", "children"))
     private val owner = ownership.forward
     private val children = ownership.reverse
 

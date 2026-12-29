@@ -140,6 +140,7 @@ internal class HistoricalScriptEngine {
         private var activeScript: MigrationScript? = null
         // Track only unresolved violations, not every row touched by a backfill.
         private val undefinedRequired = mutableMapOf<RID, MutableSet<String>>()
+        private var hasDeletions = false
 
         fun invalidate(cause: Throwable): Throwable = failure ?: cause.also { failure = it }
 
@@ -293,14 +294,19 @@ internal class HistoricalScriptEngine {
             override fun delete() {
                 val allocator = creation
                 if (allocator == null || !allocator.isTemporary(checkNotNull(row.schemaClassName))) {
-                    retire { it.delete(session, vertex()) }
-                    return
+                    retire {
+                        val target = vertex()
+                        it.delete(session, target) { operationLocalOperations().beforeDelete(target) }
+                    }
+                } else {
+                    requireExecuting("Only the executing run can delete temporary rows")
+                    mutate {
+                        allocator.deleteTemporary(vertex())
+                        nativeWrite()
+                    }
                 }
-                requireExecuting("Only the executing run can delete temporary rows")
-                mutate {
-                    allocator.deleteTemporary(vertex())
-                    nativeWrite()
-                }
+                hasDeletions = true
+                undefinedRequired.remove(row.identity)
             }
 
             override fun removeObsoleteValue(name: String) = retire {
@@ -341,9 +347,21 @@ internal class HistoricalScriptEngine {
                 return vertex()
             }
 
-            private fun vertex() = checkNotNull(row as? VertexEntityImpl) { "Relationship endpoint is not a vertex" }
+            private fun currentRow() {
+                if (hasDeletions && native.loadVertexOrNull(row.identity) !== row) {
+                    throw invalidate(IllegalStateException("Stale or deleted migration row at ${row.identity}"))
+                }
+            }
 
-            override val localId: Long get() = read {
+            private inline fun <T> readRow(operation: () -> T): T = read {
+                currentRow()
+                operation()
+            }
+
+            private fun vertex(): VertexEntityImpl =
+                checkNotNull(row as? VertexEntityImpl) { "Relationship endpoint is not a vertex" }
+
+            override val localId: Long get() = readRow {
                 row.rawValue(LOCAL_ID) as? Long ?: error("No stored DNQ local identity")
             }
 
@@ -356,9 +374,9 @@ internal class HistoricalScriptEngine {
                 check(!row.hasProperty(TEMP + name)) { "Unowned temporary value: $name" }
             }
 
-            override fun has(name: String) = read {
+            override fun has(name: String) = readRow {
                 requireOrdinaryAccess(name)
-                if (!visible(name)) return@read false
+                if (!visible(name)) return@readRow false
                 checkReadableSlot(name)
                 row.hasProperty(name)
             }
@@ -373,10 +391,10 @@ internal class HistoricalScriptEngine {
 
             override fun writeText(name: String, value: String?) = writeValue(name, String::class, value)
 
-            override fun <T : Any> value(name: String, type: KClass<T>): T? = read {
+            override fun <T : Any> value(name: String, type: KClass<T>): T? = readRow {
                 requireOrdinaryAccess(name)
                 scalarType(type)
-                if (!visible(name)) return@read null
+                if (!visible(name)) return@readRow null
                 checkReadableSlot(name)
                 checkedValue(name, type, row.rawValue(name))
             }
@@ -403,6 +421,7 @@ internal class HistoricalScriptEngine {
                 check(executingRun.get() === this@Run) { "Only the executing run can access intermediate scalars" }
                 try {
                     checkActive()
+                    currentRow()
                     val fields = row.schemaClassName?.let { managedFields[it] }
                     require(field == allowed && fields?.get(field.name.lowercase()) == field) {
                         "Not a declared intermediate scalar for this script and row: ${field.owner}.${field.name}"
@@ -486,6 +505,7 @@ internal class HistoricalScriptEngine {
 
             inline fun mutate(edit: () -> Unit) {
                 checkActive()
+                currentRow()
                 try {
                     edit()
                 } catch (failure: Throwable) {

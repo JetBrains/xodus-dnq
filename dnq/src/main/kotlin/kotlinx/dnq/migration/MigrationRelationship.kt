@@ -48,16 +48,16 @@ class MigrationRelationship<F : MigrationLink.Kind, R : MigrationLink.Kind> inte
     operator fun component2(): MigrationLink<R> = reverse
 }
 
-fun optionalOne(owner: String, name: String): MigrationLink.End<MigrationLink.Kind.One> =
+fun link0_1(owner: String, name: String): MigrationLink.End<MigrationLink.Kind.One> =
     MigrationLink.End(ScriptRelationshipEnd(owner, name, _0_1))
 
-fun requiredOne(owner: String, name: String): MigrationLink.End<MigrationLink.Kind.One> =
+fun link1(owner: String, name: String): MigrationLink.End<MigrationLink.Kind.One> =
     MigrationLink.End(ScriptRelationshipEnd(owner, name, _1))
 
-fun zeroOrMany(owner: String, name: String): MigrationLink.End<MigrationLink.Kind.Many> =
+fun link0_N(owner: String, name: String): MigrationLink.End<MigrationLink.Kind.Many> =
     MigrationLink.End(ScriptRelationshipEnd(owner, name, _0_n))
 
-fun oneOrMany(owner: String, name: String): MigrationLink.End<MigrationLink.Kind.Many> =
+fun link1_N(owner: String, name: String): MigrationLink.End<MigrationLink.Kind.Many> =
     MigrationLink.End(ScriptRelationshipEnd(owner, name, _1_n))
 
 fun <F : MigrationLink.Kind, R : MigrationLink.Kind> bidirectional(

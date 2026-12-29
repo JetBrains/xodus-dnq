@@ -25,7 +25,7 @@ import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.MigrationRows
 import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.migration.bidirectional
-import kotlinx.dnq.migration.zeroOrMany
+import kotlinx.dnq.migration.link0_N
 import kotlinx.dnq.query.XdMutableQuery
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink0_N
@@ -46,7 +46,7 @@ private val removed = seeded + (ISSUE to setOf("Bea"))
 private val added = removed + (ISSUE to setOf("Bea", "Cam"))
 private val afterRemoval = setOf(REMOVE, OBSERVE)
 private val afterAddition = afterRemoval + setOf(ADD, OBSERVE_ADD)
-private val watcherMembership = bidirectional(zeroOrMany("Issue", "watchers"), zeroOrMany("Watcher", "watchedIssues"))
+private val watcherMembership = bidirectional(link0_N("Issue", "watchers"), link0_N("Watcher", "watchedIssues"))
 
 internal fun runWatchersDemo(base: Path, phase: DemoPhase) {
     XdModel.registerNode(WatchIssue)

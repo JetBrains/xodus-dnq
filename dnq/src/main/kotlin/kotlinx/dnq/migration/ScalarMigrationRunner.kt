@@ -36,6 +36,9 @@ import kotlinx.dnq.util.CompleteDeclarationCapture
 import kotlinx.dnq.util.RelationshipScope
 import kotlinx.dnq.util.RelationshipSchema
 
+/** Committed boundaries at which a process may stop without modifying transaction internals. */
+internal enum class MigrationBoundary { CLASSES_PREPARED, BEFORE_INDEX, INDEX_BATCH_CREATED }
+
 /** Owns all migration transactions. The target and launcher custody outlive this runner. */
 internal class ScalarMigrationRunner(
     capture: CompleteDeclarationCapture,
@@ -44,6 +47,7 @@ internal class ScalarMigrationRunner(
     private val cleanup: MigrationCleanupPolicy = MigrationCleanupPolicy(),
     autoIndex: Boolean = false,
     private val allowRetirement: Boolean = mode.canMigrate,
+    private val observe: (MigrationBoundary, String?) -> Unit = { _, _ -> },
 ) {
     init {
         require(!cleanup.purgeObsoleteData || allowRetirement && mode.canMigrate) {
@@ -129,8 +133,11 @@ internal class ScalarMigrationRunner(
         }
         return when (phase) {
             is Preflight -> phase
-            is Rebind -> target.inTransaction { session ->
-                preflight(session, phase.history, phase.extra, phase.pairing).also { applyMigration(session, it) }
+            is Rebind -> {
+                observe(MigrationBoundary.CLASSES_PREPARED, null)
+                target.inTransaction { session ->
+                    preflight(session, phase.history, phase.extra, phase.pairing).also { applyMigration(session, it) }
+                }
             }
         }
     }
@@ -289,12 +296,16 @@ internal class ScalarMigrationRunner(
     private fun buildMissing(target: DiskMigrationTarget, changes: IndexChanges) {
         val duplicate = try {
             target.withSession { session ->
-                if (changes.missing.isNotEmpty()) checkNotNull(indexes).createMissing(session, changes.missing)
+                if (changes.missing.isNotEmpty()) checkNotNull(indexes).createMissing(session, changes.missing) {
+                    observe(MigrationBoundary.BEFORE_INDEX, it)
+                }
                 for (request in changes.missingSets) {
                     check(!session.isTxActive)
                     val owner = checkNotNull(session.schema.getClass(request.ownerVertexName))
+                    observe(MigrationBoundary.BEFORE_INDEX, request.indexName)
                     owner.createIndex(request.indexName, SchemaClass.INDEX_TYPE.NOTUNIQUE, request.properties.single())
                 }
+                observe(MigrationBoundary.INDEX_BATCH_CREATED, null)
             }
             null
         } catch (failure: UniqueIndexViolationException) {

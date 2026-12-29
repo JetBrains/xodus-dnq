@@ -50,7 +50,7 @@ import kotlin.test.fail
 class HistoricalReviewerScriptsTest {
     @Rule @JvmField val disk = historicalDisk()
 
-    private val reviewer = directed(optionalOne(ISSUE, "reviewer"), REVIEWER)
+    private val reviewer = directed(link0_1(ISSUE, "reviewer"), REVIEWER)
     private val issue = TypeDeclaration(ISSUE, false, emptyList(), NATURAL)
     private val reviewerType = TypeDeclaration(REVIEWER, false, emptyList(), NATURAL)
     private val current = candidateCapture(listOf(issue.copy(endpoints = listOf(
@@ -113,14 +113,14 @@ class HistoricalReviewerScriptsTest {
         val groups = RelationshipPlan.create(retained)
         val unbound = ScalarMigrationScripts(listOf(MigrationScript("unbound") { issue().linkedRow(reviewer) }))
         val operations: List<MigrationRows.() -> Unit> = listOf(
-            { issue().linkedRow(directed(optionalOne(ISSUE, reviewer.name), ISSUE)) },
+            { issue().linkedRow(directed(link0_1(ISSUE, reviewer.name), ISSUE)) },
             { rows(REVIEWER).first().linkedRow(reviewer) },
             { issue().setLink(reviewer, issue()) },
         )
         store.open(create = false) {
             assertFailsWith<IllegalStateException> { candidateWrite { unbound.runPending(this, emptyMap()) } }
             val read = MigrationScript("read-absent") {
-                assertNull(issue().linkedRow(directed(optionalOne(ISSUE, "different"), REVIEWER)))
+                assertNull(issue().linkedRow(directed(link0_1(ISSUE, "different"), REVIEWER)))
                 assertEquals("old", issue().linkedRow(reviewer)?.requireText("marker"))
             }
             candidateWrite {

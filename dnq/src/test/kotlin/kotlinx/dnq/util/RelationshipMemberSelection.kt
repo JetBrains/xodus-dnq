@@ -53,12 +53,13 @@ internal class RelationshipMemberSelection private constructor(
                 val origin = requireNotNull(node.linkProperties.entries.singleOrNull { (key, slot) ->
                     node.hasRegisteredPropertyOrigin(key, slot) && slot.property.javaGetter == method
                 }) { "No unique ordinary registered link for $method" }
-                val slot = LinkSlotId(host, origin.key)
-                require(origin.key !in node.simpleProperties) { "Ambiguous scalar and link at $slot" }
-                val endpoint = requireNotNull(types.getValue(host).endpoints.singleOrNull {
-                    it.property.kotlinName == origin.key
+                val local = LinkSlotId(host, origin.key)
+                require(origin.key !in node.simpleProperties) { "Ambiguous scalar and link at $local" }
+                val slot = capture.inheritedLinkOrigins[local] ?: local
+                val endpoint = requireNotNull(types.getValue(slot.host).endpoints.singleOrNull {
+                    it.property.kotlinName == slot.key
                 }) { "No unique captured endpoint at $slot" }
-                require(endpoint.property.owner == host && capture.links[slot]?.declaringType == host) {
+                require(endpoint.property.owner == slot.host && capture.links[slot]?.declaringType == slot.host) {
                     "Unproved declaring member at $slot"
                 }
                 mapping.select(endpoint.property, slot).also {

@@ -27,7 +27,7 @@ import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.MigrationIntermediateScalar
 import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.migration.directed
-import kotlinx.dnq.migration.optionalOne
+import kotlinx.dnq.migration.link0_1
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink0_1
 import kotlinx.dnq.xdRequiredStringProp
@@ -39,7 +39,7 @@ private const val ISSUE = "ISSUE-42"
 private const val KAI = "Kai"
 private const val SAM = "Sam"
 // Scripts consume the V1/V2 reviewer relationship even when the V3 model has retired it.
-private val historicalReviewerLink = directed(optionalOne("Issue", "reviewer"), "Reviewer")
+private val historicalReviewerLink = directed(link0_1("Issue", "reviewer"), "Reviewer")
 private val normalizedQueue = MigrationIntermediateScalar("Issue", "normalizedQueue", String::class)
 private val original = sortedMapOf("ISSUE-17" to KAI, ISSUE to KAI, "ISSUE-99" to SAM)
 private val reassigned = original + (ISSUE to SAM)

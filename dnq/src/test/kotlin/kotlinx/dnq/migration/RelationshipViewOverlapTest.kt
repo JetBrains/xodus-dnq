@@ -108,8 +108,8 @@ class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
             }
         }
         install(DirectedBoard, UnpairedCard)
-        val current = directed(zeroOrMany("OverlapBoard", "cards"), "OverlapCard")
-        val (paired, inverse) = bidirectional(zeroOrMany("OverlapBoard", "cards"), optionalOne("OverlapCard", "board"))
+        val current = directed(link0_N("OverlapBoard", "cards"), "OverlapCard")
+        val (paired, inverse) = bidirectional(link0_N("OverlapBoard", "cards"), link0_1("OverlapCard", "board"))
         val runs = mutableListOf<String>()
         val add = MigrationScript("paired-add") {
             runs += "paired-add"
@@ -191,8 +191,8 @@ class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
     @Test
     fun rejectsCollectionAddToAnOrphanedSingletonInTheSameAttemptAndOnColdOpen() = isolated {
         seedBoardPair()
-        val current = directed(zeroOrMany("OverlapBoard", "cards"), "OverlapCard")
-        val paired = bidirectional(zeroOrMany("OverlapBoard", "cards"), optionalOne("OverlapCard", "board")).forward
+        val current = directed(link0_N("OverlapBoard", "cards"), "OverlapCard")
+        val paired = bidirectional(link0_N("OverlapBoard", "cards"), link0_1("OverlapCard", "board")).forward
         var forwardRuns = 0
         var addAttempts = 0
         val orphan = MigrationScript("create-forward-only-membership") {
@@ -222,8 +222,8 @@ class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
     @Test
     fun rejectsSingletonSetSourceWhenTheReciprocalCountMatchesButThePeerDiffers() = isolated {
         seedBoardPair()
-        val current = directed(zeroOrMany("OverlapBoard", "cards"), "OverlapCard")
-        val inverse = bidirectional(zeroOrMany("OverlapBoard", "cards"), optionalOne("OverlapCard", "board")).reverse
+        val current = directed(link0_N("OverlapBoard", "cards"), "OverlapCard")
+        val inverse = bidirectional(link0_N("OverlapBoard", "cards"), link0_1("OverlapCard", "board")).reverse
         val invalid = MigrationScript("reject-wrong-singleton-source-peer") {
             val left = row("OverlapBoard", "left")
             val right = row("OverlapBoard", "right")
@@ -250,9 +250,9 @@ class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
             }
         }
         install(DirectedRequest, UnpairedApprover)
-        val current = directed(optionalOne("OverlapRequest", "approver"), "OverlapApprover")
+        val current = directed(link0_1("OverlapRequest", "approver"), "OverlapApprover")
         val paired = bidirectional(
-            optionalOne("OverlapRequest", "approver"), optionalOne("OverlapApprover", "request"),
+            link0_1("OverlapRequest", "approver"), link0_1("OverlapApprover", "request"),
         ).forward
         val invalid = MigrationScript("reject-paired-singleton-destination") {
             val first = row("OverlapRequest", "first")
@@ -310,8 +310,8 @@ class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
             }
         }
         install(CurrentFolder, DirectedDocument)
-        val current = directed(requiredOne("OverlapDocument", "folder"), "OverlapFolder")
-        val (parent, children) = aggregation(requiredOne("OverlapDocument", "folder"), zeroOrMany("OverlapFolder", "documents"))
+        val current = directed(link1("OverlapDocument", "folder"), "OverlapFolder")
+        val (parent, children) = aggregation(link1("OverlapDocument", "folder"), link0_N("OverlapFolder", "documents"))
         var moves = 0
         val move = MigrationScript("move-retained-document") {
             moves++
@@ -341,7 +341,7 @@ class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
             document.setLink(parent, row("OverlapFolder", "left"))
             assertEquals("left", document.linkedRow(current)?.requireText("code"))
             // Same endpoint names and cardinalities do not make an ordinary pair an aggregation.
-            val (wrong, _) = bidirectional(requiredOne("OverlapDocument", "folder"), zeroOrMany("OverlapFolder", "documents"))
+            val (wrong, _) = bidirectional(link1("OverlapDocument", "folder"), link0_N("OverlapFolder", "documents"))
             attempted = true
             document.setLink(wrong, row("OverlapFolder", "right"))
             returned = true

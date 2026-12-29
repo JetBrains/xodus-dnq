@@ -28,8 +28,8 @@ import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
 import jetbrains.exodus.query.metadata.TypeDeclaration
 import kotlinx.dnq.migration.MigrationCreation
 import kotlinx.dnq.migration.directed
-import kotlinx.dnq.migration.optionalOne
-import kotlinx.dnq.migration.zeroOrMany
+import kotlinx.dnq.migration.link0_1
+import kotlinx.dnq.migration.link0_N
 import kotlinx.dnq.util.RelationshipPlan
 import kotlinx.dnq.util.RelationshipWork
 import kotlinx.dnq.util.bag
@@ -44,7 +44,7 @@ import kotlin.test.assertTrue
 class AbsentRelationshipScalingTest {
     @Rule @JvmField val folder = TemporaryFolder()
 
-    private val projectLink = directed(optionalOne(ISSUE, NAME), PROJECT)
+    private val projectLink = directed(link0_1(ISSUE, NAME), PROJECT)
     private val groups = RelationshipPlan.create(candidateCapture(listOf(
         TypeDeclaration(ISSUE, false, emptyList(), NATURAL, endpoints = listOf(
             EndpointDeclaration(DeclarationPropertyId(ISSUE, NAME), NAME, null, PROJECT, null, null,
@@ -61,7 +61,7 @@ class AbsentRelationshipScalingTest {
                 val scope = groups.acquireOriginal(this)
                 val ops = scope.open(this, work)
                 val rows = MigrationCreation(this, scope, ops, null)
-                val links = directed(zeroOrMany("Staging", "peers"), "Staging")
+                val links = directed(link0_N("Staging", "peers"), "Staging")
                 val source = rows.create("Staging")
                 val targets = List(64) { rows.create("Staging") }
                 for (target in targets) ops.addLink(links, source, target)

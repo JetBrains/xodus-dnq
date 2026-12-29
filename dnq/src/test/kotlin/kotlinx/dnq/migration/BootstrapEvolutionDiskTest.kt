@@ -33,7 +33,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class BootstrapEvolutionDiskTest : SchemaEvolutionTestBase() {
-    private val phaseLink = directed(requiredOne("BootstrapTicket", "phase"), "BootstrapPhase")
+    private val phaseLink = directed(link1("BootstrapTicket", "phase"), "BootstrapPhase")
 
     @Test
     fun scriptsSeePersistedEnumAndSingletonBeforeBootstrapAndSurviveFailedInitialization() = isolated {
@@ -97,6 +97,120 @@ class BootstrapEvolutionDiskTest : SchemaEvolutionTestBase() {
         readDisk { assertEquals(emptyList(), ScalarMigrationScripts(listOf(skipped)).pendingIds(it)) }
     }
 
+    @Test
+    fun retiresReferencedEnumConstantDirectly() = retireReferencedConstant(stepped = false)
+
+    @Test
+    fun retiresReferencedEnumConstantAfterAddingAConstant() = retireReferencedConstant(stepped = true)
+
+    private fun retireReferencedConstant(stepped: Boolean) = isolated {
+        install(PhaseV1, TicketV1)
+        val (activeId, activeTicketId, idleTicketId) = start(CREATE_ONLY) { store ->
+            store.transactional {
+                val active = TicketV1.new { phase = PhaseV1.ACTIVE }
+                val idle = TicketV1.new { phase = PhaseV1.IDLE }
+                Triple(PhaseV1.ACTIVE.xdId, active.xdId, idle.xdId)
+            }
+        }
+        val remap = MigrationScript("retire-idle-references") {
+            val active = rows("BootstrapPhase").single {
+                it.requireText(XdEnumEntity.ENUM_CONST_NAME_FIELD) == "ACTIVE"
+            }
+            rows("BootstrapTicket").forEach { ticket ->
+                val old = assertNotNull(ticket.linkedRow(phaseLink))
+                val oldName = old.requireText(XdEnumEntity.ENUM_CONST_NAME_FIELD)
+                ticket.writeText("audit", "$oldName->ACTIVE")
+                if (oldName == "IDLE") ticket.setLink(phaseLink, active)
+                assertEquals("ACTIVE", assertNotNull(ticket.linkedRow(phaseLink))
+                    .requireText(XdEnumEntity.ENUM_CONST_NAME_FIELD))
+            }
+        }
+        val catalog = listOf(remap)
+        if (stepped) {
+            install(PhaseV2, TicketV2)
+            start(MIGRATE_EXISTING, catalog) { store ->
+                store.transactional(readonly = true) {
+                    assertEquals(listOf("ACTIVE", "IDLE", "NEW"), PhaseV2.all().toList().map { it.name }.sorted())
+                    assertEquals("ACTIVE", TicketV2.all().toList().single { it.audit == "IDLE->ACTIVE" }.phase.name)
+                    assertTrue(PhaseV2.NEW.xdId != PhaseV2.ACTIVE.xdId)
+                }
+            }
+        }
+
+        install(PhaseV3, TicketV3)
+        val retire = MigrationScript("delete-retired-enum-constants") {
+            val constants = rows("BootstrapPhase").toList()
+            assertEquals(if (stepped) listOf("ACTIVE", "IDLE", "NEW") else listOf("ACTIVE", "IDLE"),
+                constants.map { it.requireText(XdEnumEntity.ENUM_CONST_NAME_FIELD) }.sorted())
+            constants.filter { it.requireText(XdEnumEntity.ENUM_CONST_NAME_FIELD) != "ACTIVE" }
+                .forEach { it.delete() }
+        }
+        val skippedRemap = MigrationScript(remap.id) { error("Retirement remap replayed") }
+        val skippedRetire = MigrationScript(retire.id) { error("Retirement deletion replayed") }
+        start(MIGRATE_EXISTING, listOf(if (stepped) skippedRemap else remap, retire)) { store ->
+            store.transactional(readonly = true) {
+                assertEquals(listOf("ACTIVE"), PhaseV3.all().toList().map { it.name })
+                assertEquals(activeId, PhaseV3.ACTIVE.xdId)
+            }
+        }
+        start(OPEN_EXISTING, listOf(skippedRemap, skippedRetire)) { store ->
+            store.transactional(readonly = true) {
+                assertEquals(listOf("ACTIVE"), PhaseV3.all().toList().map { it.name })
+                assertEquals(activeId, PhaseV3.ACTIVE.xdId)
+                val tickets = TicketV3.all().toList().associateBy { it.xdId }
+                assertEquals(setOf(activeTicketId, idleTicketId), tickets.keys)
+                assertEquals("ACTIVE->ACTIVE", tickets.getValue(activeTicketId).audit)
+                assertEquals("IDLE->ACTIVE", tickets.getValue(idleTicketId).audit)
+                assertEquals(activeId, tickets.getValue(activeTicketId).phase.xdId)
+                assertEquals(activeId, tickets.getValue(idleTicketId).phase.xdId)
+            }
+        }
+    }
+
+    @Test
+    fun migratesPopulatedSingletonAndRetriesFailedScriptWithoutReinitializingIt() = isolated {
+        install(SettingsV1)
+        val settingsId = start(CREATE_ONLY) { store ->
+            store.transactional(readonly = true) { SettingsV1.get().xdId }
+        }
+        install(SettingsWithRegion)
+        val interrupted = IllegalStateException("interrupted singleton migration")
+        var abort = true
+        val fill = MigrationScript("populate-singleton-region") {
+            val settings = rows("BootstrapSettings").single()
+            assertEquals("seed-settings", settings.requireText("marker"))
+            settings.writeText("region", "seed-region")
+            assertEquals("seed-region", settings.requireText("region"))
+            if (abort) throw interrupted
+        }
+        val catalog = listOf(fill)
+        val failure = rejectStart(MIGRATE_EXISTING, catalog)
+        assertTrue(generateSequence(failure) { it.cause }.any { it === interrupted }, "$failure")
+        readDisk { session ->
+            assertEquals(listOf(fill.id), ScalarMigrationScripts(catalog).pendingIds(session))
+            session.activeTransaction.query("select from BootstrapSettings").use {
+                assertEquals(null, it.toList().single().getProperty<String>("region"))
+            }
+        }
+
+        abort = false
+        start(MIGRATE_EXISTING, catalog) { store ->
+            store.transactional(readonly = true) {
+                assertEquals(settingsId, SettingsWithRegion.get().xdId)
+                assertEquals("seed-region", SettingsWithRegion.get().region)
+            }
+        }
+        val skipped = MigrationScript(fill.id) { error("Singleton migration replayed") }
+        start(OPEN_EXISTING, listOf(skipped)) { store ->
+            store.transactional(readonly = true) {
+                assertEquals(1, SettingsWithRegion.all().toList().size)
+                assertEquals(settingsId, SettingsWithRegion.get().xdId)
+                assertEquals("seed-settings", SettingsWithRegion.get().marker)
+                assertEquals("seed-region", SettingsWithRegion.get().region)
+            }
+        }
+    }
+
     class PhaseV1(entity: Entity) : XdEnumEntity(entity) {
         companion object : XdEnumEntityType<PhaseV1>("BootstrapPhase") {
             val ACTIVE by enumField { title = "active" }
@@ -110,6 +224,13 @@ class BootstrapEvolutionDiskTest : SchemaEvolutionTestBase() {
             val ACTIVE by enumField { title = "active" }
             val IDLE by enumField { title = "idle" }
             val NEW by enumField { title = "new" }
+        }
+        var title by xdRequiredStringProp()
+    }
+
+    class PhaseV3(entity: Entity) : XdEnumEntity(entity) {
+        companion object : XdEnumEntityType<PhaseV3>("BootstrapPhase") {
+            val ACTIVE by enumField { title = "active" }
         }
         var title by xdRequiredStringProp()
     }
@@ -128,6 +249,15 @@ class BootstrapEvolutionDiskTest : SchemaEvolutionTestBase() {
         var marker by xdRequiredStringProp()
     }
 
+    class SettingsWithRegion(entity: Entity) : XdEntity(entity) {
+        companion object : XdSingletonEntityType<SettingsWithRegion>("BootstrapSettings") {
+            override fun SettingsWithRegion.initSingleton(): Unit =
+                error("Populated singleton was initialized again")
+        }
+        var marker by xdRequiredStringProp()
+        var region by xdRequiredStringProp(indexed = false)
+    }
+
     class TicketV1(entity: Entity) : XdEntity(entity) {
         companion object : XdNaturalEntityType<TicketV1>("BootstrapTicket")
         var phase: PhaseV1 by xdLink1(PhaseV1)
@@ -138,6 +268,12 @@ class BootstrapEvolutionDiskTest : SchemaEvolutionTestBase() {
             override fun initEntityType(): Unit = error("ticket initializer failed after migration")
         }
         var phase: PhaseV2 by xdLink1(PhaseV2)
+        var audit by xdRequiredStringProp(indexed = false)
+    }
+
+    class TicketV3(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<TicketV3>("BootstrapTicket")
+        var phase: PhaseV3 by xdLink1(PhaseV3)
         var audit by xdRequiredStringProp(indexed = false)
     }
 

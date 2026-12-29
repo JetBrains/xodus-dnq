@@ -105,7 +105,7 @@ class RegisteredPluginsMigrationDiskTest : SchemaEvolutionTestBase() {
             }
         }
         val backfill = MigrationScript("install-issue-plugin") {
-            val project = directed(optionalOne("PluginIssue", "plugin_project"), "PluginProject")
+            val project = directed(link0_1("PluginIssue", "plugin_project"), "PluginProject")
             rows("PluginIssue").single().apply {
                 check(!has(NOTE))
                 writeText(NOTE, "stored")

@@ -95,7 +95,25 @@ private fun initMetaData(
         }
 
         naturalNodes.forEach { (entityTypeName, node) ->
-            node.linkProperties.values.forEach { sourceEnd ->
+            node.linkProperties.forEach link@{ (key, sourceEnd) ->
+                if (migrationCapture != null) {
+                    // The launcher already resolved and validated these physical slots.
+                    val aliases = migrationCapture.inheritedLinkOrigins
+                    if (aliases.isNotEmpty() && LinkSlotId(entityTypeName, key) in aliases) return@link
+                } else {
+                    val origin = node.inheritedLinkOrigin(key, sourceEnd)
+                    if (origin != null) {
+                        val base = origin.linkProperties.getValue(key).delegate
+                        val derived = sourceEnd.delegate
+                        require(derived.oppositeEntityType.entityType == base.oppositeEntityType.entityType &&
+                            derived.cardinality == base.cardinality && derived.endType == base.endType &&
+                            derived.onDelete == base.onDelete && derived.onTargetDelete == base.onTargetDelete &&
+                            derived.oppositeField?.name == base.oppositeField?.name &&
+                            derived.dbOppositePropertyName == base.dbOppositePropertyName
+                        ) { "Incompatible relationship override $entityTypeName::$key" }
+                        return@link
+                    }
+                }
                 linkValidator.oneMore(entityTypeName, sourceEnd)
                 modelMetaData.addLinkMetaData(hierarchy, entityTypeName, sourceEnd, node)
             }

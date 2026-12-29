@@ -25,7 +25,7 @@ import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.MigrationRows
 import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.migration.bidirectional
-import kotlinx.dnq.migration.optionalOne
+import kotlinx.dnq.migration.link0_1
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink0_1
 import kotlinx.dnq.xdRequiredStringProp
@@ -53,7 +53,7 @@ internal fun runOneToOneApprovalDemo(base: Path, phase: DemoPhase) {
         "Unexpected script history for the selected approval launch"
     }
 
-    val approval = bidirectional(optionalOne("Issue", "approver"), optionalOne("Approver", "issue"))
+    val approval = bidirectional(link0_1("Issue", "approver"), link0_1("Approver", "issue"))
     fun MigrationRows.checkApprovalLinks(expected: Map<String, String?>) {
         val (approver, issue) = approval
         val byIssue = rows("Issue").associate { it.requireText("name") to it.linkedRow(approver)?.requireText("name") }

@@ -24,7 +24,7 @@ import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.MigrationRows
 import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.migration.directed
-import kotlinx.dnq.migration.optionalOne
+import kotlinx.dnq.migration.link0_1
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink0_1
 import kotlinx.dnq.xdRequiredStringProp
@@ -40,7 +40,7 @@ private const val OBSERVE = "check-reviewer-reassignment"
 private val reviewers = listOf(OLD_REVIEWER, NEW_REVIEWER)
 private val seeded = mapOf("ISSUE-00" to null, "ISSUE-17" to OLD_REVIEWER, ISSUE to OLD_REVIEWER, "ISSUE-99" to NEW_REVIEWER)
 private val moved = seeded + (ISSUE to NEW_REVIEWER)
-private val reviewerLink = directed(optionalOne("Issue", "reviewer"), "Reviewer")
+private val reviewerLink = directed(link0_1("Issue", "reviewer"), "Reviewer")
 
 internal fun runDirectedReviewerDemo(base: Path, phase: DemoPhase) {
     XdModel.registerNode(ReviewIssue)

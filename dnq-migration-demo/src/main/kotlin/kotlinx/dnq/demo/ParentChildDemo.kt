@@ -25,8 +25,8 @@ import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.MigrationRows
 import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.migration.aggregation
-import kotlinx.dnq.migration.requiredOne
-import kotlinx.dnq.migration.zeroOrMany
+import kotlinx.dnq.migration.link1
+import kotlinx.dnq.migration.link0_N
 import kotlinx.dnq.query.XdMutableQuery
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdChildren0_N
@@ -47,7 +47,7 @@ private val folders = listOf(OLD_FOLDER, NEW_FOLDER)
 private val seeded = mapOf("Changelog" to NEW_FOLDER, CHILD to OLD_FOLDER, "Notes" to OLD_FOLDER)
 private val moved = seeded + (CHILD to NEW_FOLDER)
 private val completed = setOf(MOVE, OBSERVE)
-private val folderOwnership = aggregation(requiredOne("Document", "folder"), zeroOrMany("Folder", "documents"))
+private val folderOwnership = aggregation(link1("Document", "folder"), link0_N("Folder", "documents"))
 
 internal fun runParentChildDemo(base: Path, phase: DemoPhase) {
     XdModel.registerNode(Folder)

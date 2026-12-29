@@ -37,9 +37,9 @@ import jetbrains.exodus.query.metadata.TypeDeclaration
 import kotlinx.dnq.migration.aggregation
 import kotlinx.dnq.migration.bidirectional
 import kotlinx.dnq.migration.directed
-import kotlinx.dnq.migration.optionalOne
-import kotlinx.dnq.migration.requiredOne
-import kotlinx.dnq.migration.zeroOrMany
+import kotlinx.dnq.migration.link0_1
+import kotlinx.dnq.migration.link1
+import kotlinx.dnq.migration.link0_N
 import kotlinx.dnq.util.CHILD_TO_PARENT_FIELD
 import kotlinx.dnq.util.CompleteDeclarationCapture
 import kotlinx.dnq.util.PARENT_TO_CHILD_FIELD
@@ -74,9 +74,9 @@ class RelationshipBackfillScalingTest {
     private fun measure(shape: Shape, size: Int) {
         val groups = RelationshipPlan.create(capture(shape))
         val parent = when {
-            shape.aggregate -> aggregation(requiredOne("Source", "parent"), zeroOrMany("Target", "children")).forward
-            shape.reciprocal -> bidirectional(optionalOne("Source", "parent"), zeroOrMany("Target", "children")).forward
-            else -> directed(optionalOne("Source", "parent"), target = "Target")
+            shape.aggregate -> aggregation(link1("Source", "parent"), link0_N("Target", "children")).forward
+            shape.reciprocal -> bidirectional(link0_1("Source", "parent"), link0_N("Target", "children")).forward
+            else -> directed(link0_1("Source", "parent"), target = "Target")
         }
         RelationshipCandidateStore(folder.newFolder()).open {
             candidateWrite {
@@ -119,7 +119,7 @@ class RelationshipBackfillScalingTest {
     fun installedReciprocalMoveDoesNotEnumerateHighFanoutOrUnrelatedEdges() {
         for (size in listOf(8, 256)) {
             val groups = RelationshipPlan.create(capture(Shape.ReciprocalShared))
-            val parent = bidirectional(optionalOne("Source", "parent"), zeroOrMany("Target", "children")).forward
+            val parent = bidirectional(link0_1("Source", "parent"), link0_N("Target", "children")).forward
             RelationshipCandidateStore(folder.newFolder()).open {
                 candidateWrite {
                     candidateClass("Source", 1)
@@ -223,7 +223,7 @@ class RelationshipBackfillScalingTest {
     fun currentReciprocalCollectionReadsRequestedBagWithoutInverseProbes() {
         val size = 192
         val plan = RelationshipPlan.create(capture(Shape.ReciprocalShared))
-        val children = bidirectional(optionalOne("Source", "parent"), zeroOrMany("Target", "children")).reverse
+        val children = bidirectional(link0_1("Source", "parent"), link0_N("Target", "children")).reverse
         RelationshipCandidateStore(folder.newFolder()).open {
             candidateWrite {
                 candidateClass("Source", 1)

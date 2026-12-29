@@ -55,7 +55,7 @@ import kotlin.test.fail
 class InstalledOperationLocalScriptsTest {
     @Rule @JvmField val disk = historicalDisk()
 
-    private val project = directed(optionalOne("Issue", "project"), "Project")
+    private val project = directed(link0_1("Issue", "project"), "Project")
     private val intermediate = MigrationIntermediateScalar(project.owner, TOKEN, String::class)
     private val projectType = TypeDeclaration(project.target, false, emptyList(), NATURAL)
     private val installed = candidateCapture(listOf(
@@ -110,7 +110,7 @@ class InstalledOperationLocalScriptsTest {
             source.writeText(DISPLAY, source.requireIntermediate(intermediate))
             source.setLink(project, rows(project.target).single { it.localId == 3L })
             assertEquals(3L, assertNotNull(source.linkedRow(project)).localId)
-            if (reject) caught = assertNotNull(runCatching { source.linkedRow(directed(requiredOne(project.owner, project.name), project.target)) }.exceptionOrNull())
+            if (reject) caught = assertNotNull(runCatching { source.linkedRow(directed(link1(project.owner, project.name), project.target)) }.exceptionOrNull())
         }
         val scripts = ScalarMigrationScripts(listOf(produce, consume(false)))
         val ids = listOf(PRODUCE, CONSUME)

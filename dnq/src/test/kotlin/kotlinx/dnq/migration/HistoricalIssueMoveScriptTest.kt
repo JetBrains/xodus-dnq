@@ -55,7 +55,7 @@ import kotlin.test.fail
 class HistoricalIssueMoveScriptTest {
     @Rule @JvmField val disk = historicalDisk()
 
-    private val relationship = bidirectional(optionalOne("Issue", PROJECT), zeroOrMany("Project", ISSUES))
+    private val relationship = bidirectional(link0_1("Issue", PROJECT), link0_N("Project", ISSUES))
     private val one = DeclarationPropertyId("Issue", "projectRef")
     private val many = DeclarationPropertyId("Project", "issueList")
     private val selections = listOf(one, many).map { RelationshipSchemaSelection(it, LinkSlotId(it.owner, it.kotlinName)) }

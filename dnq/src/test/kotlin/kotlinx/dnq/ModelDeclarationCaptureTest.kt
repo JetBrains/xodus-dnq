@@ -167,7 +167,8 @@ class ModelDeclarationCaptureTest {
         val indexes = INDEXES.at(node, ExplicitIndexFacts(arrayOf("code", "target")))
         val address = IndexFieldAddress("Index_Child", 0, 1)
         val local = XdModel.captureModelDeclarations(null, indexes)
-        assertEquals(mapOf(address to LinkSlotId("Index_Child", "target")), local.indexLinkSlots)
+        assertEquals(mapOf(address to LinkSlotId("Index_Base", "target")), local.indexLinkSlots)
+        assertEquals(setOf("Index_Base__db_link_link"), local.expectedRelationshipTarget().edges.keys)
 
         val localLink = node.linkProperties.remove("target")!!
         val inherited = XdModel.captureModelDeclarations(null, indexes)

@@ -25,7 +25,7 @@ import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.migration.MigrationRows
 import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.migration.directed
-import kotlinx.dnq.migration.zeroOrMany
+import kotlinx.dnq.migration.link0_N
 import kotlinx.dnq.query.XdMutableQuery
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink0_N
@@ -45,7 +45,7 @@ private val added = seeded + (ISSUE to setOf("Ada", "Bea", "Cam"))
 private val removed = seeded + (ISSUE to setOf("Bea", "Cam"))
 private val afterAdd = setOf(ADD, CHECK_ADD)
 private val afterRemove = afterAdd + setOf(REMOVE, CHECK_REMOVE)
-private val subscriptions = directed(zeroOrMany("Issue", "watchers"), "Watcher")
+private val subscriptions = directed(link0_N("Issue", "watchers"), "Watcher")
 
 internal fun runDirectedWatchersDemo(base: Path, phase: DemoPhase) {
     XdModel.registerNode(SubscriptionIssue)
