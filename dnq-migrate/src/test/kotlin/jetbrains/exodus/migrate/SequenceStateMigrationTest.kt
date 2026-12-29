@@ -16,9 +16,15 @@
 package jetbrains.exodus.migrate
 
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_SEQUENCE_NAME
+import jetbrains.exodus.entitystore.Entity
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.localEntityIdSequenceName
+import kotlinx.dnq.XdEntity
+import kotlinx.dnq.XdModel
+import kotlinx.dnq.XdNaturalEntityType
+import kotlinx.dnq.migration.DiskStartupMode
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.store.container.StaticStoreContainer
+import kotlinx.dnq.xdStringProp
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -39,6 +45,7 @@ class SequenceStateMigrationTest {
                     tx.newEntity("Item").delete()
                     tx.newEntity("Deleted").delete()
                     tx.getSequence("applicationCounter").set(71)
+                    tx.getSequence("unsavedCounter")
                     tx.getSequence("${f.storeName}.entities.sequences#0").set(20)
                 }
                 val report = f.import(XodusImportOptions(skipObsoleteData = true,
@@ -68,24 +75,48 @@ class SequenceStateMigrationTest {
             }
         }
 
-    @Test fun `same local ID in two retained types remains scoped to its exact class`() =
-        withImportModel(ImportedItem, ImportedExtra) {
+    open class Parent(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<Parent>("Parent")
+        var label by xdStringProp(indexed = false)
+    }
+
+    class Child(entity: Entity) : Parent(entity) {
+        companion object : XdNaturalEntityType<Child>("Child")
+    }
+
+    class Later(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<Later>("Later")
+    }
+
+    @Test fun `same local ID in parent and child survives inherited lookup and later allocation`() =
+        withImportModel(Parent, Child) {
             ApplicationImportFixture(temporary).use { f ->
                 f.write { tx ->
-                    tx.newEntity("Item").setProperty("title", "first")
-                    tx.newEntity("Extra").setProperty("note", "second")
+                    tx.newEntity("Parent").setProperty("label", "parent")
+                    tx.newEntity("Child").setProperty("label", "child")
                 }
                 f.import()
                 f.withRuntime { store -> store.transactional(readonly = true) {
-                    val first = ImportedItem.all().toList().single()
-                    val second = ImportedExtra.all().toList().single()
-                    assertEquals(0L, first.entity.id.localId)
-                    assertEquals(0L, second.entity.id.localId)
-                    assertEquals(0, first.entity.id.typeId)
-                    assertEquals(1, second.entity.id.typeId)
-                    assertEquals("first", first.title)
-                    assertEquals("second", second.note)
+                    val parent = Parent.all().toList().single { it.entity.type == "Parent" }
+                    val child = Child.all().toList().single()
+                    assertEquals(0L, parent.entity.id.localId)
+                    assertEquals(0L, child.entity.id.localId)
+                    assertEquals(0, parent.entity.id.typeId)
+                    assertEquals(1, child.entity.id.typeId)
+                    assertEquals("parent", parent.label)
+                    assertEquals("child", child.label)
                 } }
+                XdModel.registerNode(Later)
+                StaticStoreContainer.withMigratedDiskStore(f.targetDirectory, f.databaseName, "admin", "password",
+                    DiskStartupMode.MIGRATE_EXISTING, ApplicationImportFixture.assurances,
+                    autoIndexSimpleProperties = false) { store ->
+                    store.transactional {
+                        val later = Later.new()
+                        assertEquals(2, later.entity.id.typeId)
+                        assertEquals(0L, later.entity.id.localId)
+                        assertEquals(1L, Child.new().entity.id.localId)
+                    }
+                }
             }
         }
 
@@ -117,6 +148,31 @@ class SequenceStateMigrationTest {
                     validateDataAfterMigration = false)) }
                 assertFalse(Files.exists(f.targetPath))
                 f.assertSourceRemains()
+            }
+        }
+
+    @Test fun `omitted high sparse type does not reuse its class ID`() =
+        withImportModel(ImportedItem, ImportedExtra) {
+            ApplicationImportFixture(temporary).use { f ->
+                f.write { tx ->
+                    tx.newEntity("Item")
+                    repeat(4) { tx.newEntity("Omitted").delete() }
+                    tx.getSequence("${f.storeName}.entity.types.sequence").set(9)
+                    tx.getSequence("${f.storeName}.entities.sequences#0").set(50)
+                }
+                f.import(XodusImportOptions(skipObsoleteData = true))
+                f.withRuntime { store ->
+                    assertEquals(10L, sequences().getValue(CLASS_ID_SEQUENCE_NAME))
+                    assertEquals(50L, sequences().getValue(localEntityIdSequenceName("Item")))
+                    store.transactional(readonly = true) {
+                        assertEquals(0L, ImportedItem.all().toList().single().entity.id.localId)
+                        assertTrue(ImportedExtra.all().toList().isEmpty())
+                    }
+                }
+                f.withRuntime { store -> store.transactional {
+                    assertEquals(51L, ImportedItem.new().entity.id.localId)
+                    assertEquals(10, ImportedExtra.new().entity.id.typeId)
+                } }
             }
         }
 

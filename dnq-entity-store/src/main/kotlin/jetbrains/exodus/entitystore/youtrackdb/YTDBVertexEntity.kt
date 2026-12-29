@@ -47,7 +47,6 @@ import mu.KLogging
 import org.apache.tinkerpop.gremlin.structure.Direction
 import java.io.ByteArrayInputStream
 import java.io.DataInputStream
-import java.io.EOFException
 import java.io.File
 import java.io.InputStream
 
@@ -80,7 +79,7 @@ open class YTDBVertexEntity(
         }
 
         private inline fun readTextChunks(bytes: ByteArray, length: Int, read: (String) -> Unit) {
-            if (length == 0) throw EOFException("Missing modified UTF chunk")
+            if (length == 0) return // Classic Xodus can store empty TEXT as zero bytes.
             val stream = ByteArrayInputStream(bytes, 0, length)
             val input = DataInputStream(stream)
             while (stream.available() > 0) read(input.readUTF())

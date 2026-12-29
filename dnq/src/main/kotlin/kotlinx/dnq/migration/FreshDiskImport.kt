@@ -16,6 +16,7 @@
 package kotlinx.dnq.migration
 
 import com.jetbrains.youtrackdb.internal.core.collate.CaseInsensitiveCollate
+import com.jetbrains.youtrackdb.internal.core.config.YouTrackDBConfigBuilder
 import com.jetbrains.youtrackdb.internal.core.id.RecordId
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
@@ -27,6 +28,7 @@ import kotlinx.dnq.XdModel
 import kotlinx.dnq.migration.HistoricalScriptEngine.Companion.rawValue
 import kotlinx.dnq.singleton.XdSingletonEntityType
 import kotlinx.dnq.store.container.StaticStoreContainer
+import kotlinx.dnq.util.CompleteDeclarationCapture
 import kotlinx.dnq.util.captureMigrationDeclarations
 import kotlin.time.Duration
 import kotlin.time.TimeSource
@@ -34,7 +36,7 @@ import kotlin.time.TimeSource
 /** Adapter entry; does not open a target or return a capability usable by a subsequent import. */
 fun preflightFreshImport(source: FreshImportSource, options: FreshImportOptions): ImportPreflightReport =
     StaticStoreContainer.withStartupCustody {
-        FreshDiskImport(source, ScalarMigrationScripts(emptyList()), options).preflight()
+        FreshDiskImport(source, ScalarMigrationScripts(emptyList()), options, XdModel.captureMigrationDeclarations()).preflight()
     }
 
 /** Adapter entry; DNQ alone creates, populates and initializes the absent target. Does not start DNQ. */
@@ -55,15 +57,16 @@ internal fun importFreshDisk(
     observe: (FreshImportBoundary, DiskMigrationTarget) -> Unit,
 ): FreshImportReport = StaticStoreContainer.withStartupCustody {
     check(!java.lang.Boolean.getBoolean("dnq.skipSchemaApplication")) { "XD-1293: cannot bypass DISK import readiness" }
-    FreshDiskImport(source, ScalarMigrationScripts(scripts), options).run(target, observe)
+    FreshDiskImport(source, ScalarMigrationScripts(scripts), options, XdModel.captureMigrationDeclarations())
+        .run(target, observe = observe)
 }
 
-private class FreshDiskImport(
+internal class FreshDiskImport(
     private val source: FreshImportSource,
     private val scripts: ScalarMigrationScripts,
     private val options: FreshImportOptions,
+    capture: CompleteDeclarationCapture,
 ) {
-    private val capture = XdModel.captureMigrationDeclarations()
     private val schema = MigrationSchemaPlan(capture, scripts.retainedIntermediates(), options.autoIndexSimpleProperties)
     private val sourceIdentity = source.identity
     private val types = capture.declarations.types
@@ -112,14 +115,18 @@ private class FreshDiskImport(
         return ImportPreflightReport(blockers.snapshot(), warnings.snapshot(), scanned)
     }
 
-    fun run(request: FreshDiskTarget, observe: (FreshImportBoundary, DiskMigrationTarget) -> Unit): FreshImportReport {
+    fun run(
+        request: FreshDiskTarget,
+        configure: YouTrackDBConfigBuilder.() -> Unit = {},
+        observe: (FreshImportBoundary, DiskMigrationTarget) -> Unit,
+    ): FreshImportReport {
         val preflight = if (options.preflight) during("preflight", ::preflight) else null
         if (preflight != null && preflight.blockers.isNotEmpty()) throw ImportPreflightRejected(preflight)
         require(options.skipObsoleteData || unknown.isEmpty()) { "Unmapped source types: $unknown" }
         for (type in unknown) warnings.add("unmapped type", type)
         phase = "create"
         try {
-            return withFreshDiskImportTarget(request) { target ->
+            return withFreshDiskImportTarget(request, configure) { target ->
                 during("schema") {
                     target.inTransaction { it.createFreshSchema(schema, types.values, layout) }
                     observe(FreshImportBoundary.SCHEMA_COMMITTED, target)

@@ -17,6 +17,7 @@ package kotlinx.dnq.migration
 
 import YouTrackDBFactory
 import com.jetbrains.youtrackdb.api.DatabaseType
+import com.jetbrains.youtrackdb.internal.core.config.YouTrackDBConfigBuilder
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
@@ -99,6 +100,7 @@ internal fun <T> withDiskMigrationTarget(
     password: String,
     mode: DiskStartupMode,
     assurances: DiskStartupAssurances,
+    configure: YouTrackDBConfigBuilder.() -> Unit = {},
     block: (DiskMigrationTarget) -> T,
 ): T {
     val request = "XD-1293 $mode $baseDirectory/$name"
@@ -123,6 +125,7 @@ internal fun <T> withDiskMigrationTarget(
     val params = YTDBDatabaseParams.builder().withDatabasePath(base.toString()).withDatabaseName(name)
         .withDatabaseType(DatabaseType.DISK).withAppUser(user, password).withCallFsync(true)
         .withAutoIndexSimpleProperties(false).withSkipSchemaApplication(true).withCloseDatabaseInDbProvider(false)
+        .withConfigBuilder(configure)
         .build()
     return (YouTrackDBFactory.createEmbedded(params) as YouTrackDBImpl).use { manager ->
         if (create) {
@@ -146,9 +149,10 @@ internal fun <T> withDiskMigrationTarget(
 }
 
 /** This scope alone grants fresh import authority: it neither accepts an opened target nor retries. */
-internal fun <T> withFreshDiskImportTarget(request: FreshDiskTarget, import: (DiskMigrationTarget) -> T): T =
-    withDiskMigrationTarget(request.directory, request.databaseName, request.user, request.password,
-        DiskStartupMode.CREATE_ONLY, request.assurances, import)
+internal fun <T> withFreshDiskImportTarget(
+    request: FreshDiskTarget, configure: YouTrackDBConfigBuilder.() -> Unit, import: (DiskMigrationTarget) -> T,
+): T = withDiskMigrationTarget(request.directory, request.databaseName, request.user, request.password,
+    DiskStartupMode.CREATE_ONLY, request.assurances, configure, import)
 
 private fun Path.attributesOrNull(): BasicFileAttributes? = try {
     Files.readAttributes(this, BasicFileAttributes::class.java, NOFOLLOW_LINKS)

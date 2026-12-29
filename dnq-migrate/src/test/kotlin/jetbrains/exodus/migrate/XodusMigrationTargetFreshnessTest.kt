@@ -18,6 +18,8 @@ package jetbrains.exodus.migrate
 import YouTrackDBFactory
 import com.jetbrains.youtrackdb.api.DatabaseType
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
+import jetbrains.shaded.exodus.env.EnvironmentUtil.Companion.newEnvironmentConfig
+import jetbrains.shaded.exodus.env.Environments
 import kotlinx.dnq.query.toList
 import org.junit.Rule
 import org.junit.Test
@@ -92,6 +94,18 @@ class XodusMigrationTargetFreshnessTest {
             f.closeSource()
             assertFails { importXodus(f.source.copyStore("misspelled"), f.target) }
             assertFalse(Files.exists(f.targetPath))
+            Environments.newInstance(f.sourceDirectory.toString(), newEnvironmentConfig {
+                isGcEnabled = false
+            }).use { environment ->
+                val transaction = environment.beginReadonlyTransaction()
+                try {
+                    assertTrue(environment.storeExists("${f.storeName}.entity.types", transaction))
+                    assertFalse(environment.storeExists("misspelled.entity.types", transaction),
+                        "Rejected store name must not create a source store")
+                } finally {
+                    transaction.abort()
+                }
+            }
             assertFails { importXodus(XodusSource(temporary.newFolder("missing").toPath(), f.storeName), f.target) }
             assertFalse(Files.exists(f.targetPath))
         }

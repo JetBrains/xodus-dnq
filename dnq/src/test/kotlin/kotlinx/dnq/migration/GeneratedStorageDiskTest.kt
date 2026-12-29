@@ -16,6 +16,7 @@
 package kotlinx.dnq.migration
 
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
+import com.jetbrains.youtrackdb.internal.core.record.impl.RecordBytes
 import jetbrains.exodus.entitystore.Entity
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.blobHashProperty
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.blobSizeProperty
@@ -69,6 +70,21 @@ class GeneratedStorageDiskTest : SchemaEvolutionTestBase() {
                 assertEquals("storedOwner", row.getProperty<String>(CHILD_TO_PARENT_FIELD))
                 assertEquals(2L, row.getProperty<Long>(blobSizeProperty("bytes")))
                 assertEquals("before".hashCode(), row.getProperty<Int>(blobHashProperty("body")))
+            }
+        }
+        // Earlier DNQ persisted the backing array, including unused zero padding, with the exact logical size.
+        disk { session ->
+            val tx = session.begin()
+            try {
+                tx.query("select from GeneratedLeaf").use { result ->
+                    val row = result.vertexStream().findFirst().orElseThrow()
+                    val encoded = assertNotNull(row.getProperty<RecordBytes>("body")).toStream()
+                    assertEquals(encoded.size.toLong(), row.getProperty<Long>(blobSizeProperty("body")))
+                    row.setProperty("body", session.newBlob(encoded.copyOf(encoded.size + 5)))
+                }
+                tx.commit()
+            } finally {
+                if (tx.isActive) tx.rollback()
             }
         }
         start(OPEN_EXISTING) { store ->

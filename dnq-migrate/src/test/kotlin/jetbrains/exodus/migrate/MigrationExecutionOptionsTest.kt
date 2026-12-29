@@ -31,14 +31,36 @@ class MigrationExecutionOptionsTest {
         assertFalse(options.verifyReciprocalLinks)
     }
 
-    @Test fun `batch and independent comparison toggles have explicit values`() {
-        val options = XodusImportOptions(entitiesPerTransaction = 1,
-            validateDataAfterMigration = false, verifyReciprocalLinks = true)
-        assertEquals(1, options.entitiesPerTransaction)
-        assertFalse(options.validateDataAfterMigration)
-        assertTrue(options.verifyReciprocalLinks)
+    @Test fun `invalid batch sizes are rejected`() {
         for (invalid in listOf(0, -1)) {
             assertFailsWith<IllegalArgumentException> { XodusImportOptions(entitiesPerTransaction = invalid) }
         }
+    }
+
+    @Test fun `owned resources close in reverse order and retain primary and secondary failures`() {
+        val resources = MigrationResources()
+        val order = mutableListOf<String>()
+        val firstClose = IllegalStateException("first close")
+        val secondClose = IllegalStateException("second close")
+        resources.own("first") { order += it; throw firstClose }
+        resources.own("second") { order += it; throw secondClose }
+        resources.own("third") { order += it }
+        val primary = IllegalArgumentException("copy failed")
+
+        assertTrue(resources.release(primary) === primary)
+        assertEquals(listOf("third", "second", "first"), order)
+        assertEquals(listOf(secondClose, firstClose), primary.suppressed.toList())
+        assertTrue(resources.release(null) == null)
+    }
+
+    @Test fun `first close failure remains primary when no operation failed`() {
+        val resources = MigrationResources()
+        val firstClose = IllegalStateException("first close")
+        val secondClose = IllegalStateException("second close")
+        resources.own("first") { throw secondClose }
+        resources.own("second") { throw firstClose }
+
+        assertTrue(resources.release(null) === firstClose)
+        assertEquals(listOf(secondClose), firstClose.suppressed.toList())
     }
 }

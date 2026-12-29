@@ -117,6 +117,64 @@ class StartupTransactionBudgetTest {
         inspect(home, 0)
     }
 
+    @Test
+    fun importStartsAreFixedPlusNonemptyBatchesAndIndependentOfIndexCount() = withPreparationHierarchy {
+        XdModel.registerNode(Entry)
+        val registered = XdModel.captureModelDeclarations()
+        val results = linkedMapOf<Pair<Int, Int>, Int>()
+        for ((indexes, batchSize) in listOf(1 to 1, 100 to 1, 100 to 2)) {
+            val home = folder.newFolder("import-$indexes-$batchSize")
+            val arms = AtomicInteger()
+            val source = BudgetImportSource()
+            val target = FreshDiskTarget(home.toPath(), "budget", "admin", "password", DiskStartupAssurances(true, true, true))
+            val options = FreshImportOptions(
+                validateDataAfterMigration = false, autoIndexSimpleProperties = true, entitiesPerTransaction = batchSize,
+            )
+            val report = FreshDiskImport(source, ScalarMigrationScripts(emptyList()), options, registered.withIndexCount(indexes))
+                .run(target, configure = { addSessionListener(explicitStarts(arms)) }) { _, _ -> }
+            assertEquals(2L, report.rows)
+            assertEquals(0L, report.edgeBatches)
+            assertEquals((2 / batchSize).toLong(), report.vertexBatches)
+            results[indexes to batchSize] = arms.get()
+            assertEquals(5L + report.vertexBatches, arms.get().toLong(),
+                "Counter/schema/binding/restore/baseline are fixed; no empty vertex or edge batch")
+            withDiskMigrationTarget(home.toPath(), "budget", "admin", "password", OPEN_EXISTING, target.assurances) { disk ->
+                disk.readTransaction { session ->
+                    for (i in 0 until indexes) {
+                        val indexName = "BudgetEntry_field%03d".format(i)
+                        assertTrue(session.schema.indexExists(indexName))
+                    }
+                    val index = assertNotNull(session.sharedContext.indexManager.getIndex(session, "BudgetEntry_field000"))
+                    index.getRids(session, "seed").use { assertEquals(1L, it.count()) }
+                    assertTrue(ScalarMigrationScripts(emptyList()).pendingIds(session).isEmpty())
+                }
+            }
+        }
+        println("DNQ import starts for (index count, vertex batch size): $results")
+    }
+
+    private class BudgetImportSource : FreshImportSource {
+        private val rows = (0L..1L).map { id ->
+            ImportRow(ImportId("BudgetEntry", 7, id), mapOf("field000" to if (id == 0L) "seed" else "other"), emptyMap())
+        }
+        private val references = mutableMapOf<ImportId, ImportReference>()
+        override val identity = SourceIdentityMetadata(mapOf("BudgetEntry" to 7), 12, mapOf("BudgetEntry" to 9L), emptyMap())
+
+        override fun visitRows(types: Set<String>, batchSize: Int, inspectLinks: Boolean, visit: (List<ImportRow>) -> Unit) {
+            for (batch in rows.chunked(batchSize)) visit(batch)
+        }
+
+        override fun recordCommitted(rows: List<ImportRow>, references: List<ImportReference>) {
+            for (reference in references) this.references[reference.id] = reference
+        }
+
+        override fun reference(id: ImportId): ImportReference = references.getValue(id)
+
+        override fun visitLinks(types: Set<String>, visit: (ImportLinkRow) -> Unit) {
+            for (row in rows) visit(ImportLinkRow(reference(row.id), emptyList(), ImportRoleHints(null, null)))
+        }
+    }
+
     private data class Counts(val fresh: Int, val upgrade: Int, val freshReopen: Int, val upgradeReopen: Int)
     private data class Launch(val starts: Int)
     private data class Evidence(val indexIds: Map<String, Number>, val rowId: String)
@@ -135,36 +193,38 @@ class StartupTransactionBudgetTest {
         )
     }
 
+    private fun explicitStarts(begins: AtomicInteger): SessionListener = object : SessionListener {
+        override fun onBeforeTxBegin(transaction: Transaction) {
+            // Only an explicit DNQ caller of begin/beginReadOnly (possibly through its withTx
+            // helper) counts. A native begin invoked beneath an engine method does not.
+            val frames = Throwable().stackTrace
+            val begin = frames.indexOfLast { frame ->
+                frame.className.startsWith("com.jetbrains.youtrackdb.") &&
+                    (frame.methodName == "begin" || frame.methodName == "beginReadOnly")
+            }
+            val caller = frames.getOrNull(begin + 1)
+            if (begin < 0 || caller == null) return
+            val direct = caller.className.startsWith("kotlinx.dnq.") ||
+                caller.className == "jetbrains.exodus.entitystore.youtrackdb.TxUtilsKt"
+            val graph = frames.any { it.className == "jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransactionImpl" &&
+                it.methodName == "begin" }
+            if ((direct || graph) && frames.any {
+                it.className.startsWith("kotlinx.dnq.migration.ScalarMigrationRunner") ||
+                    it.className.startsWith("kotlinx.dnq.migration.FreshDiskImport") ||
+                    it.className == "kotlinx.dnq.util.DNQMetaDataUtilKt" && it.methodName == "initMetaData"
+            }) begins.incrementAndGet()
+        }
+    }
+
     private fun launch(
         home: File, mode: DiskStartupMode, capture: CompleteDeclarationCapture, initializeRuntime: Boolean = false,
     ): Launch {
         val begins = AtomicInteger()
-        val listener = object : SessionListener {
-            override fun onBeforeTxBegin(transaction: Transaction) {
-                // Only an explicit DNQ caller of begin/beginReadOnly (possibly through its withTx
-                // helper) counts. A native begin invoked beneath an engine method does not.
-                val frames = Throwable().stackTrace
-                val begin = frames.indexOfLast { frame ->
-                    frame.className.startsWith("com.jetbrains.youtrackdb.") &&
-                        (frame.methodName == "begin" || frame.methodName == "beginReadOnly")
-                }
-                val caller = frames.getOrNull(begin + 1)
-                if (begin < 0 || caller == null) return
-                val direct = caller.className.startsWith("kotlinx.dnq.") ||
-                    caller.className == "jetbrains.exodus.entitystore.youtrackdb.TxUtilsKt"
-                val graph = frames.any { it.className == "jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransactionImpl" &&
-                    it.methodName == "begin" }
-                if ((direct || graph) && frames.any {
-                    it.className.startsWith("kotlinx.dnq.migration.ScalarMigrationRunner") ||
-                        it.className == "kotlinx.dnq.util.DNQMetaDataUtilKt" && it.methodName == "initMetaData"
-                }) begins.incrementAndGet()
-            }
-        }
         val params = YTDBDatabaseParams.builder()
             .withDatabasePath(home.path).withDatabaseName("budget").withDatabaseType(DatabaseType.DISK)
             .withAppUser("admin", "password").withCallFsync(true)
             .withAutoIndexSimpleProperties(false).withSkipSchemaApplication(true)
-            .withCloseDatabaseInDbProvider(false).withConfigBuilder { addSessionListener(listener) }.build()
+            .withCloseDatabaseInDbProvider(false).withConfigBuilder { addSessionListener(explicitStarts(begins)) }.build()
         (YouTrackDBFactory.createEmbedded(params) as YouTrackDBImpl).use { manager ->
             if (mode == CREATE_ONLY) {
                 manager.create("budget", DatabaseType.DISK, params.youTrackDBConfig, "admin", "password", "admin")

@@ -21,12 +21,18 @@ import kotlinx.dnq.migration.MigrationScript
 import com.jetbrains.youtrackdb.internal.core.id.RecordIdInternal
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
+import com.jetbrains.youtrackdb.internal.core.index.CompositeKey
+import jetbrains.exodus.entitystore.Entity
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity
 import jetbrains.shaded.exodus.bindings.ComparableSet
+import kotlinx.dnq.XdEntity
+import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.query.eq
 import kotlinx.dnq.query.filter
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.store.container.StaticStoreContainer
+import kotlinx.dnq.xdLink1
+import kotlinx.dnq.xdRequiredStringProp
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -170,6 +176,75 @@ class MigrateXodusToOrientDbSmokeTest {
             }
         }
 
+    @Test fun `import builds populated BY VALUE and endpoint backings and enforces the mixed key after reopen`() =
+        withImportModel(ImportedIndexedLink, ImportedIndexedPeer) {
+            ApplicationImportFixture(temporary).use { f ->
+                f.write { tx ->
+                    repeat(2) {
+                        val peer = tx.newEntity("IndexedPeer")
+                        tx.newEntity("IndexedLink").apply {
+                            setProperty("label", "shared")
+                            addLink("target", peer)
+                        }
+                    }
+                }
+                val report = f.import(XodusImportOptions(entitiesPerTransaction = 1, autoIndexSimpleProperties = false))
+                assertEquals(2L, report.edges)
+                f.withRuntime { store ->
+                    StaticStoreContainer.dbProvider!!.withSession { session ->
+                        session.beginReadOnly()
+                        try {
+                            fun records(type: String) = session.query("select from $type order by localEntityId").use {
+                                it.vertexStream().map { row -> row.identity }.toList()
+                            }
+                            val label = "IndexedLink__target_link"
+                            val field = "out_$label"
+                            val indexes = session.sharedContext.indexManager.getIndexes(session)
+                            val mixed = indexes.single {
+                                val definition = it.definition
+                                definition?.className == "IndexedLink" && definition.properties == listOf("label", field)
+                            }
+                            val endpoints = indexes.single {
+                                val definition = it.definition
+                                definition?.className == label && definition.properties == listOf("in", "out")
+                            }
+                            assertEquals(listOf("label collate ci", "$field by value"), mixed.definition.fieldsToIndex)
+                            assertTrue(mixed.isUnique && endpoints.isUnique)
+                            val rows = records("IndexedLink")
+                            val peers = records("IndexedPeer")
+                            assertEquals(2, rows.size)
+                            assertEquals(2, peers.size)
+                            for ((row, peer) in rows.zip(peers)) {
+                                mixed.getRids(session, CompositeKey("shared", peer)).use {
+                                    assertEquals(listOf(row), it.toList(), "A BY VALUE hit owns the source vertex, not the edge")
+                                }
+                                val edgeRid = endpoints.getRids(session, CompositeKey(peer, row)).use { it.toList().single() }
+                                assertEquals(label, session.activeTransaction.loadEdge(edgeRid).schemaClassName)
+                            }
+                        } finally { session.activeTransaction.rollback() }
+                    }
+                    val failure = assertFails {
+                        store.transactional {
+                            val peer = ImportedIndexedPeer.all().toList().first()
+                            ImportedIndexedLink.new { label = "shared"; target = peer }
+                        }
+                    }
+                    assertTrue(generateSequence(failure) { it.cause }.any {
+                        it.message.orEmpty().contains("unique", ignoreCase = true) ||
+                            it.message.orEmpty().contains("duplicate", ignoreCase = true)
+                    }, failure.toString())
+                }
+                f.withRuntime { store ->
+                    store.transactional(readonly = true) {
+                        val rows = ImportedIndexedLink.all().toList()
+                        assertEquals(mapOf(0L to 0L, 1L to 1L), rows.associate {
+                            it.entity.id.localId to it.target.entity.id.localId
+                        })
+                    }
+                }
+            }
+        }
+
     @Test fun `failed late copy cannot publish history or open as initialized`() = withImportModel(ImportedItem) {
         ApplicationImportFixture(temporary).use { f ->
             f.write { tx ->
@@ -191,4 +266,16 @@ class MigrateXodusToOrientDbSmokeTest {
             assertFalse(services)
         }
     }
+}
+
+internal class ImportedIndexedLink(entity: Entity) : XdEntity(entity) {
+    companion object : XdNaturalEntityType<ImportedIndexedLink>("IndexedLink") {
+        override val compositeIndices = listOf(listOf(ImportedIndexedLink::label, ImportedIndexedLink::target))
+    }
+    var label by xdRequiredStringProp(indexed = false)
+    var target: ImportedIndexedPeer by xdLink1(ImportedIndexedPeer)
+}
+
+internal class ImportedIndexedPeer(entity: Entity) : XdEntity(entity) {
+    companion object : XdNaturalEntityType<ImportedIndexedPeer>("IndexedPeer")
 }

@@ -269,7 +269,7 @@ return LeafNode(GremlinQuery.NestedCondition(listOf(getDBName(entityKClass)), co
 
 ## Import a Xodus snapshot into a new DNQ store
 
-Run an application command with `dnq-migrate` on its classpath. Register the model, plugins and index settings for the release that can read the snapshot. DNQ creates the target itself; importing into an existing YouTrackDB database, even an empty one, is not supported. This does not make a YouTrackDB database populated before XD-1293 eligible for adoption.
+The former path-only `migrateXodusToOrient` command is no longer available. Run an application command with `dnq-migrate` on its classpath and register the model, plugins and index settings for the release that can read the snapshot. DNQ creates the target itself; importing into an existing YouTrackDB database, even an empty one, is not supported. This does not make a YouTrackDB database populated before XD-1293 eligible for adoption.
 
 Stop source writers and keep exclusive custody of both paths through acceptance. Work on a protected Xodus snapshot with its matching blob vault, not the only copy. `proceedDataRestoreAtAnyCost` defaults to `true`, allowing Xodus startup recovery even when it cannot restore some data. Opening Xodus can change the snapshot even in standalone preflight or with this option disabled. Import never moves, deletes or retires the source.
 
@@ -302,7 +302,8 @@ The target's base directory must already exist and the named database path must 
 ### What gets copied
 
 - DNQ commits the modeled classes, fields (including generated fields), and typed links before copying any data. It preserves original entity IDs and saved counters, including reservations beyond the last live row. New model classes receive IDs above the source watermark.
-- `mapPropertyName` must be pure and deterministic. It maps ordinary property names, not types, payload names or links. Colliding outputs and incompatible inputs fail. A same-name blob wins on a payload field; a collision on a scalar field fails. Sets are checked member by member; values that would merge distinct members fail. Binary and TEXT bytes are preserved; unreadable or truncated TEXT fails.
+- `mapPropertyName` must be pure and deterministic. It maps ordinary property names, not types, payload names or links. Colliding outputs and incompatible inputs fail. A same-name blob wins on a payload field; a collision on a scalar field fails. Sets are checked member by member; values that would merge distinct members fail.
+- Binary and TEXT bytes are preserved. Classic Xodus can store empty TEXT as zero bytes; it stays empty, not null. A partial modified-UTF chunk header or body fails, even when comparison is off.
 - Unknown types, values and links fail by default. `skipObsoleteData = true` explicitly permits omissions. It does not excuse known type conflicts, collisions, missing surviving required links or orphaned children. Findings report omission and warning counts by reason and stored name, with bounded example IDs and no raw values.
 - `validateDataAfterMigration` defaults to `true` and compares the mapped copy. `verifyReciprocalLinks` defaults to `false` and independently checks the selected reciprocal relationships. Comparison alone can accept a faithful copy of asymmetric source links. DNQ never fabricates the missing inverse.
 - Vertex and edge writes commit in bounded batches (default `entitiesPerTransaction = 100`). A completed copy is not ready until final constraints and application indexes are confirmed and the baseline is committed.

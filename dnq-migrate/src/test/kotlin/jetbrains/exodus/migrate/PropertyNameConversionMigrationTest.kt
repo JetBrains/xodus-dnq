@@ -67,7 +67,9 @@ class PropertyNameConversionMigrationTest {
         ApplicationImportFixture(temporary).use { f ->
             f.write { it.newEntity("Item").setProperty("oldTitle", "not declared") }
             val report = f.preflight(map = { if (it == "oldTitle") "undeclared" else it })
-            assertTrue(report.blockers.isNotEmpty())
+            assertTrue(report.blockers.any {
+                it.storedName == "undeclared" && it.reason == "unknown scalar destination"
+            }, report.blockers.toString())
             assertFalse(Files.exists(f.targetPath))
             assertFails { f.import(map = { if (it == "oldTitle") "undeclared" else it }) }
             f.assertSourceRemains()
@@ -99,6 +101,42 @@ class PropertyNameConversionMigrationTest {
             }
         }
 
+    @Test fun `preflight names unknown type scalar payload and link with and without omission`(): Unit =
+        withImportModel(ImportedItem) {
+            ApplicationImportFixture(temporary).use { f ->
+                f.write { tx ->
+                    val item = tx.newEntity("Item")
+                    item.setProperty("retiredScalar", "old")
+                    item.setBlob("retiredPayload", byteArrayOf(1).inputStream())
+                    item.addLink("retiredLink", tx.newEntity("Item"))
+                    tx.newEntity("RetiredType")
+                }
+                val report = f.preflight()
+                assertTrue(report.blockers.any { it.storedName == "RetiredType" && it.reason == "unmapped type" })
+                assertTrue(report.blockers.any {
+                    it.storedName == "retiredScalar" && it.reason == "unknown scalar destination"
+                })
+                assertTrue(report.blockers.any {
+                    it.storedName == "retiredPayload" && it.reason == "unknown payload destination"
+                })
+                assertTrue(report.blockers.any { it.storedName == "retiredLink" && it.reason == "Unknown link" })
+                assertFalse(Files.exists(f.targetPath))
+
+                val skipping = f.preflight(XodusImportOptions(skipObsoleteData = true))
+                assertTrue(skipping.blockers.isEmpty(), skipping.blockers.toString())
+                for (name in listOf("RetiredType", "retiredScalar", "retiredPayload", "retiredLink")) {
+                    assertTrue(skipping.warnings.any { it.storedName == name }, skipping.warnings.toString())
+                }
+                val imported = f.import(XodusImportOptions(skipObsoleteData = true, autoIndexSimpleProperties = false))
+                for (name in listOf("RetiredType", "retiredScalar", "retiredPayload", "retiredLink")) {
+                    assertTrue(imported.omissions.any { it.storedName == name }, imported.omissions.toString())
+                }
+                f.withRuntime { store -> store.transactional(readonly = true) {
+                    assertEquals(2, ImportedItem.all().toList().size)
+                } }
+            }
+        }
+
     @Test fun `unknown data is opt-in omitted but a known-slot collision is not`() = withImportModel(ImportedItem) {
         ApplicationImportFixture(temporary).use { f ->
             f.write { tx -> tx.newEntity("Item").apply {
@@ -118,6 +156,10 @@ class PropertyNameConversionMigrationTest {
                 setProperty("title", "original")
                 setProperty("oldTitle", "collision")
             } }
+            val collision = f.preflight(XodusImportOptions(skipObsoleteData = true),
+                map = { if (it == "oldTitle") "title" else it })
+            assertTrue(collision.blockers.any { it.storedName == "title" && it.reason == "property mapping collision" },
+                collision.blockers.toString())
             assertFails { f.import(XodusImportOptions(skipObsoleteData = true, validateDataAfterMigration = false),
                 map = { if (it == "oldTitle") "title" else it }) }
             f.assertSourceRemains()
@@ -127,6 +169,34 @@ class PropertyNameConversionMigrationTest {
                 setProperty("count", 42)
                 setBlob("count", byteArrayOf(1).inputStream())
             } }
+            val collision = f.preflight(XodusImportOptions(skipObsoleteData = true))
+            assertTrue(collision.blockers.any { it.storedName == "count" && it.reason == "scalar/payload collision" },
+                collision.blockers.toString())
+            assertFails { f.import(XodusImportOptions(skipObsoleteData = true,
+                validateDataAfterMigration = false)) }
+            f.assertSourceRemains()
+        }
+        ApplicationImportFixture(temporary).use { f ->
+            f.write { tx -> tx.newEntity("Item").apply {
+                setProperty("oldTitle", "renamed scalar")
+                setBlobString("text", "declared TEXT payload")
+            } }
+            val mapper: (String) -> String = { if (it == "oldTitle") "text" else it }
+            val collision = f.preflight(XodusImportOptions(skipObsoleteData = true), map = mapper)
+            assertTrue(collision.blockers.any { it.storedName == "text" && it.reason == "property mapping collision" },
+                collision.blockers.toString())
+            assertFails { f.import(XodusImportOptions(skipObsoleteData = true,
+                validateDataAfterMigration = false), map = mapper) }
+            f.assertSourceRemains()
+        }
+        ApplicationImportFixture(temporary).use { f ->
+            f.write { tx -> tx.newEntity("Item").apply {
+                setProperty("title", "ordinary scalar")
+                setBlobString("title", "not a declared TEXT payload")
+            } }
+            val collision = f.preflight(XodusImportOptions(skipObsoleteData = true))
+            assertTrue(collision.blockers.any { it.storedName == "title" && it.reason == "scalar/payload collision" },
+                collision.blockers.toString())
             assertFails { f.import(XodusImportOptions(skipObsoleteData = true,
                 validateDataAfterMigration = false)) }
             f.assertSourceRemains()

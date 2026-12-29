@@ -39,7 +39,7 @@ class DiskMigrationTargetTest {
     fun createsAndReopensOnlyTheExactTarget() {
         val base = folder.root.toPath()
         fun <T> start(name: String, mode: DiskStartupMode, action: (DiskMigrationTarget) -> T) =
-            withDiskMigrationTarget(base, name, "admin", "password", mode, validAssurances, action)
+            withDiskMigrationTarget(base, name, "admin", "password", mode, validAssurances, block = action)
 
         start("people", CREATE_ONLY) { target ->
             assertTrue(target.exclusivelyCreated)
@@ -94,7 +94,7 @@ class DiskMigrationTargetTest {
     fun combinedModeReportsTheEffectiveCreationOrMigrationMode() {
         val base = folder.root.toPath()
         fun <T> start(mode: DiskStartupMode, action: (DiskMigrationTarget) -> T) =
-            withDiskMigrationTarget(base, "people", "admin", "password", mode, validAssurances, action)
+            withDiskMigrationTarget(base, "people", "admin", "password", mode, validAssurances, block = action)
 
         start(CREATE_OR_MIGRATE) { target ->
             assertEquals(CREATE_ONLY, target.mode)
