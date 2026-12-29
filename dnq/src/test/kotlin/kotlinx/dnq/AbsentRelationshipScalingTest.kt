@@ -26,8 +26,10 @@ import jetbrains.exodus.query.metadata.DeclarationPropertyId
 import jetbrains.exodus.query.metadata.EndpointDeclaration
 import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
 import jetbrains.exodus.query.metadata.TypeDeclaration
+import kotlinx.dnq.migration.MigrationCreation
 import kotlinx.dnq.migration.directed
 import kotlinx.dnq.migration.optionalOne
+import kotlinx.dnq.migration.zeroOrMany
 import kotlinx.dnq.util.RelationshipPlan
 import kotlinx.dnq.util.RelationshipWork
 import kotlinx.dnq.util.bag
@@ -49,6 +51,30 @@ class AbsentRelationshipScalingTest {
                 _0_1, DirectedAssociationEnd, CLEAR, FAIL, NATURAL))),
         TypeDeclaration(PROJECT, false, emptyList(), NATURAL),
     )))
+
+    @Test
+    fun newTemporaryFanoutUsesPendingPairsInsteadOfScanningTheGrowingBag() {
+        RelationshipCandidateStore(folder.newFolder(), MEMORY).open {
+            candidateWrite { seed(1) }
+            candidateWrite(commit = false) {
+                val work = RelationshipWork()
+                val scope = groups.acquireOriginal(this)
+                val ops = scope.open(this, work)
+                val rows = MigrationCreation(this, scope, ops, null)
+                val links = directed(zeroOrMany("Staging", "peers"), "Staging")
+                val source = rows.create("Staging")
+                val targets = List(64) { rows.create("Staging") }
+                for (target in targets) ops.addLink(links, source, target)
+                ops.addLink(links, source, targets.first())
+                ops.removeLink(links, source, targets.last())
+                ops.removeLink(links, source, targets.last())
+                assertEquals(0L, work.bagPairs, "Point edits scanned the temporary collection")
+                assertEquals(targets.dropLast(1).toSet(), ops.linkedRows(links, source).toSet())
+                ops.finish()
+                rows.finish()
+            }
+        }
+    }
 
     @Test
     fun absentReadsAndLayoutCreationStayLocalWithOrWithoutAnAssignment() {

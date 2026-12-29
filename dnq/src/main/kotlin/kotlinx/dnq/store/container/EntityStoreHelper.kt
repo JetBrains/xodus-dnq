@@ -62,7 +62,7 @@ internal fun TransientEntityStoreImpl.attachStore(
             linkLabels = labels,
         )
         this.persistentStore = oStore
-        this.modelMetaData = YTDBModelMetaData(databaseProvider, schemaBuddy).apply {
+        this.modelMetaData = YTDBModelMetaData(databaseProvider, schemaBuddy, labels).apply {
             nativeIndexesChanged = { entities ->
                 oStore.replaceNativeLinkIndexRegistrations(entities.nativeLinkIndexRegistrations(labels))
             }

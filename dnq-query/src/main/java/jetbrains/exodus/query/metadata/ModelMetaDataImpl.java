@@ -379,6 +379,14 @@ public class ModelMetaDataImpl implements ModelMetaData {
         if (target == null) throw new IllegalArgumentException("Can't find entity " + targetEntityName);
 
 
+        if (!buildingModel) {
+            // Validate both ends before registering either one, including inside a DDL batch.
+            validateDynamicAssociationEnd(sourceEntityName, sourceName);
+            if (type != AssociationType.Directed) {
+                validateDynamicAssociationEnd(targetEntityName, targetName);
+            }
+        }
+
         AssociationEndType sourceType = null;
         AssociationEndType targetType = null;
 
@@ -437,6 +445,10 @@ public class ModelMetaDataImpl implements ModelMetaData {
         } else {
             onAddAssociation(entityMetaData, association);
         }
+    }
+
+    /** A storage backend can prohibit names that conflict with its current physical layout. */
+    protected void validateDynamicAssociationEnd(@NotNull String owner, @NotNull String name) {
     }
 
     protected void onAddAssociation(@NotNull EntityMetaData entityMetaData, @NotNull AssociationEndMetaData association) {

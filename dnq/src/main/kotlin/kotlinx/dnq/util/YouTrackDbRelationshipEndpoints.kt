@@ -31,7 +31,7 @@ internal class OwnedRelationshipSchema(private val session: DatabaseSessionEmbed
     private val atomic = checkNotNull(tx.atomicOperation)
     private var schemaState = session.txSchemaState
     var work: RelationshipWork? = null
-    val points by lazy(LazyThreadSafetyMode.NONE) { RelationshipPoints(session) }
+    val points by lazy(LazyThreadSafetyMode.NONE) { RelationshipPoints(session, ownsPendingEdits = true) }
     var editEpoch = 0L
         private set
     private val createdVertices = mutableMapOf<String, Set<Int>>()
@@ -86,7 +86,10 @@ internal class OwnedRelationshipSchema(private val session: DatabaseSessionEmbed
 }
 
 /** A physical endpoint-pair lookup, shared by every logical view of the owned transaction. */
-internal class RelationshipPoints(private val session: DatabaseSessionEmbedded) {
+internal class RelationshipPoints(
+    private val session: DatabaseSessionEmbedded,
+    private val ownsPendingEdits: Boolean = false,
+) {
     internal data class Point(val label: String, val source: RID, val target: RID)
     private val indexes = mutableMapOf<String, Index>()
     // An indexed read can lag native edits. A null value masks the last deleted pair.
@@ -96,14 +99,16 @@ internal class RelationshipPoints(private val session: DatabaseSessionEmbedded) 
         pending[Point(label, source, target)] = edge
     }
 
-    /** Return false when no stock index exists, so the caller may use its native BAG. */
+    /** Return false only when the caller must fall back to its native BAG. */
     inline fun forEach(label: String, source: RID, target: RID, visit: (RID) -> Unit): Boolean {
         val point = Point(label, source, target)
         if (point in pending) {
             pending[point]?.let { visit(it) }
             return true
         }
-        if (!source.isPersistent || !target.isPersistent) return false
+        // No committed pair can involve a provisional RID. Only the owned writer
+        // records every edit; a standalone view must still consult the BAG.
+        if (!source.isPersistent || !target.isPersistent) return ownsPendingEdits
         val index = indexes[label] ?: openStockIndex(label)?.also { indexes[label] = it } ?: return false
         index.getRids(session, CompositeKey(target, source)).use { rows ->
             for (rid in rows.iterator()) visit(rid)

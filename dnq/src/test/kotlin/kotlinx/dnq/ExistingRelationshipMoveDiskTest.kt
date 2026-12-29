@@ -1237,12 +1237,11 @@ class ExistingRelationshipMoveDiskTest {
         val capture = XdModel.captureMigrationDeclarations()
         val plain = RelationshipPlan.create(capture)
         val name = legacyIndexName("Issue", listOf("scope", "out_Issue__project_link by value"), true)
-        val admitted = RelationshipPlan.create(capture, setOf(name))
         val projectLink = directed(optionalOne("Issue", "project"), "Project")
         val requiredCapture = capture.copy(declarations = ModelDeclarations(capture.declarations.types.mapValues { (_, type) ->
             type.copy(endpoints = type.endpoints.map { it.copy(cardinality = _1) })
         }))
-        val required = RelationshipPlan.create(requiredCapture, setOf(name))
+        val required = RelationshipPlan.create(requiredCapture)
         val params = params()
         val ids = open(params, create = true) {
             val init = begin()
@@ -1277,11 +1276,13 @@ class ExistingRelationshipMoveDiskTest {
 
         open(params) {
             val scope = read {
-                for (groups in listOf(plain, RelationshipPlan.create(capture, setOf(name.lowercase())))) {
-                    assertContains(assertFailsWith<IllegalStateException> { groups.acquireOriginal(this) }.message.orEmpty(), name)
+                for (names in listOf(emptySet(), setOf(name.lowercase()))) {
+                    assertContains(assertFailsWith<IllegalStateException> {
+                        plain.acquireOriginal(this, admittedIndexes = names)
+                    }.message.orEmpty(), name)
                 }
                 assertEquals(listOf(ids[0]), lookup(ids[1], 1))
-                admitted.acquireOriginal(this)
+                plain.acquireOriginal(this, admittedIndexes = setOf(name))
             }
             val tx = begin()
             assertFalse(scope.needsRelaxation)
@@ -1300,11 +1301,11 @@ class ExistingRelationshipMoveDiskTest {
         }
         open(params) {
             val transition = read {
-                assertFalse(admitted.acquireOriginal(this).hasAbsent)
+                assertFalse(plain.acquireOriginal(this, admittedIndexes = setOf(name)).hasAbsent)
                 assertTrue(lookup(ids[1], 1).isEmpty())
                 assertTrue(lookup(ids[1], 2).isEmpty())
                 assertEquals(listOf(ids[0]), lookup(ids[2], 2))
-                required.acquireOriginal(this).also { assertTrue(it.needsFinalization) }
+                required.acquireOriginal(this, admittedIndexes = setOf(name)).also { assertTrue(it.needsFinalization) }
             }
             val tx = begin()
             transition.open(this).finish()
@@ -1312,9 +1313,9 @@ class ExistingRelationshipMoveDiskTest {
         }
         open(params) {
             val transition = read {
-                assertFalse(required.acquireOriginal(this).needsFinalization)
+                assertFalse(required.acquireOriginal(this, admittedIndexes = setOf(name)).needsFinalization)
                 assertEquals(listOf(ids[0]), lookup(ids[2], 2))
-                admitted.acquireOriginal(this).also { assertTrue(it.needsRelaxation) }
+                plain.acquireOriginal(this, admittedIndexes = setOf(name)).also { assertTrue(it.needsRelaxation) }
             }
             val tx = begin()
             transition.prepareWriter(this)
@@ -1325,14 +1326,15 @@ class ExistingRelationshipMoveDiskTest {
         }
         open(params) {
             read {
-                assertFalse(admitted.acquireOriginal(this).needsRelaxation)
+                assertFalse(plain.acquireOriginal(this, admittedIndexes = setOf(name)).needsRelaxation)
                 assertTrue(lookup(ids[2], 2).isEmpty())
             }
             val wrong = legacyIndexName("Project", listOf("scope", "in_Issue__project_link by value"), true)
             schema.getClass("Project").createIndex(wrong, INDEX_TYPE.UNIQUE, "scope", "in_Issue__project_link by value")
             read {
-                val evenIfNamed = RelationshipPlan.create(capture, setOf(name, wrong))
-                assertContains(assertFailsWith<IllegalStateException> { evenIfNamed.acquireOriginal(this) }.message.orEmpty(), wrong)
+                assertContains(assertFailsWith<IllegalStateException> {
+                    plain.acquireOriginal(this, admittedIndexes = setOf(name, wrong))
+                }.message.orEmpty(), wrong)
             }
         }
     }
@@ -1455,7 +1457,7 @@ class ExistingRelationshipMoveDiskTest {
         val composite = legacyIndexName(child, listOf("scope", "out_IssueBase__observed_link by value",
             "out_IssueBase__picked_link by value"), false)
         val unique = legacyIndexName(child, listOf("out_IssueBase__picked_link by value"), true)
-        val admitted = RelationshipPlan.create(capture, setOf(composite, unique))
+        val groups = RelationshipPlan.create(capture)
         val observedLink = bidirectional(
             zeroOrMany(issueOwner, "observed"), zeroOrMany(targetType, "subscribed"))
         val pickedLink = directed(optionalOne(issueOwner, "picked"), targetType)
@@ -1469,8 +1471,8 @@ class ExistingRelationshipMoveDiskTest {
             schema.createVertexClass(sibling).addSuperClass(issueBase)
             val projectBase = schema.createAbstractClass(targetType, schema.getClass("V"))
             schema.createVertexClass(leaf).addSuperClass(projectBase)
-            admitted.prepareNewStore(this)
-            for (label in admitted.footprint.edgeLabels) {
+            groups.prepareNewStore(this)
+            for (label in groups.footprint.edgeLabels) {
                 schema.getClass(label).createIndex("${label}_in_out_unique", INDEX_TYPE.UNIQUE, "in", "out")
             }
             init.commit()
@@ -1502,10 +1504,11 @@ class ExistingRelationshipMoveDiskTest {
 
         open(params) {
             val scope = read {
-                val partial = RelationshipPlan.create(capture, setOf(unique))
-                assertContains(assertFailsWith<IllegalStateException> { partial.acquireOriginal(this) }.message.orEmpty(), composite)
+                assertContains(assertFailsWith<IllegalStateException> {
+                    groups.acquireOriginal(this, admittedIndexes = setOf(unique))
+                }.message.orEmpty(), composite)
                 assertEquals(listOf(ids[0]), lookup(composite, compositeKey(2, 2)))
-                admitted.acquireOriginal(this)
+                groups.acquireOriginal(this, admittedIndexes = setOf(composite, unique))
             }
             val tx = begin()
             val (source, other, old, destination) = ids.map { load(it) }
@@ -1534,7 +1537,7 @@ class ExistingRelationshipMoveDiskTest {
         }
         open(params) {
             read {
-                assertFalse(admitted.acquireOriginal(this).hasAbsent)
+                assertFalse(groups.acquireOriginal(this, admittedIndexes = setOf(composite, unique)).hasAbsent)
                 assertTrue(lookup(composite, compositeKey(2, 2)).isEmpty())
                 assertEquals(listOf(ids[0]), lookup(composite, compositeKey(3, 3)))
                 assertTrue(lookup(unique, load(ids[2]).identity).isEmpty())

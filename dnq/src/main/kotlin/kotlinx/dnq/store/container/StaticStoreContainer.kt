@@ -35,11 +35,8 @@ import kotlinx.dnq.migration.MigrationCleanupPolicy
 import kotlinx.dnq.migration.ScalarMigrationRunner
 import kotlinx.dnq.migration.ScalarMigrationScripts
 import kotlinx.dnq.migration.withDiskMigrationTarget
-import kotlinx.dnq.util.RelationshipLabelLayout
 import kotlinx.dnq.util.captureMigrationDeclarations
-import kotlinx.dnq.util.expectedRelationshipTarget
 import kotlinx.dnq.util.initMetaData
-import kotlinx.dnq.util.runtimeLabels
 import java.io.Closeable
 import java.io.File
 import java.nio.file.Path
@@ -63,7 +60,9 @@ object StaticStoreContainer : StoreContainer {
      * Register the complete model before opening the store. Call [kotlinx.dnq.util.initMetaData]
      * with that same hierarchy before use. This launcher creates missing schema, but never
      * authorizes removal of obsolete indexes or classes. Use [withMigratedDiskStore] for upgrades
-     * that require scripts or retirement. The caller owns the returned store and its provider.
+     * that require scripts or retirement. The `dnq.skipSchemaApplication` switch is not accepted
+     * for DISK startup: it cannot establish migration readiness. The caller owns the returned store
+     * and its provider.
      */
     fun init(
         dbFolder: File,
@@ -71,6 +70,9 @@ object StaticStoreContainer : StoreContainer {
         databaseType: DatabaseType = DatabaseType.MEMORY,
         configure: YouTrackDBConfigBuilder.() -> Unit = {}
     ): TransientEntityStoreImpl {
+        check(databaseType != DatabaseType.DISK || !java.lang.Boolean.getBoolean("dnq.skipSchemaApplication")) {
+            "XD-1293: dnq.skipSchemaApplication cannot bypass DISK startup readiness in StaticStoreContainer.init"
+        }
         val params = YTDBDatabaseParams.builder()
             .withAppUser("admin", "admin")
             .withDatabaseType(databaseType)
@@ -79,9 +81,8 @@ object StaticStoreContainer : StoreContainer {
             .withConfigBuilder(configure)
             .withSkipSchemaApplication(true)
             .build()
-        val skip = java.lang.Boolean.getBoolean("dnq.skipSchemaApplication")
         val capture = XdModel.captureMigrationDeclarations()
-        val runner = if (skip) null else ScalarMigrationRunner(
+        val runner = ScalarMigrationRunner(
             capture, ScalarMigrationScripts(emptyList()), DiskStartupMode.CREATE_OR_MIGRATE,
             autoIndex = params.autoIndexSimpleProperties, allowRetirement = false,
         )
@@ -89,19 +90,15 @@ object StaticStoreContainer : StoreContainer {
         try {
             val name = params.databaseName
             val mode = if (manager.exists(name)) DiskStartupMode.MIGRATE_EXISTING else {
-                check(!skip) { "Cannot skip schema application on a new database" }
                 manager.create(name, databaseType, params.youTrackDBConfig, params.appUser.name, params.appUser.password, "admin")
                 DiskStartupMode.CREATE_ONLY
             }
             val target = DiskMigrationTarget(manager, params, mode)
-            runner?.prepareForRuntime(target)
+            runner.prepareForRuntime(target)
             val provider = target.openVerifiedRuntimeProvider()
-            val labels = runner?.linkLabels ?: capture.expectedRelationshipTarget(RelationshipLabelLayout.DNQ_RUNTIME).runtimeLabels()
-            val runtime = PreparedEntityStore(capture).attachStore(provider, entityStoreName, labels)
-            if (runner != null) {
-                (runtime.modelMetaData as YTDBModelMetaData).allowDynamicAssociations = true
-                runner.admitNativeLookup(runtime.persistentStore as YTDBPersistentEntityStore)
-            }
+            val runtime = PreparedEntityStore(capture).attachStore(provider, entityStoreName, runner.linkLabels)
+            (runtime.modelMetaData as YTDBModelMetaData).allowDynamicAssociations = true
+            runner.admitNativeLookup(runtime.persistentStore as YTDBPersistentEntityStore)
             db = manager
             dbProvider = provider
             store = runtime

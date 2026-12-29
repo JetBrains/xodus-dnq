@@ -15,6 +15,9 @@
  */
 package kotlinx.dnq.demo
 
+import jetbrains.exodus.database.exceptions.ConstraintsValidationException
+import jetbrains.exodus.database.exceptions.SimplePropertyValidationException
+import jetbrains.exodus.database.exceptions.UniqueIndexViolationException
 import jetbrains.exodus.entitystore.Entity
 import kotlinx.dnq.XdEntity
 import kotlinx.dnq.XdModel
@@ -160,6 +163,19 @@ internal fun runContactLeap(base: Path, phase: DemoPhase) {
     try {
         withDemoStore(base, DATABASE, mode, scripts) { store ->
             check(phase != DemoPhase.FAIL) { "Released services after an aborted upgrade" }
+            if (repeat) {
+                fun rejectAddress(candidate: String) = try {
+                    store.transactional {
+                        val owner = DirectoryMember.all().toList().single { it.name == "Ada" }
+                        DirectoryCustomer.new { member = owner; address = candidate }
+                    }
+                    error("Invalid customer was accepted: $candidate")
+                } catch (failure: ConstraintsValidationException) {
+                    failure.causes.single()
+                }
+                check(rejectAddress(directory.getValue("Ada")) is UniqueIndexViolationException)
+                check(rejectAddress("invalid") is SimplePropertyValidationException)
+            }
             store.transactional(readonly = true) {
                 if (v2) check(DirectoryContact.all().toList().associate { it.name to it.address } == directory)
                 else checkDirectory()

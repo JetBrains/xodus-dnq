@@ -45,6 +45,10 @@ class DeclaredLinkLabels private constructor(
 ) {
     fun label(source: String, name: String): String = bySource[source]?.get(name) ?: edgeClassName(name)
 
+    /** Raw names cannot reuse a declared logical name or resolve to a declared physical edge. */
+    fun conflictsWithDynamicName(name: String): Boolean =
+        byName.containsKey(name) || byLabel.containsKey(edgeClassName(name))
+
     internal fun labels(name: String): Array<String> = byName[name] ?: arrayOf(edgeClassName(name))
 
     internal fun logicalName(label: String): String? = byLabel[label]

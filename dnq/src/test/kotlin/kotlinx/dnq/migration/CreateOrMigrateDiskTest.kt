@@ -31,7 +31,9 @@ import kotlinx.dnq.xdStringProp
 import org.junit.Test
 import java.nio.file.Files
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class CreateOrMigrateDiskTest : SchemaEvolutionTestBase() {
@@ -58,6 +60,39 @@ class CreateOrMigrateDiskTest : SchemaEvolutionTestBase() {
         ) { store ->
             assertEquals(original, indexId())
             assertEquals("Dana", store.transactional { Person.all().toList().single().name })
+        }
+    }
+
+    @Test
+    fun ordinaryDiskLauncherRejectsSkipSwitchBeforeAttachingUninitializedDatabase() = isolated {
+        install(Person)
+        val home = folder.newFolder("uninitialized")
+        withDiskMigrationTarget(
+            home.toPath(), "memory", "admin", "admin", CREATE_ONLY,
+            DiskStartupAssurances(true, true, true),
+        ) { target ->
+            assertTrue(target.exclusivelyCreated)
+        }
+
+        val previous = System.setProperty("dnq.skipSchemaApplication", "true")
+        try {
+            val failure = assertFailsWith<IllegalStateException> {
+                StaticStoreContainer.init(home, "people", DatabaseType.DISK)
+            }
+            assertTrue(failure.message.orEmpty().contains("dnq.skipSchemaApplication"))
+            assertTrue(failure.message.orEmpty().contains("DISK startup readiness"))
+            assertNull(StaticStoreContainer.db)
+            assertNull(StaticStoreContainer.dbProvider)
+            assertFailsWith<IllegalStateException> { StaticStoreContainer.store }
+        } finally {
+            if (previous == null) System.clearProperty("dnq.skipSchemaApplication")
+            else System.setProperty("dnq.skipSchemaApplication", previous)
+        }
+        withDiskMigrationTarget(
+            home.toPath(), "memory", "admin", "admin", OPEN_EXISTING,
+            DiskStartupAssurances(true, true, true),
+        ) { target ->
+            assertFalse(target.exclusivelyCreated)
         }
     }
 

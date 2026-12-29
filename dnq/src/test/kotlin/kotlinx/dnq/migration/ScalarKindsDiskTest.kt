@@ -42,6 +42,7 @@ class ScalarKindsDiskTest : SchemaEvolutionTestBase() {
     @Test
     fun upgradesPopulatedScalarAliasesWithExactTypesAndRetriesAWrongWidthWrite() = isolated {
         install(RecordV1)
+        val initial = 1_731_927_599_987L
         start(CREATE_ONLY) { store ->
             store.transactional {
                 RecordV1.new {
@@ -52,6 +53,7 @@ class ScalarKindsDiskTest : SchemaEvolutionTestBase() {
                     serial = 7_000_000_123L
                     weight = 1.25f
                     price = 349.75
+                    observedAt = DateTime(initial)
                 }
                 RecordV1.new { label = "unrated" }
             }
@@ -66,6 +68,7 @@ class ScalarKindsDiskTest : SchemaEvolutionTestBase() {
             assertEquals(7_000_000_123L, row.value("serial_number", Long::class))
             assertEquals(1.25f, row.value("weight_kg", Float::class))
             assertEquals(349.75, row.value("price_usd", Double::class))
+            assertEquals(initial, row.value("observed_at", Long::class))
             row.writeValue("active_flag", Boolean::class, false)
             row.writeValue("unit_count", Short::class, 12_346.toShort())
             row.writeValue("serial_number", Long::class, 7_000_000_124L)
@@ -85,7 +88,7 @@ class ScalarKindsDiskTest : SchemaEvolutionTestBase() {
                 val camera = results.toList().single { it.getProperty<String>("label") == "camera" }
                 assertEquals(101.toByte(), camera.getProperty<Byte>("quality_byte"))
                 assertEquals(true, camera.getProperty<Boolean>("active_flag"))
-                assertNull(camera.getProperty<Long>("observed_at"))
+                assertEquals(initial, camera.getProperty<Long>("observed_at"))
                 assertNull(camera.getProperty<Float>("_rating"))
             }
             assertEquals(listOf("backfill-scalar-kinds"), ScalarMigrationScripts(listOf(script(false))).pendingIds(session))
@@ -153,6 +156,7 @@ class ScalarKindsDiskTest : SchemaEvolutionTestBase() {
         var serial by xdLongProp("serial_number")
         var weight by xdFloatProp("weight_kg")
         var price by xdDoubleProp("price_usd")
+        var observedAt by xdDateTimeProp("observed_at")
     }
 
     class RecordV2(entity: Entity) : XdEntity(entity) {

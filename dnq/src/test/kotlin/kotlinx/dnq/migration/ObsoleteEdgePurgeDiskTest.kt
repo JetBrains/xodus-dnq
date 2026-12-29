@@ -118,6 +118,38 @@ class ObsoleteEdgePurgeDiskTest : SchemaEvolutionTestBase() {
     }
 
     @Test
+    fun restoredOwnershipCascadesOnlyToTheDeletedFoldersChildren() = isolated {
+        install(FolderKept, DocumentKept)
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                for (key in listOf("discard", "keep")) {
+                    val parent = FolderKept.new { code = key }
+                    DocumentKept.new { code = "$key-child"; folder = parent }
+                }
+            }
+        }
+        install(FolderNew, DocumentNew)
+        start(MIGRATE_EXISTING) { }
+        install(FolderKept, DocumentKept)
+        start(MIGRATE_EXISTING) { }
+        start(OPEN_EXISTING) { store ->
+            store.transactional {
+                val discard = FolderKept.all().toList().single { it.code == "discard" }
+                assertEquals("discard-child", discard.documents.toList().single().code)
+                discard.delete()
+            }
+        }
+        start(OPEN_EXISTING) { store ->
+            store.transactional(readonly = true) {
+                val remaining = DocumentKept.all().toList().single()
+                assertEquals("keep-child", remaining.code)
+                assertEquals("keep", remaining.folder.code)
+                assertEquals(listOf(remaining), FolderKept.all().toList().single().documents.toList())
+            }
+        }
+    }
+
+    @Test
     fun clearsOnlyRetiredAggregateOwnershipAndRollsBackScriptFailure() = isolated {
         install(FolderOld, DocumentOld)
         start(CREATE_ONLY) { store ->

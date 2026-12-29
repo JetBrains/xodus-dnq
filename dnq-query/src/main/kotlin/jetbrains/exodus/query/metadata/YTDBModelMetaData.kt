@@ -18,6 +18,7 @@ package jetbrains.exodus.query.metadata
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
+import jetbrains.exodus.entitystore.youtrackdb.DeclaredLinkLabels
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProvider
 import jetbrains.exodus.entitystore.youtrackdb.YTDBSchemaBuddy
 import jetbrains.exodus.entitystore.youtrackdb.YTDBSchemaBuddyImpl
@@ -35,7 +36,8 @@ internal data class StartupIndexDeclarations(
 
 class YTDBModelMetaData(
     private val dbProvider: YTDBDatabaseProvider,
-    private val schemaBuddy: YTDBSchemaBuddy = YTDBSchemaBuddyImpl(dbProvider, autoInitialize = false)
+    private val schemaBuddy: YTDBSchemaBuddy = YTDBSchemaBuddyImpl(dbProvider, autoInitialize = false),
+    private val declaredLinkLabels: DeclaredLinkLabels = DeclaredLinkLabels.EMPTY
 ) : ModelMetaDataImpl(), YTDBSchemaBuddy by schemaBuddy {
 
     private val assemblyDeclarations = ThreadLocal<StartupIndexDeclarations>()
@@ -256,6 +258,12 @@ class YTDBModelMetaData(
             }
         }
         return IndexCreationPlan(filter(transactional), filter(nonTransactional))
+    }
+
+    override fun validateDynamicAssociationEnd(owner: String, name: String) {
+        require(!declaredLinkLabels.conflictsWithDynamicName(name)) {
+            "Dynamic association '$owner.$name' conflicts with a declared link"
+        }
     }
 
     override fun onAddAssociation(entityMetaData: EntityMetaData, association: AssociationEndMetaData) {

@@ -24,6 +24,7 @@ import kotlinx.dnq.XdModelPlugin
 import kotlinx.dnq.XdModelPlugins
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.migration.DiskStartupMode.CREATE_ONLY
+import kotlinx.dnq.migration.DiskStartupMode.MIGRATE_EXISTING
 import kotlinx.dnq.migration.DiskStartupMode.OPEN_EXISTING
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.xdLink0_1
@@ -34,6 +35,7 @@ import kotlin.reflect.KProperty1
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class RegisteredPluginsMigrationDiskTest : SchemaEvolutionTestBase() {
@@ -82,6 +84,56 @@ class RegisteredPluginsMigrationDiskTest : SchemaEvolutionTestBase() {
         }
         assertEquals(2, reopened.reads, "Migrated runtime initialization must reuse the startup traversal")
         assertEquals(indexId, assertInstalled())
+    }
+
+    @Test
+    fun pluginInstalledOnExistingDataCanRetireAndReturnWithoutReplayingBackfill() = isolated {
+        fun withoutPlugin() {
+            XdModel.plugins.clear()
+            install(BareIssue, PluginProject)
+        }
+        fun withPlugin() {
+            XdModel.plugins.clear()
+            install(PluginIssue, PluginProject)
+            XdModel.withPlugins(SimpleModelPlugin(listOf(PluginIssue::pluginNote, PluginIssue::pluginProject)))
+        }
+        withoutPlugin()
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                BareIssue.new()
+                PluginProject.new { title = "target" }
+            }
+        }
+        val backfill = MigrationScript("install-issue-plugin") {
+            val project = directed(optionalOne("PluginIssue", "plugin_project"), "PluginProject")
+            rows("PluginIssue").single().apply {
+                check(!has(NOTE))
+                writeText(NOTE, "stored")
+                setLink(project, rows("PluginProject").single())
+            }
+        }
+        withPlugin()
+        start(MIGRATE_EXISTING, listOf(backfill)) { }
+        assertInstalled()
+
+        withoutPlugin()
+        start(MIGRATE_EXISTING) { }
+        readDisk { db ->
+            val owner = db.schema.getClass("PluginIssue")
+            assertNull(owner.getProperty(NOTE))
+            assertNull(owner.getProperty(OUT))
+            assertEquals(1L, db.countClass("PluginIssue__plugin_project_link", false))
+        }
+        withPlugin()
+        start(MIGRATE_EXISTING, listOf(backfill)) { }
+        assertInstalled()
+        start(OPEN_EXISTING, listOf(backfill)) { store ->
+            store.transactional(readonly = true) {
+                val issue = PluginIssue.all().toList().single()
+                assertEquals("stored", issue.pluginNote)
+                assertEquals("target", issue.pluginProject?.title)
+            }
+        }
     }
 
     @Test
@@ -139,6 +191,10 @@ class RegisteredPluginsMigrationDiskTest : SchemaEvolutionTestBase() {
             override val nonUniqueCompositeIndices: List<List<KProperty1<PluginIssue, *>>>
                 get() = listOf(listOf(PluginIssue::pluginProject, PluginIssue::pluginNote))
         }
+    }
+
+    class BareIssue(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<BareIssue>("PluginIssue")
     }
 
     class PluginProject(entity: Entity) : XdEntity(entity) {

@@ -39,7 +39,7 @@ internal fun DatabaseSessionEmbedded.purgeObsoleteValues(
 ) {
     check(cleanup.purgeObsoleteData) { "Value purge requires explicit cleanup policy" }
     val native = activeTransaction
-    val blobReferences = HashMap<RID, Boolean>()
+    val retiredBlobs = hashSetOf<RID>()
     for (type in target.keys + obsoleteTypes) {
         val cls = checkNotNull(schema.getClass(type)) { "Missing purge class: $type" }
         check(cls.name == type && cls.isVertexType) { "Unexpected purge class: $type" }
@@ -55,12 +55,23 @@ internal fun DatabaseSessionEmbedded.purgeObsoleteValues(
         val rows = migrationRecords(cls.collectionIds) { native.loadVertexOrNull(it) as EntityImpl? }
         for (row in rows) {
             check(row.schemaClassName == type) { "Unexpected purge collection member: $type" }
-            inspectPurgeRow(row, cls, doomed, ::retained, ::client, ::protected, blobReferences)
+            inspectPurgeRow(row, cls, doomed, ::retained, ::client, ::protected, retiredBlobs)
         }
     }
-    // Delete payloads only after visiting all live references. A single surviving reference
-    // wins over any number of removals, regardless of iteration order.
-    for ((rid, keep) in blobReferences) if (!keep) native.loadBlob(rid).delete()
+    // Track only deletion candidates, not every live payload in the store. A surviving
+    // reference anywhere in the final data wins, even if visited before the retired field.
+    if (retiredBlobs.isEmpty()) return
+    for (type in target.keys) {
+        val ids = schema.getClass(type).collectionIds
+        for (row in migrationRecords(ids) { native.loadVertexOrNull(it) as EntityImpl? }) {
+            for ((_, entry) in row.rawEntries) {
+                if (!entry.exists()) continue
+                val value = entry.value as? Identifiable ?: continue
+                if (retiredBlobs.remove(value.identity) && retiredBlobs.isEmpty()) return
+            }
+        }
+    }
+    for (rid in retiredBlobs) native.loadBlob(rid).delete()
 }
 
 private val ordinaryTypes = setOf(PropertyType.BOOLEAN, PropertyType.STRING, PropertyType.BYTE,
@@ -74,7 +85,7 @@ private fun inspectPurgeRow(
     retained: (String) -> Boolean,
     client: (String) -> Boolean,
     protected: (String) -> Boolean,
-    references: MutableMap<RID, Boolean>,
+    retiredBlobs: MutableSet<RID>,
 ) {
     val type = cls.name
     val entries = buildMap {
@@ -89,10 +100,7 @@ private fun inspectPurgeRow(
         }
         // Check the field itself before interpreting reserved suffixes: a protected
         // extension can be named like another property's size or hash companion.
-        if (retained(name)) {
-            if (value is Identifiable) references[value.identity] = true
-            continue
-        }
+        if (retained(name)) continue
         val companion = companionOwner(name)
         if (companion != null) {
             check(name == blobSizeProperty(companion) || name == blobHashProperty(companion)) {
@@ -108,7 +116,8 @@ private fun inspectPurgeRow(
             row.removeProperty<Any?>(name)
             continue
         }
-        if (IGNORED_SUFFIXES.any { name.endsWith(it, true) } || name.startsWith("_")) {
+        if (IGNORED_SUFFIXES.any { name.endsWith(it, true) } ||
+            (name.startsWith("_") && !HistoricalScriptEngine.isApplicationName(name))) {
             error("Unknown reserved field: $type.$name")
         }
         val declaration = cls.getProperty(name)
@@ -117,7 +126,7 @@ private fun inspectPurgeRow(
             check(entries[blobSizeProperty(name)] is Long && (declaration == null || declaration.type == PropertyType.LINK)) {
                 "Unknown blob layout: $type.$name"
             }
-            references.putIfAbsent(value.identity, false)
+            retiredBlobs.add(value.identity)
         } else {
             check((declaration == null || declaration.type in ordinaryTypes) &&
                 ordinaryValue(value)) { "Unknown stored value: $type.$name" }

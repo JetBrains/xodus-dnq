@@ -117,7 +117,6 @@ internal class RelationshipPlan private constructor(
     val capture: CompleteDeclarationCapture,
     val mapping: ExpectedRelationshipMapping,
     val groups: List<RelationshipGroup>,
-    private val admittedIndexes: Set<String>,
 ) {
     val footprint = footprint(groups)
 
@@ -128,12 +127,12 @@ internal class RelationshipPlan private constructor(
     }
 
     fun acquireOriginal(
-        session: DatabaseSessionEmbedded, work: RelationshipWork? = null, admittedIndexes: Set<String> = this.admittedIndexes,
+        session: DatabaseSessionEmbedded, work: RelationshipWork? = null, admittedIndexes: Set<String> = emptySet(),
     ): RelationshipScope = RelationshipScope.prepare(this, session, admittedIndexes, work)
 
     companion object {
-        fun create(capture: CompleteDeclarationCapture, admittedIndexes: Set<String> = emptySet()): RelationshipPlan =
-            create(capture, ExpectedRelationshipMapping(capture, RelationshipLabelLayout.DNQ_RUNTIME), admittedIndexes)
+        fun create(capture: CompleteDeclarationCapture): RelationshipPlan =
+            create(capture, ExpectedRelationshipMapping(capture, RelationshipLabelLayout.DNQ_RUNTIME))
 
         /** The native plan has consumed the declaration claims, not proved any installed index yet. */
         fun createForMigration(
@@ -142,12 +141,11 @@ internal class RelationshipPlan private constructor(
             require(capture.indexLinkSlots.keys == indexes?.linkAddresses.orEmpty()) { "Incomplete native index selection" }
             val relationshipTarget = if (indexes != null && projection.indexFields.isNotEmpty())
                 projection.copy(indexFields = emptyMap()) else projection
-            return create(capture, ExpectedRelationshipMapping(relationshipTarget), emptySet(), indexes != null)
+            return create(capture, ExpectedRelationshipMapping(relationshipTarget), indexes != null)
         }
 
         private fun create(
-            capture: CompleteDeclarationCapture, mapping: ExpectedRelationshipMapping, admittedIndexes: Set<String>,
-            indexesPlanned: Boolean = false,
+            capture: CompleteDeclarationCapture, mapping: ExpectedRelationshipMapping, indexesPlanned: Boolean = false,
         ): RelationshipPlan {
             val types = capture.declarations.types
             val contexts = mutableMapOf<String, MutableSet<String>>()
@@ -211,7 +209,7 @@ internal class RelationshipPlan private constructor(
                     }
                 }
             }
-            return RelationshipPlan(capture, mapping, groups, admittedIndexes.toSet())
+            return RelationshipPlan(capture, mapping, groups)
         }
 
         private fun checkPair(

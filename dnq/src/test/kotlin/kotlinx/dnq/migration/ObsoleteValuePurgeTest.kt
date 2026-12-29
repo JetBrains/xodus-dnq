@@ -46,7 +46,7 @@ class ObsoleteValuePurgeTest : SchemaEvolutionTestBase() {
         install(RootV1, LeafV1)
         start(CREATE_ONLY) { store ->
             store.transactional {
-                RootV1.new { name = "parent"; retired = "root legacy"; optional = "old" }
+                RootV1.new { name = "parent"; retired = "root legacy"; optional = "old"; rating = "low" }
                 LeafV1.new { name = "child"; retired = "child legacy"; optional = "old" }
             }
         }
@@ -81,7 +81,7 @@ class ObsoleteValuePurgeTest : SchemaEvolutionTestBase() {
                     val occupied = row.rawEntries.filter { it.value.exists() }.map { it.key }.toSet()
                     assertTrue("name" in occupied && "tenant" in occupied && "tenantRaw" in occupied &&
                         "localEntityId" in occupied)
-                    assertFalse(occupied.any { it in setOf("retired", "optional", "undeclared", "legacySet") })
+                    assertFalse(occupied.any { it in setOf("retired", "optional", "undeclared", "legacySet", "_rating") })
                     assertEquals("client-${row.schemaClassName}", row.getProperty<String>("tenant"))
                     assertEquals("raw-${row.schemaClassName}", row.getProperty<String>("tenantRaw"))
                     assertEquals(45L, row.getProperty<Long>("_optional_blob_size"))
@@ -134,6 +134,35 @@ class ObsoleteValuePurgeTest : SchemaEvolutionTestBase() {
     }
 
     @Test
+    fun livePayloadOnAnEarlierRowProtectsTheLaterRetiredReference() = isolated {
+        install(BlobV1)
+        start(CREATE_ONLY) { store ->
+            store.transactional {
+                BlobV1.new { name = "live"; liveBlob = "shared".byteInputStream() }
+                BlobV1.new { name = "obsolete" }
+            }
+        }
+        disk { db -> db.withTx {
+            val rows = db.activeTransaction.query("select from PurgeBlob").use { result ->
+                result.vertexStream().iterator().asSequence().map { it as EntityImpl }.associateBy { it.getProperty<String>("name") }
+            }
+            val shared = assertNotNull(rows.getValue("live").getPropertyInternal<RID>("liveBlob", false))
+            rows.getValue("obsolete").apply {
+                setProperty("retiredPayload", shared)
+                setProperty("_retiredPayload_blob_size", 6L)
+            }
+        } }
+        install(BlobV2)
+        start(MIGRATE_EXISTING, cleanup = purge) { }
+        start(OPEN_EXISTING) { store ->
+            store.transactional(readonly = true) {
+                val row = BlobV2.all().toList().single { it.name == "live" }
+                assertEquals("shared", row.liveBlob?.use { it.readBytes().decodeToString() })
+            }
+        }
+    }
+
+    @Test
     fun removesOnlyExclusiveBlobRecordsAndKeepsSharedLiveBlobReference() = isolated {
         install(BlobV1)
         start(CREATE_ONLY) { store -> store.transactional { BlobV1.new { name = "blob row" } } }
@@ -181,6 +210,7 @@ class ObsoleteValuePurgeTest : SchemaEvolutionTestBase() {
         var name by xdRequiredStringProp(indexed = false)
         var retired by xdRequiredStringProp(indexed = false)
         var optional by xdStringProp(indexed = false)
+        var rating by xdStringProp(dbName = "_rating", indexed = false)
     }
 
     class LeafV1(entity: Entity) : RootV1(entity) {
