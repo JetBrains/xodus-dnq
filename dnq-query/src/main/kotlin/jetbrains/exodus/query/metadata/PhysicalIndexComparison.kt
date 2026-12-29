@@ -17,6 +17,7 @@ package jetbrains.exodus.query.metadata
 
 import com.jetbrains.youtrackdb.internal.core.collate.CaseInsensitiveCollate
 import com.jetbrains.youtrackdb.internal.core.collate.DefaultCollate
+import com.jetbrains.youtrackdb.api.config.GlobalConfiguration
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.index.CompositeIndexDefinition
 import com.jetbrains.youtrackdb.internal.core.index.Index
@@ -33,6 +34,7 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.Schema
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
 import java.util.Collections
+import java.util.Locale
 import java.util.concurrent.CancellationException
 
 /** Catalog and scope operations used by one comparison view. */
@@ -163,6 +165,17 @@ internal class PhysicalIndexView(
         }
     }
 
+    /** A case alias is never recovery authority, even when it would be ignored by normal catalog comparison. */
+    fun requireExactCatalogNames(names: Set<String>) {
+        if (names.isEmpty()) return
+        val exact = names.associateBy { it.lowercase(Locale.ROOT) }
+        check(exact.size == names.size) { "Conflicting index names in interrupted batch" }
+        for (name in roster.keys) {
+            val wanted = exact[name.lowercase(Locale.ROOT)] ?: continue
+            check(wanted == name) { "Interrupted index '$wanted' has a catalog alias '$name'" }
+        }
+    }
+
     fun requireAbsentCatalogName(name: String) {
         val failure = readEvidence<IndexDefinitionCheck?>({ it }) {
             val alias = roster.keys.firstOrNull { it != name && it.equals(name, ignoreCase = true) }
@@ -172,6 +185,36 @@ internal class PhysicalIndexView(
             }
         }
         if (failure != null) throw failure.rejection(name)
+    }
+
+    /** Recover only the stock per-element backing with the exact native definition and covered collections. */
+    fun compareSet(request: DeferredIndex): IndexDefinitionCheck = readEvidence({ it }) {
+        val name = request.indexName
+        val owner = owner(request.ownerVertexName) ?: return@readEvidence unknown("Missing exact set index owner")
+        val key = request.properties.singleOrNull() ?: return@readEvidence unknown("Unresolved set index key")
+        if (!owner.isVertexType || request.unique || !key.isBareIndexKey()) return@readEvidence conflict("Invalid set index request")
+        val collections = collectionNames(owner) ?: return@readEvidence unknown("Unresolved set index collection coverage")
+        if (scopeFor(owner).sourceClasses == null) return@readEvidence unknown("Unresolved set index source scope")
+        val fields = lookups.fields(owner)
+        val property = fields.getProperty(key) ?: return@readEvidence unknown("Missing set index field")
+        val linkedType = property.linkedType ?: return@readEvidence unknown("Missing set index element type")
+        if (property.name != key || property.type != PropertyType.EMBEDDEDSET || property.id == null ||
+            owner.allSubclasses.any { descendant ->
+                val field = lookups.fields(descendant).getProperty(key)
+                field == null || field.name != key || field.id != property.id || field.ownerClass.name != property.ownerClass.name ||
+                    field.type != property.type || field.linkedType != linkedType || field.collate != property.collate
+            }
+        ) return@readEvidence conflict("Incompatible effective set index field")
+        val kind = "NOTUNIQUE"
+        val expected = fields.definition(request, kind) ?: return@readEvidence unknown("Cannot derive the set index definition")
+        expected.isNullValuesIgnored =
+            session.storage.contextConfiguration.getValueAsBoolean(GlobalConfiguration.INDEX_IGNORE_NULL_VALUES_DEFAULT)
+        if (!expected.isAutomatic || expected.className != owner.name || expected.properties.singleOrNull() != key ||
+            expected.types.singleOrNull() != PropertyTypeInternal.convertFromPublicType(linkedType)
+        ) return@readEvidence unknown("Derived set index differs from the planned key")
+        compareCatalog(name, { it }) { actual ->
+            compareInstalled(actual, owner.name, collections, kind, expected, expected.fieldsToIndex)
+        }
     }
 
     fun compareScalar(planned: PhysicalIndexDefinition): IndexDefinitionCheck = compareScalar(planned, exactVertexScope = false)

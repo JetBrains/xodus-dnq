@@ -75,6 +75,10 @@ internal class DiskMigrationTarget internal constructor(
     val exclusivelyCreated: Boolean get() = mode == DiskStartupMode.CREATE_ONLY
     val description: String get() = "XD-1293 $mode ${params.databasePath}/${params.databaseName}"
 
+    // Ephemeral evidence for the launcher, never used to decide whether to run a script.
+    var recovery = if (exclusivelyCreated) MigrationRecovery.FRESH_INCOMPLETE else MigrationRecovery.PREPARATION_FAILED
+    var writeOutcome = WriteOutcome.UNKNOWN
+
     /** Only the runner's verified startup path may attach the runtime. The scope owns the manager. */
     fun openVerifiedRuntimeProvider() = YTDBDatabaseProviderImpl.attachVerifiedStore(params, manager)
 

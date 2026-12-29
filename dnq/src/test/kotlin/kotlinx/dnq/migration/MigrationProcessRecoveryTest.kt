@@ -15,6 +15,8 @@
  */
 package kotlinx.dnq.migration
 
+import com.jetbrains.youtrackdb.internal.core.index.CompositeKey
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import jetbrains.exodus.entitystore.Entity
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_CUSTOM_PROPERTY_NAME
@@ -24,7 +26,9 @@ import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.store.container.StaticStoreContainer
 import kotlinx.dnq.util.captureMigrationDeclarations
+import kotlinx.dnq.xdLink1
 import kotlinx.dnq.xdRequiredStringProp
+import kotlinx.dnq.xdSetProp
 import org.junit.Test
 import java.io.File
 import java.net.URLClassLoader
@@ -102,47 +106,59 @@ class MigrationProcessRecoveryTest : SchemaEvolutionTestBase() {
     }
 
     @Test
-    fun interruptedPartialIndexBatchRefusesStartupUntilRegistrationsAreResolved() = isolated {
-        interruptedIndexBatch(AFTER_FIRST_INDEX, 1)
+    fun migrationRecoversAnInterruptedPartialIndexBatch() = isolated {
+        seedIndexBatch()
+        crash(AFTER_FIRST_INDEX)
+        recoverIndexBatch(1, DiskStartupMode.MIGRATE_EXISTING)
     }
 
     @Test
-    fun interruptedCompleteIndexBatchRefusesStartupUntilConfirmation() = isolated {
-        interruptedIndexBatch(AFTER_ALL_INDEXES, 2)
+    fun createOrMigrateRecoversACompleteUnconfirmedIndexBatch() = isolated {
+        seedIndexBatch()
+        crash(AFTER_ALL_INDEXES)
+        recoverIndexBatch(2, DiskStartupMode.CREATE_OR_MIGRATE)
     }
 
-    private fun interruptedIndexBatch(point: Int, expectedRegistrations: Int) {
+    @Test
+    fun interruptionDuringRetryStillRequiresConfirmationOfTheWholeBatch() = isolated {
+        seedIndexBatch()
+        crash(AFTER_ALL_INDEXES)
+        // The retry must schedule both indexes again or this second child cannot reach its stop.
+        crash(AFTER_FIRST_INDEX)
+        recoverIndexBatch(1, DiskStartupMode.MIGRATE_EXISTING)
+    }
+
+    private fun seedIndexBatch() {
         install(Entry)
         start(DiskStartupMode.CREATE_ONLY) { store ->
             store.transactional { Entry.new { name = "original" } }
         }
-        crash(point)
-        val names = listOf("CrashEntry_name", "CrashEntry_tag")
-        readDisk { db ->
-            assertEquals(expectedRegistrations, names.count(db.schema::indexExists))
+    }
+
+    private fun recoverIndexBatch(expectedRegistrations: Int, mode: DiskStartupMode) {
+        val catalog = completedCatalog()
+        val localIndexId = readDisk { db ->
+            assertEquals(expectedRegistrations, INDEX_NAMES.count(db.schema::indexExists))
+            val history = ScalarMigrationScripts(catalog).readState(db, inspectIndexRecovery = true)
+            assertEquals(INDEX_NAMES, history.indexBuild)
+            assertTrue(history.pendingIds.isEmpty())
             db.activeTransaction.query("select name, tag from CrashEntry").use {
                 val row = it.toList().single()
                 assertEquals("updated", row.getProperty<String>("name"))
                 assertEquals("group", row.getProperty<String>("tag"))
             }
+            assertNotNull(db.sharedContext.indexManager.getIndex(db, ID_INDEX)).indexId
         }
         install(IndexedEntry)
-        val catalog = listOf(MigrationScript(UPDATE) { error("Replayed a committed script") })
-        val remaining = names.toMutableSet()
-        repeat(expectedRegistrations) {
-            val readFailure = rejectStart(DiskStartupMode.OPEN_EXISTING, catalog)
-            val retryFailure = rejectStart(DiskStartupMode.MIGRATE_EXISTING, catalog)
-            val blocked = remaining.single { name -> "Unconfirmed index build '$name'" in retryFailure.message.orEmpty() }
-            assertTrue("Unconfirmed index build '$blocked'" in readFailure.message.orEmpty(), "$readFailure")
-            // Resolving one member must not grant permission to trust the rest of the batch.
-            disk { db -> db.sharedContext.indexManager.dropIndex(db, blocked) }
-            remaining.remove(blocked)
-        }
-        start(DiskStartupMode.MIGRATE_EXISTING, catalog) { store ->
+        val readFailure = rejectStart(DiskStartupMode.OPEN_EXISTING, catalog)
+        assertTrue(readFailure is IndexRecoveryRefused, "$readFailure")
+        readDisk { db -> assertEquals(expectedRegistrations, INDEX_NAMES.count(db.schema::indexExists)) }
+        start(mode, catalog) { store ->
             assertEquals("updated", store.transactional(readonly = true) { IndexedEntry.all().toList().single().name })
         }
         readDisk { db ->
             assertFalse(ScalarMigrationScripts(catalog).readState(db).abandonedBuild)
+            assertEquals(localIndexId, assertNotNull(db.sharedContext.indexManager.getIndex(db, ID_INDEX)).indexId)
             val row = db.activeTransaction.query("select from CrashEntry").use {
                 (it.entityStream().iterator().next() as EntityImpl).identity
             }
@@ -155,6 +171,166 @@ class MigrationProcessRecoveryTest : SchemaEvolutionTestBase() {
         start(DiskStartupMode.OPEN_EXISTING, catalog) { store ->
             assertEquals("group", store.transactional(readonly = true) { IndexedEntry.all().toList().single().tag })
         }
+    }
+
+    @Test
+    fun changedDefinitionRefusesWithoutDroppingTheOtherMarkedRegistration() = isolated {
+        seedIndexBatch()
+        crash(AFTER_ALL_INDEXES)
+        install(IndexedEntry)
+        disk { db ->
+            db.sharedContext.indexManager.dropIndex(db, "CrashEntry_tag")
+            db.schema.getClass("CrashEntry").createIndex("CrashEntry_tag", "NOTUNIQUE", "name")
+        }
+        assertBatchRefusal(INDEX_NAMES, "CrashEntry_tag")
+    }
+
+    @Test
+    fun clientOwnedMarkedInputRefusesWithoutDroppingTheBatch() = isolated {
+        seedIndexBatch()
+        crash(AFTER_ALL_INDEXES)
+        install(IndexedEntry)
+        val policy = MigrationCleanupPolicy(isClientProperty = { owner, field -> owner == "CrashEntry" && field == "tag" })
+        assertBatchRefusal(INDEX_NAMES, "client-owned", policy)
+    }
+
+    @Test
+    fun markedInputProtectedByASurvivingClientIndexRefusesTheBatch() = isolated {
+        seedIndexBatch()
+        crash(AFTER_ALL_INDEXES)
+        install(IndexedEntry)
+        val clientIndex = "client_name_and_region"
+        disk { db ->
+            db.schema.getClass("CrashEntry").apply {
+                createProperty("clientRegion", PropertyType.STRING)
+                createIndex(clientIndex, "NOTUNIQUE", "name", "clientRegion")
+            }
+        }
+        val before = readDisk { db -> assertNotNull(db.sharedContext.indexManager.getIndex(db, clientIndex)).indexId }
+        val policy = MigrationCleanupPolicy(isClientProperty = { owner, field ->
+            owner == "CrashEntry" && field == "clientRegion"
+        })
+        assertBatchRefusal(INDEX_NAMES, "protected", policy)
+        readDisk { db -> assertEquals(before, assertNotNull(db.sharedContext.indexManager.getIndex(db, clientIndex)).indexId) }
+    }
+
+    @Test
+    fun foreignAndInternalNamesAreNotRecoveryAuthority() = isolated {
+        seedIndexBatch()
+        crash(AFTER_ALL_INDEXES)
+        install(IndexedEntry)
+        val foreign = "NativeForeign_value"
+        disk { db ->
+            db.schema.createVertexClass("NativeForeign").apply {
+                createProperty("value", PropertyType.STRING)
+                createIndex(foreign, "NOTUNIQUE", "value")
+            }
+        }
+        for (invalid in listOf(ID_INDEX, foreign)) {
+            val names = INDEX_NAMES + invalid
+            setMarker(names)
+            assertBatchRefusal(names, invalid)
+        }
+    }
+
+    @Test
+    fun absentUniqueRegistrationLetsPendingRepairRunBeforeRefill() = isolated {
+        install(Entry)
+        start(DiskStartupMode.CREATE_ONLY, completedCatalog()) { store ->
+            store.transactional { repeat(2) { Entry.new { name = "duplicate" } } }
+        }
+        install(UniqueEntry)
+        val indexName = "CrashEntry_name_unique"
+        setMarker(setOf(indexName))
+        val repair = MigrationScript("repair-unique") {
+            rows("CrashEntry").last().writeText("name", "repaired")
+        }
+        assertTrue(rejectStart(DiskStartupMode.OPEN_EXISTING, completedCatalog() + repair) is IndexRecoveryRefused)
+        start(DiskStartupMode.MIGRATE_EXISTING, completedCatalog() + repair) { store ->
+            assertEquals(setOf("duplicate", "repaired"), store.transactional(readonly = true) {
+                UniqueEntry.all().toList().mapTo(hashSetOf()) { it.name }
+            })
+        }
+        readDisk { db ->
+            assertFalse(ScalarMigrationScripts(completedCatalog() + repair).readState(db).abandonedBuild)
+            val index = assertNotNull(db.sharedContext.indexManager.getIndex(db, indexName))
+            index.getRids(db, "repaired").use { assertEquals(1L, it.count()) }
+        }
+    }
+
+    @Test
+    fun recoveryRebuildsTheMarkedSetAndByValueBackingsWithColdHits() = isolated {
+        install(IndexedGroup, IndexedPeer)
+        val catalog = completedCatalog()
+        start(DiskStartupMode.CREATE_ONLY, catalog) { store ->
+            store.transactional {
+                val peer = IndexedPeer.new()
+                IndexedGroup.new { label = "combined"; target = peer; tags = setOf("element") }
+            }
+        }
+        val indexes = setOf("CrashGroup_tags", "CrashGroup_label_out_CrashGroup__target_link_unique")
+        setMarker(indexes)
+        start(DiskStartupMode.MIGRATE_EXISTING, catalog) { }
+        readDisk { db ->
+            val owner = db.activeTransaction.query("select from CrashGroup").use { it.vertexStream().findFirst().orElseThrow().identity }
+            val peer = db.activeTransaction.query("select from CrashPeer").use { it.vertexStream().findFirst().orElseThrow().identity }
+            val set = assertNotNull(db.sharedContext.indexManager.getIndex(db, indexes.first()))
+            val mixed = assertNotNull(db.sharedContext.indexManager.getIndex(db, indexes.last()))
+            set.getRids(db, "element").use { assertEquals(listOf(owner), it.toList()) }
+            mixed.getRids(db, CompositeKey("combined", peer)).use { assertEquals(listOf(owner), it.toList()) }
+            assertTrue(ScalarMigrationScripts(catalog).readState(db).indexBuild.isEmpty())
+        }
+    }
+
+    class IndexedPeer(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<IndexedPeer>("CrashPeer")
+    }
+
+    class IndexedGroup(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<IndexedGroup>("CrashGroup") {
+            override val compositeIndices = listOf(listOf(IndexedGroup::label, IndexedGroup::target))
+        }
+        var label by xdRequiredStringProp(indexed = false)
+        var target: IndexedPeer by xdLink1(IndexedPeer)
+        var tags by xdSetProp<IndexedGroup, String>()
+    }
+
+    class UniqueEntry(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<UniqueEntry>("CrashEntry")
+        var name by xdRequiredStringProp(unique = true, indexed = false)
+    }
+
+    private fun completedCatalog() = listOf(MigrationScript(UPDATE) { error("Replayed a committed script") })
+
+    private fun setMarker(names: Set<String>) = disk { db ->
+        val tx = db.begin()
+        try {
+            ScalarMigrationScripts(completedCatalog()).markIndexBuild(db, names)
+            tx.commit()
+        } finally {
+            if (tx.isActive) tx.rollback()
+        }
+    }
+
+    private fun assertBatchRefusal(
+        names: Set<String>, reason: String, cleanup: MigrationCleanupPolicy = MigrationCleanupPolicy(),
+    ) {
+        fun registrations() = readDisk { db ->
+            val history = ScalarMigrationScripts(completedCatalog()).readState(db, inspectIndexRecovery = true)
+            assertEquals(names, history.indexBuild)
+            assertTrue(history.pendingIds.isEmpty())
+            (names + ID_INDEX).associateWith {
+                val index = assertNotNull(db.sharedContext.indexManager.getIndex(db, it))
+                index.indexId to index.definition?.properties
+            }
+        }
+        val before = registrations()
+        var ran = false
+        val pending = MigrationScript("must-not-run-during-refused-recovery") { ran = true }
+        val failure = rejectStart(DiskStartupMode.MIGRATE_EXISTING, completedCatalog() + pending, cleanup)
+        assertTrue(failure is IndexRecoveryRefused && reason in failure.message.orEmpty(), "$failure")
+        assertFalse(ran)
+        assertEquals(before, registrations())
     }
 
     private fun crash(point: Int) {
@@ -182,6 +358,8 @@ class MigrationProcessRecoveryTest : SchemaEvolutionTestBase() {
         private const val AFTER_FIRST_INDEX = 74
         private const val AFTER_ALL_INDEXES = 75
         private const val UPDATE = "update-entry"
+        private const val ID_INDEX = "CrashEntry_localEntityId"
+        private val INDEX_NAMES = setOf("CrashEntry_name", "CrashEntry_tag")
 
         private fun update(afterWrite: () -> Unit) = MigrationScript(UPDATE) {
             val entry = rows("CrashEntry").single()

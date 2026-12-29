@@ -74,18 +74,30 @@ internal class NativeLinkIndexes private constructor(
         phases.createMissing(session, batch, beforeCreate)
     }
 
+    /** Model inputs only; the runner uses their committed definitions to rule out client ownership. */
+    fun recoveryInputs(names: Set<String>): Map<String, Set<String>> = buildMap<String, MutableSet<String>> {
+        for (entry in this@NativeLinkIndexes.entries) {
+            if (entry.name !in names) continue
+            val keys = entry.definition.native?.components?.map { it.property }
+                ?: entry.definition.modeled.keys.map { checkNotNull(it) }
+            getOrPut(entry.backing.owner) { linkedSetOf() }.addAll(keys)
+        }
+    }
+
     /** Metadata only. Independent schema preflight must authorize preparation of any absent or weaker input. */
     fun inspect(
         session: DatabaseSessionEmbedded,
         allowMissing: Boolean,
         allowPredecessor: Boolean = allowMissing,
         ignoredIndexes: Set<String> = emptySet(),
+        recoveryBatch: Set<String>? = null,
     ): Set<String> {
         val origin = CommittedIndexView(session)
         val installed = session.inPhysicalIndexView<Set<String>>(
             { throw it.rejection("native application indexes") }, allowScalarPredecessor = allowPredecessor,
         ) { view ->
             verifyCatalog(view, ignoredIndexes)
+            if (recoveryBatch != null) view.requireExactCatalogNames(recoveryBatch)
             val predecessors = mutableMapOf<String, AssociationEndCardinality>()
             val installedLinkOnly = mutableMapOf<IndexFieldAddress, NativeLinkBindingRequest>()
             val linkPresence = mutableMapOf<LinkInput, Boolean>()
@@ -97,7 +109,7 @@ internal class NativeLinkIndexes private constructor(
                         input.checkInstalled(schema, entry.name, allowPredecessor, predecessors)
                     }) present++
                     if (entry.scalarsReady(schema, allowPredecessor) && present == entry.links.size) continue
-                    check(allowMissing) { "Unprepared index key fields for [${entry.name}]" }
+                    check(allowMissing && recoveryBatch == null) { "Unprepared index key fields for [${entry.name}]" }
                     // This is just an unused catalog name, not missing native definition evidence.
                     view.requireAbsentCatalogName(entry.name)
                     add(entry.backing)
@@ -124,7 +136,9 @@ internal class NativeLinkIndexes private constructor(
                     if (entry.backing in notReady) continue
                     val result = checks.next()
                     val status = result.check.status
-                    if (status != COMPATIBLE && !(allowMissing && status == CONFIRMED_MISSING)) {
+                    val expectedMissing = allowMissing && status == CONFIRMED_MISSING &&
+                        (recoveryBatch == null || entry.name in recoveryBatch)
+                    if (status != COMPATIBLE && !expectedMissing) {
                         throw result.check.rejection(entry.name)
                     }
                     check(result.backing === entry.backing && result.name == entry.name) {

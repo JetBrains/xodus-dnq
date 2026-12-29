@@ -94,10 +94,17 @@ outside the transaction because YTDB-1064 prevents transactional index creation
 over populated classes. A failed build does not roll back completed scripts.
 
 An index definition may be registered before all entries have been added.
-If an interrupted build leaves an unconfirmed registration, startup stops
-until the registration is resolved. An entirely absent batch can be retried.
-Even an index that finished filling just before interruption is unconfirmed
-until DNQ commits the final check for the batch.
+If startup is interrupted, `OPEN_EXISTING` refuses the unconfirmed batch.
+Retry with the same model and index settings under `MIGRATE_EXISTING` (or
+`CREATE_OR_MIGRATE` on the existing database). DNQ verifies the whole recorded
+batch against the current application plan before dropping any unconfirmed
+registration. If an index is incompatible, outside the application plan, or
+uses a client-owned or client-protected field, the retry stops without dropping
+the batch.
+A compatible registration is rebuilt even if it finished filling before the
+interruption. Committed scripts are not replayed; pending repair scripts can
+run once the unconfirmed registrations are gone. Readiness is restored only
+after the rebuilt batch passes the final check.
 
 After successful schema application, a modeled association cannot add an
 incompatible index with the same exact name. A conflict rejects the current

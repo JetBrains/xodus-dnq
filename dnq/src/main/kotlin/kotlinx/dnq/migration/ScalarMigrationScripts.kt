@@ -24,6 +24,8 @@ import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransaction.TXSTATUS
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_CUSTOM_PROPERTY_NAME
 import kotlinx.dnq.util.RelationshipScope
 
+internal class IndexRecoveryRefused(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
+
 /**
  * Validate the catalog before opening the database. All operations borrow the runner's
  * active native transaction and require exclusive access and unfiltered native visibility.
@@ -98,22 +100,28 @@ internal class ScalarMigrationScripts(scripts: List<Migration>) {
     data class HistoryState(
         val pendingIds: List<String>,
         val intermediates: List<IntermediateScalarPlan>,
-        val abandonedBuild: Boolean = false,
-    )
+        val indexBuild: Set<String>,
+    ) {
+        val abandonedBuild get() = indexBuild.isNotEmpty()
+    }
 
-    fun readState(session: DatabaseSessionEmbedded): HistoryState {
+    /** Only the migration runner may read a registered marker as authorization to inspect recovery. */
+    fun readState(session: DatabaseSessionEmbedded, inspectIndexRecovery: Boolean = false): HistoryState {
         val record = session.readHistory()
         val build = record.rawEntries.firstOrNull { it.key == BUILDING_INDEX && it.value.exists() }
-        if (build != null) {
-            val names = build.value.value
-            check(build.value.type?.publicPropertyType == PropertyType.EMBEDDEDSET &&
-                names is EmbeddedSet<*> && names.isNotEmpty() &&
-                names.all { it is String && it.isNotBlank() }) { "Invalid index build marker" }
-            for (member in names) {
-                val name = member as String
-                // No registration: the build never started or its failed registration was removed.
-                check(!session.schema.indexExists(name) && session.sharedContext.indexManager.getIndex(session, name) == null) {
-                    "Unconfirmed index build '$name': resolve the registration before opening the database"
+        val names = if (build == null) emptySet() else {
+            val value = build.value.value
+            if (build.value.type?.publicPropertyType != PropertyType.EMBEDDEDSET || value !is EmbeddedSet<*> ||
+                value.isEmpty() || value.any { it !is String || it.isBlank() }) {
+                throw IndexRecoveryRefused("Invalid index build marker")
+            }
+            buildSet(value.size) {
+                for (member in value) {
+                    val name = member as String
+                    if (!inspectIndexRecovery && (session.schema.indexExists(name) ||
+                            session.sharedContext.indexManager.getIndex(session, name) != null)
+                    ) throw IndexRecoveryRefused("Unconfirmed index build '$name'")
+                    add(name)
                 }
             }
         }
@@ -127,7 +135,7 @@ internal class ScalarMigrationScripts(scripts: List<Migration>) {
             IntermediateScalarPlan(it.field, need)
         }
         val pendingIds = catalog.mapNotNull { script -> script.id.takeUnless { it in completed } }
-        return HistoryState(pendingIds, plan, abandonedBuild = build != null)
+        return HistoryState(pendingIds, plan, names)
     }
 
     fun pendingIds(session: DatabaseSessionEmbedded): List<String> = readState(session).pendingIds

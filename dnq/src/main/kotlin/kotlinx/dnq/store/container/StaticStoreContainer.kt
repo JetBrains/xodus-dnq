@@ -32,8 +32,10 @@ import kotlinx.dnq.migration.DiskStartupAssurances
 import kotlinx.dnq.migration.DiskStartupMode
 import kotlinx.dnq.migration.Migration
 import kotlinx.dnq.migration.MigrationCleanupPolicy
+import kotlinx.dnq.migration.MigrationRecovery
 import kotlinx.dnq.migration.ScalarMigrationRunner
 import kotlinx.dnq.migration.ScalarMigrationScripts
+import kotlinx.dnq.migration.recoveryAfter
 import kotlinx.dnq.migration.withDiskMigrationTarget
 import kotlinx.dnq.util.captureMigrationDeclarations
 import kotlinx.dnq.util.initMetaData
@@ -147,6 +149,10 @@ object StaticStoreContainer : StoreContainer {
      * run by ascending [Migration.ordinal] (default 1000), in list order for ties. Only
      * [Migration.id] determines completion. Fresh stores mark the supplied IDs complete without running them.
      *
+     * After admission of the DISK target, [onStartupFailure] receives recovery guidance and the
+     * original failure before it is rethrown. Default: log the guidance. The callback must not
+     * reopen the target. Admission errors and failures in [services] are not migration failures.
+     *
      * Register the complete model first and keep it stable. Entity-type initializers must not
      * publish the store or start services.
      * The launcher must keep [assurances] true
@@ -162,35 +168,51 @@ object StaticStoreContainer : StoreContainer {
         scripts: List<Migration> = emptyList(),
         cleanup: MigrationCleanupPolicy = MigrationCleanupPolicy(),
         autoIndexSimpleProperties: Boolean = YTDBDatabaseParams.defaultAutoIndexSimpleProperties,
+        onStartupFailure: (MigrationRecovery, Throwable) -> Unit = { recovery, _ ->
+            org.slf4j.LoggerFactory.getLogger(StaticStoreContainer::class.java)
+                .warn("DNQ startup failed: {}. {}", recovery, recovery.guidance)
+        },
         services: (TransientEntityStoreImpl) -> T,
     ): T = withStartupCustody {
         val catalog = ScalarMigrationScripts(scripts)
         val capture = XdModel.captureMigrationDeclarations()
         val runner = ScalarMigrationRunner(capture, catalog, mode, cleanup, autoIndex = autoIndexSimpleProperties)
         withDiskMigrationTarget(baseDirectory, databaseName, user, password, mode, assurances) { target ->
-            runner.prepareForRuntime(target)
-            val provider = target.openVerifiedRuntimeProvider()
-            Closeable(provider::close).use {
-                val runtime = PreparedEntityStore(capture).attachStore(provider, databaseName, runner.linkLabels)
-                Closeable(runtime::close).use {
-                    runner.admitNativeLookup(runtime.persistentStore as YTDBPersistentEntityStore)
-                    // Entity-type initialization can use the normal store on this thread only.
-                    initializingMigratedStore.set(runtime)
-                    try {
-                        initMetaData(XdModel.hierarchy, runtime)
-                    } finally {
-                        initializingMigratedStore.remove()
-                    }
+            var published = false
+            try {
+                runner.prepareForRuntime(target)
+                target.recovery = MigrationRecovery.RUNTIME_INITIALIZATION_FAILED
+                val provider = target.openVerifiedRuntimeProvider()
+                Closeable(provider::close).use {
+                    val runtime = PreparedEntityStore(capture).attachStore(provider, databaseName, runner.linkLabels)
+                    Closeable(runtime::close).use {
+                        runner.admitNativeLookup(runtime.persistentStore as YTDBPersistentEntityStore)
+                        // Entity-type initialization can use the normal store on this thread only.
+                        initializingMigratedStore.set(runtime)
+                        try {
+                            initMetaData(XdModel.hierarchy, runtime)
+                        } finally {
+                            initializingMigratedStore.remove()
+                        }
 
-                    dbProvider = provider
-                    _store = runtime
-                    try {
-                        services(runtime)
-                    } finally {
-                        _store = null
-                        dbProvider = null
+                        dbProvider = provider
+                        _store = runtime
+                        published = true
+                        try {
+                            services(runtime)
+                        } finally {
+                            _store = null
+                            dbProvider = null
+                        }
                     }
                 }
+            } catch (failure: Throwable) {
+                if (!published) try {
+                    onStartupFailure(target.recoveryAfter(failure), failure)
+                } catch (reportingFailure: Throwable) {
+                    if (reportingFailure !== failure) failure.addSuppressed(reportingFailure)
+                }
+                throw failure
             }
         }
     }

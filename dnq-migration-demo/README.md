@@ -34,6 +34,28 @@ A declared link uses its declaring type in the edge name. For example, `Issue.re
 same edge class. Distinct owners can reuse a link name. Recreate development stores created
 before this naming change; startup does not guess how to split earlier unqualified edges.
 
+## Recover from a failed startup
+
+`withMigratedDiskStore` logs recovery guidance by default. To report it through your own
+deployment tooling, supply `onStartupFailure = { recovery, cause -> ... }` and use
+`recovery.guidance`. The launcher still throws the original exception. The callback runs
+under exclusive custody after target admission, not for errors in the service block.
+Do not attempt to open the store from inside the callback.
+
+- `MIGRATION_ROLLED_BACK` means the script and history transaction rolled back. Correct the
+  failure and retry. Prepared classes and reserved IDs may remain.
+- `COMMIT_UNCERTAIN` means DNQ cannot confirm the transaction outcome. Reopen with the same
+  release and catalog. Let stored history decide which scripts are pending.
+- `CLEANUP_PENDING` and `INDEXES_UNCONFIRMED` mean the migration committed. Retry with
+  `MIGRATE_EXISTING` and the same model, index settings and cleanup policy. Do not replay scripts.
+- `INDEX_REPAIR_REQUIRED` means startup cannot proceed with the current indexes or authority.
+  Check the reported conflict. For a known duplicate, supply a new corrective script as in
+  the scheduled-index example. Never clear a pending build marker by hand.
+- `RUNTIME_INITIALIZATION_FAILED` means the schema is ready. Fix initialization and reopen.
+- `PREPARATION_FAILED` requires checking the target, model and history before proceeding.
+  `FRESH_INCOMPLETE` means creation did not reach a committed baseline. Do not adopt a partial
+  database as new; initialize an absent target.
+
 ## Register migrations
 
 `writeText` and `writeValue` use the stored scalar type, even for properties with Kotlin
@@ -442,7 +464,14 @@ Removing one end of a pair leaves its old edges on disk. A directed write no lon
 
 `MIGRATE_EXISTING` creates missing scalar fields and drops obsolete application indexes inside the script transaction. A script failure rolls back those field additions, index drops and data changes together. Class preparation, sequence reservations and restoration of retired BAG declarations can already have committed. `OPEN_EXISTING` can run transactional migrations but refuses missing or obsolete application indexes.
 
-New application indexes are built outside a transaction after the script batch commits. DNQ records the missing names with the scripts and checks the resulting definitions in one final transaction. A confirmed duplicate-key failure preserves earlier successful indexes; repair the data and retry. After an interruption, a batch with no registered indexes can be retried. Any surviving unconfirmed registration blocks startup until it is resolved. Committed scripts are never replayed to repair indexes.
+New application indexes are built outside a transaction after the script batch commits. DNQ records the missing names with the scripts and checks the resulting definitions in one final transaction. A confirmed duplicate-key failure preserves earlier successful indexes; repair the data and retry.
+
+After an interruption, resume with `MIGRATE_EXISTING` or `CREATE_OR_MIGRATE` on the same release.
+Even a registered index can be empty or partially populated. DNQ checks the entire recorded batch
+against the application model and ownership policy before dropping any unconfirmed registrations.
+It rebuilds missing indexes and confirms the batch without replaying completed scripts. If a
+definition no longer matches or an index is protected, startup stops rather than guessing what
+to drop. `OPEN_EXISTING` does not authorize index recovery.
 
 ### Retire schema or purge obsolete data
 
