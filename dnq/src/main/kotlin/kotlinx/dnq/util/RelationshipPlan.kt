@@ -225,11 +225,11 @@ internal class RelationshipPlan private constructor(
             require((aggregation || ordinary) && primary.use.target == reciprocal.use.source &&
                 reciprocal.use.target == primary.use.source && forward.oppositeProperty == reverse.property &&
                 reverse.oppositeProperty == forward.property) { "Unsupported reciprocal relationship binding" }
-            if (!aggregation) return
             require((forward.oppositeDatabaseNameOverride == null || forward.oppositeDatabaseNameOverride == reverse.databaseName) &&
                 (reverse.oppositeDatabaseNameOverride == null || reverse.oppositeDatabaseNameOverride == forward.databaseName)) {
-                "Conflicting aggregation role names"
+                "Conflicting relationship opposite names for ${forward.databaseName} and ${reverse.databaseName}"
             }
+            if (!aggregation) return
             for (binding in listOf(primary, reciprocal)) {
                 require(capture.declarations.types.getValue(binding.use.source).scalars.none { scalar ->
                     scalar.databaseName.equals(PARENT_TO_CHILD_FIELD, ignoreCase = true) ||

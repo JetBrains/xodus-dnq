@@ -21,7 +21,7 @@ import jetbrains.exodus.query.metadata.EndpointDeclaration
 internal class LinkValidator {
     private val undirectedLinksWithMissingOppositeSide = HashSet<UndirectedLinkInfo>()
 
-    fun oneMore(sourceEntity: String, sourceEnd: XdHierarchyNode.LinkProperty) {
+    fun oneMore(sourceEntity: String, sourceEnd: XdHierarchyNode.LinkProperty, resolvedOpposite: String? = null) {
         if (sourceEnd.delegate.endType != AssociationEndType.UndirectedAssociationEnd) {
             return
         }
@@ -29,15 +29,15 @@ internal class LinkValidator {
             sourceEntity,
             sourceProp = sourceEnd.dbPropertyName,
             targetEntity = sourceEnd.delegate.oppositeEntityType.entityType,
-            targetProp = sourceEnd.delegate.dbOppositePropertyName
+            targetProp = sourceEnd.delegate.dbOppositePropertyName ?: resolvedOpposite
                 ?: sourceEnd.delegate.oppositeField?.name
                 ?: throw missingOppositeField(sourceEntity, sourceEnd.dbPropertyName)
         )
     }
 
-    fun oneMore(sourceEntity: String, end: EndpointDeclaration) {
+    fun oneMore(sourceEntity: String, end: EndpointDeclaration, resolvedOpposite: String? = null) {
         if (end.endType != AssociationEndType.UndirectedAssociationEnd) return
-        val opposite = end.oppositeDatabaseNameOverride ?: end.oppositeProperty?.kotlinName
+        val opposite = end.oppositeDatabaseNameOverride ?: resolvedOpposite ?: end.oppositeProperty?.kotlinName
             ?: throw missingOppositeField(sourceEntity, end.databaseName)
         addPair(sourceEntity, end.databaseName, end.oppositeType, opposite)
     }

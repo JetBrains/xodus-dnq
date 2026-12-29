@@ -170,7 +170,9 @@ class ObsoleteEdgePurgeDiskTest : SchemaEvolutionTestBase() {
             }
         }
         install(FolderNew, DocumentNew)
-        start(MIGRATE_EXISTING) { }
+        // Keep the generated role pair if this release plans to restore the association later.
+        // Dropping it would leave populated historical hints without a current declaration.
+        start(MIGRATE_EXISTING, cleanup = MigrationCleanupPolicy(removeObsoleteScalarDeclarations = false)) { }
         install(FolderKept, DocumentKept)
         start(MIGRATE_EXISTING) { }
         start(OPEN_EXISTING) { store ->

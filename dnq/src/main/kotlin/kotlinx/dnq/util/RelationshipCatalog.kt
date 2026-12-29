@@ -21,10 +21,12 @@ import com.jetbrains.youtrackdb.internal.core.index.CompositeIndexDefinition
 import com.jetbrains.youtrackdb.internal.core.index.IndexDefinitionFactory
 import com.jetbrains.youtrackdb.internal.core.index.PropertyLinkBagSecondaryIndexDefinition
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader
 import jetbrains.exodus.query.metadata.YouTrackDbRelationshipEvidenceReader.SchemaFacts
 import jetbrains.exodus.query.metadata.legacyIndexName
+import kotlinx.dnq.migration.GeneratedStorageSlot
 import java.util.TreeMap
 
 /** Metadata for one exclusive preflight view. Discard and recapture after relevant DDL. */
@@ -43,7 +45,7 @@ internal class RelationshipCatalog(session: DatabaseSessionEmbedded, work: Relat
     private val subclasses = hashMapOf<String, MutableList<String>>()
     private val declarations = foldedMap<MutableList<DeclaredField>>()
     private val referents = foldedMap<MutableList<DeclaredField>>()
-    private val aggregationRoles = hashSetOf<String>()
+    private val invalidAggregationRoles = hashSetOf<String>()
     private val indexNames = foldedMap<MutableList<IndexFact>>()
     private val indexOwners = foldedMap<MutableList<IndexFact>>()
     private val indexFields = foldedMap<MutableList<IndexFact>>()
@@ -58,8 +60,14 @@ internal class RelationshipCatalog(session: DatabaseSessionEmbedded, work: Relat
             declarations.record(key, field)
             property.linkedClass?.let { referents.record(it, field) }
         }
-        if (cls.existsProperty(PARENT_TO_CHILD_FIELD) || cls.existsProperty(CHILD_TO_PARENT_FIELD)) {
-            aggregationRoles.add(name)
+        val parentRole = cls.getProperty(PARENT_TO_CHILD_FIELD)
+        val childRole = cls.getProperty(CHILD_TO_PARENT_FIELD)
+        if (parentRole != null || childRole != null) {
+            val owner = parentRole?.ownerClass?.name
+            if (owner == null || childRole == null ||
+                !GeneratedStorageSlot(owner, PARENT_TO_CHILD_FIELD, PropertyType.STRING).matches(parentRole) ||
+                !GeneratedStorageSlot(owner, CHILD_TO_PARENT_FIELD, PropertyType.STRING).matches(childRole)
+            ) invalidAggregationRoles.add(name)
         }
     }
 
@@ -105,7 +113,9 @@ internal class RelationshipCatalog(session: DatabaseSessionEmbedded, work: Relat
                 check(child in fields && child !in edgeLabels) { "Competing directed subclass [$child]" }
             }
             if (ownership && owner !in edgeLabels) {
-                check(owner !in aggregationRoles) { "Unexpected declared aggregation roles on [$owner]" }
+                // Active owners are matched to the planned generated slots by the scalar catalog.
+                // Historical-only operations may still find both declarations absent.
+                check(owner !in invalidAggregationRoles) { "Unexpected declared aggregation roles on [$owner]" }
             }
         }
         for (name in bagNames) candidateFields.addAll(declarations[name].orEmpty())

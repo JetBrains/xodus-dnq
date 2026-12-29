@@ -310,6 +310,12 @@ class RelationshipViewOverlapTest : SchemaEvolutionTestBase() {
             }
         }
         install(CurrentFolder, DirectedDocument)
+        start(MIGRATE_EXISTING) {}
+        readDisk { session ->
+            val child = session.schema.getClass("OverlapDocument")
+            assertNull(child.getProperty(PARENT_TO_CHILD_FIELD))
+            assertNull(child.getProperty(CHILD_TO_PARENT_FIELD))
+        }
         val current = directed(link1("OverlapDocument", "folder"), "OverlapFolder")
         val (parent, children) = aggregation(link1("OverlapDocument", "folder"), link0_N("OverlapFolder", "documents"))
         var moves = 0

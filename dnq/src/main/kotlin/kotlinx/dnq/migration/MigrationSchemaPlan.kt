@@ -45,6 +45,7 @@ internal class MigrationSchemaPlan(
     val relationships get() = bindings.relationships
     val linkLabels get() = bindings.linkLabels
     val scalars: Map<String, ExpectedStoredScalarClass>
+    val generated: GeneratedStoragePlan
     val requiredFields: Map<String, Set<String>>
     val setIndexes: Map<String, DeferredIndex>
 
@@ -73,14 +74,24 @@ internal class MigrationSchemaPlan(
     init {
         if (capture.links.isNotEmpty()) {
             val validator = LinkValidator()
+            val oppositeNames = buildMap {
+                for (group in relationships.groups) {
+                    val reverse = group.reciprocal ?: continue
+                    val forward = group.primary.use.end.declaration
+                    val backward = reverse.use.end.declaration
+                    put(forward.property, backward.databaseName)
+                    put(backward.property, forward.databaseName)
+                }
+            }
             for (type in capture.declarations.types.values) {
-                for (end in type.endpoints) validator.oneMore(type.name, end)
+                for (end in type.endpoints) validator.oneMore(type.name, end, oppositeNames[end.property])
             }
             validator.validate()
         }
         val ownership = capture.expectedScalarOwnership()
         scalars = ownership.toStoredScalarTarget(declarations.requiredScalarKeys)
         ScalarSchemaMigration.validateTarget(scalars, historical)
+        generated = GeneratedStoragePlan(scalars, relationships)
         // Embedded sets use the ordinary per-element backing, not the scalar index planner.
         setIndexes = buildMap {
             for ((owner, cls) in scalars) for ((field, lookup) in cls.lookups) {

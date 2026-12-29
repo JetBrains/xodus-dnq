@@ -114,7 +114,8 @@ private fun initMetaData(
                         return@link
                     }
                 }
-                linkValidator.oneMore(entityTypeName, sourceEnd)
+                linkValidator.oneMore(entityTypeName, sourceEnd,
+                    if (migrationCapture == null) null else getTargetEnd(hierarchy, sourceEnd.delegate)?.dbPropertyName)
                 modelMetaData.addLinkMetaData(hierarchy, entityTypeName, sourceEnd, node)
             }
         }
@@ -122,7 +123,7 @@ private fun initMetaData(
             for (visit in migrationCapture.extensionVisits) for ((host, key) in visit.matches) {
                 val node = hierarchy.getValue(host)
                 val sourceEnd = node.linkProperties.getValue(key)
-                linkValidator.oneMore(host, sourceEnd)
+                linkValidator.oneMore(host, sourceEnd, getTargetEnd(hierarchy, sourceEnd.delegate)?.dbPropertyName)
                 modelMetaData.addLinkMetaData(hierarchy, host, sourceEnd, node)
             }
         } else {
@@ -788,7 +789,5 @@ private fun getTargetEnd(
     hierarchy: Map<String, XdHierarchyNode>,
     sourceProperty: XdLink<*, *>
 ): XdHierarchyNode.LinkProperty? {
-    return hierarchy[sourceProperty.oppositeEntityType.entityType]?.linkProperties?.values?.firstOrNull {
-        it.property.name == sourceProperty.oppositeField?.name
-    }
+    return sourceProperty.registeredOpposite(hierarchy)
 }

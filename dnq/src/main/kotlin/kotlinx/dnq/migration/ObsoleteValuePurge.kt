@@ -97,6 +97,8 @@ private fun inspectPurgeRow(
     val entries = buildMap {
         for ((name, entry) in row.rawEntries) if (entry.exists()) put(name, entry.value)
     }
+    fun retainPayload(name: String): Boolean =
+        retained(name) || retained(blobSizeProperty(name)) || retained(blobHashProperty(name))
     for ((name, value) in entries) {
         if (name.equals(LOCAL_ID, true) || name.startsWith("out_", true) || name.startsWith("in_", true) ||
             name == CHILD_TO_PARENT_FIELD || name == PARENT_TO_CHILD_FIELD ||
@@ -115,7 +117,7 @@ private fun inspectPurgeRow(
             if (doomed && (client(companion) || protected(companion))) {
                 error("Protected blob on obsolete class: $type.$companion")
             }
-            if (retained(companion)) continue
+            if (retainPayload(companion)) continue
             check(value == null || if (name.equals(blobSizeProperty(companion), true)) value is Long else value is Int) {
                 "Unknown blob metadata: $type.$name"
             }
@@ -129,6 +131,7 @@ private fun inspectPurgeRow(
         val declaration = cls.getProperty(name)
         check(declaration == null || declaration.name == name) { "Ambiguous stored field: $type.$name" }
         if (value is Identifiable) {
+            if (retainPayload(name)) continue
             check(entries[blobSizeProperty(name)] is Long && (declaration == null || declaration.type == PropertyType.LINK)) {
                 "Unknown blob layout: $type.$name"
             }

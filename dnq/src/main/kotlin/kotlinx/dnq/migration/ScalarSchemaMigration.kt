@@ -22,6 +22,8 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyTyp
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.IGNORED_SUFFIXES
+import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.blobHashProperty
+import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.blobSizeProperty
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME as LOCAL_ID
 import jetbrains.exodus.query.metadata.DeclarationPropertyId
 import jetbrains.exodus.query.metadata.DeclarationRequirement
@@ -56,6 +58,7 @@ internal class ScalarSchemaMigration private constructor(
     private data class StorageTarget(
         val classes: Map<String, ExpectedStoredScalarClass>,
         val historical: Map<MigrationSlot, HistoricalSlot>,
+        val generated: GeneratedStoragePlan? = null,
     )
 
     private data class Change(
@@ -67,6 +70,7 @@ internal class ScalarSchemaMigration private constructor(
     private data class Comparison(
         val changes: Map<MigrationSlot, Change>,
         val obsolete: Map<MigrationSlot, PropertyType>,
+        val generated: List<GeneratedStorageSlot>,
         val retainedEdges: Set<String>,
         val protectedEdges: Set<String>,
     )
@@ -74,7 +78,7 @@ internal class ScalarSchemaMigration private constructor(
     val retainedEdges get() = original.retainedEdges
     val retiringEdges get() = if (original.protectedEdges.isEmpty()) retainedEdges else retainedEdges - original.protectedEdges
 
-    val needsPreparation: Boolean get() = original.changes.values.any { it.original == null }
+    val needsPreparation: Boolean get() = original.generated.isNotEmpty() || original.changes.values.any { it.original == null }
     val needsRelaxation: Boolean get() = original.changes.values.any { it.relaxesRequirement }
     private val tightening = buildMap {
         for ((slot, change) in original.changes) if (change.required) put(slot, change.type)
@@ -92,6 +96,7 @@ internal class ScalarSchemaMigration private constructor(
             // Declaration absence does not prove that records lack this name. Use native checked DDL.
             createScalar(owner, slot.name, change.type, change.nonPrimitive, required = false)
         }
+        for (slot in original.generated) slot.prepare(session)
     }
 
     /** The caller supplies its owned writer after compatible preparation, before scripts and completion IDs. */
@@ -142,7 +147,13 @@ internal class ScalarSchemaMigration private constructor(
                 "Changed obsolete scalar ${slot.owner}.${slot.name}"
             }
         }
-        for (slot in original.obsolete.keys) session.schema.getClass(slot.owner).dropProperty(slot.name)
+        // Drop payload companions first, so an interrupted cleanup still identifies their owner.
+        for (slot in original.obsolete.keys) if (slot.name.generatedPayloadOwner() != null) {
+            session.schema.getClass(slot.owner).dropProperty(slot.name)
+        }
+        for (slot in original.obsolete.keys) if (slot.name.generatedPayloadOwner() == null) {
+            session.schema.getClass(slot.owner).dropProperty(slot.name)
+        }
     }
 
     companion object {
@@ -206,7 +217,7 @@ internal class ScalarSchemaMigration private constructor(
             obsoleteTypes: Set<String> = emptySet(),
         ): Set<String> {
             val relationships = target.relationships.footprint
-            val desired = projectHistorical(target.scalars, historical)
+            val desired = projectHistorical(target.scalars, historical).copy(generated = target.generated)
             for ((slot, field) in desired.historical) {
                 check(slot.owner !in additions || field.need != IntermediateScalarNeed.CONSUME) {
                     "Missing required historical scalar: ${slot.owner}.${slot.name}"
@@ -229,7 +240,7 @@ internal class ScalarSchemaMigration private constructor(
             obsoleteTypes: Set<String> = emptySet(),
         ): ScalarSchemaMigration {
             session.checkCleanView()
-            val desired = projectHistorical(target.scalars, historical)
+            val desired = projectHistorical(target.scalars, historical).copy(generated = target.generated)
             val original = compare(session, desired, relationship, storedRelationship, cleanup, allowCleanup, ignoredIndexes, obsoleteTypes)
             val schema = session.schema
             val writable = buildMap {
@@ -301,7 +312,7 @@ internal class ScalarSchemaMigration private constructor(
         }
 
         private fun allowedScalarName(name: String): Boolean =
-            storedFieldName.matches(name) && !name.equals(LOCAL_ID, true) &&
+            storedFieldName.matches(name) && !name.equals(LOCAL_ID, true) && !name.isAggregationRoleName() &&
                 !name.startsWith("out_", true) && !name.startsWith("in_", true) &&
                 IGNORED_SUFFIXES.none { name.endsWith(it, true) }
 
@@ -363,7 +374,11 @@ internal class ScalarSchemaMigration private constructor(
             obsoleteTypes: Set<String>,
         ): Comparison {
             val schema = session.schema
-            val stored = session.youTrackDbStoredScalarSchema(target.classes.mapValues { it.value.lookups.keys })
+            val generated = target.generated
+            val stored = session.youTrackDbStoredScalarSchema(target.classes.mapValues { (type, cls) ->
+                val helpers = generated?.effective?.get(type).orEmpty()
+                if (helpers.isEmpty()) cls.lookups.keys else cls.lookups.keys + helpers.keys
+            })
             val vertices = if (obsoleteTypes.isEmpty()) target.classes.keys else target.classes.keys + obsoleteTypes
             val retained = RetainedRelationshipSchema.discover(
                 session, stored, vertices, relationship, storedRelationship, ignoredIndexes, cleanup,
@@ -384,7 +399,9 @@ internal class ScalarSchemaMigration private constructor(
             check(appNames.size == application.size && appNames == vertices) {
                 "Unsupported class roster: missing ${vertices - appNames}, extra ${appNames - vertices}"
             }
+            val addGenerated = generated?.missing(session, stored, target.classes.keys).orEmpty()
             val obsolete = linkedMapOf<MigrationSlot, Property>()
+            val generatedFamilies = hashMapOf<MigrationSlot, Set<MigrationSlot>>()
             val client = hashSetOf<MigrationSlot>()
             for (cls in application) {
                 if (cls.name in obsoleteTypes) continue
@@ -398,27 +415,41 @@ internal class ScalarSchemaMigration private constructor(
                 }
                 val relationshipFields = storedRelationship?.vertexFields?.get(cls.name).orEmpty()
                 val retainedFields = retained.vertexFields[cls.name].orEmpty()
+                val helpers = generated?.effective?.get(cls.name).orEmpty()
                 for ((name, lookup) in cls.effective) {
                     if (name == LOCAL_ID || name in desired.lookups || name in relationshipFields ||
-                        name in retainedFields || lookup == Lookup.Absent) continue
+                        name in retainedFields || name in helpers || lookup == Lookup.Absent) continue
                     val actual = (lookup as? Lookup.Found)?.property
                     val unsupported = "Unsupported stored fields on ${cls.name}: $name"
                     check(actual != null && actual.owner in appNames && actual.name == name) { unsupported }
                     val slot = MigrationSlot(actual.owner, actual.name)
                     if (slot in client || slot in obsolete) continue
-                    if (cleanup.isClientProperty(slot.owner, slot.name)) {
+                    val reserved = name.isAggregationRoleName() || name.generatedPayloadOwner() != null
+                    if (!reserved && cleanup.isClientProperty(slot.owner, slot.name)) {
                         client += slot
                         continue
                     }
                     val owner = schema.getClass(slot.owner)
                     val property = owner.getProperty(slot.name)
-                    check(allowedScalarName(name) && !owner.isStrictMode && property != null && property.retirable()) {
-                        unsupported
+                    check(!owner.isStrictMode && property != null && property.retirable()) { unsupported }
+                    val family = generatedFamilies[slot] ?: generatedFamily(owner, slot.name, property).also { members ->
+                        if (members != null) for (member in members) generatedFamilies[member] = members
+                    }
+                    check(family != null || allowedScalarName(name)) { unsupported }
+                    if (reserved && family != null) {
+                        check(family.none { member -> generated?.effective?.get(member.owner)?.containsKey(member.name) == true }) {
+                            "Incompatible generated family at $slot"
+                        }
+                    }
+                    if (family != null && family.any { cleanup.isClientProperty(it.owner, it.name) }) {
+                        client.addAll(family)
+                        continue
                     }
                     // Protect target and historical slots even where the installed declaration is hidden by a shadow.
                     val contexts = sequenceOf(owner) + owner.allSubclasses.asSequence()
                     check(contexts.none { context ->
                         target.classes[context.name]?.lookups?.keys.orEmpty().any { it.equals(slot.name, ignoreCase = true) } ||
+                            generated?.effective?.get(context.name)?.keys.orEmpty().any { it.equals(slot.name, true) } ||
                             context.getProperty(slot.name)?.ownerClass?.name != slot.owner ||
                             context.declaredProperties.any {
                                 it.name.equals(slot.name, ignoreCase = true) && (context.name != slot.owner || it.name != slot.name)
@@ -514,9 +545,44 @@ internal class ScalarSchemaMigration private constructor(
                     }
                 }
                 if (candidates.isNotEmpty()) excludeIndexedDeclarations(session, candidates, ignoredIndexes)
+                for ((_, family) in generatedFamilies) {
+                    if (family.any { it !in candidates }) candidates.keys.removeAll(family)
+                }
                 candidates
             } else emptyMap()
-            return Comparison(changes, remove, retained.edges, retained.protectedEdges)
+            return Comparison(changes, remove, addGenerated, retained.edges, retained.protectedEdges)
+        }
+
+        /** Reserved names prove no ownership by themselves. Bind the actual payload/role family. */
+        private fun generatedFamily(owner: SchemaClass, name: String, property: SchemaProperty): Set<MigrationSlot>? {
+            fun checked(name: String, type: PropertyType): MigrationSlot {
+                val slot = GeneratedStorageSlot(owner.name, name, type)
+                val found = owner.getProperty(name)
+                check(found != null && slot.matches(found)) { "Incompatible retired generated field ${owner.name}.$name" }
+                return slot.key
+            }
+            if (name.isAggregationRoleName()) {
+                check(name in aggregationRoleNames) { "Aliased aggregation role ${owner.name}.$name" }
+                return aggregationRoleNames.mapTo(linkedSetOf()) { checked(it, PropertyType.STRING) }
+            }
+            val decoded = name.generatedPayloadOwner()
+            val payload = decoded ?: name.takeIf { property.type == PropertyType.LINK } ?: return null
+            val size = blobSizeProperty(payload)
+            val hash = blobHashProperty(payload)
+            check(decoded == null || name == size || name == hash) { "Aliased payload companion ${owner.name}.$name" }
+            val hasSize = owner.getProperty(size) != null
+            val hasHash = owner.getProperty(hash) != null
+            if (decoded == null && !hasSize && !hasHash) return null
+            val value = owner.getProperty(payload)
+            check(value != null && value.name == payload && value.ownerClass.name == owner.name &&
+                value.type == PropertyType.LINK && NativeNonPrimitiveScalarTarget.matchesRetired(value) && hasSize) {
+                "Unproved payload companion ${owner.name}.$name"
+            }
+            return buildSet {
+                add(MigrationSlot(owner.name, payload))
+                add(checked(size, PropertyType.LONG))
+                if (hasHash) add(checked(hash, PropertyType.INTEGER))
+            }
         }
 
         private fun excludeIndexedDeclarations(
