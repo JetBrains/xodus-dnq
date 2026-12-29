@@ -21,6 +21,7 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
 import com.jetbrains.youtrackdb.internal.core.metadata.sequence.DBSequence
 import jetbrains.exodus.entitystore.youtrackdb.ClassIdReservation
+import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_CUSTOM_PROPERTY_NAME
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_SEQUENCE_NAME as GLOBAL_ID_SEQUENCE
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME as LOCAL_ID
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.localEntityIdSequenceName
@@ -42,18 +43,30 @@ internal fun DatabaseSessionEmbedded.checkNewEntityClasses(classes: List<TypeDec
 }
 
 /** Only identity schema is created here. Normal scalar, index and relationship phases run afterward. */
-internal fun DatabaseSessionEmbedded.prepareNewEntityClasses(classes: Collection<TypeDeclaration>) {
-    // Existing stores already proved the global counter; a fresh store needs it even with no types.
-    createSequencesIfAbsent(buildList(classes.size + 1) {
-        add(GLOBAL_ID_SEQUENCE)
-        for (type in classes) add(localEntityIdSequenceName(type.name))
-    })
-    val reservation = ClassIdReservation(classes.size)
+internal fun DatabaseSessionEmbedded.prepareNewEntityClasses(
+    classes: Collection<TypeDeclaration>, importedIdentity: ImportedIdentityPlan? = null,
+) {
+    val reservation = if (importedIdentity == null) {
+        // Existing stores already proved the global counter; a fresh store needs it even with no types.
+        createSequencesIfAbsent(buildList(classes.size + 1) {
+            add(GLOBAL_ID_SEQUENCE)
+            for (type in classes) add(localEntityIdSequenceName(type.name))
+        })
+        ClassIdReservation(classes.size)
+    } else {
+        require(classes.size == importedIdentity.classIds.size &&
+            classes.mapTo(HashSet(classes.size)) { it.name } == importedIdentity.classIds.keys) {
+            "Imported identity plan does not match the target classes"
+        }
+        installImportedCounters(this, importedIdentity)
+        null
+    }
     for (type in classes.sortedBy { it.ancestors.size }) {
         // DNQ bootstraps native vertices over V, including Kotlin-abstract entity types.
         val cls = schema.createVertexClass(type.name)
         type.ancestors.lastOrNull()?.let { parent -> cls.addSuperClass(checkNotNull(schema.getClass(parent))) }
-        setClassIdIfAbsent(cls, reservation)
+        if (importedIdentity == null) setClassIdIfAbsent(cls, reservation)
+        else cls.setCustom(CLASS_ID_CUSTOM_PROPERTY_NAME, importedIdentity.classIds.getValue(type.name).toString())
         val inherited = cls.getProperty(LOCAL_ID)
         if (inherited == null) {
             cls.createProperty(LOCAL_ID, PropertyType.LONG).setMandatory(true).setNotNull(true)
