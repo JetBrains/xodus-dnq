@@ -59,9 +59,13 @@ For automatically indexed scalars, YouTrackDB startup derives the required
 indexes from the DNQ model. It does not request a redundant automatic index
 when another required index covers the same field and records. With the same
 model and settings, reopening a populated database does not restore omitted
-indexes. Startup creates missing required indexes and leaves unused installed
-indexes in place. If a required backing index or field binding is incompatible,
-startup reports the mismatch instead of creating a redundant copy.
+indexes. `StaticStoreContainer.init` can add missing indexes but does not
+authorize removal of obsolete application indexes. For disk upgrades,
+`MIGRATE_EXISTING` (or `CREATE_OR_MIGRATE` on an existing database) removes
+obsolete DNQ-managed application indexes in the script transaction and builds
+missing indexes after commit. `OPEN_EXISTING` refuses either change. An
+incompatible required index or field binding stops startup rather than
+creating a redundant copy.
 
 #### Non-unique indexes on inherited scalars
 
@@ -85,16 +89,15 @@ The declaration still applies with automatic indexing off, independently of
 `indexed = true`. Startup reuses a compatible exact-name index. Under the
 ordinary policy that indexes nulls, empty index metadata and the sole Boolean
 setting `ignoreNullValues = false` are equivalent. Other metadata and
-definitions that skip nulls are not compatible. Adding a missing index over
-stored rows can fail with YTDB-1064 in strict startup. The non-transactional
-fallback can build and fill it.
+definitions that skip nulls are not compatible. DNQ builds application indexes
+outside the transaction because YTDB-1064 prevents transactional index creation
+over populated classes. A failed build does not roll back completed scripts.
 
-During fallback, the database saves the index definition before it finishes
-adding entries for existing rows. Recover the database before reuse if there
-is evidence that a process stop may have left the fallback index incomplete.
-Missing build history alone does not require recovery. A stop known to occur
-before the database commits the index definition or after it commits all entries
-does not require recovery under this rule.
+An index definition may be registered before all entries have been added.
+If an interrupted build leaves an unconfirmed registration, startup stops
+until the registration is resolved. An entirely absent batch can be retried.
+Even an index that finished filling just before interruption is unconfirmed
+until DNQ commits the final check for the batch.
 
 After successful schema application, a modeled association cannot add an
 incompatible index with the same exact name. A conflict rejects the current

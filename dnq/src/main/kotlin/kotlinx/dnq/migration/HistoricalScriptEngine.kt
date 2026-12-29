@@ -34,6 +34,9 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.IGNORE
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME as LOCAL_ID
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.blobHashProperty
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.blobSizeProperty
+import kotlinx.dnq.XdEnumEntity
+import kotlinx.dnq.util.CHILD_TO_PARENT_FIELD
+import kotlinx.dnq.util.PARENT_TO_CHILD_FIELD
 import kotlinx.dnq.util.RelationshipOperations
 import kotlinx.dnq.util.RelationshipScope
 import kotlin.reflect.KClass
@@ -512,7 +515,7 @@ internal class HistoricalScriptEngine {
             check(value?.javaClass == scalar.javaObjectType) { "Wrong stored scalar type: $name" }
         }
 
-        val applicationName = Regex("[A-Za-z][A-Za-z0-9_]*")
+        private val applicationName = Regex("[A-Za-z_][A-Za-z0-9_]*")
         private val scalarTypes = mapOf(
             Boolean::class to PropertyType.BOOLEAN, String::class to PropertyType.STRING,
             Byte::class to PropertyType.BYTE, Short::class to PropertyType.SHORT, Int::class to PropertyType.INTEGER,
@@ -547,10 +550,11 @@ internal class HistoricalScriptEngine {
         }
 
         fun isApplicationName(name: String): Boolean {
-            val lower = name.lowercase()
-            return applicationName.matches(name) &&
-                !lower.startsWith("out_") && !lower.startsWith("in_") &&
-                IGNORED_SUFFIXES.none { lower.endsWith(it.lowercase()) }
+            return applicationName.matches(name) && visible(name) &&
+                !name.equals(XdEnumEntity.ENUM_CONST_NAME_FIELD, true) &&
+                !name.equals(CHILD_TO_PARENT_FIELD, true) && !name.equals(PARENT_TO_CHILD_FIELD, true) &&
+                !name.startsWith("out_", true) && !name.startsWith("in_", true) &&
+                IGNORED_SUFFIXES.none { name.endsWith(it, true) }
         }
 
         // Unlike getPropertyAndType, this exact lookup leaves linked values as stored RIDs.

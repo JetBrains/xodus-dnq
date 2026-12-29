@@ -58,7 +58,7 @@ internal enum class DemoPhase(val title: String) {
 }
 
 private enum class Scenario {
-    SCALAR, ISSUE_PROJECT, REVIEWER, WATCHERS, LEAP, REVIEWER_LEAP, ROUTING_LEAP, DIRECTED_WATCHERS,
+    SCALAR, ISSUE_PROJECT, REVIEWER, WATCHERS, LEAP, REVIEWER_LEAP, ROUTING_LEAP, CONTACT_LEAP, DIRECTED_WATCHERS,
     APPROVAL, REQUIRED_OWNER, FOLDER, INDEPENDENT_LINKS, TWO_LOCAL_MOVES, MIXED_LINKS, PROJECT_BACKFILL, PROJECT_FIRST_USE, REQUIRED_PROJECT_LEAP
 }
 
@@ -112,6 +112,7 @@ fun main(args: Array<String>) {
         "leap" -> Scenario.LEAP
         "reviewer-leap" -> Scenario.REVIEWER_LEAP
         "routing-leap" -> Scenario.ROUTING_LEAP
+        "contact-leap" -> Scenario.CONTACT_LEAP
         "directed-watchers" -> Scenario.DIRECTED_WATCHERS
         "approval" -> Scenario.APPROVAL
         "required-owner" -> Scenario.REQUIRED_OWNER
@@ -151,7 +152,7 @@ fun main(args: Array<String>) {
         }
     }
     val isLeap = scenario == Scenario.LEAP || scenario == Scenario.REVIEWER_LEAP || scenario == Scenario.ROUTING_LEAP ||
-        scenario == Scenario.REQUIRED_PROJECT_LEAP || scenario == Scenario.MIXED_LINKS
+        scenario == Scenario.REQUIRED_PROJECT_LEAP || scenario == Scenario.MIXED_LINKS || scenario == Scenario.CONTACT_LEAP
     if (isLeap && args.getOrNull(1) == "compare") {
         require(args.size == 4) { "Usage: dnq-migration-demo ${args[0]} compare <direct-directory> <stepped-directory>" }
         val direct = demoDirectory(args[2])
@@ -165,6 +166,7 @@ fun main(args: Array<String>) {
                     Scenario.ROUTING_LEAP -> compareSkippedReviewerRoutes(direct, stepped, ReviewerLeapCase.ROUTING)
                     Scenario.REQUIRED_PROJECT_LEAP -> compareRequiredProjectLeapRoutes(direct, stepped)
                     Scenario.MIXED_LINKS -> compareMixedLinks(direct, stepped)
+                    Scenario.CONTACT_LEAP -> compareContactLeap(direct, stepped)
                     else -> error("Not a skipped-version scenario")
                 }
             }
@@ -173,7 +175,7 @@ fun main(args: Array<String>) {
     }
     val phaseIndex = if (scenario == Scenario.SCALAR) 0 else 1
     val hasV3 = isLeap || scenario == Scenario.DIRECTED_WATCHERS || scenario == Scenario.WATCHERS
-    val usage = "Usage: dnq-migration-demo [issue-project|reviewer|watchers|leap|reviewer-leap|routing-leap|directed-watchers|approval|required-owner|folder|independent-links|two-local-moves|mixed-links|project-backfill|project-first-use|required-project-leap] <phase> <directory>"
+    val usage = "Usage: dnq-migration-demo [issue-project|reviewer|watchers|leap|reviewer-leap|routing-leap|contact-leap|directed-watchers|approval|required-owner|folder|independent-links|two-local-moves|mixed-links|project-backfill|project-first-use|required-project-leap] <phase> <directory>"
     require(args.size == phaseIndex + 2) { usage }
     val phase = when (args[phaseIndex]) {
         "v1" -> DemoPhase.CREATE
@@ -204,6 +206,7 @@ fun main(args: Array<String>) {
             Scenario.INDEPENDENT_LINKS -> runIndependentLinksDemo(base, phase)
             Scenario.TWO_LOCAL_MOVES -> runIndependentLinksDemo(base, phase, moveBoth = true)
             Scenario.MIXED_LINKS -> runMixedLinksDemo(base, phase)
+            Scenario.CONTACT_LEAP -> runContactLeap(base, phase)
             Scenario.PROJECT_BACKFILL -> runProjectBackfillDemo(base, phase)
             Scenario.PROJECT_FIRST_USE -> runProjectFirstUseDemo(base, phase)
             Scenario.REQUIRED_PROJECT_LEAP -> runRequiredProjectLeapDemo(base, phase)

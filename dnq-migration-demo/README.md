@@ -41,6 +41,12 @@ validators such as `length`, `min`, `email` or `requireIf`. Scripts do not run t
 Ensure the final data satisfies application rules before the batch completes. Native storage
 constraints, required-field checks and typed intermediate access still apply.
 
+Scripts address stored names and exact native values: `String`, `Boolean`, `Byte`, `Short`,
+`Int`, `Long`, `Float`, and `Double`. Use `Long` epoch milliseconds for `DateTime`. A missing
+value reads as `null`, not a Kotlin delegate default; `has` tests presence. Writing `null`
+clears a field. Numeric coercion, scalar-set membership edits and TEXT/BLOB content writes are
+not part of this API. `text` reads an ordinary string, not a TEXT payload.
+
 Pass named Kotlin objects directly to `withMigratedDiskStore` using `scripts = listOf(...)`.
 This example uses the same history ID as the display-name demo:
 
@@ -93,6 +99,31 @@ Temporary records use per-class local IDs that must not escape the batch. DNQ re
 before commit even with data purge off. Disconnect temporary records from surviving permanent
 records in **both** directions first, or the batch fails. Existing classes are never made
 temporary. Permanent records use the ordinary local ID sequence; aborted attempts can leave gaps.
+
+### Run the contact directory upgrade
+
+The `contact-leap` application keeps member tags and biographies while replacing a legacy
+email field with validated, indexed customer records. V2 stores a contact for each member.
+V3 creates customers, links each one to its member, and removes the contacts. The same
+V2 script creates only temporary contacts when the application skips directly to V3.
+
+```sh
+direct=$(mktemp -d)
+stepped=$(mktemp -d)
+"$demo" contact-leap v1 "$direct"
+"$demo" contact-leap v1 "$stepped"
+"$demo" contact-leap v2 "$stepped"
+for store in "$direct" "$stepped"; do
+    "$demo" contact-leap fail "$store"
+    "$demo" contact-leap v3 "$store"
+    "$demo" contact-leap repeat "$store"
+done
+"$demo" contact-leap compare "$direct" "$stepped"
+```
+
+`fail` aborts after the customer and relationship writes. The stepped route retains its V2
+contacts and completion ID, while the direct route retains neither. `repeat` checks ordinary
+DNQ reads without executing scripts. `compare` compares logical results, not native record IDs.
 
 ## Reciprocal Issue → Project move
 

@@ -28,7 +28,6 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.blobHashProperty
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.blobSizeProperty
 import kotlinx.dnq.migration.HistoricalScriptEngine.Companion.TEMP
-import kotlinx.dnq.migration.HistoricalScriptEngine.Companion.applicationName
 import kotlinx.dnq.migration.HistoricalScriptEngine.Companion.checkStoredScalar
 import kotlinx.dnq.migration.HistoricalScriptEngine.Companion.checkedValue
 import kotlinx.dnq.migration.HistoricalScriptEngine.Companion.declarations
@@ -193,7 +192,7 @@ internal class HistoricalScriptFixture(
                         if (property.isNotNull) notNull += name
                     }
                     for (index in (owner as SchemaClassInternal).classIndexesInternal) {
-                        require(index.definition.fieldsToIndex.all { applicationName.matches(it) && it !in names }) {
+                        require(index.definition.fieldsToIndex.all { isApplicationName(it) && it !in names }) {
                             "Unsupported index in target scope: ${index.name}"
                         }
                     }
