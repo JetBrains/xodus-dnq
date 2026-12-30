@@ -18,6 +18,7 @@ package kotlinx.dnq.migration
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseParams
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity
+import kotlinx.dnq.singleton.SINGLETON_INIT_PENDING
 import kotlinx.dnq.util.CHILD_TO_PARENT_FIELD
 import kotlinx.dnq.util.PARENT_TO_CHILD_FIELD
 import java.io.InputStream
@@ -109,6 +110,7 @@ data class FreshImportReport(
 
 /** An ordinary property mapper cannot claim a generated field. */
 fun isImportReservedPropertyName(name: String): Boolean =
+    name.equals(SINGLETON_INIT_PENDING, ignoreCase = true) ||
     name.equals(PARENT_TO_CHILD_FIELD, ignoreCase = true) || name.equals(CHILD_TO_PARENT_FIELD, ignoreCase = true) ||
         YTDBVertexEntity.IGNORED_PROPERTY_NAMES.any { it.equals(name, ignoreCase = true) } ||
         YTDBVertexEntity.IGNORED_SUFFIXES.any { name.endsWith(it, ignoreCase = true) }

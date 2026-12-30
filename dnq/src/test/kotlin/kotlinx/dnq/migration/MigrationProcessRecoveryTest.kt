@@ -21,13 +21,17 @@ import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import jetbrains.exodus.entitystore.Entity
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_CUSTOM_PROPERTY_NAME
 import kotlinx.dnq.XdEntity
+import kotlinx.dnq.XdEnumEntity
+import kotlinx.dnq.XdEnumEntityType
 import kotlinx.dnq.XdModel
 import kotlinx.dnq.XdNaturalEntityType
 import kotlinx.dnq.query.toList
+import kotlinx.dnq.singleton.XdSingletonEntityType
 import kotlinx.dnq.util.captureMigrationDeclarations
 import kotlinx.dnq.xdLink1
 import kotlinx.dnq.xdRequiredStringProp
 import kotlinx.dnq.xdSetProp
+import kotlinx.dnq.xdStringProp
 import org.junit.Test
 import java.io.File
 import java.net.URLClassLoader
@@ -55,6 +59,25 @@ class MigrationProcessRecoveryTest : SchemaEvolutionTestBase() {
         var tag by xdRequiredStringProp(indexed = true)
     }
 
+    class BootSettings(entity: Entity) : XdEntity(entity) {
+        companion object : XdSingletonEntityType<BootSettings>("CrashBootSettings") {
+            override fun BootSettings.initSingleton() {
+                bootCount = ((bootCount?.toInt() ?: 0) + 1).toString()
+                initialized = "ready"
+            }
+        }
+        var supplied by xdRequiredStringProp(indexed = false)
+        var initialized by xdStringProp(indexed = false)
+        var bootCount by xdStringProp(indexed = false)
+    }
+
+    class BootPhase(entity: Entity) : XdEnumEntity(entity) {
+        companion object : XdEnumEntityType<BootPhase>("CrashBootPhase") {
+            val READY by enumField { title = "runtime" }
+        }
+        var title by xdRequiredStringProp(indexed = false)
+    }
+
     @Test
     fun restartUsesDurableHistoryOnBothSidesOfAnAbruptProcessExit() = isolated {
         install(Entry)
@@ -71,6 +94,58 @@ class MigrationProcessRecoveryTest : SchemaEvolutionTestBase() {
         crash(AFTER_COMMIT)
         start(DiskStartupMode.CREATE_OR_MIGRATE, listOf(update { error("Replayed a committed script") })) { store ->
             assertEquals("updated", store.transactional(readonly = true) { Entry.all().toList().single().name })
+        }
+    }
+
+    @Test
+    fun committedWriterSurvivesProcessExitBeforeSingletonAndEnumBootstrap() = isolated {
+        install(Entry)
+        start(DiskStartupMode.CREATE_ONLY) { store ->
+            store.transactional { Entry.new { name = "original" } }
+        }
+        crash(AFTER_BOOTSTRAP_WRITER)
+        readDisk { db ->
+            assertTrue(ScalarMigrationScripts(listOf(bootstrapUpdate())).pendingIds(db).isEmpty())
+            db.activeTransaction.query("select name from CrashEntry").use {
+                assertEquals("updated", it.toList().single().getProperty<String>("name"))
+            }
+            db.activeTransaction.query("select from CrashBootSettings").use {
+                val settings = it.toList().single()
+                assertEquals("supplied", settings.getProperty<String>("supplied"))
+                assertEquals(null, settings.getProperty<String>("initialized"))
+                assertEquals(null, settings.getProperty<String>("bootCount"))
+            }
+            db.activeTransaction.query("select from CrashBootPhase").use {
+                val phase = it.toList().single()
+                assertEquals("READY", phase.getProperty<String>(XdEnumEntity.ENUM_CONST_NAME_FIELD))
+                assertEquals("from-script", phase.getProperty<String>("title"))
+            }
+        }
+        install(Entry, BootSettings, BootPhase)
+        val noReplay = listOf(MigrationScript(BOOTSTRAP_UPDATE) { error("Replayed a committed bootstrap script") })
+        val identities = start(DiskStartupMode.OPEN_EXISTING, noReplay) { store ->
+            store.transactional(readonly = true) {
+                val settings = BootSettings.get()
+                assertEquals("supplied", settings.supplied)
+                assertEquals("ready", settings.initialized)
+                assertEquals("1", settings.bootCount)
+                assertEquals(1, BootSettings.all().toList().size)
+                assertEquals("runtime", BootPhase.READY.title)
+                assertEquals(1, BootPhase.all().toList().size)
+                assertEquals("updated", Entry.all().toList().single().name)
+                settings.xdId to BootPhase.READY.xdId
+            }
+        }
+        start(DiskStartupMode.OPEN_EXISTING, noReplay) { store ->
+            store.transactional(readonly = true) {
+                assertEquals(identities.first, BootSettings.get().xdId)
+                assertEquals("1", BootSettings.get().bootCount)
+                assertEquals("supplied", BootSettings.get().supplied)
+                assertEquals(1, BootSettings.all().toList().size)
+                assertEquals(identities.second, BootPhase.READY.xdId)
+                assertEquals("runtime", BootPhase.READY.title)
+                assertEquals(1, BootPhase.all().toList().size)
+            }
         }
     }
 
@@ -353,7 +428,9 @@ class MigrationProcessRecoveryTest : SchemaEvolutionTestBase() {
         private const val AFTER_CLASS_PREPARATION = 73
         private const val AFTER_FIRST_INDEX = 74
         private const val AFTER_ALL_INDEXES = 75
+        private const val AFTER_BOOTSTRAP_WRITER = 76
         private const val UPDATE = "update-entry"
+        private const val BOOTSTRAP_UPDATE = "update-and-provision-bootstrap"
         private const val ID_INDEX = "CrashEntry_localEntityId"
         private val INDEX_NAMES = setOf("CrashEntry_name", "CrashEntry_tag")
 
@@ -371,14 +448,26 @@ class MigrationProcessRecoveryTest : SchemaEvolutionTestBase() {
             entry.setString("tag", "group")
         }
 
+        private fun bootstrapUpdate() = MigrationScript(BOOTSTRAP_UPDATE) {
+            val entry = query("CrashEntry").single()
+            check(entry.getStringNotNull("name") == "original")
+            entry.setString("name", "updated")
+            ensureSingleton("CrashBootSettings") { setString("supplied", "supplied") }
+            ensureEnum("CrashBootPhase", "READY") { setString("title", "from-script") }
+        }
+
         /** Only the isolated child JVM halts. Normal cleanup would mask an interrupted transaction. */
         @JvmStatic fun main(args: Array<String>) {
             val point = args[1].toInt()
             if (point == AFTER_CLASS_PREPARATION) XdModel.registerNodes(Entry, Prepared)
             else if (point == AFTER_FIRST_INDEX || point == AFTER_ALL_INDEXES) XdModel.registerNode(IndexedEntry)
+            else if (point == AFTER_BOOTSTRAP_WRITER) XdModel.registerNodes(Entry, BootSettings, BootPhase)
             else XdModel.registerNode(Entry)
-            val script = if (point == AFTER_FIRST_INDEX || point == AFTER_ALL_INDEXES) indexUpdate()
-                else update { if (point == BEFORE_COMMIT) Runtime.getRuntime().halt(BEFORE_COMMIT) }
+            val script = when (point) {
+                AFTER_FIRST_INDEX, AFTER_ALL_INDEXES -> indexUpdate()
+                AFTER_BOOTSTRAP_WRITER -> bootstrapUpdate()
+                else -> update { if (point == BEFORE_COMMIT) Runtime.getRuntime().halt(BEFORE_COMMIT) }
+            }
             withDiskMigrationTarget(
                 Path.of(args[0]), "schema-evolution", "admin", "password", DiskStartupMode.MIGRATE_EXISTING,
                 DiskStartupAssurances(true, true, true),
@@ -402,9 +491,9 @@ class MigrationProcessRecoveryTest : SchemaEvolutionTestBase() {
                         }
                     },
                 )
-                if (point == BEFORE_COMMIT || point == AFTER_COMMIT) {
+                if (point == BEFORE_COMMIT || point == AFTER_COMMIT || point == AFTER_BOOTSTRAP_WRITER) {
                     runner.commitMigration(target)
-                    if (point == AFTER_COMMIT) haltAfterSync()
+                    if (point != BEFORE_COMMIT) haltAfterSync()
                 } else {
                     runner.prepareForRuntime(target)
                 }

@@ -105,6 +105,32 @@ a shipped migration or replacing a lambda. Only IDs are stored, not ordinals. Lo
 values run first; equal values keep list order. Both objects and `MigrationScript` lambdas
 default to `1000`. Keep mutable execution state out of singleton objects.
 
+## Provide enum constants and singletons before runtime initialization
+
+A direct upgrade can skip the release that normally creates a constant or settings record.
+Use the stored type and constant names. The block runs only if the record is missing.
+
+```kotlin
+val backfill = MigrationScript("backfill-issue-phase") {
+    val ready = ensureEnum("Phase", "READY") { setString("title", "Ready") }
+    val settings = ensureSingleton("Settings") { setBoolean("enabled", true) }
+    val phase = link("Issue", "phase", "Phase")
+    if (settings.getBoolean("enabled") == true) {
+        for (issue in query("Issue")) if (issue.getLink(phase) == null) issue.setLink(phase, ready)
+    }
+}
+```
+
+Resolve each record once outside large loops. Lookup scans the type and its descendants and
+rejects multiple matches. Supply required data before the pending script batch commits.
+A failed creation block aborts the batch even if the script catches the exception.
+
+Normal enum initialization still refreshes current constants. For native DNQ singletons,
+DNQ runs the existing `initSingleton()` after a script creates the record, retrying on the
+next startup if initialization rolled back. Write initializers to preserve script-provided
+values where needed. A singleton implemented as an ordinary application type gets no DNQ
+callback. The application must supply its defaults or track its own pending initialization.
+
 ## Create records in a script
 
 `create(type)` takes a stored class name. It returns a record immediately. Later scripts see it

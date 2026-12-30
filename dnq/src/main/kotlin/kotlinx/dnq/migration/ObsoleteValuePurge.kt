@@ -27,6 +27,7 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.blobHa
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.blobSizeProperty
 import jetbrains.exodus.query.metadata.ExpectedStoredScalarClass
 import jetbrains.exodus.query.metadata.MigrationSlot
+import kotlinx.dnq.singleton.SINGLETON_INIT_PENDING
 import kotlinx.dnq.util.CHILD_TO_PARENT_FIELD
 import kotlinx.dnq.util.PARENT_TO_CHILD_FIELD
 
@@ -100,7 +101,8 @@ private fun inspectPurgeRow(
     fun retainPayload(name: String): Boolean =
         retained(name) || retained(blobSizeProperty(name)) || retained(blobHashProperty(name))
     for ((name, value) in entries) {
-        if (name.equals(LOCAL_ID, true) || name.startsWith("out_", true) || name.startsWith("in_", true) ||
+        if (name == SINGLETON_INIT_PENDING || name.equals(LOCAL_ID, true) ||
+            name.startsWith("out_", true) || name.startsWith("in_", true) ||
             name == CHILD_TO_PARENT_FIELD || name == PARENT_TO_CHILD_FIELD ||
             EntityImpl.isSystemProperty(name)) continue
         if (doomed && (client(name) || protected(name))) {

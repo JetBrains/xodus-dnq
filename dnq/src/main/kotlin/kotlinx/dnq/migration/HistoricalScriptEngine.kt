@@ -16,6 +16,7 @@
 package kotlinx.dnq.migration
 
 import com.jetbrains.teamsys.dnq.database.ConstraintsUtil.isEmptyPrimitiveProperty
+import com.jetbrains.youtrackdb.internal.core.collate.CaseInsensitiveCollate
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.id.RecordId
@@ -36,6 +37,10 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.blobHashProperty
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.blobSizeProperty
 import kotlinx.dnq.XdEnumEntity
+import kotlinx.dnq.XdEnumEntityType
+import kotlinx.dnq.XdModel
+import kotlinx.dnq.singleton.SINGLETON_INIT_PENDING
+import kotlinx.dnq.singleton.XdSingletonEntityType
 import kotlinx.dnq.util.CHILD_TO_PARENT_FIELD
 import kotlinx.dnq.util.PARENT_TO_CHILD_FIELD
 import kotlinx.dnq.util.RelationshipOperations
@@ -193,18 +198,75 @@ internal class HistoricalScriptEngine {
             return operation()
         }
 
-        override fun create(type: String): NativeRow {
+        private inline fun creating(block: () -> NativeRow): NativeRow {
             requireExecuting("Only the executing run can create migration rows")
             try {
-                val allocator = creation ?: MigrationCreation(
-                    session, checkNotNull(operationLocalLink), operationLocalOperations(), retirement,
-                ).also { creation = it }
-                val row = allocator.create(type)
-                nativeWrite()
-                return NativeRow(row)
+                return block().also {
+                    checkActive()
+                    if (hasDeletions) check(native.loadVertexOrNull(it.row.identity) === it.row) {
+                        "Created migration record was deleted during initialization"
+                    }
+                }
             } catch (failure: Throwable) {
                 throw invalidate(failure)
             }
+        }
+
+        private fun allocate(type: String): NativeRow {
+            val allocator = creation ?: MigrationCreation(
+                session, checkNotNull(operationLocalLink), operationLocalOperations(), retirement,
+            ).also { creation = it }
+            val row = allocator.create(type)
+            nativeWrite()
+            return NativeRow(row)
+        }
+
+        override fun create(type: String): NativeRow = creating {
+            when (XdModel.hierarchy[type]?.entityType) {
+                is XdEnumEntityType<*> -> error("Use ensureEnum to create a constant of $type")
+                is XdSingletonEntityType<*> -> error("Use ensureSingleton to create $type")
+            }
+            allocate(type)
+        }
+
+        override fun ensureEnum(type: String, name: String, init: MigrationRecord.() -> Unit): NativeRow = creating {
+            require(name.isNotBlank()) { "Empty enum constant name for $type" }
+            writableValue(XdEnumEntity.ENUM_CONST_NAME_FIELD, String::class, name)
+            val declaration = XdModel.hierarchy[type]?.entityType
+            require(declaration == null || declaration is XdEnumEntityType<*>) { "Not an enum type: $type" }
+            val key = enumCollation.transform(name)
+            findUnique(type) { enumCollation.transform(it.getStringNotNull(XdEnumEntity.ENUM_CONST_NAME_FIELD)) == key }
+                ?: allocate(type).apply {
+                    // The identity is never an ordinary script-writable field.
+                    row.setProperty(XdEnumEntity.ENUM_CONST_NAME_FIELD, name, PropertyType.STRING)
+                    nativeWrite()
+                    init()
+                }
+        }
+
+        override fun ensureSingleton(type: String, init: MigrationRecord.() -> Unit): NativeRow = creating {
+            val declaration = XdModel.hierarchy[type]?.entityType
+            require(declaration !is XdEnumEntityType<*>) { "Enum type is not a singleton: $type" }
+            findUnique(type) { true } ?: allocate(type).apply {
+                if (declaration is XdSingletonEntityType<*>) {
+                    row.setProperty(SINGLETON_INIT_PENDING, true, PropertyType.BOOLEAN)
+                    nativeWrite()
+                }
+                init()
+            }
+        }
+
+        private inline fun findUnique(type: String, matches: (NativeRow) -> Boolean): NativeRow? {
+            // The same scan sees historical types, provisional records and earlier script edits.
+            val cls = session.schema.getClass(type) ?: return null
+            require(cls.name == type) { "Ambiguous migration type: $type" }
+            var found: NativeRow? = null
+            for (record in query(type, polymorphic = true)) {
+                if (!matches(record)) continue
+                check(found == null) { "Multiple matching records for $type" }
+                found = record
+            }
+            return found
         }
 
         override fun query(type: String, polymorphic: Boolean): Iterable<NativeRow> = read {
@@ -491,10 +553,11 @@ internal class HistoricalScriptEngine {
 
     companion object {
         private val executingRun = ThreadLocal<Run>()
+        private val enumCollation = CaseInsensitiveCollate()
         const val TEMP = "_dnqTemp_"
 
         fun reserved(name: String) =
-            name.startsWith(TEMP, true) || name.startsWith("_$TEMP", true)
+            name.startsWith(TEMP, true) || name.startsWith("_$TEMP", true) || name.equals(SINGLETON_INIT_PENDING, true)
 
         fun visible(name: String) = !reserved(name) && !EntityImpl.isSystemProperty(name)
 

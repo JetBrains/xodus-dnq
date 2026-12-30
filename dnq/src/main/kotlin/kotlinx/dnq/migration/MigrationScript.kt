@@ -50,6 +50,19 @@ interface MigrationContext {
      * before the batch ends. Never persist temporary identifiers.
      */
     fun create(type: String): MigrationRecord
+
+    /**
+     * Find a constant by its stored name, or create it and run [init] in the writer.
+     * Ordinary enum initialization still refreshes the constant after migration.
+     */
+    fun ensureEnum(type: String, name: String, init: MigrationRecord.() -> Unit = {}): MigrationRecord
+
+    /**
+     * Return the sole record (including descendants), or create one and run [init].
+     * Native DNQ singletons still run initSingleton at runtime. Application-defined
+     * singletons must manage their own defaults. Multiple matches fail the migration.
+     */
+    fun ensureSingleton(type: String, init: MigrationRecord.() -> Unit = {}): MigrationRecord
 }
 
 /** Stored names and exact scalar types, independent of the application model at any one release. */

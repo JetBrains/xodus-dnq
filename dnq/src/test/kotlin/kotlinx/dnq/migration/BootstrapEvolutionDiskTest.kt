@@ -159,6 +159,54 @@ class BootstrapEvolutionDiskTest : SchemaEvolutionTestBase() {
     }
 
     @Test
+    fun intermediateEnumAndSingletonAreVisibleToLaterScriptsButNotRetained() = isolated {
+        install(SettingsV1)
+        start(CREATE_ONLY) {}
+        val provision = MigrationScript("bootstrap-intermediate") {
+            val state = ensureEnum("TemporaryPhase", "READY") { setString("title", "Ready") }
+            ensureSingleton("TemporarySettings") { setString("value", state.getStringNotNull("title")) }
+        }
+        val consume = MigrationScript("consume-intermediate") {
+            val state = ensureEnum("TemporaryPhase", "READY") { error("Repeated enum creation") }
+            val settings = ensureSingleton("TemporarySettings") { error("Repeated singleton creation") }
+            val title = state.getStringNotNull("title")
+            assertEquals(title, settings.getStringNotNull("value"))
+            ensureSingleton("BootstrapSettings").setString("marker", title)
+        }
+        val catalog = listOf(provision, consume)
+        start(MIGRATE_EXISTING, catalog) {}
+        readDisk { db ->
+            assertEquals(null, db.schema.getClass("TemporaryPhase"))
+            assertEquals(null, db.schema.getClass("TemporarySettings"))
+        }
+        start(OPEN_EXISTING, catalog) { store ->
+            store.transactional(readonly = true) { assertEquals("Ready", SettingsV1.get().marker) }
+        }
+    }
+
+    @Test
+    fun onlyTheProvisioningApiCanCreateNativeSpecialRecords() = isolated {
+        install(PhaseV1, SettingsV1)
+        start(CREATE_ONLY) {}
+        for (invalid in listOf<MigrationContext.() -> Unit>(
+            { create("BootstrapSettings") },
+            { create("BootstrapPhase") },
+            { ensureSingleton("BootstrapPhase") },
+            { ensureEnum("BootstrapSettings", "INVALID") },
+            { ensureSingleton("BootstrapSettings").setBoolean("__DNQ_SINGLETON_INIT_PENDING__", true) },
+            { ensureEnum("BootstrapPhase", "ACTIVE").setString(XdEnumEntity.ENUM_CONST_NAME_FIELD, "OTHER") },
+        )) {
+            val script = MigrationScript("invalid-bootstrap", body = invalid)
+            rejectStart(MIGRATE_EXISTING, listOf(script))
+            readDisk { db ->
+                assertEquals(listOf(script.id), ScalarMigrationScripts(listOf(script)).pendingIds(db))
+                assertEquals(2L, db.countClass("BootstrapPhase", false))
+                assertEquals(1L, db.countClass("BootstrapSettings", false))
+            }
+        }
+    }
+
+    @Test
     fun retiresReferencedEnumConstantDirectly() = retireReferencedConstant(stepped = false)
 
     @Test

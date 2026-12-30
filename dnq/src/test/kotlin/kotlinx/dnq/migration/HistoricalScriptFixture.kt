@@ -92,7 +92,7 @@ internal class HistoricalScriptFixture(
         }
     }
 
-    private inner class Attempt(val session: DatabaseSessionEmbedded, private val run: Run) : Scope {
+    private inner class Attempt(val session: DatabaseSessionEmbedded, private val run: Run) : Scope, MigrationContext by run {
         private val allocation = creation?.Allocation(session, run::checkActive)
         private val targets = mutableMapOf<String, MutableMap<String, ValueType>>()
         private val pending = mutableMapOf<RID, MutableSet<String>>()

@@ -37,6 +37,7 @@ import jetbrains.exodus.query.metadata.compareYouTrackDbStoredScalars
 import jetbrains.exodus.query.metadata.expectedYouTrackDbScalarLimits
 import jetbrains.exodus.query.metadata.youTrackDbEngineSchemaClasses
 import jetbrains.exodus.query.metadata.youTrackDbStoredScalarSchema
+import kotlinx.dnq.singleton.SINGLETON_INIT_PENDING
 import kotlinx.dnq.util.RelationshipFootprint
 
 /**
@@ -283,6 +284,7 @@ internal class ScalarSchemaMigration private constructor(
 
         private fun allowedScalarName(name: String): Boolean =
             storedFieldName.matches(name) && !name.equals(LOCAL_ID, true) && !name.isAggregationRoleName() &&
+                !name.equals(SINGLETON_INIT_PENDING, true) &&
                 !name.startsWith("out_", true) && !name.startsWith("in_", true) &&
                 IGNORED_SUFFIXES.none { name.endsWith(it, true) }
 

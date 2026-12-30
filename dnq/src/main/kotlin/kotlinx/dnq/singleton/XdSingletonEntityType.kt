@@ -22,13 +22,24 @@ import kotlinx.dnq.query.firstOrNull
 import kotlinx.dnq.store.container.StaticStoreContainer
 import kotlinx.dnq.store.container.StoreContainer
 
+/** Written only on a native singleton provisioned before runtime initialization. */
+internal const val SINGLETON_INIT_PENDING = "__DNQ_SINGLETON_INIT_PENDING__"
 
 abstract class XdSingletonEntityType<XD : XdEntity>(entityTypeName: String? = null, storeContainer: StoreContainer = StaticStoreContainer) :
         XdNaturalEntityType<XD>(entityTypeName, storeContainer) {
 
     fun get() = XdModel.singletonEntitiesCache.getOrPut(this) {
-        all().firstOrNull() ?: new {
-            initSingleton()
+        val existing = all().firstOrNull()
+        if (existing == null) {
+            new { initSingleton() }
+        } else {
+            if (existing.entity.getProperty(SINGLETON_INIT_PENDING) == true) {
+                // Remove before invoking user code so a recursive get sees the same instance.
+                // The initializer and removal commit or roll back together.
+                existing.entity.deleteProperty(SINGLETON_INIT_PENDING)
+                existing.initSingleton()
+            }
+            existing
         }
     }
 

@@ -18,6 +18,7 @@ package kotlinx.dnq.singleton
 import jetbrains.exodus.core.dataStructures.SoftConcurrentLongObjectCache
 import jetbrains.exodus.database.TransientEntityStore
 import kotlinx.dnq.XdEntity
+import kotlinx.dnq.util.reattach
 
 val <XD : XdEntity> XdSingletonEntityType<XD>.cacheKey get() = (entityStore.hashCode().toLong() shl 32) + hashCode().toLong()
 
@@ -41,6 +42,9 @@ open class SingletonEntitiesCacheImpl(size: Int) : XdSingletonEntitiesCache {
             return cached.xdEntity as XD
         }
         val instance = findOrNew()
+        // A later initializer can still roll back this transaction. A cache hit would
+        // then bypass the restored marker on retry in the same store.
+        if (instance.reattach().hasChanges(SINGLETON_INIT_PENDING)) return instance
         cache.cacheObject(cacheKey, CachedValue(type.storeContainer.store, instance))
         return instance
     }

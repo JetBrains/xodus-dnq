@@ -20,6 +20,7 @@ import kotlinx.dnq.XdEntity
 import kotlinx.dnq.XdEnumEntity
 import kotlinx.dnq.XdEnumEntityType
 import kotlinx.dnq.XdNaturalEntityType
+import kotlinx.dnq.migration.MigrationScript
 import kotlinx.dnq.query.toList
 import kotlinx.dnq.singleton.XdSingletonEntityType
 import kotlinx.dnq.xdStringProp
@@ -102,6 +103,40 @@ class XodusImportLookupIdentityTest {
                         assertEquals(0L, settings.entity.id.localId)
                         assertEquals("created", settings.marker)
                         assertEquals(1, Settings.all().toList().size)
+                    } }
+                }
+            }
+        }
+
+    @Test fun `first upgrade fills missing identities without replacing imported values or replaying baseline`() =
+        withImportModel(PrimaryPhase, Settings) {
+            for (importSettings in listOf(false, true)) ApplicationImportFixture(temporary).use { f ->
+                f.write { tx ->
+                    tx.newEntity("PrimaryPhase").apply {
+                        setProperty(XdEnumEntity.ENUM_CONST_NAME_FIELD, "ACTIVE")
+                        setProperty("description", "old label")
+                    }
+                    if (importSettings) tx.newEntity("Settings").setProperty("marker", "admin")
+                }
+                val baseline = MigrationScript("before-import") { error("Replayed imported history") }
+                assertTrue(f.import(scripts = listOf(baseline)).baselineCommitted)
+                val provision = MigrationScript("after-import") {
+                    val active = ensureEnum("PrimaryPhase", "ACTIVE") { error("Lost imported identity") }
+                    assertEquals(0L, active.localId)
+                    assertEquals("old label", active.getString("description"))
+                    val added = ensureEnum("PrimaryPhase", "NEW") { setString("description", "pending") }
+                    assertEquals(1L, added.localId)
+                    val settings = ensureSingleton("Settings") { setString("marker", "provisioned") }
+                    assertEquals(if (importSettings) "admin" else "provisioned", settings.getString("marker"))
+                }
+                val noReplay = MigrationScript(provision.id) { error("Replayed first upgrade") }
+                for (script in listOf(provision, noReplay)) {
+                    f.withRuntime(listOf(baseline, script)) { store -> store.transactional(readonly = true) {
+                        assertEquals(mapOf(0L to "initialized", 1L to "new"),
+                            PrimaryPhase.all().toList().associate { it.entity.id.localId to it.description })
+                        val settings = Settings.all().toList().single()
+                        assertEquals(0L, settings.entity.id.localId)
+                        assertEquals(if (importSettings) "admin" else "created", settings.marker)
                     } }
                 }
             }
