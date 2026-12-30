@@ -27,10 +27,10 @@ internal class HistoricalScalarAccess(
     private val policy: MigrationCleanupPolicy,
     private val protectedSlots: Set<MigrationSlot>,
 ) {
-    private class Field(val name: String, val type: PropertyType)
+    private class Field(val name: String, val type: PropertyType, val elementType: PropertyType?)
     private val fields = mutableMapOf<String, MutableMap<String, Field>>()
 
-    fun bind(cls: SchemaClass, row: EntityImpl, name: String, type: PropertyType) {
+    fun bind(cls: SchemaClass, row: EntityImpl, name: String, type: PropertyType, elementType: PropertyType?) {
         val owner = cls.name
         val bindings = fields.getOrPut(owner) { TreeMap(String.CASE_INSENSITIVE_ORDER) }
         val previous = bindings[name]
@@ -40,15 +40,18 @@ internal class HistoricalScalarAccess(
             val declarations = HistoricalScriptEngine.declarations(cls, name).iterator()
             if (declarations.hasNext()) {
                 val property = declarations.next()
-                require(!declarations.hasNext() && property.name == name && property.type == type && !property.isReadonly) {
+                require(!declarations.hasNext() && property.name == name && property.type == type &&
+                    property.linkedType == elementType && property.linkedClass == null && !property.isReadonly) {
                     "No compatible storage type: $owner.$name"
                 }
             } else {
                 require(!cls.isStrictMode) { "Cannot write undeclared field on strict class: $owner.$name" }
             }
-            bindings[name] = Field(name, type)
+            bindings[name] = Field(name, type, elementType)
         } else {
-            require(previous.name == name && previous.type == type) { "Conflicting historical field: $owner.$name" }
+            require(previous.name == name && previous.type == type && previous.elementType == elementType) {
+                "Conflicting historical field: $owner.$name"
+            }
         }
         // Undeclared names are case-sensitive in storage, unlike schema lookups. Do not silently
         // create a second spelling or overwrite a payload whose declaration was already retired.

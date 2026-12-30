@@ -73,8 +73,15 @@ exposes `localId`, `has`, typed nullable and non-null getters, and typed setters
 `get(name, type)`, `getNotNull(name, type)` and `set(name, type, value)` cover the same
 scalar types. A missing value reads as `null`, not a Kotlin delegate default; `has` tests
 presence. Writing `null` clears a compatible, unprotected field, including a retired
-field. Numeric coercion, scalar-set membership edits and TEXT/BLOB content writes are
-not part of this API. `getString` reads an ordinary string, not a TEXT payload.
+field. Numeric coercion and TEXT/BLOB content writes are not part of this API.
+`getString` reads an ordinary string, not a TEXT payload.
+
+Set-valued properties use the same eight element types. `getStringSet("tags")` returns a
+detached snapshot, empty if absent. `setStringSet("tags", setOf("bug", "urgent"))`
+replaces the set. `addString("tags", "reviewed")` and `removeString("tags", "urgent")`
+return whether membership changed. Removing the last member, assigning `null` or assigning
+an empty set clears the stored value. For generic code use `getSet`, `setSet`, `addToSet`
+and `removeFromSet` with the element class. Use the same calls for intermediate sets.
 
 Pass named Kotlin objects directly to `withMigratedDiskStore` using `scripts = listOf(...)`.
 This example uses the same history ID as the display-name demo:

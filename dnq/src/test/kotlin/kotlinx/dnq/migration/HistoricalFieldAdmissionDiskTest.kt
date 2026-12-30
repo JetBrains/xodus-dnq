@@ -140,6 +140,7 @@ class HistoricalFieldAdmissionDiskTest : SchemaEvolutionTestBase() {
         }
         for (invalid in listOf<MigrationRecord.() -> Unit>(
             { setString("tenantCode", "intruder") }, { setString("tenantCode", null) },
+            { addString("tenantCode", "intruder") }, { setStringSet("tenantCode", null) },
         )) {
             val catalog = script(invalid)
             assertGuard("Protected historical field", rejectStart(MIGRATE_EXISTING, catalog, policy))

@@ -321,17 +321,17 @@ class HistoricalScriptEngineTest {
         HistoricalScriptFixture().run(tx, fields, listOf({
             val row = query(CHILD).single()
             row.set("number", Int::class, null)
-            row.clearValues("numbers", Int::class)
+            row.setIntSet("numbers", null)
             val first = nativeRow.dirtyProperties.toSet() to nativeRow.propertiesCount
             assertEquals(setOf("number", "numbers"), first.first)
 
             row.set("number", Int::class, null)
-            row.writeValues("numbers", Int::class, emptySet<Int>())
+            row.setIntSet("numbers", emptySet())
             assertEquals(first, nativeRow.dirtyProperties.toSet() to nativeRow.propertiesCount,
                 "Repeated clears must preserve the native changed names and property count")
             assertFalse(row.has("number"))
             assertFalse(row.has("numbers"))
-            assertFailsWith<IllegalArgumentException> { row.clearValues("numbers", Long::class) }
+            assertFailsWith<IllegalArgumentException> { row.setLongSet("numbers", null) }
             assertFailsWith<IllegalArgumentException> { row.setString("newText", null) }
 
             assertTrue(row.has(NOTE))
@@ -356,14 +356,14 @@ class HistoricalScriptEngineTest {
         HistoricalScriptFixture().run(tx, emptyMap(), listOf({
             val row = query(CHILD).single()
             assertTrue(row.has("emptySet"))
-            assertEquals(emptySet(), row.values("emptySet", Int::class))
+            assertEquals(emptySet(), row.getIntSet("emptySet"))
             assertFailsWith<IllegalArgumentException>("A present empty integer set must reject Long") {
-                row.values("emptySet", Long::class)
+                row.getLongSet("emptySet")
             }
             assertFalse(row.has("absentSet"))
-            assertEquals(emptySet(), row.values("absentSet", Long::class))
+            assertEquals(emptySet(), row.getLongSet("absentSet"))
             assertTrue(row.has("nullSet"))
-            assertEquals(emptySet(), row.values("nullSet", Long::class))
+            assertEquals(emptySet(), row.getLongSet("nullSet"))
         }), ::unexpectedFailure)
         assertExact(baseline, session.snapshot())
         tx.abort()

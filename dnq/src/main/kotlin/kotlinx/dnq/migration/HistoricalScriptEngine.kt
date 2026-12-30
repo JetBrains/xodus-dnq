@@ -24,6 +24,7 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
+import com.jetbrains.youtrackdb.internal.core.query.collection.embedded.EmbeddedSet
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import com.jetbrains.youtrackdb.internal.core.storage.PhysicalPosition
@@ -343,18 +344,23 @@ internal class HistoricalScriptEngine {
                 checkedValue(name, type, row.rawValue(name))
             }
 
-            override fun set(name: String, type: KClass<*>, value: Any?) {
+            private fun bindWritable(name: String, nativeType: PropertyType, elementType: PropertyType? = null) {
                 requireWritable(name)
-                val nativeType = scalarType(type)
                 val owner = checkNotNull(row.schemaClassName)
+                val cls = storedClass(owner)
                 if (writableFields[owner]?.contains(name) == true) {
-                    val fields = declarations(storedClass(owner), name).toList()
-                    require(fields.isNotEmpty() && fields.all { it.name == name && it.type == nativeType }) {
-                        "No compatible storage type: $owner.$name"
-                    }
+                    val fields = declarations(cls, name).iterator()
+                    require(fields.hasNext() && fields.asSequence().all {
+                        it.name == name && it.type == nativeType && it.linkedType == elementType && it.linkedClass == null
+                    }) { "No compatible storage type: $owner.$name" }
                 } else {
-                    checkNotNull(historical).bind(storedClass(owner), row, name, nativeType)
+                    checkNotNull(historical).bind(cls, row, name, nativeType, elementType)
                 }
+            }
+
+            override fun set(name: String, type: KClass<*>, value: Any?) {
+                val nativeType = scalarType(type)
+                bindWritable(name, nativeType)
                 checkedValue(name, type, row.rawValue(name))
                 val next = writableValue(name, type, value)
                 mutate {
@@ -378,6 +384,77 @@ internal class HistoricalScriptEngine {
                     val fields = undefinedRequired[row.identity] ?: return
                     if (fields.remove(name) && fields.isEmpty()) undefinedRequired.remove(row.identity)
                 }
+            }
+
+            override fun <T : Any> getSet(name: String, type: KClass<T>): Set<T> = readRow {
+                val element = scalarType(type)
+                if (!visible(name)) return@readRow emptySet()
+                checkReadableSlot(name)
+                val stored = row.rawValue(name) ?: return@readRow emptySet()
+                require(stored is EmbeddedSet<*>) { "Not a stored scalar set: $name" }
+                if (stored.isEmpty()) {
+                    val cls = storedClass(checkNotNull(row.schemaClassName))
+                    require(declarations(cls, name).all {
+                        it.name == name && it.type == PropertyType.EMBEDDEDSET && it.linkedType == element
+                    }) { "No compatible storage type: ${cls.name}.$name" }
+                    return@readRow emptySet()
+                }
+                stored.mapTo(linkedSetOf()) { requireNotNull(checkedValue(name, type, it)) { "Null set member: $name" } }
+            }
+
+            private fun <T : Any> writableSet(name: String, type: KClass<T>, element: PropertyType): EmbeddedSet<T>? {
+                bindWritable(name, PropertyType.EMBEDDEDSET, element)
+                val stored = row.rawValue(name) ?: return null
+                // A retired set may have no declaration. Check its actual members even on a clear.
+                val memberClass = type.javaObjectType
+                require(stored is EmbeddedSet<*> && stored.all { it?.javaClass == memberClass }) {
+                    "Incompatible stored set: ${row.schemaClassName}.$name"
+                }
+                @Suppress("UNCHECKED_CAST")
+                return stored as EmbeddedSet<T>
+            }
+
+            override fun <T : Any> setSet(name: String, type: KClass<T>, values: Set<T>?) {
+                requireExecuting("Only the executing run can write through this record")
+                val element = scalarType(type)
+                // Never let a caller's iterator run while replacing the tracked collection.
+                val next = if (values.isNullOrEmpty()) emptyList() else values.map {
+                    requireNotNull(writableValue(name, type, it)) { "Null set member: $name" }
+                }
+                val current = writableSet(name, type, element)
+                if (next.isEmpty()) {
+                    if (row.hasProperty(name)) mutate { remove(name) }
+                } else if (current == null || current.size != next.size || !current.containsAll(next)) {
+                    mutate {
+                        row.newEmbeddedSet<T>(name, element).addAll(next)
+                        nativeWrite()
+                    }
+                }
+            }
+
+            override fun <T : Any> addToSet(name: String, type: KClass<T>, value: T) =
+                editMember(name, type, value, add = true)
+
+            override fun <T : Any> removeFromSet(name: String, type: KClass<T>, value: T) =
+                editMember(name, type, value, add = false)
+
+            private fun <T : Any> editMember(name: String, type: KClass<T>, value: T, add: Boolean): Boolean {
+                val element = scalarType(type)
+                val current = writableSet(name, type, element)
+                val item = requireNotNull(writableValue(name, type, value))
+                if ((current?.contains(item) == true) == add) return false
+                mutate {
+                    if (add) {
+                        (current ?: row.newEmbeddedSet<T>(name, element)).add(item)
+                    } else if (checkNotNull(current).size == 1) {
+                        remove(name)
+                        return@mutate
+                    } else {
+                        current.remove(item)
+                    }
+                    nativeWrite()
+                }
+                return true
             }
 
             fun remove(name: String) {

@@ -170,6 +170,42 @@ class TemporaryClassLeapDiskTest : SchemaEvolutionTestBase() {
         }
     }
 
+    @Test
+    fun intermediateSetsKeepTheirElementTypeAcrossScriptsEvenAfterClear() = isolated {
+        seedPeople()
+        val producer = MigrationScript("stage-sets") {
+            create("Contact").apply {
+                setIntSet("ranks", setOf(1))
+                removeInt("ranks", 1)
+                setBooleanSet("flags", setOf(false, true))
+                addByte("grades", Byte.MIN_VALUE)
+                setShortSet("levels", setOf(Short.MAX_VALUE))
+                addLong("times", Long.MAX_VALUE)
+                setFloatSet("ratios", setOf(0.25f))
+                addDouble("weights", 1.5)
+            }
+        }
+        val invalid = MigrationScript("consume-sets") { create("Contact").addLong("ranks", 2L) }
+        val failure = rejectStart(MIGRATE_EXISTING, listOf(producer, invalid))
+        assertTrue("Contact.ranks" in failure.message.orEmpty(), "$failure")
+        readDisk { it.assertNoContactStorage() }
+
+        val consumer = MigrationScript(invalid.id) {
+            val contact = query("Contact").single()
+            assertFalse(contact.has("ranks"))
+            assertTrue(contact.addToSet("ranks", Int::class, 2))
+            assertEquals(setOf(2), contact.getIntSet("ranks"))
+            assertEquals(setOf(false, true), contact.getBooleanSet("flags"))
+            assertEquals(setOf(Byte.MIN_VALUE), contact.getByteSet("grades"))
+            assertEquals(setOf(Short.MAX_VALUE), contact.getShortSet("levels"))
+            assertEquals(setOf(Long.MAX_VALUE), contact.getLongSet("times"))
+            assertEquals(setOf(0.25f), contact.getFloatSet("ratios"))
+            assertEquals(setOf(1.5), contact.getDoubleSet("weights"))
+        }
+        start(MIGRATE_EXISTING, listOf(producer, consumer)) { }
+        readDisk { it.assertNoContactStorage() }
+    }
+
     private fun seedPeople() {
         install(Person)
         start(CREATE_ONLY) { store ->

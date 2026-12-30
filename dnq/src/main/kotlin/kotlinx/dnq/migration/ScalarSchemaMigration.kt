@@ -222,8 +222,8 @@ internal class ScalarSchemaMigration private constructor(
                         val declaration = lookup.selected?.limits?.declaration
                         // Scripts transform stored values, not live entities. Kotlin validators may
                         // depend on other fields that later scripts have not yet populated.
-                        key.takeIf { lookup.type in scalarTypes && declaration?.kind == ModelPropertyType.PRIMITIVE &&
-                            declaration.customType == null }
+                        key.takeIf { (lookup.type in scalarTypes || lookup.type == PropertyType.EMBEDDEDSET) &&
+                            declaration?.kind == ModelPropertyType.PRIMITIVE && declaration.customType == null }
                     })
                 }
             }
@@ -237,7 +237,7 @@ internal class ScalarSchemaMigration private constructor(
         private val flagFacets = setOf(ScalarFacet.MANDATORY, ScalarFacet.NOT_NULL)
         private val limitFacets = setOf(ScalarFacet.LOWER, ScalarFacet.UPPER)
 
-        // The script engine writes the native scalar domain, not payload/custom/collection layouts.
+        // Single-value scalar types. Set element layouts are checked by NativeNonPrimitiveScalarTarget.
         private val scalarTypes = mapOf(
             PropertyType.BOOLEAN to setOf("boolean"),
             PropertyType.STRING to setOf("string"),

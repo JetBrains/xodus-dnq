@@ -96,6 +96,56 @@ interface MigrationRecord {
     fun getDoubleNotNull(name: String) = getNotNull(name, Double::class)
     fun setDouble(name: String, value: Double?) = set(name, Double::class, value)
 
+    /** Detached snapshot of an ordinary scalar set. Missing or null values read as empty. */
+    fun <T : Any> getSet(name: String, type: KClass<T>): Set<T>
+
+    /** Replace a scalar set. Null and empty sets remove the stored value. */
+    fun <T : Any> setSet(name: String, type: KClass<T>, values: Set<T>?)
+
+    /** Return whether membership changed. Removing the last member clears the property. */
+    fun <T : Any> addToSet(name: String, type: KClass<T>, value: T): Boolean
+    fun <T : Any> removeFromSet(name: String, type: KClass<T>, value: T): Boolean
+
+    fun getStringSet(name: String) = getSet(name, String::class)
+    fun setStringSet(name: String, values: Set<String>?) = setSet(name, String::class, values)
+    fun addString(name: String, value: String) = addToSet(name, String::class, value)
+    fun removeString(name: String, value: String) = removeFromSet(name, String::class, value)
+
+    fun getBooleanSet(name: String) = getSet(name, Boolean::class)
+    fun setBooleanSet(name: String, values: Set<Boolean>?) = setSet(name, Boolean::class, values)
+    fun addBoolean(name: String, value: Boolean) = addToSet(name, Boolean::class, value)
+    fun removeBoolean(name: String, value: Boolean) = removeFromSet(name, Boolean::class, value)
+
+    fun getByteSet(name: String) = getSet(name, Byte::class)
+    fun setByteSet(name: String, values: Set<Byte>?) = setSet(name, Byte::class, values)
+    fun addByte(name: String, value: Byte) = addToSet(name, Byte::class, value)
+    fun removeByte(name: String, value: Byte) = removeFromSet(name, Byte::class, value)
+
+    fun getShortSet(name: String) = getSet(name, Short::class)
+    fun setShortSet(name: String, values: Set<Short>?) = setSet(name, Short::class, values)
+    fun addShort(name: String, value: Short) = addToSet(name, Short::class, value)
+    fun removeShort(name: String, value: Short) = removeFromSet(name, Short::class, value)
+
+    fun getIntSet(name: String) = getSet(name, Int::class)
+    fun setIntSet(name: String, values: Set<Int>?) = setSet(name, Int::class, values)
+    fun addInt(name: String, value: Int) = addToSet(name, Int::class, value)
+    fun removeInt(name: String, value: Int) = removeFromSet(name, Int::class, value)
+
+    fun getLongSet(name: String) = getSet(name, Long::class)
+    fun setLongSet(name: String, values: Set<Long>?) = setSet(name, Long::class, values)
+    fun addLong(name: String, value: Long) = addToSet(name, Long::class, value)
+    fun removeLong(name: String, value: Long) = removeFromSet(name, Long::class, value)
+
+    fun getFloatSet(name: String) = getSet(name, Float::class)
+    fun setFloatSet(name: String, values: Set<Float>?) = setSet(name, Float::class, values)
+    fun addFloat(name: String, value: Float) = addToSet(name, Float::class, value)
+    fun removeFloat(name: String, value: Float) = removeFromSet(name, Float::class, value)
+
+    fun getDoubleSet(name: String) = getSet(name, Double::class)
+    fun setDoubleSet(name: String, values: Set<Double>?) = setSet(name, Double::class, values)
+    fun addDouble(name: String, value: Double) = addToSet(name, Double::class, value)
+    fun removeDouble(name: String, value: Double) = removeFromSet(name, Double::class, value)
+
     /** Delete this record and its incident links, never its neighbors. Repair required peers before completion. */
     fun delete()
 
