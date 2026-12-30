@@ -159,7 +159,7 @@ class YouTrackDbSchemaInitializerTest {
                 }
             }
 
-            val (indices, _) = oSession.applySchemaInTx(model)
+            val (indices) = oSession.applySchemaInTx(model)
 
             val oClass = oSession.schema.getClass("type1")!!
             for (type in supportedSimplePropertyTypes) {
@@ -193,6 +193,37 @@ class YouTrackDbSchemaInitializerTest {
             assertFailsWith<IllegalArgumentException> {
                 oSession.applySchemaInTx(model)
             }
+        }
+
+    @Test
+    fun `canonical mapping preserves kind precedence defaults indexes and historical flags`() =
+        orientDb.withSession { session ->
+            val stored = session.createVertexClass("Mapping")
+            stored.createProperty("optional", PropertyType.STRING).setNotNull(true)
+            val metadata = model {
+                entity("Mapping") {
+                    property("optional", "string")
+                    property("enabled", "Boolean")
+                    propertiesMetaData = listOf(
+                        SimplePropertyMetaDataImpl("unindexed", "string").apply { isAutoIndexed = false },
+                        SimplePropertyMetaDataImpl("text", "unsupported").apply {
+                            type = jetbrains.exodus.query.metadata.PropertyType.TEXT
+                        }
+                    )
+                    setProperty("dates", "datetime")
+                }
+            }
+            val result = session.applySchemaInTx(metadata, indexForEverySimpleProperty = true)
+            val c = session.schema.getClass("Mapping")
+            assertEquals(PropertyType.LINK, c.getProperty("text").type)
+            assertEquals(PropertyType.BOOLEAN, c.getProperty("enabled").type)
+            assertEquals("false", c.getProperty("enabled").defaultValue)
+            assertEquals(PropertyType.EMBEDDEDSET, c.getProperty("dates").type)
+            assertEquals(PropertyType.LONG, c.getProperty("dates").linkedType)
+            c.getProperty("optional").check(required = false, notNull = true)
+            result.indices.checkIndex("Mapping", false, "enabled")
+            result.indices.checkIndex("Mapping", false, "dates")
+            assertTrue(result.indices.getValue("Mapping").none { "unindexed" in it.properties })
         }
 
     @Test
@@ -319,7 +350,7 @@ class YouTrackDbSchemaInitializerTest {
                 }
             }
 
-            val (indices, _) = oSession.applySchemaInTx(model)
+            val (indices) = oSession.applySchemaInTx(model)
 
             indices.checkIndex("type1", unique = true, "prop1", "prop2")
             indices.checkIndex("type1", unique = true, "prop3")
@@ -346,6 +377,71 @@ class YouTrackDbSchemaInitializerTest {
     }
 
     @Test
+    fun `ancestor unique scalar stays required in committed descendant schema`() {
+        fun EntityMetaDataImpl.baseProperties() {
+            property("code", "string")
+            property("automatic", "int")
+            propertiesMetaData = listOf(SimplePropertyMetaDataImpl("pinned", "int").apply { isAutoIndexed = false })
+        }
+
+        fun metadata(includeShadow: Boolean) = model {
+            entity("Base") {
+                baseProperties()
+                index("code")
+            }
+            entity("Child", "Base") {
+                baseProperties()
+                inheritedScalarIndexes = listOf(InheritedScalarDeclaration("pinned", "Base", "int"))
+                property("branchKey", "int")
+                index("branchKey")
+            }
+            entity("Grandchild", "Child") { baseProperties() }
+            entity("Sibling", "Base") {
+                baseProperties()
+                property("branchKey", "int")
+            }
+            if (includeShadow) entity("Shadow", "Base") { property("code", "string") }
+        }
+
+        fun assertCommittedFlags(includeShadow: Boolean) {
+            orientDb.withSession { session ->
+                fun checkField(type: String, field: String, owner: String, required: Boolean) {
+                    val property = assertNotNull(session.schema.getClass(type).getProperty(field), "$type.$field")
+                    assertEquals("$type.$field owner", owner, property.ownerClass.name)
+                    assertEquals("$type.$field mandatory", required, property.isMandatory)
+                    assertEquals("$type.$field notNull", required, property.isNotNull)
+                }
+
+                for (type in listOf("Base", "Child", "Grandchild", "Sibling")) {
+                    checkField(type, "code", "Base", required = true)
+                    checkField(type, "automatic", "Base", required = false)
+                    checkField(type, "pinned", "Base", required = false)
+                }
+                checkField("Child", "branchKey", "Child", required = true)
+                checkField("Sibling", "branchKey", "Sibling", required = false)
+                if (includeShadow) checkField("Shadow", "code", "Shadow", required = false)
+            }
+        }
+
+        orientDb.withSession { session ->
+            val result = session.applySchemaInTx(metadata(includeShadow = false), indexForEverySimpleProperty = true)
+            result.indices.checkIndex("Base", unique = false, "automatic")
+            result.indices.checkIndex("Child", unique = false, "pinned")
+            assertEquals(setOf("Child_pinned"), result.declarationOnlyNames)
+        }
+        assertCommittedFlags(includeShadow = false)
+
+        orientDb.withSession { session ->
+            session.withTx {
+                val base = it.schema.getClass("Base")
+                it.schema.createClass("Shadow", base).createProperty("code", PropertyType.STRING).setMandatory(true)
+            }
+            session.applySchemaInTx(metadata(includeShadow = true), indexForEverySimpleProperty = true)
+        }
+        assertCommittedFlags(includeShadow = true)
+    }
+
+    @Test
     fun `unique index forbids to create vertices with the same property value`() {
         val model = model {
             entity("type1") {
@@ -356,7 +452,7 @@ class YouTrackDbSchemaInitializerTest {
         }
 
         orientDb.withSession { oSession ->
-            val (indices, _) = oSession.applySchemaInTx(model, indexForEverySimpleProperty = false)
+            val (indices) = oSession.applySchemaInTx(model, indexForEverySimpleProperty = false)
             oSession.applyIndicesInTx(indices)
         }
 
@@ -600,7 +696,7 @@ class YouTrackDbSchemaInitializerTest {
                 }
             }
 
-            val (indices, _) = oSession.applySchemaInTx(model, indexForEverySimpleProperty = true)
+            val (indices) = oSession.applySchemaInTx(model, indexForEverySimpleProperty = true)
 
             indices.checkIndex("type1", unique = false, "prop1")
             indices.checkIndex("type1", unique = false, "prop2")
@@ -624,7 +720,7 @@ class YouTrackDbSchemaInitializerTest {
                 }
             }
 
-            val (indices, _) = oSession.applySchemaInTx(model)
+            val (indices) = oSession.applySchemaInTx(model)
             assertTrue(indices.none { (indexName, _) -> indexName.contains("prop") })
         }
 
@@ -781,7 +877,7 @@ class YouTrackDbSchemaInitializerTest {
                 }
             }
 
-            val (indices, _) = oSession.applySchemaInTx(model)
+            val (indices) = oSession.applySchemaInTx(model)
 
             val sequences = oSession.metadata.sequenceLibrary
             for (type in types) {

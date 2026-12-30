@@ -36,7 +36,6 @@ import com.jetbrains.youtrackdb.internal.core.collate.CaseInsensitiveCollate
 import com.jetbrains.youtrackdb.internal.core.collate.DefaultCollate
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.linkTargetEntityIdPropertyName
 import jetbrains.exodus.entitystore.youtrackdb.ClassIdReservation
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_CUSTOM_PROPERTY_NAME
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_SEQUENCE_NAME
@@ -44,6 +43,7 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.localE
 import jetbrains.exodus.entitystore.youtrackdb.createClassIdSequenceIfAbsent
 import jetbrains.exodus.entitystore.youtrackdb.createLocalEntityIdSequenceIfAbsent
 import jetbrains.exodus.entitystore.youtrackdb.createSequencesIfAbsent
+import jetbrains.exodus.entitystore.youtrackdb.scalarFirstNativeIndexKeys
 import jetbrains.exodus.entitystore.youtrackdb.setClassIdIfAbsent
 import mu.KotlinLogging
 import java.util.Locale
@@ -52,7 +52,6 @@ private val log = KotlinLogging.logger {}
 
 internal data class SchemaApplicationResult(
     val indices: Map<String, Set<DeferredIndex>>,
-    val newIndexedLinks: Map<String, Set<String>>, // ClassName -> set of link names
     /** Classes created by this schema pass, used by the temporary index-mode preflight. */
     val createdClasses: Set<String> = emptySet(),
     val explicitIndexes: Map<String, List<InheritedScalarDeclaration>> = emptyMap(),
@@ -60,26 +59,19 @@ internal data class SchemaApplicationResult(
 )
 
 /**
- * Folds the results of several schema steps applied to the same session into one, so that the
- * deferred indices and the complementary-property backfill of a whole batch are driven by a single
- * pass each (XD-1283 association batching, see `ModelMetaDataImpl.batchAssociations`). Both maps are
- * keyed by class name, so merging is a per-key union - two steps that touch the same class
- * contribute to the same entry instead of one overwriting the other.
+ * Collects deferred indices from a batch of schema steps. Multiple steps touching the
+ * same owner contribute to its index set.
  */
 internal fun Iterable<SchemaApplicationResult>.merged(): SchemaApplicationResult {
     val indices = HashMap<String, MutableSet<DeferredIndex>>()
-    val newIndexedLinks = HashMap<String, MutableSet<String>>()
     val createdClasses = HashSet<String>()
     for (result in this) {
         for ((className, classIndices) in result.indices) {
-            indices.getOrPut(className) { HashSet() }.addAll(classIndices)
-        }
-        for ((className, linkNames) in result.newIndexedLinks) {
-            newIndexedLinks.getOrPut(className) { HashSet() }.addAll(linkNames)
+            indices.getOrPut(className) { LinkedHashSet() }.addAll(classIndices)
         }
         createdClasses.addAll(result.createdClasses)
     }
-    return SchemaApplicationResult(indices, newIndexedLinks, createdClasses)
+    return SchemaApplicationResult(indices, createdClasses)
 }
 
 private data class InheritedScalarFamily(
@@ -379,7 +371,7 @@ internal fun DatabaseSessionEmbedded.addAssociation(
     val link = association.toLinkMetadata(outEntityMetadata.type)
     return addAssociation(
         link,
-        outEntityMetadata.getIndicesContainingLink(link.name),
+        outEntityMetadata.getIndicesContainingLink(link.name, includeDescendants = true),
         applyLinkCardinality
     )
 }
@@ -453,8 +445,32 @@ internal fun AssociationEndMetaData.toLinkMetadata(outClassName: String): LinkMe
         cardinality = cardinality
     )
 
-private fun EntityMetaData.getIndicesContainingLink(linkName: String): List<Index> {
-    return indexes.filter { index -> index.fields.any { field -> field.name == linkName } }
+private fun EntityMetaData.getIndicesContainingLink(
+    linkName: String, includeDescendants: Boolean = false
+): List<Index> = buildList {
+    fun collect(candidates: Set<Index>) {
+        candidates.filterTo(this) { index -> index.fields.any { !it.isProperty && it.name == linkName } }
+    }
+
+    collect(indexes)
+    // Startup visits every type. A dynamic addition dispatches only once for the whole subtree.
+    if (includeDescendants) for (subtype in allSubTypes) {
+        collect(checkNotNull(modelMetaData.getEntityMetaData(subtype)).ownIndexes)
+    }
+}
+
+internal fun IndexField.nativeIndexPropertyName(edgeClass: String? = null): String =
+    if (isProperty) name else Vertex.getEdgeLinkFieldName(Direction.OUT, edgeClass ?: YTDBVertexEntity.edgeClassName(name))
+
+/** Lowers a modeled link index without consulting schema or assuming its associations exist yet. */
+internal fun Index.deferredNativeLinkIndex(owner: String = checkNotNull(ownerEntityType)): DeferredIndex {
+    val properties = LinkedHashSet<String>()
+    val specifications = fields.scalarFirstNativeIndexKeys { it.isProperty }.map { field ->
+        val property = field.nativeIndexPropertyName()
+        check(properties.add(property)) { "Repeated native index field $owner.$property" }
+        if (field.isProperty) property else "$property by value"
+    }
+    return DeferredIndex(owner, legacyIndexName(owner, properties, isUnique), properties, isUnique, specifications)
 }
 
 internal class YouTrackDbSchemaInitializer(
@@ -480,8 +496,6 @@ internal class YouTrackDbSchemaInitializer(
 
     private val indices = HashMap<String, MutableSet<DeferredIndex>>()
 
-    private val newIndexedLinks = HashMap<String, MutableSet<String>>()
-
     /** Classes actually created by this initializer, including edge classes created for associations. */
     private val createdClasses = HashSet<String>()
 
@@ -499,7 +513,9 @@ internal class YouTrackDbSchemaInitializer(
         inheritedNonUniqueRequests?.record(index, automaticScalar)
         inheritedUniquePairRequests?.record(index, source)
         onIndexRequest?.invoke(index, explicit)
-        val added = indices.getOrPut(index.ownerVertexName) { HashSet() }.add(index)
+        // A failed non-transactional build leaves earlier indexes installed. Keep each owner's
+        // submission order (declared scalar constraints before automatic indexes) independent of hashes.
+        val added = indices.getOrPut(index.ownerVertexName) { LinkedHashSet() }.add(index)
         // Set equality ignores field order. Keep possible alternative orders for validation only.
         if (!added && index.properties.size > 1) {
             additionalValidationRequests?.add(index)
@@ -575,8 +591,9 @@ internal class YouTrackDbSchemaInitializer(
                 * process Superclass1 before Subclass1. That is why we have to process entities in
                 * the topologically sorted order.
                 * */
+                val requiredIndexedScalars = HashMap<String, MutableSet<String>>()
                 for (dnqEntity in sortedEntities) {
-                    createSimplePropertiesIfAbsent(dnqEntity)
+                    createSimplePropertiesIfAbsent(dnqEntity, requiredIndexedScalars)
                 }
             }
 
@@ -625,7 +642,6 @@ internal class YouTrackDbSchemaInitializer(
 
             return SchemaApplicationResult(
                 indices = indices,
-                newIndexedLinks = newIndexedLinks,
                 createdClasses = createdClasses,
                 explicitIndexes = explicit,
                 declarationOnlyNames = declarationOnlyNames
@@ -648,7 +664,6 @@ internal class YouTrackDbSchemaInitializer(
             )
             return SchemaApplicationResult(
                 indices = indices,
-                newIndexedLinks = newIndexedLinks,
                 createdClasses = createdClasses
             )
         } finally {
@@ -699,21 +714,15 @@ internal class YouTrackDbSchemaInitializer(
         for (index in dnqEntity.ownIndexes.filter { it.fields.none { !it.isProperty } }) {
             val properties = index.fields.map { it.name }.toSet()
 
-            val request = DeferredIndex(dnqEntity.type, properties, unique = true)
-            if (index.fields.size == 1 && properties.single() in scalarRequests?.declarations?.get(dnqEntity.type).orEmpty()) {
+            val request = DeferredIndex(dnqEntity.type, properties, unique = index.isUnique)
+            if (request.unique && index.fields.size == 1 &&
+                properties.single() in scalarRequests?.declarations?.get(dnqEntity.type).orEmpty()
+            ) {
                 scalarRequests?.standaloneUnique?.add(request)
             }
             addIndex(request, source = index)
         }
 
-        /*
-        * Interfaces
-        *
-        * On the one hand, interfaces are in use in the query logic, see jetbrains.exodus.query.Utils.isTypeOf(...).
-        * On the other hand, interfaces are not initialized anywhere, so EntityMetaData.interfaceTypes are always empty.
-        *
-        * So here, we ignore interfaces and do not try to apply them anyhow to OrientDB schema.
-        * */
     }
 
     private fun DatabaseSessionEmbedded.createVertexClassIfAbsent(name: String): SchemaClass {
@@ -787,19 +796,10 @@ internal class YouTrackDbSchemaInitializer(
 
         withPadding {
             if (applyLinkCardinality) {
-                applyLinkCardinality(
-                    edgeClass,
-                    outClass,
-                    link.cardinality,
-                    inClass,
-                )
+                applyLinkCardinality(edgeClass, outClass, link.cardinality, inClass)
             }
-            applyIndices(
-                link.name,
-                edgeClass,
-                outClass,
-                indicesContainingLink
-            )
+            addIndex(linkUniqueIndex(edgeClass.name))
+            addNativeLinkIndexes(outClass, indicesContainingLink)
         }
     }
 
@@ -827,51 +827,16 @@ internal class YouTrackDbSchemaInitializer(
         * */
     }
 
-    private fun applyIndices(
-        linkName: String,
-        edgeClass: SchemaClass,
-        outClass: SchemaClass,
-        indicesContainingLink: List<Index>
-    ) {
-        addIndex(linkUniqueIndex(edgeClass.name))
-
-        if (indicesContainingLink.isNotEmpty()) {
-            val indexedPropName = linkTargetEntityIdPropertyName(linkName)
-            append("prop for composite indices: ${outClass.name}.$indexedPropName")
-
-            if (!outClass.existsProperty(indexedPropName)) {
-                newIndexedLinks.getOrPut(outClass.name) { HashSet() }.add(linkName)
-            }
-            outClass.createPropertyIfAbsent(indexedPropName, PropertyType.LINKBAG)
+    private fun addNativeLinkIndexes(outClass: SchemaClass, declarations: List<Index>) {
+        for (index in declarations) {
+            // Inherited metadata exposes the same declaration on descendants. Build once on
+            // the declaring class, whose index covers all of its subclasses.
+            val ownerName = index.ownerEntityType ?: outClass.name
+            val owner = if (ownerName == outClass.name) outClass else checkNotNull(oSession.schema.getClass(ownerName))
+            val request = index.deferredNativeLinkIndex(ownerName)
+            // Dynamic declarations can span associations added in separate steps.
+            if (request.properties.all { owner.existsProperty(it) }) addIndex(request)
         }
-
-        for (index in indicesContainingLink) {
-            val simpleProperties = index.fields.filter { it.isProperty }.map { it.name }.toSet()
-            val linkComplementaryProperties = index.fields.filter { !it.isProperty }
-                .map { linkTargetEntityIdPropertyName(it.name) }.toSet()
-            val allIndexedProperties = simpleProperties + linkComplementaryProperties
-            /*
-             * The index belongs to the type that DECLARES it, not to the type being processed -
-             * EntityMetaData.indexes includes the indexes inherited from super types, so a super
-             * type's index shows up again for each of its sub types. Keying the deferred index on
-             * the declaring type keeps one index per declaration (YTDB indexes are polymorphic, so
-             * a sub-type copy would add coverage the super type's index already has) and matches
-             * how simple-property indexes are collected (from ownIndexes, i.e. per declaring type).
-             */
-            val ownerClass = index.ownerEntityType?.let { oSession.schema.getClass(it) } ?: outClass
-            // create the index only if all the containing properties are already initialized
-            if (allIndexedProperties.all { ownerClass.existsProperty(it) }) {
-                addIndex(
-                    DeferredIndex(
-                        ownerClass.name,
-                        allIndexedProperties,
-                        unique = true
-                    )
-                )
-            }
-        }
-
-        appendLine()
     }
 
     private fun SchemaProperty.applyCardinality(cardinality: AssociationEndCardinality) {
@@ -934,7 +899,11 @@ internal class YouTrackDbSchemaInitializer(
         if (sourceClass != null) {
             val propOutName = Vertex.getEdgeLinkFieldName(direction, edgeClassName)
             append(".$propOutName")
-            if (sourceClass.existsProperty(propOutName)) {
+            val property = sourceClass.getProperty(propOutName)
+            if (property != null) {
+                if (direction == Direction.OUT && property.ownerClass.name == sourceClass.name) {
+                    dropNativeLinkIndexes(property)
+                }
                 sourceClass.dropProperty(propOutName)
                 append(" deleted")
             } else {
@@ -947,31 +916,56 @@ internal class YouTrackDbSchemaInitializer(
     }
 
 
+    /** Engine dropProperty leaves dependent indexes registered; retire only the affected binding. */
+    private fun dropNativeLinkIndexes(property: SchemaProperty) {
+        val manager = oSession.sharedContext.indexManager
+        val specification = "${property.name} by value"
+        val names = manager.getIndexes(oSession).mapNotNull { index ->
+            val definition = index.definition ?: return@mapNotNull null
+            if (specification !in definition.fieldsToIndex) return@mapNotNull null
+            val field = definition.className?.let { oSession.schema.getClass(it)?.getProperty(property.name) }
+            index.name.takeIf { field?.ownerClass?.name == property.ownerClass.name }
+        }
+        for (name in names) manager.dropIndex(oSession, name)
+    }
+
+
     // Simple properties
 
-    private fun createSimplePropertiesIfAbsent(dnqEntity: EntityMetaData) {
+    private fun createSimplePropertiesIfAbsent(
+        dnqEntity: EntityMetaData,
+        requiredIndexedScalars: MutableMap<String, MutableSet<String>>
+    ) {
         appendLine(dnqEntity.type)
 
         val oClass = oSession.schema.getClass(dnqEntity.type)
+        val ownUniqueProperties = dnqEntity.ownIndexes.asSequence().filter { it.isUnique }
+            .flatMap { it.fields.asSequence() }.filter { it.isProperty }.map { it.name }.toSet()
+        val parent = if (ownUniqueProperties.isEmpty()) null else dnqEntity.superType?.let {
+            dnqEntity.modelMetaData.getEntityMetaData(it)
+        }
 
         withPadding {
             for (propertyMetaData in dnqEntity.propertiesMetaData) {
                 if (propertyMetaData is PropertyMetaDataImpl) {
-                    val required = propertyMetaData.name in dnqEntity.requiredProperties
+                    val propertyName = propertyMetaData.name
+                    val required = propertyName in dnqEntity.requiredProperties
                     /*
                      Xodus does not let a property be null/empty if it is in an index.
                      Check out TransientSessionImpl.checkBeforeSaveChangesConstraints() for details.
                      Xodus explicitly prohibits empty values for indexed simple properties (it throws more or less understandable exception).
                      Xodus implicitly prohibits empty values for indexed links (it crashes with null pointer exception).
                      */
-                    val requiredBecauseOfIndex =
-                        dnqEntity.ownIndexes.any { index -> index.fields.any { it.name == propertyMetaData.name } }
-                    oClass.applySimpleProperty(propertyMetaData, required || requiredBecauseOfIndex)
+                    // A descendant's unique index constrains its rows, not its parent's optional property.
+                    val ownUniqueScalar = propertyName in ownUniqueProperties && parent?.getPropertyMetaData(propertyName) == null
+                    oClass.applySimpleProperty(
+                        propertyMetaData, required || ownUniqueScalar, requiredIndexedScalars, ownUniqueScalar
+                    )
                 }
             }
 
             val prop = SimplePropertyMetaDataImpl(LOCAL_ENTITY_ID_PROPERTY_NAME, "long")
-            oClass.applySimpleProperty(prop, true)
+            oClass.applySimpleProperty(prop, true, requiredIndexedScalars)
             // we need this index regardless what we have in indexForEverySimpleProperty
             // the index for localEntityId must not be unique, otherwise it will not let the same localEntityId
             // for subtypes of a supertype
@@ -981,32 +975,20 @@ internal class YouTrackDbSchemaInitializer(
 
     private fun SchemaClass.applySimpleProperty(
         simpleProp: PropertyMetaDataImpl,
-        required: Boolean
+        required: Boolean,
+        requiredIndexedScalars: MutableMap<String, MutableSet<String>>,
+        ownUniqueScalar: Boolean = false
     ) {
-        val propertyName = simpleProp.name
+        val mapping = simpleProp.toYouTrackDbProperty()
+        val propertyName = mapping.name
         append(propertyName)
 
         when (simpleProp.type) {
             jetbrains.exodus.query.metadata.PropertyType.PRIMITIVE -> {
-                require(simpleProp is SimplePropertyMetaDataImpl) { "$propertyName is a primitive property but it is not an instance of SimplePropertyMetaDataImpl. Happy fixing!" }
-                val primitiveTypeName =
-                    simpleProp.primitiveTypeName
-                        ?: throw IllegalArgumentException("primitiveTypeName is null")
-
-                if (primitiveTypeName.lowercase() == "set") {
+                val primitiveTypeName = (simpleProp as SimplePropertyMetaDataImpl).primitiveTypeName!!
+                if (mapping.type == PropertyType.EMBEDDEDSET) {
                     append(", is not supported yet")
-                    /*
-                    * To support sets we have to:
-                    * 1. On the Xodus repo level
-                    *   1. Add SimplePropertyMetaDataImpl.argumentType: String? property (or list of them, it is easier to extend)
-                    * 2. On the XodusDNQ repo level
-                    *   1. DNQMetaDataUtil.kt, addEntityMetaData(), 119 line, fill that argumentType param
-                    * 3. Support here
-                    * */
-                    val typeParameter = simpleProp.typeParameterNames?.firstOrNull()
-                        ?: throw IllegalStateException("$propertyName is Set but does not contain information about the type parameter")
-                    val oProperty =
-                        createEmbeddedSetPropertyIfAbsent(propertyName, PersistedScalarType.of(typeParameter))
+                    val oProperty = createEmbeddedSetPropertyIfAbsent(propertyName, mapping.linkedType!!)
 
                     /*
                     * If the value is not defined, the property returns true.
@@ -1025,9 +1007,16 @@ internal class YouTrackDbSchemaInitializer(
                     val index = makeDeferredIndexForEmbeddedSet(propertyName)
                     addIndex(index)
                 } else { // primitive types
-                    val expectedType = PersistedScalarType.of(primitiveTypeName)
-                    val oProperty = createPropertyIfAbsent(propertyName, expectedType)
-                    oProperty.setRequirement(required)
+                    val oProperty = createPropertyIfAbsent(propertyName, mapping.type)
+                    // An optional descendant must not clear the requirement on the owner's unique field.
+                    if (required || oProperty.name !in requiredIndexedScalars[oProperty.ownerClass.name].orEmpty()) {
+                        oProperty.setRequirement(required)
+                    }
+                    if (ownUniqueScalar && propertyName != LOCAL_ENTITY_ID_PROPERTY_NAME &&
+                        oProperty.ownerClass.name == name
+                    ) {
+                        requiredIndexedScalars.getOrPut(name) { HashSet() }.add(oProperty.name)
+                    }
                     /*
                     * A property may opt out of the automatic per-property index
                     * (SimplePropertyMetaDataImpl.isAutoIndexed, `xdStringProp(indexed = false)` in DNQ).
@@ -1088,13 +1077,9 @@ internal class YouTrackDbSchemaInitializer(
                 * */
             }
 
-            jetbrains.exodus.query.metadata.PropertyType.TEXT -> {
-                val oProperty = createPropertyIfAbsent(propertyName, PropertyType.LINK)
-                oProperty.setRequirement(required)
-            }
-
+            jetbrains.exodus.query.metadata.PropertyType.TEXT,
             jetbrains.exodus.query.metadata.PropertyType.BLOB -> {
-                val oProperty = createPropertyIfAbsent(propertyName, PropertyType.LINK)
+                val oProperty = createPropertyIfAbsent(propertyName, mapping.type)
                 oProperty.setRequirement(required)
             }
         }
@@ -1313,27 +1298,4 @@ internal class YouTrackDbSchemaInitializer(
         return oProperty
     }
 
-}
-
-internal object PersistedScalarType {
-    fun of(jvmTypeName: String): PropertyType {
-        return when (jvmTypeName.lowercase()) {
-            "boolean" -> PropertyType.BOOLEAN
-            "string" -> PropertyType.STRING
-
-            "byte" -> PropertyType.BYTE
-            "short" -> PropertyType.SHORT
-            "int",
-            "integer" -> PropertyType.INTEGER
-
-            "long" -> PropertyType.LONG
-
-            "float" -> PropertyType.FLOAT
-            "double" -> PropertyType.DOUBLE
-
-            "datetime" -> PropertyType.LONG
-
-            else -> throw IllegalArgumentException("$jvmTypeName is not supported. Feel free to support it.")
-        }
-    }
 }

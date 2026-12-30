@@ -26,6 +26,7 @@ import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransactionImpl
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity
+import jetbrains.exodus.entitystore.youtrackdb.declaredLinks
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinQuery
 import org.apache.tinkerpop.gremlin.process.traversal.Order
 import org.apache.tinkerpop.gremlin.process.traversal.P
@@ -64,7 +65,7 @@ internal object ChildrenLinkRead {
         val target = schema.getClass(childType) ?: return null
         if (target.subclasses.isNotEmpty()) return null
 
-        val edgeLabel = YTDBVertexEntity.edgeClassName(inverseLink)
+        val edgeLabel = tx.getStore().declaredLinks.label(childType, inverseLink)
         val raw = (vertex as YTDBVertexInternal).rawEntity as EntityImpl
         val entries = countEntries(schema, raw, edgeLabel) ?: return null
         val rows = ArrayList<Pair<Any, YTDBVertex>>(entries)

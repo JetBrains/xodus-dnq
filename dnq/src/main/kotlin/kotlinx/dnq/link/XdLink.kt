@@ -19,6 +19,8 @@ import jetbrains.exodus.query.metadata.AssociationEndCardinality
 import jetbrains.exodus.query.metadata.AssociationEndType
 import kotlinx.dnq.XdEntity
 import kotlinx.dnq.XdEntityType
+import kotlinx.dnq.XdModel
+import kotlinx.dnq.util.XdHierarchyNode
 import kotlin.reflect.KProperty
 import kotlin.reflect.KProperty1
 
@@ -32,7 +34,22 @@ abstract class XdLink<in R, out T : XdEntity>(
         get() = null
 
     protected val KProperty<*>.dbName get() = dbPropertyName ?: name
-    protected val KProperty<*>.oppositeDbName get() = dbOppositePropertyName ?: name
+    protected val KProperty<*>.oppositeDbName get() =
+        dbOppositePropertyName ?: registeredOpposite(XdModel.hierarchy, name)?.dbPropertyName ?: name
+
+    /** Same effective registered end for association metadata and live operations. */
+    internal fun registeredOpposite(
+        hierarchy: Map<String, XdHierarchyNode>,
+        name: String? = oppositeField?.name,
+    ): XdHierarchyNode.LinkProperty? {
+        if (name == null) return null
+        var node = hierarchy[oppositeEntityType.entityType]
+        while (node != null) {
+            node.linkProperties[name]?.let { return it }
+            node = node.parentNode
+        }
+        return null
+    }
 
     abstract fun isDefined(thisRef: R, property: KProperty<*>): Boolean
 }

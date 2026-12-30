@@ -220,8 +220,8 @@ class DslQueryCoverageTest : DBTest() {
     // Group 4 — flatMapDistinct (FollowLink traversal)
     //
     // flatMapDistinct always uses LinkDirection.OUT with the property's DB name.
-    // Bidirectional links store edges from both sides (e.g. "issues_link" from
-    // Project to Issue mirrors the "project_link" edges from Issue to Project).
+    // Bidirectional links store edges from both sides (e.g. "Project__issues_link"
+    // from Project to Issue mirrors "Issue__project_link" from Issue to Project).
     //
     // The .distinct() call wraps the FollowLink in Order(_, Dedup), which is the
     // root cause of the O7 gap (Step 5 — O17).
@@ -488,7 +488,7 @@ class DslQueryCoverageTest : DBTest() {
             // D38: issues in ENG intersect open — O17 strips Order(Dedup), O7 appends condition.
             // The link operand is a bare (unlabeled) FollowLink, so O7 re-applies the condition
             // operand's own label as a trailing hasLabel — without it the intersection would return
-            // every type reachable over "issues_link" that happens to satisfy the condition.
+            // every type reachable over "Project__issues_link" that happens to satisfy the condition.
             val engIssues = Project.filter { it.key eq "ENG" }.flatMapDistinct(Project::issues)
             val d38 = engIssues intersect Issue.filter { it.status eq "open" }
             assertThat(d38.shape()).isEqualTo(

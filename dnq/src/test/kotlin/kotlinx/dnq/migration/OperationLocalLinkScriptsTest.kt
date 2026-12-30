@@ -1,0 +1,174 @@
+/**
+ * Copyright 2006 - 2026 JetBrains s.r.o.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package kotlinx.dnq.migration
+
+import com.jetbrains.youtrackdb.api.DatabaseType.DISK
+import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
+import jetbrains.exodus.query.metadata.AssociationEndCardinality._0_1
+import jetbrains.exodus.query.metadata.AssociationEndType.DirectedAssociationEnd
+import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.CLEAR
+import jetbrains.exodus.query.metadata.DeclarationDeletePolicy.FAIL
+import jetbrains.exodus.query.metadata.DeclarationPropertyId
+import jetbrains.exodus.query.metadata.EndpointDeclaration
+import jetbrains.exodus.query.metadata.RegistrationCategory.NATURAL
+import jetbrains.exodus.query.metadata.TypeDeclaration
+import kotlinx.dnq.RelationshipCandidateStore
+import kotlinx.dnq.candidateCapture
+import kotlinx.dnq.candidateClass
+import kotlinx.dnq.candidateRead
+import kotlinx.dnq.candidateRow
+import kotlinx.dnq.candidateVertex
+import kotlinx.dnq.candidateWrite
+import kotlinx.dnq.util.RelationshipPlan
+import kotlinx.dnq.util.bag
+import org.junit.Rule
+import org.junit.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertSame
+
+class OperationLocalLinkScriptsTest {
+    @Rule @JvmField val disk = historicalDisk()
+
+    private val project = link("Issue", "project", "Project")
+    private val capture = candidateCapture(listOf(
+        TypeDeclaration(project.owner, false, emptyList(), NATURAL, endpoints = listOf(
+            EndpointDeclaration(DeclarationPropertyId(project.owner, project.name), project.name, null, project.target,
+                null, null, _0_1, DirectedAssociationEnd, CLEAR, FAIL, NATURAL))),
+        TypeDeclaration(project.target, false, emptyList(), NATURAL),
+    ))
+
+    @Test
+    fun ordinaryScriptsObservePendingAssignmentsAndComposeBothTypedForms() {
+        val selected = RelationshipPlan.create(capture)
+        val store = RelationshipCandidateStore(disk.newFolder(), DISK)
+        store.open {
+            candidateWrite {
+                candidateClass(project.owner, 1)
+                candidateClass(project.target, 2)
+                candidateVertex(project.owner, 1, "a")
+                candidateVertex(project.owner, 2, "b")
+                candidateVertex(project.target, 1, "p")
+                candidateVertex(project.target, 2, "q")
+                ScalarMigrationScripts(emptyList()).initializeNewDatabase(this)
+            }
+        }
+        val readOnly = ScalarMigrationScripts(listOf(MigrationScript("read-only") { assertNull(issue("a").getLink(project)) }))
+        store.open(create = false) {
+            val original = candidateRead { selected.acquireOriginal(this) }
+            candidateWrite(commit = false) {
+                readOnly.runPending(this, emptyMap(), operationLocalLink = original)
+                assertNotNull(schema.getClass(LABEL))
+                assertEquals(emptyList(), readOnly.pendingIds(this))
+            }
+        }
+        var saved: MigrationRecord? = null
+        val set = MigrationScript("assign-projects") {
+            assertNull(issue("a").getLink(project))
+            val p = target("p")
+            saved = p
+            issue("a").setLink(project, p)
+            issue("b").setLink(project, p)
+        }
+        fun MigrationContext.assertAssignments() {
+            assertEquals("p", assertNotNull(issue("a").getLink(project)).getStringNotNull("marker"))
+            assertEquals("p", assertNotNull(issue("b").getLink(project)).getStringNotNull("marker"))
+        }
+        var caught: Throwable? = null
+        val badObserver = MigrationScript("observe-projects") {
+            assertAssignments()
+            caught = assertFailsWith<IllegalArgumentException> { issue("a").getLinks(links(project.owner, project.name, project.target)) }
+        }
+        val invalid = ScalarMigrationScripts(listOf(set, badObserver))
+        val rejected = assertFailsWith<IllegalArgumentException> {
+            store.open(create = false) {
+                val original = candidateRead { selected.acquireOriginal(this) }
+                candidateWrite { invalid.runPending(this, emptyMap(), operationLocalLink = original) }
+            }
+        }
+        assertSame(assertNotNull(caught), rejected)
+
+        val foreign = assertNotNull(saved)
+        val stale = ScalarMigrationScripts(listOf(MigrationScript("stale-handle") { issue("a").setLink(project, foreign) }))
+        val success = ScalarMigrationScripts(listOf(set, MigrationScript("observe-projects") { assertAssignments() }))
+        store.open(create = false) {
+            val original = candidateRead {
+                assertNull(schema.getClass(LABEL))
+                assertEquals(listOf("read-only"), readOnly.pendingIds(this))
+                assertEquals(listOf("assign-projects", "observe-projects"), success.pendingIds(this))
+                selected.acquireOriginal(this)
+            }
+            assertFailsWith<IllegalArgumentException> {
+                candidateWrite { stale.runPending(this, emptyMap(), operationLocalLink = original) }
+            }
+            candidateWrite {
+                val tx = activeTransaction
+                success.runPending(this, emptyMap(), operationLocalLink = original)
+                assertSame(tx, activeTransaction)
+                assertEquals(emptyList(), success.pendingIds(this))
+            }
+        }
+
+        val definedProject = link(project.owner, project.name, project.target)
+        val mixed = ScalarMigrationScripts(listOf(MigrationScript("typed-move") {
+            assertAssignments()
+            val source = issue("a")
+            source.setLink(definedProject, target("q"))
+            assertEquals("q", assertNotNull(source.getLink(project)).getStringNotNull("marker"))
+            assertEquals("p", assertNotNull(issue("b").getLink(definedProject)).getStringNotNull("marker"))
+        }))
+        store.open(create = false) {
+            val installed = candidateRead {
+                assertAssignment("a", "p")
+                assertAssignment("b", "p")
+                assertEquals(emptyList(), success.pendingIds(this))
+                selected.acquireOriginal(this)
+            }
+            candidateWrite {
+                val native = activeTransaction
+                mixed.runPending(this, emptyMap(), operationLocalLink = installed)
+                assertSame(native, activeTransaction)
+            }
+        }
+        store.open(create = false) {
+            candidateRead {
+                assertAssignment("a", "q")
+                assertAssignment("b", "p")
+                assertEquals(emptyList(), success.pendingIds(this))
+                val state = mixed.readState(this)
+                assertEquals(emptyList(), state.pendingIds)
+            }
+        }
+    }
+
+    private fun MigrationContext.issue(marker: String) = query(project.owner).single { it.getStringNotNull("marker") == marker }
+    private fun MigrationContext.target(marker: String) = query(project.target).single { it.getStringNotNull("marker") == marker }
+
+    private fun DatabaseSessionEmbedded.assertAssignment(source: String, target: String) {
+        val row = candidateRow(project.owner, source)
+        val peer = assertNotNull(row.bag("out_$LABEL")).iterator().asSequence().single().secondaryRid()
+        assertEquals(candidateRow(project.target, target).identity.key(), peer.key())
+    }
+
+    private fun RID.key() = collectionId to collectionPosition
+
+    private companion object {
+        const val LABEL = "Issue__project_link"
+    }
+}

@@ -24,10 +24,12 @@ import com.jetbrains.youtrackdb.api.config.GlobalConfiguration
 import com.jetbrains.youtrackdb.api.exception.RecordDuplicatedException
 import com.jetbrains.youtrackdb.internal.core.collate.DefaultCollate
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl
 import com.jetbrains.youtrackdb.internal.core.exception.ValidationException
 import com.jetbrains.youtrackdb.internal.core.index.CompositeIndexDefinition
+import com.jetbrains.youtrackdb.internal.core.index.CompositeKey
 import com.jetbrains.youtrackdb.internal.core.index.Index
 import com.jetbrains.youtrackdb.internal.core.index.IndexException
 import com.jetbrains.youtrackdb.internal.core.index.PropertyIndexDefinition
@@ -35,6 +37,7 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeIntern
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaProperty
+import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl
 import com.sun.management.ThreadMXBean
 import jetbrains.exodus.database.TransientEntityStore
 import jetbrains.exodus.entitystore.Entity
@@ -47,11 +50,11 @@ import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_SEQUENCE_NAME
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.localEntityIdSequenceName
 import jetbrains.exodus.entitystore.youtrackdb.createSequencesIfAbsent
-import jetbrains.exodus.entitystore.youtrackdb.getTargetLocalEntityIds
 import jetbrains.exodus.entitystore.youtrackdb.setClassIdIfAbsent
 import jetbrains.exodus.entitystore.youtrackdb.withTx
 import jetbrains.exodus.query.metadata.AssociationEndCardinality
 import jetbrains.exodus.query.metadata.AssociationType
+import jetbrains.exodus.query.metadata.DeclarationPropertyId
 import jetbrains.exodus.query.metadata.DeferredIndex
 import jetbrains.exodus.query.metadata.SchemaApplicationResult
 import jetbrains.exodus.query.metadata.EntityMetaDataImpl
@@ -59,23 +62,41 @@ import jetbrains.exodus.query.metadata.IndexFieldImpl
 import jetbrains.exodus.query.metadata.IndexImpl
 import jetbrains.exodus.query.metadata.IndexCreationPlan
 import jetbrains.exodus.query.metadata.InheritedScalarDeclaration
+import jetbrains.exodus.query.metadata.ModelIndexOrigin
+import jetbrains.exodus.query.metadata.PhysicalIndexDefinition
+import jetbrains.exodus.query.metadata.PhysicalIndexStatus
+import jetbrains.exodus.query.metadata.PhysicalIndexStatus.COMPATIBLE
+import jetbrains.exodus.query.metadata.PhysicalIndexStatus.CONFIRMED_MISSING
+import jetbrains.exodus.query.metadata.PhysicalIndexStatus.INCOMPATIBLE
 import jetbrains.exodus.query.metadata.StartupIndexBatch
 import jetbrains.exodus.query.metadata.StartupIndexFields
 import jetbrains.exodus.query.metadata.StartupIndexOmissionCheck
 import jetbrains.exodus.query.metadata.YTDBModelMetaData
+import jetbrains.exodus.query.metadata.applyFixtureStartupIndexes
 import jetbrains.exodus.query.metadata.applyIndices
 import jetbrains.exodus.query.metadata.applySchema
+import jetbrains.exodus.query.metadata.buildFixtureScalarIndexes
+import jetbrains.exodus.query.metadata.comparePhysicalIndexes
 import jetbrains.exodus.query.metadata.groupStartupRequests
 import jetbrains.exodus.query.metadata.omittedInheritedScalarIndices
 import jetbrains.exodus.query.metadata.planIndexCreation
+import jetbrains.exodus.query.metadata.verifyFixtureScalarIndexes
 import jetbrains.exodus.query.metadata.validateInstalledStartupIndexes
 import kotlinx.dnq.query.eq
 import kotlinx.dnq.simple.xdNullableProp
 import kotlinx.dnq.simple.xdProp
 import kotlinx.dnq.store.container.StoreContainer
 import kotlinx.dnq.store.container.createTransientEntityStore
+import kotlinx.dnq.util.DeclarationFactKind.Companion.INDEXES
+import kotlinx.dnq.util.DeclarationFactKind.Companion.INHERITED_SCALAR_INDEXES
+import kotlinx.dnq.util.ExplicitIndexFacts
 import kotlinx.dnq.util.InheritedScalarBindings
+import kotlinx.dnq.util.bag
+import kotlinx.dnq.util.captureModelDeclarations
+import kotlinx.dnq.util.CompleteDeclarationCapture
 import kotlinx.dnq.util.initMetaData
+import kotlinx.dnq.util.planIndexes
+import kotlinx.dnq.util.planLiveDeclarationIndexes
 import org.joda.time.DateTime
 import org.junit.Rule
 import org.junit.Test
@@ -299,7 +320,6 @@ class InheritedIndexSchemaTest {
         var originalRoutes = emptyList<Pair<Boolean, List<String>>>()
         var desired = emptyMap<String, Set<DeferredIndex>>()
         val routes = ArrayList<Pair<Boolean, List<String>>>()
-        val backfills = ArrayList<Map<String, Set<String>>>()
         val active = ArrayList<String>()
         val lookups = ArrayList<Pair<String, Boolean>>()
 
@@ -327,13 +347,11 @@ class InheritedIndexSchemaTest {
             builds.addAll(names)
         }
 
-        override fun backfill(links: Map<String, Set<String>>) { backfills.add(links) }
         override fun activeName(name: String) { active.add(name) }
         override fun associationLookup(name: String, hit: Boolean) { lookups.add(name to hit) }
 
-        fun assertNoBuildOrBackfill() {
+        fun assertNoBuild() {
             assertEquals(0, buildCalls)
-            assertEquals(emptyList(), backfills)
         }
     }
 
@@ -382,7 +400,7 @@ class InheritedIndexSchemaTest {
                 } else {
                     assertTrue(assertFailsWith<IllegalStateException> { initialize(store) }.message.orEmpty().contains(pinName))
                     assertEquals(emptyList(), work.active)
-                    work.assertNoBuildOrBackfill()
+                    work.assertNoBuild()
                 }
                 assertEquals(before, indexSnapshot(provider))
             }
@@ -426,6 +444,526 @@ class InheritedIndexSchemaTest {
                 assertEquals(scalarIndexes, work.builds.filter { it.startsWith("${scalarOwner}_") }.toSet())
                 provider.withSession { assertScalarRows(it, listOf(row)) }
             }
+        }
+    }
+
+    open class ComparisonRoot(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<ComparisonRoot>(storeContainer = PreparationNoStore)
+        val rootKey by xdRequiredIntProp(dbName = "root_key", unique = true)
+        val bucket by xdIntProp(dbName = "bucket_key", indexed = false)
+        val incidental by xdIntProp()
+    }
+
+    open class ComparisonChild(entity: Entity) : ComparisonRoot(entity) {
+        companion object : XdNaturalEntityType<ComparisonChild>(storeContainer = PreparationNoStore),
+            XdInheritedScalarIndexes<ComparisonChild> {
+            override val nonUniqueIndexedProperties = listOf(ComparisonRoot::bucket)
+        }
+        val childKey by xdRequiredIntProp(dbName = "child_key", unique = true)
+    }
+
+    class ComparisonLeaf(entity: Entity) : ComparisonChild(entity) {
+        companion object : XdNaturalEntityType<ComparisonLeaf>(storeContainer = PreparationNoStore)
+    }
+
+    class ComparisonSibling(entity: Entity) : ComparisonRoot(entity) {
+        companion object : XdNaturalEntityType<ComparisonSibling>(storeContainer = PreparationNoStore)
+    }
+
+    @Test
+    fun declarationPlansCompareWithCommittedChildPin() = compareDeclarationPlans(false, COMPATIBLE)
+
+    @Test
+    fun declarationPlansConfirmMissingChildPin() = compareDeclarationPlans(null, CONFIRMED_MISSING)
+
+    @Test
+    fun declarationPlansRejectChildPinThatIgnoresNulls() = compareDeclarationPlans(true, INCOMPATIBLE)
+
+    private fun compareDeclarationPlans(pinIgnoresNulls: Boolean?, pinStatus: PhysicalIndexStatus) =
+        withPreparationHierarchy {
+            XdModel.registerNodes(ComparisonRoot, ComparisonChild, ComparisonLeaf, ComparisonSibling)
+            val nodes = XdModel.hierarchy
+            val child = nodes.getValue("ComparisonChild")
+            val pin = INHERITED_SCALAR_INDEXES.at(child,
+                InheritedScalarBindings(nodes).resolveIndexFacts(child, ComparisonChild.nonUniqueIndexedProperties))
+            val captured = XdModel.captureModelDeclarations(null, pin)
+            val rootUnique = "ComparisonRoot_root_key_unique"
+            val childUnique = "ComparisonChild_child_key_unique"
+            val childPin = "ComparisonChild_bucket_key"
+            val directory = "declaration-comparison-$pinStatus"
+
+            fun rows(s: DatabaseSessionEmbedded) = s.activeTransaction.query("select from ComparisonRoot").use { result ->
+                result.vertexStream().toList().associate { row ->
+                    checkNotNull(row.getProperty<Int>("root_key")) to (row.identity to
+                        listOf("child_key", "bucket_key", "incidental").map { row.getProperty<Int>(it) })
+                }
+            }
+            val (seededCatalog, committedRows) = withStore(directory, autoIndex = false, allowLegacy = false) { provider, _ ->
+                provider.withSession { s ->
+                    s.withTx {
+                        val root = s.schema.createVertexClass("ComparisonRoot")
+                        val branch = s.schema.createClass("ComparisonChild", root)
+                        s.schema.createClass("ComparisonLeaf", branch)
+                        s.schema.createClass("ComparisonSibling", root)
+                        root.createProperty("root_key", PropertyType.INTEGER).setMandatory(true).setNotNull(true)
+                        branch.createProperty("child_key", PropertyType.INTEGER).setMandatory(true).setNotNull(true)
+                        root.createProperty("bucket_key", PropertyType.INTEGER)
+                        root.createProperty("incidental", PropertyType.INTEGER)
+                    }
+                }
+                val includeNulls = mapOf("ignoreNullValues" to false)
+                seedIndex(provider, "ComparisonRoot", rootUnique, "UNIQUE", listOf("root_key"), includeNulls)
+                seedIndex(provider, "ComparisonChild", childUnique, "UNIQUE", listOf("child_key"), includeNulls)
+                if (pinIgnoresNulls != null) seedIndex(provider, "ComparisonChild", childPin, "NOTUNIQUE",
+                    listOf("bucket_key"), mapOf("ignoreNullValues" to pinIgnoresNulls))
+                val catalog = indexSnapshot(provider)
+                val installed = setOf(rootUnique, childUnique) + if (pinIgnoresNulls == null) emptySet() else setOf(childPin)
+                assertCatalog(provider, directory, installed)
+                provider.withSession { s ->
+                    s.withTx {
+                        for ((i, owner) in listOf("ComparisonChild", "ComparisonLeaf", "ComparisonLeaf",
+                            "ComparisonSibling", "ComparisonRoot").withIndex()) {
+                            s.activeTransaction.newVertex(owner).apply {
+                                setProperty("root_key", i + 1)
+                                if (i < 3) setProperty("child_key", 10 * (i + 1))
+                                if (i != 2) setProperty("bucket_key", 7)
+                                setProperty("incidental", 100 + i)
+                            }
+                        }
+                    }
+                    catalog to s.withTx(::rows)
+                }
+            }
+
+            withStore(directory, autoIndex = false, allowLegacy = false) { provider, _ ->
+                val autoIndex = provider.autoIndexSimpleProperties
+                assertFalse(autoIndex)
+                val plans = mapOf(
+                    "live" to planLiveDeclarationIndexes(nodes, autoIndex, pin).lowerPhysicalIndexes(),
+                    "captured" to captured.planIndexes(autoIndex).lowerPhysicalIndexes()
+                )
+                provider.withSession { s ->
+                    s.beginReadOnly()
+                    val tx = s.activeTransaction
+                    val manager = s.sharedContext.indexManager
+                    val rootScope = listOf("ComparisonRoot", "ComparisonChild", "ComparisonLeaf", "ComparisonSibling")
+                    val childScope = listOf("ComparisonChild", "ComparisonLeaf")
+                    fun verifyIndex(
+                        name: String, kind: String, field: String, scope: List<String>,
+                        ignoresNulls: Boolean, lookups: Map<Int?, List<Int>>
+                    ) {
+                        val index = checkNotNull(manager.getIndex(s, name)) { name }
+                        assertEquals(scope.first(), index.definition.className, name)
+                        assertEquals(listOf(field), index.definition.fieldsToIndex, name)
+                        assertEquals(listOf(PropertyTypeInternal.INTEGER), index.definition.types.toList(), name)
+                        assertEquals(kind, index.type, name)
+                        assertEquals(ignoresNulls, index.definition.isNullValuesIgnored, name)
+                        val expectedCollections = scope.flatMap { owner ->
+                            s.schema.getClass(owner).collectionIds.map { checkNotNull(s.getCollectionNameById(it)) }
+                        }.toSet()
+                        assertEquals(expectedCollections, index.collections, name)
+                        for ((key, rowKeys) in lookups) {
+                            val expected = rowKeys.map { committedRows.getValue(it).first }.toSet()
+                            assertEquals(expected, index.getRids(s, key).use { it.toList().toSet() }, "$name key=$key")
+                        }
+                    }
+                    fun verifyUnchanged() {
+                        assertEquals(seededCatalog, indexSnapshot(s))
+                        assertEquals(committedRows, rows(s))
+                        verifyIndex(rootUnique, "UNIQUE", "root_key", rootScope, false,
+                            (1..5).associate { it to listOf(it) })
+                        verifyIndex(childUnique, "UNIQUE", "child_key", childScope, false,
+                            (1..3).associate { it * 10 to listOf(it) })
+                        if (pinIgnoresNulls == null) {
+                            assertNull(manager.getIndex(s, childPin))
+                        } else {
+                            verifyIndex(childPin, "NOTUNIQUE", "bucket_key", childScope, pinIgnoresNulls,
+                                mapOf(7 to listOf(1, 2), null to if (pinIgnoresNulls) emptyList() else listOf(3)))
+                        }
+                    }
+                    try {
+                        assertEquals(listOf(listOf(10, 7, 100), listOf(20, 7, 101), listOf(30, null, 102),
+                            listOf(null, 7, 103), listOf(null, 7, 104)), (1..5).map { committedRows.getValue(it).second })
+                        verifyUnchanged()
+                        val status = tx.status
+                        val version = tx.mutationVersion
+                        for ((route, plan) in plans) {
+                            assertEquals(3, plan.size, route)
+                            assertEquals(mapOf<String?, List<String?>>(
+                                rootUnique to listOf("root_key"), childUnique to listOf("child_key"),
+                                childPin to listOf("bucket_key")
+                            ), plan.associate { it.name to it.keys }, route)
+                            val pinPlan = plan.single { it.name == childPin }
+                            assertEquals("ComparisonChild", pinPlan.backing.owner, route)
+                            assertFalse(pinPlan.backing.unique, route)
+                            assertEquals(ModelIndexOrigin.EXPLICIT, pinPlan.coverage.single().origin, route)
+                            val results = s.comparePhysicalIndexes(plan)
+                            assertEquals(plan, results.map { it.planned }, route)
+                            assertEquals(mapOf<String?, PhysicalIndexStatus>(
+                                rootUnique to COMPATIBLE, childUnique to COMPATIBLE, childPin to pinStatus
+                            ), results.associate { it.planned.name to it.status }, "$route: $results")
+                            assertSame(tx, s.activeTransaction, route)
+                            assertEquals(status, tx.status, route)
+                            assertEquals(version, tx.mutationVersion, route)
+                            verifyUnchanged()
+                        }
+                    } finally {
+                        s.activeTransactionOrNull?.rollback()
+                    }
+                }
+            }
+        }
+
+    open class OptionalIndexParent(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<OptionalIndexParent>("IndexParent", storeContainer = PreparationNoStore)
+        val code by xdIntProp()
+    }
+
+    open class OptionalIndexChild(entity: Entity) : OptionalIndexParent(entity) {
+        companion object : XdNaturalEntityType<OptionalIndexChild>("IndexChild", storeContainer = PreparationNoStore) {
+            override val compositeIndices = listOf(listOf(OptionalIndexChild::code))
+        }
+    }
+
+    class OptionalIndexGrandchild(entity: Entity) : OptionalIndexChild(entity) {
+        companion object : XdNaturalEntityType<OptionalIndexGrandchild>("IndexGrandchild", storeContainer = PreparationNoStore)
+    }
+
+    class OptionalIndexSibling(entity: Entity) : OptionalIndexParent(entity) {
+        companion object : XdNaturalEntityType<OptionalIndexSibling>("IndexSibling", storeContainer = PreparationNoStore)
+    }
+
+    @Test
+    fun liveInheritedOptionalScalarBuild() = verifyInheritedOptionalScalarBuild("live", false)
+
+    @Test
+    fun detachedInheritedOptionalScalarBuild() = verifyInheritedOptionalScalarBuild("detached", true)
+
+    private fun verifyInheritedOptionalScalarBuild(route: String, detached: Boolean) {
+        val parent = "IndexParent"
+        val child = "IndexChild"
+        val grandchild = "IndexGrandchild"
+        val sibling = "IndexSibling"
+        val parentIndex = "IndexParent_code"
+        val childIndex = "IndexChild_code_unique"
+        val names = setOf(parentIndex, childIndex)
+        lateinit var plan: List<PhysicalIndexDefinition>
+        lateinit var control: List<PhysicalIndexDefinition>
+        withPreparationHierarchy {
+            XdModel.registerNodes(OptionalIndexParent, OptionalIndexChild, OptionalIndexGrandchild, OptionalIndexSibling)
+            val nodes = XdModel.hierarchy
+            val keys = OptionalIndexChild.compositeIndices.single().map { it.name }.toTypedArray()
+            val fact = INDEXES.at(nodes.getValue(child), ExplicitIndexFacts(keys))
+            val capture = if (detached) XdModel.captureModelDeclarations(null, fact).also { nodes.clear() } else null
+            fun lower(autoIndex: Boolean) = (capture?.planIndexes(autoIndex)
+                ?: planLiveDeclarationIndexes(nodes, autoIndex, fact)).lowerPhysicalIndexes()
+            plan = lower(true)
+            control = lower(false)
+        }
+
+        val directory = "optional-inherited-$route"
+        fun rows(s: DatabaseSessionEmbedded) = s.activeTransaction.query("select from $parent").use { result ->
+            result.vertexStream().toList().associate { it.identity to it.getProperty<Int>("code") }
+        }
+        fun insert(s: DatabaseSessionEmbedded, owner: String, code: Int? = null) {
+            val row = s.activeTransaction.newVertex(owner)
+            if (code != null) row.setProperty("code", code)
+        }
+
+        val verify: (DatabaseSessionEmbedded) -> Unit = withStore(directory) { provider, _ ->
+            provider.withSession { s ->
+                s.withTx {
+                    val base = s.schema.createVertexClass(parent)
+                    val branch = s.schema.createClass(child, base)
+                    s.schema.createClass(grandchild, branch)
+                    s.schema.createClass(sibling, base)
+                    base.createProperty("code", PropertyType.INTEGER)
+                }
+                s.withTx {
+                    insert(s, child, 41)
+                    insert(s, grandchild, 42)
+                }
+                val seeds = s.withTx(::rows)
+                assertEquals(listOf(41, 42), seeds.values.filterNotNull().sorted())
+                s.withTx {
+                    val compared = s.comparePhysicalIndexes(plan)
+                    assertEquals(mapOf<String?, PhysicalIndexStatus>(
+                        parentIndex to CONFIRMED_MISSING, childIndex to CONFIRMED_MISSING
+                    ), compared.associate { it.planned.name to it.status }, "$route: $compared")
+                    assertEquals(listOf(CONFIRMED_MISSING), s.comparePhysicalIndexes(control).map { it.status })
+                }
+                assertEquals(listOf(parentIndex, childIndex), plan.map { it.name })
+                assertEquals(listOf(childIndex), control.map { it.name })
+                for (definition in plan + control) {
+                    val branch = definition.name == childIndex
+                    assertEquals(if (branch) child else parent, definition.backing.owner)
+                    assertEquals(branch, definition.backing.unique)
+                    assertTrue(definition.backing.includesNulls)
+                    assertEquals(listOf("code"), definition.keys)
+                    val field = definition.backing.fields.single()
+                    assertEquals(DeclarationPropertyId(parent, "code"), field.declaration)
+                    assertEquals(true, field.optional)
+                }
+
+                val before = s.withTx { indexSnapshot(s) }
+                s.buildFixtureScalarIndexes(plan, names, emptySet())
+                val built = s.withTx { indexSnapshot(s) }
+                assertEquals(names, built.keys - before.keys)
+                assertEquals(before, built - names)
+                for ((owner, code) in listOf(parent to 41, sibling to 42)) {
+                    s.withTx {
+                        insert(s, owner)
+                        insert(s, owner, code)
+                    }
+                }
+                for ((owner, code) in listOf(child to 42, grandchild to 41)) {
+                    val duplicate = assertFailsWith<RecordDuplicatedException> { s.withTx { insert(s, owner, code) } }
+                    assertEquals(childIndex, duplicate.indexName)
+                    assertEquals(code, duplicate.key)
+                }
+                val committed = s.withTx(::rows)
+                assertEquals(mapOf<Int?, Int>(null to 2, 41 to 2, 42 to 2), committed.values.groupingBy { it }.eachCount())
+                assertEquals(seeds, committed.filterKeys { it in seeds })
+
+                fun checkContents(s: DatabaseSessionEmbedded) {
+                    s.verifyFixtureScalarIndexes(plan, names)
+                    s.withTx {
+                        assertEquals(committed, rows(s))
+                        assertEquals(built, indexSnapshot(s))
+                        assertEquals(listOf(COMPATIBLE, COMPATIBLE), s.comparePhysicalIndexes(plan).map { it.status })
+                        val scopes = mapOf(parentIndex to listOf(parent, child, grandchild, sibling),
+                            childIndex to listOf(child, grandchild))
+                        for ((name, scope) in scopes) {
+                            val index = checkNotNull(s.sharedContext.indexManager.getIndex(s, name))
+                            val expected = if (name == parentIndex) committed else seeds
+                            assertEquals(scope.flatMap { owner ->
+                                s.schema.getClass(owner).collectionIds.map { checkNotNull(s.getCollectionNameById(it)) }
+                            }.toSet(), index.collections, name)
+                            for (key in listOf(null, 41, 42, 99)) {
+                                val ids = expected.filterValues { it == key }.keys
+                                val found = index.getRids(s, key).use { it.toList() }
+                                assertEquals(ids.size, found.size, "$name key=$key")
+                                assertEquals(ids, found.toSet(), "$name key=$key")
+                            }
+                        }
+                    }
+                }
+                checkContents(s)
+                ::checkContents
+            }
+        }
+        withStore(directory) { provider, _ -> provider.withSession { verify(it) } }
+    }
+
+    @Test
+    fun livePopulatedDeclarationBuild() = verifyPopulatedDeclarationBuild("live", false, true)
+
+    @Test
+    fun liveDescendantOnlyDeclarationBuild() = verifyPopulatedDeclarationBuild("live", false, false)
+
+    @Test
+    fun detachedPopulatedDeclarationBuild() = verifyPopulatedDeclarationBuild("detached", true, true)
+
+    @Test
+    fun detachedDescendantOnlyDeclarationBuild() = verifyPopulatedDeclarationBuild("detached", true, false)
+
+    private fun verifyPopulatedDeclarationBuild(route: String, detached: Boolean, ownerRows: Boolean) {
+        val directory = "declaration-build-$route-ownerRows-$ownerRows"
+        val root = "ComparisonRoot"
+        val child = "ComparisonChild"
+        val leaf = "ComparisonLeaf"
+        val sibling = "ComparisonSibling"
+        val rootUnique = "ComparisonRoot_root_key_unique"
+        val childUnique = "ComparisonChild_child_key_unique"
+        val childPin = "ComparisonChild_bucket_key"
+        val childScope = listOf(child, leaf)
+        val owners = mapOf(1 to child, 2 to leaf, 3 to leaf, 4 to sibling, 5 to root, 6 to sibling)
+            .filterKeys { ownerRows || it != 1 }
+        val buckets = mapOf(1 to 7, 2 to 7, 3 to null, 4 to 7, 5 to 7, 6 to null)
+        val duplicateKeys = mapOf(1 to 10, 2 to 20, 3 to 20)
+        fun rows(s: DatabaseSessionEmbedded) = s.activeTransaction.query("select from ComparisonRoot").use { result ->
+            result.vertexStream().toList().associate { row ->
+                checkNotNull(row.getProperty<Int>("root_key")) to
+                    (row.identity to listOf(row.getProperty<Int>("child_key"), row.getProperty<Int>("bucket_key")))
+            }
+        }
+
+        val defaultFallback = YTDBDatabaseParams.builder().build().allowNonTransactionalIndexFallback
+        assertTrue(defaultFallback)
+        val (plan, before, committed) = withStore(directory, autoIndex = false, allowLegacy = defaultFallback) { provider, _ ->
+            val autoIndex = provider.autoIndexSimpleProperties
+            assertFalse(autoIndex)
+            lateinit var plan: List<PhysicalIndexDefinition>
+            withPreparationHierarchy {
+                XdModel.registerNodes(ComparisonRoot, ComparisonChild, ComparisonLeaf, ComparisonSibling)
+                val nodes = XdModel.hierarchy
+                val node = nodes.getValue(child)
+                val pin = INHERITED_SCALAR_INDEXES.at(node,
+                    InheritedScalarBindings(nodes).resolveIndexFacts(node, ComparisonChild.nonUniqueIndexedProperties))
+                val modelPlan = if (detached) XdModel.captureModelDeclarations(null, pin).planIndexes(autoIndex)
+                    else planLiveDeclarationIndexes(nodes, autoIndex, pin)
+                // Attempt the pin first so the unique failure tests a surviving phase build.
+                plan = modelPlan.lowerPhysicalIndexes().sortedBy { it.name != childPin }
+            }
+            provider.withSession { s ->
+                s.withTx {
+                    val base = s.schema.createVertexClass(root)
+                    val branch = s.schema.createClass(child, base)
+                    s.schema.createClass(leaf, branch)
+                    s.schema.createClass(sibling, base)
+                    base.createProperty("root_key", PropertyType.INTEGER).setMandatory(true).setNotNull(true)
+                    base.createProperty("bucket_key", PropertyType.INTEGER)
+                    branch.createProperty("child_key", PropertyType.INTEGER).setMandatory(true).setNotNull(true)
+                }
+            }
+            val catalog = seedIndex(provider, root, rootUnique, "UNIQUE", listOf("root_key"),
+                mapOf("ignoreNullValues" to false))
+            val committed = provider.withSession { s ->
+                s.withTx {
+                    for ((key, owner) in owners) {
+                        s.activeTransaction.newVertex(owner).apply {
+                            setProperty("root_key", key)
+                            duplicateKeys[key]?.let { setProperty("child_key", it) }
+                            buckets[key]?.let { setProperty("bucket_key", it) }
+                        }
+                    }
+                }
+                s.withTx(::rows)
+            }
+            Triple(plan, catalog, committed)
+        }
+        assertEquals(3, plan.size)
+        assertEquals(mapOf<String?, List<String?>>(
+            rootUnique to listOf("root_key"), childUnique to listOf("child_key"), childPin to listOf("bucket_key")
+        ), plan.associate { it.name to it.keys })
+        val pin = plan.single { it.name == childPin }
+        val requiredUnique = plan.single { it.name == childUnique }
+        assertEquals(child, pin.backing.owner)
+        assertFalse(pin.backing.unique)
+        assertEquals(ModelIndexOrigin.EXPLICIT, pin.coverage.single().origin)
+        assertEquals(child, requiredUnique.backing.owner)
+        assertTrue(requiredUnique.backing.unique)
+
+        val names = plan.mapTo(linkedSetOf()) { checkNotNull(it.name) }
+        fun verify(provider: YTDBDatabaseProvider, installed: Set<String>, corrected: Boolean = false) =
+            provider.withSession { s ->
+                s.verifyFixtureScalarIndexes(plan, installed + rootUnique)
+                assertFalse(provider.autoIndexSimpleProperties)
+                assertFalse(s.storage.contextConfiguration.getValueAsBoolean(GlobalConfiguration.INDEX_IGNORE_NULL_VALUES_DEFAULT))
+                s.withTx {
+                    assertEquals(before.keys + installed, s.schema.indexes.toSet())
+                    val keys = if (corrected) duplicateKeys + (3 to 30) else duplicateKeys
+                    assertEquals(owners.keys, committed.keys)
+                    assertEquals(owners.keys.associateWith { key ->
+                        committed.getValue(key).first to listOf(keys[key], buckets[key])
+                    }, rows(s))
+                    for (owner in listOf(root, child, leaf, sibling)) {
+                        val count = owners.values.count { it == owner }.toLong()
+                        assertEquals(count, s.countCollectionElements(s.schema.getClass(owner).collectionIds, false), owner)
+                    }
+                    val comparison = s.comparePhysicalIndexes(plan)
+                    assertEquals(plan, comparison.map { it.planned })
+                    assertEquals(mapOf<String?, PhysicalIndexStatus>(
+                        rootUnique to COMPATIBLE,
+                        childPin to if (childPin in installed) COMPATIBLE else CONFIRMED_MISSING,
+                        childUnique to if (childUnique in installed) COMPATIBLE else CONFIRMED_MISSING
+                    ), comparison.associate { it.planned.name to it.status }, "$directory: $comparison")
+                    val manager = s.sharedContext.indexManager
+                    fun index(name: String, field: String, kind: String, scope: List<String>, lookups: Map<Int?, List<Int>>) {
+                        val index = checkNotNull(manager.getIndex(s, name)) { name }
+                        assertEquals(scope.first(), index.definition.className, name)
+                        assertEquals(listOf(field), index.definition.fieldsToIndex, name)
+                        assertEquals(listOf(PropertyTypeInternal.INTEGER), index.definition.types.toList(), name)
+                        assertEquals(kind, index.type, name)
+                        assertFalse(index.definition.isNullValuesIgnored, name)
+                        assertEquals(scope.flatMap { owner ->
+                            s.schema.getClass(owner).collectionIds.map { checkNotNull(s.getCollectionNameById(it)) }
+                        }.toSet(), index.collections, name)
+                        for ((key, ids) in lookups) {
+                            val expected = ids.map { committed.getValue(it).first }
+                            val actual = index.getRids(s, key).use { it.toList() }
+                            assertEquals(expected.size, actual.size, "$name key=$key")
+                            assertEquals(expected.toSet(), actual.toSet(), "$name key=$key")
+                        }
+                    }
+                    index(rootUnique, "root_key", "UNIQUE", listOf(root, child, leaf, sibling),
+                        owners.keys.associate { (it as Int?) to listOf(it) })
+                    if (childPin in installed) {
+                        index(childPin, "bucket_key", "NOTUNIQUE", childScope,
+                            mapOf(7 to if (ownerRows) listOf(1, 2) else listOf(2), null to listOf(3)))
+                    } else assertNull(manager.getIndex(s, childPin))
+                    if (childUnique in installed) {
+                        index(childUnique, "child_key", "UNIQUE", childScope,
+                            mapOf(10 to if (ownerRows) listOf(1) else emptyList(), 20 to listOf(2), 30 to listOf(3),
+                                null to emptyList()))
+                    } else assertNull(manager.getIndex(s, childUnique))
+                    indexSnapshot(s).also { assertEquals(before, it - installed) }
+                }
+            }
+
+        withStore(directory, autoIndex = false, allowLegacy = false) { provider, _ ->
+            assertFalse(provider.allowNonTransactionalIndexFallback)
+            var creationReturned = false
+            val error = assertFailsWith<IndexException> {
+                provider.withSession { s ->
+                    val tx = s.begin()
+                    try {
+                        assertTrue(s.applyFixtureStartupIndexes(
+                            plan, setOf(childPin), provider.allowNonTransactionalIndexFallback
+                        ).isEmpty())
+                        creationReturned = true
+                        tx.commit()
+                    } finally {
+                        if (s.isTxActive) tx.rollback()
+                    }
+                }
+            }
+            assertTrue(creationReturned, "Strict creation must return before commit rejects it")
+            assertTrue(error.message.orEmpty().contains("YTDB-1064") && error.message.orEmpty().contains("'$childPin'"))
+            println("$directory strict commit: ${error.message}")
+            assertEquals(before, verify(provider, emptySet()))
+        }
+
+        fun buildWithFallback(provider: YTDBDatabaseProvider, expectedTail: Set<String>) = provider.withSession { s ->
+            val tail = s.withTx {
+                s.applyFixtureStartupIndexes(
+                    plan, names, provider.allowNonTransactionalIndexFallback
+                )
+            }
+            assertEquals(expectedTail, tail)
+            s.buildFixtureScalarIndexes(plan, selected = tail, requiredInstalled = names - tail)
+        }
+
+        var surviving = before
+        repeat(2) { attempt ->
+            withStore(directory, autoIndex = false, allowLegacy = defaultFallback) { provider, _ ->
+                assertTrue(provider.allowNonTransactionalIndexFallback)
+                assertEquals(surviving, verify(provider, if (attempt == 0) emptySet() else setOf(childPin)))
+                val error = assertFailsWith<RecordDuplicatedException> {
+                    buildWithFallback(provider, if (attempt == 0) setOf(childPin, childUnique) else setOf(childUnique))
+                }
+                assertEquals(childUnique, error.indexName)
+                assertEquals(20, error.key)
+                assertTrue(error.suppressed.isEmpty())
+                val actual = verify(provider, setOf(childPin))
+                if (attempt == 0) surviving = actual else assertEquals(surviving, actual)
+                val pinId = actual.getValue(childPin).first
+                println("$directory fallback attempt=${attempt + 1}: ${error.indexName}, key=${error.key}, pin ID=$pinId")
+            }
+        }
+        val built = withStore(directory, autoIndex = false, allowLegacy = defaultFallback) { provider, _ ->
+            assertEquals(surviving, verify(provider, setOf(childPin)))
+            provider.withSession { s ->
+                s.withTx { s.activeTransaction.command("update ComparisonLeaf set child_key = 30 where root_key = 3") }
+            }
+            buildWithFallback(provider, setOf(childUnique))
+            verify(provider, setOf(childPin, childUnique), corrected = true).also {
+                assertEquals(surviving, it - childUnique)
+            }
+        }
+        withStore(directory, autoIndex = false, allowLegacy = false) { provider, _ ->
+            assertEquals(built, verify(provider, setOf(childPin, childUnique), corrected = true))
+            println("$directory reopened: pin ID=${built.getValue(childPin).first}, unique ID=${built.getValue(childUnique).first}")
         }
     }
 
@@ -669,7 +1207,7 @@ class InheritedIndexSchemaTest {
             PinChild.nonUniqueIndexedProperties = listOf(reference)
             val work = observeWork(store)
             assertTrue(assertFailsWith<RuntimeException> { initialize(store) }.message.orEmpty().contains(message))
-            work.assertNoBuildOrBackfill()
+            work.assertNoBuild()
             assertTrue(work.active.isEmpty())
             if (reference == PinRoot::ridAlias) provider.withSession { session ->
                 val field = session.schema.getClass("PinChild").getProperty("@rid")
@@ -695,7 +1233,7 @@ class InheritedIndexSchemaTest {
                     initialize(store)
                 } else assertTrue(assertFailsWith<IllegalStateException> { initialize(store) }
                     .message.orEmpty().contains("Cannot bind explicit index '$name'"))
-                work.assertNoBuildOrBackfill()
+                work.assertNoBuild()
                 assertEquals(seed, indexSnapshot(provider))
             }
         }
@@ -718,7 +1256,7 @@ class InheritedIndexSchemaTest {
                 val work = observeWork(store)
                 assertEquals("Conflicting planned index requests for '$pinName'",
                     assertFailsWith<IllegalStateException> { initialize(store) }.message)
-                work.assertNoBuildOrBackfill()
+                work.assertNoBuild()
                 assertEquals(before, indexSnapshot(provider))
             }
         }
@@ -727,7 +1265,7 @@ class InheritedIndexSchemaTest {
     open class LateRoot(entity: Entity) : XdEntity(entity) {
         companion object : XdNaturalEntityType<LateRoot>()
         var endpoint by xdNullableProp<LateRoot, Int>(dbName = "link_in_out_unique", indexed = true)
-        var pair by xdNullableProp<LateRoot, Int>(dbName = "a_targetEntityId_b_targetEntityId_unique", indexed = false)
+        var pair by xdNullableProp<LateRoot, Int>(dbName = "out_a_link_out_b_link_unique", indexed = false)
     }
 
     class LateChild(entity: Entity) : LateRoot(entity) {
@@ -759,7 +1297,7 @@ class InheritedIndexSchemaTest {
                 val work = observeWork(store)
                 assertTrue(assertFailsWith<IllegalArgumentException> { initialize(store) }
                     .message.orEmpty().contains("expected an unambiguous inherited scalar"))
-                work.assertNoBuildOrBackfill()
+                work.assertNoBuild()
                 assertCatalog(provider, child.entityType, emptySet())
             }
         }
@@ -799,7 +1337,7 @@ class InheritedIndexSchemaTest {
     }
 
     private val endpointIndex = "Back_link_in_out_unique"
-    private val compositeIndex = "Back_a_targetEntityId_b_targetEntityId_unique"
+    private val compositeIndex = "Back_out_a_link_out_b_link_unique"
 
     private fun withLateModel(block: () -> Unit) = withModel(LateChild, controls = emptyList(), block = block)
 
@@ -827,7 +1365,7 @@ class InheritedIndexSchemaTest {
             assertFailsWith<IllegalStateException>(block = block).message)
 
     @Test
-    fun rejectsDirectedAndWholeBatchBeforeBuildOrBackfill() = withLateModel {
+    fun rejectsDirectedAndWholeBatchBeforeBuild() = withLateModel {
         for (legacy in listOf(false, true)) for (batch in listOf("directed", "batch", "body")) {
             withStore("late-$legacy-$batch", autoIndex = batch == "directed", allowLegacy = legacy) { provider, store ->
                 initialize(store)
@@ -850,7 +1388,7 @@ class InheritedIndexSchemaTest {
                     }
                 }
                 assertEquals(endpointIndex to true, work.lookups.single { it.second })
-                work.assertNoBuildOrBackfill()
+                work.assertNoBuild()
                 assertEquals(before, lateState(provider))
             }
         }
@@ -864,16 +1402,16 @@ class InheritedIndexSchemaTest {
                 val model = store.modelMetaData as YTDBModelMetaData
                 val edge = if (composite) provider.withSession { session ->
                     model.getOrCreateEdgeClass(session, "a", "Back", "Back")
-                    val ids = session.withTx {
-                        val source = it.activeTransaction.newVertex("Back").apply { setProperty("localEntityId", 1L) }
-                        val target = it.activeTransaction.newVertex("Back").apply { setProperty("localEntityId", 2L) }
-                        source.addEdge(target, "a_link")
-                        source.identity to target.identity
+                    val (source, target, added) = session.withTx {
+                        val from = it.activeTransaction.newVertex("Back").apply { setProperty("localEntityId", 1L) }
+                        val to = it.activeTransaction.newVertex("Back").apply { setProperty("localEntityId", 2L) }
+                        Triple(from, to, from.addEdge(to, "a_link"))
                     }
-                    assertTrue("a_link_in_out_unique" in indexSnapshot(session))
+                    val stock = indexSnapshot(session).getValue("a_link_in_out_unique")
                     model.composite("a", "b")
-                    ids
+                    Triple(source.identity, target.identity, added.identity) to stock
                 } else null
+                val beforeConflict = indexSnapshot(provider)
                 val work = observeWork(store)
                 val rejected = if (composite) "b" else "Back"
                 val hit = if (composite) compositeIndex else endpointIndex
@@ -881,19 +1419,30 @@ class InheritedIndexSchemaTest {
                     model.link("a", rejected, if (composite) AssociationType.Undirected else AssociationType.Aggregation)
                 }
                 assertEquals(hit to true, work.lookups.single { it.second })
-                assertEquals(if (composite && legacy) emptyList() else listOf("a_link_in_out_unique"), work.builds)
-                assertEquals(if (composite) listOf(mapOf("Back" to setOf("a"))) else emptyList(), work.backfills)
+                val stockName = "a_link_in_out_unique"
+                if (edge == null) assertEquals(listOf(stockName), work.builds)
+                else assertTrue(work.builds.all { it == stockName })
                 val (schema, catalog) = lateState(provider)
                 assertTrue("a_link" in schema)
                 assertFalse("${rejected}_link" in schema)
-                assertTrue("a_link_in_out_unique" in catalog)
-                assertFalse("b_targetEntityId" in schema.getValue("Back"))
+                assertEquals(beforeConflict - stockName, catalog - stockName)
+                assertTrue(stockName in catalog)
+                val fields = schema.getValue("Back")
+                assertTrue("out_a_link" in fields && "in_a_link" in fields)
+                assertFalse("out_${rejected}_link" in fields || "in_${rejected}_link" in fields)
                 if (edge != null) provider.withSession { session ->
-                    assertTrue("a_targetEntityId" in schema.getValue("Back"))
+                    val (identity, originalStock) = edge
+                    val (source, target, rid) = identity
+                    assertEquals(originalStock, catalog.getValue(stockName))
                     session.withTx {
-                        val bag = it.activeTransaction.loadVertex(edge.first).getTargetLocalEntityIds("a")
-                        assertEquals(1, bag.size())
-                        assertTrue(bag.contains(edge.second))
+                        val from = it.activeTransaction.loadVertex(source) as VertexEntityImpl
+                        val to = it.activeTransaction.loadVertex(target) as VertexEntityImpl
+                        val forward = checkNotNull(from.bag("out_a_link")).iterator().asSequence().single()
+                        val incoming = checkNotNull(to.bag("in_a_link")).iterator().asSequence().single()
+                        assertEquals(rid to target, forward.primaryRid() to forward.secondaryRid())
+                        assertEquals(rid to source, incoming.primaryRid() to incoming.secondaryRid())
+                        assertEquals(rid, it.activeTransaction.loadEdge(rid).identity)
+                        assertNativeEntries(it, "a_link", stockName, listOf("in", "out"), mapOf(CompositeKey(target, source) to rid))
                     }
                 }
             }
@@ -908,7 +1457,7 @@ class InheritedIndexSchemaTest {
                 model.composite("a", "b", "missing")
                 for (i in 1..4) model.link("miss$i")
                 model.batchAssociations { model.link("mixed"); model.link("a", "b") }
-                model.composite("c", "d")
+                model.composite("d", "c")
                 model.link("c", "d")
                 expectAssociationConflict(endpointIndex) { model.link("Back") }
                 model.link("BACK")
@@ -919,9 +1468,43 @@ class InheritedIndexSchemaTest {
                 assertFalse("Back_link" in schema)
                 assertTrue(listOf("BACK_link_in_out_unique", "mixed_link_in_out_unique",
                     "a_link_in_out_unique", "b_link_in_out_unique",
-                    "Back_c_targetEntityId_d_targetEntityId_unique").all { it in catalog })
+                    "Back_out_c_link_out_d_link_unique").all { it in catalog })
                 assertEquals(before.getValue(compositeIndex), catalog.getValue(compositeIndex))
+                provider.withSession { session ->
+                    val rows = session.withTx {
+                        val entities = List(3) { n ->
+                            it.activeTransaction.newVertex("Back").apply { setProperty("localEntityId", n.toLong()) }
+                        }
+                        for ((n, source) in entities.withIndex()) {
+                            val target = entities[(n + 1) % entities.size]
+                            source.addEdge(target, "c_link")
+                            target.addEdge(source, "d_link")
+                        }
+                        entities
+                    }.map { it.identity }
+                    session.withTx {
+                        val expected = rows.withIndex().associate { (n, source) ->
+                            CompositeKey(rows[(n + rows.lastIndex) % rows.size], rows[(n + 1) % rows.size]) to source
+                        }
+                        assertNativeEntries(it, "Back", "Back_out_c_link_out_d_link_unique",
+                            listOf("out_d_link by value", "out_c_link by value"), expected)
+                    }
+                }
             }
+        }
+    }
+
+    private fun assertNativeEntries(
+        session: DatabaseSessionEmbedded, owner: String, name: String, fields: List<String>, expected: Map<CompositeKey, RID>,
+    ) {
+        val index = checkNotNull(session.sharedContext.indexManager.getIndex(session, name))
+        assertEquals(owner, index.definition.className, name)
+        assertEquals(fields, index.definition.fieldsToIndex, name)
+        val rows = index.stream(session).use { it.map { entry -> entry.first to entry.second }.toList() }
+        assertEquals(expected.size, rows.size, name)
+        assertEquals(expected.map { (key, rid) -> key to rid }.toSet(), rows.toSet(), name)
+        for ((key, rid) in expected) {
+            assertEquals(listOf(rid), index.getRids(session, key).use { it.toList() }, "$name key=$key")
         }
     }
 
@@ -1019,7 +1602,7 @@ class InheritedIndexSchemaTest {
             assertEquals(endpointIndex, hit.indexName)
             val requests = SchemaApplicationResult(linkedMapOf(
                 miss.ownerVertexName to setOf(miss), hit.ownerVertexName to setOf(hit)
-            ), emptyMap())
+            ))
             for (size in listOf(0, 1, 128)) {
                 val names = if (size == 0) emptySet() else (1 until size).map { "untouched$it" }.toSet() + endpointIndex
                 val probes = mutableListOf<String>()
@@ -1218,7 +1801,7 @@ class InheritedIndexSchemaTest {
 
         var target by xdLink0_1(IndexRoot, "b")
         var z by xdIntProp()
-        var scalar by xdIntProp(dbName = "b_targetEntityId_z_unique")
+        var scalar by xdIntProp(dbName = "out_b_link_z_unique")
     }
 
     class MixedIndexes(entity: Entity) : XdEntity(entity) {
@@ -2374,36 +2957,42 @@ class InheritedIndexSchemaTest {
     @Test
     fun completeBatchCollisions() {
         for ((type, shared, fields) in listOf(
-            Triple(ScalarCollision, "a_b_unique", setOf("a", "b")),
-            Triple(LinkCollision, "b_targetEntityId_z_unique", setOf("b_targetEntityId", "z"))
+            Triple(ScalarCollision, "a_b_unique", listOf("a", "b")),
+            Triple(LinkCollision, "out_b_link_z_unique", listOf("z", "out_b_link by value"))
         )) withModel(type, *if (type == LinkCollision) arrayOf(IndexRoot) else emptyArray()) {
             val name = "${type.entityType}_$shared"
+            // A link and a scalar requesting the same name conflict even with an empty catalog.
+            fun assertPlanConflict(attempt: () -> Unit) {
+                val failure = assertFailsWith<IllegalStateException>(block = attempt)
+                assertTrue(failure.message.orEmpty().contains(name))
+            }
             val seed = withStore("${type.entityType}-seed") { provider, store ->
                 interruptAfterDdl(store, provider)
                 seedIndex(provider, type.entityType, name, "NOTUNIQUE", listOf(shared))
             }
             for (allowLegacy in listOf(false, true)) {
                 withStore("${type.entityType}-seed", allowLegacy = allowLegacy) { provider, store ->
-                    assertStartupConflict(name, "kind requested UNIQUE, installed NOTUNIQUE") { initialize(store) }
+                    if (type == LinkCollision) assertPlanConflict { initialize(store) }
+                    else assertStartupConflict(name, "kind requested UNIQUE, installed NOTUNIQUE") { initialize(store) }
                     assertEquals(seed, indexSnapshot(provider))
                 }
                 fun absent(candidate: Boolean) = withStore(
                     "${type.entityType}-$allowLegacy-$candidate", allowLegacy = allowLegacy
                 ) { provider, store ->
                     println("collision start $name fallback=$allowLegacy candidate=$candidate")
-                    val failure = assertFailsWith<IndexException> {
-                        initialize(store, provider, candidate)
+                    if (type == LinkCollision) assertPlanConflict { initialize(store, provider, candidate) }
+                    else {
+                        val failure = assertFailsWith<IndexException> { initialize(store, provider, candidate) }
+                        assertTrue(failure.message.orEmpty().contains(name))
                     }
-                    assertTrue(failure.message.orEmpty().contains(name))
                     assertCatalog(provider, "collision rollback", emptySet())
-                    println("collision end $name fallback=$allowLegacy candidate=$candidate failure=$failure")
                 }
                 absent(false)
                 absent(true)
             }
             withStore("${type.entityType}-noncollision", autoIndex = false) { provider, store ->
                 initialize(store, provider, candidate = true)
-                assertEquals(fields, indexSnapshot(provider).getValue(name).second.toSet())
+                assertEquals(fields, indexSnapshot(provider).getValue(name).second)
                 inventory(provider, "noncollision permits reduction", reduced)
             }
         }
@@ -2928,7 +3517,7 @@ class InheritedIndexSchemaTest {
                 insertScalar(it, scalarValues(1, false, "Beta"), 1)
                 insertScalar(it, scalarValues(2, true, "Gamma") + ("intKey" to 1), 2)
                 it.withTx { tx ->
-                    val plan = tx.planIndexCreation(tx.applySchema(store.modelMetaData, true))
+                    val plan = tx.planIndexCreation(tx.applySchema(checkNotNull(store.modelMetaData), true))
                     listOf(true to plan.transactional, false to plan.nonTransactional).map { (transactional, bucket) ->
                         transactional to bucket.values.flatten().map { it.indexName }.filterNot { it in omissions }
                     }
@@ -3067,11 +3656,12 @@ class InheritedIndexSchemaTest {
     ): T = openStore(path, name, autoIndex = true, allowLegacy = allowLegacy, createOnly = true).use { (provider, store) ->
         val work = observeWork(store)
         val init = Class.forName("kotlinx.dnq.util.DNQMetaDataUtilKt").getDeclaredMethod(
-            "initMetaData", Map::class.java, TransientEntityStoreImpl::class.java, Function0::class.java
+            "initMetaData", Map::class.java, TransientEntityStoreImpl::class.java, Function0::class.java,
+            CompleteDeclarationCapture::class.java
         )
         init.isAccessible = true
         val before: () -> Unit = { beforeIndices(provider) }
-        init.invoke(null, XdModel.hierarchy, store, before)
+        init.invoke(null, XdModel.hierarchy, store, before, null)
         block(provider, store, work)
     }
 

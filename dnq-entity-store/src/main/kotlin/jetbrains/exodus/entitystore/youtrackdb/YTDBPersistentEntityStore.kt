@@ -23,10 +23,37 @@ import jetbrains.exodus.entitystore.*
 class YTDBPersistentEntityStore(
     private val databaseProvider: YTDBDatabaseProvider,
     private val name: String,
-    private val schemaBuddy: YTDBSchemaBuddy = YTDBSchemaBuddyImpl(databaseProvider)
+    private val schemaBuddy: YTDBSchemaBuddy = YTDBSchemaBuddyImpl(databaseProvider),
+    val linkLabels: DeclaredLinkLabels = DeclaredLinkLabels.EMPTY,
 ) : PersistentEntityStore, YTDBEntityStore {
 
     private val currentTransaction = ThreadLocal<YTDBStoreTransaction>()
+
+    @Volatile
+    internal var nativeLinkIndexLookups: NativeLinkIndexLookups? = null
+        private set
+
+    /** Startup publishes all verified native backings together before exposing this store to queries. */
+    @Synchronized
+    fun admitNativeLinkIndexLookups(lookups: List<NativeLinkIndexLookup>) {
+        check(nativeLinkIndexLookups == null) { "Native link lookups are already admitted" }
+        nativeLinkIndexLookups = NativeLinkIndexLookups.fromLookups(lookups)
+    }
+
+    /** Publish the latest verified bindings after normal schema preparation or registration. */
+    @Synchronized
+    fun replaceNativeLinkIndexLookups(lookups: List<NativeLinkIndexLookup>) {
+        nativeLinkIndexLookups = NativeLinkIndexLookups.fromLookups(lookups)
+    }
+
+    /** Publish ordinary/dynamic mappings without resolving query-only descriptors while direct reads are off. */
+    @Synchronized
+    fun replaceNativeLinkIndexRegistrations(registrations: List<NativeLinkIndexRegistration>) {
+        nativeLinkIndexLookups = NativeLinkIndexLookups(registrations)
+    }
+
+    fun admittedNativeLinkIndex(indexName: String): NativeLinkIndexAttribution? =
+        nativeLinkIndexLookups?.byName(indexName)
 
     override val statistics: YTDBStatistics = YTDBStatisticsImpl(this, databaseProvider)
 

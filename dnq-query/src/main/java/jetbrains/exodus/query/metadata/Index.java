@@ -26,6 +26,10 @@ public interface Index {
 
     List<IndexField> getFields();
 
+    default boolean isUnique() {
+        return true;
+    }
+
     @Nullable
     Callable<String> getErrorMessageBuilder();
 

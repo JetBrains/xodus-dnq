@@ -27,6 +27,10 @@ class YTDBComparableSet<E>(val source: MutableSet<E>) : MutableSet<E> by source,
             }
         }
 
+    // Kotlin interface delegation does not forward Any's equality contract.
+    override fun equals(other: Any?) = this === other || source == other
+    override fun hashCode() = source.hashCode()
+
     override fun compareTo(other: MutableSet<E>): Int {
         return 0
     }

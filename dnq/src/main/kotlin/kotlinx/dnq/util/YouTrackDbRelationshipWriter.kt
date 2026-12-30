@@ -1,0 +1,46 @@
+/**
+ * Copyright 2006 - 2026 JetBrains s.r.o.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package kotlinx.dnq.util
+
+import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
+
+/** Apply only the planned edit. Any native failure requires the caller to abort its transaction. */
+internal class YouTrackDbRelationshipWriter(private val session: DatabaseSessionEmbedded) {
+    fun apply(plan: YouTrackDbRelationshipEditPlan) {
+        plan.claim(session)
+        val tx = session.activeTransaction
+        // Vacate both singleton ends before installing either replacement. The batch
+        // checks ownership minima after later scripts have had a chance to repair them.
+        for (edge in plan.removals) {
+            tx.loadEdge(edge.rid).delete()
+            plan.recordRemoval(edge)
+        }
+        for (addition in plan.additions) {
+            val (source, target, binding) = addition
+            val edge = source.addEdge(target, binding.expected.label)
+            plan.recordAddition(addition, edge.identity)
+        }
+        for ((child, _, after) in plan.parentChanges) {
+            if (after == null) {
+                child.removeProperty<String>(PARENT_TO_CHILD_FIELD)
+                child.removeProperty<String>(CHILD_TO_PARENT_FIELD)
+            } else {
+                child.setProperty(PARENT_TO_CHILD_FIELD, after.parentToChild)
+                child.setProperty(CHILD_TO_PARENT_FIELD, after.childToParent)
+            }
+        }
+    }
+}

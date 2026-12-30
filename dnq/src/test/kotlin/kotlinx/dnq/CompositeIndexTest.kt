@@ -19,6 +19,11 @@ import com.google.common.truth.Truth.assertThat
 import jetbrains.exodus.database.exceptions.ConstraintsValidationException
 import jetbrains.exodus.database.exceptions.UniqueIndexViolationException
 import jetbrains.exodus.entitystore.Entity
+import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinQueryCollector
+import kotlinx.dnq.query.and
+import kotlinx.dnq.query.eq
+import kotlinx.dnq.query.filter
+import kotlinx.dnq.query.toList
 import org.junit.Test
 import kotlin.test.assertFailsWith
 
@@ -56,9 +61,59 @@ class CompositeIndexTest : DBTest() {
         }
     }
 
+    class Assignment(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<Assignment>() {
+            override val nonUniqueCompositeIndices = listOf(listOf(Assignment::service))
+        }
+        var service by xdLink0_1(Service)
+        var reference by xdRequiredStringProp(unique = true, dbName = "service_targetEntityId")
+    }
+
+    @Test
+    fun `a scalar with the former target suffix is independent of the indexed link`() {
+        val assignment = transactional { Assignment.new { service = Service.new(); reference = "ref" } }
+        transactional { assignment.service = null }
+        transactional {
+            assertThat(assignment.reference).isEqualTo("ref")
+            assertThat(assignment.entity.propertyNames).contains("service_targetEntityId")
+        }
+        val failure = assertFailsWith<ConstraintsValidationException> {
+            transactional { Assignment.new { reference = "ref" } }
+        }
+        val duplicate = failure.causes.single() as UniqueIndexViolationException
+        assertThat(duplicate.type).isEqualTo("Assignment")
+        assertThat(duplicate.propertyName).isEqualTo("service_targetEntityId")
+    }
+
+    abstract class IndexedBase(entity: Entity) : XdEntity(entity) {
+        companion object : XdNaturalEntityType<IndexedBase>() {
+            override val compositeIndices = listOf(listOf(IndexedBase::optionalCode))
+        }
+        var optionalCode by xdStringProp()
+    }
+
+    class IndexedChild(entity: Entity) : IndexedBase(entity) {
+        companion object : XdNaturalEntityType<IndexedChild>()
+    }
+
+    @Test
+    fun `otherwise optional ancestor indexed field is required in child constraints`() {
+        val metadata = store.modelMetaData!!.getEntityMetaData(IndexedChild.entityType)!!
+        assertThat(metadata.ownIndexes).isEmpty()
+        assertThat(metadata.indexes.flatMap { it.fields }.map { it.name }).contains("optionalCode")
+        val failure = assertFailsWith<ConstraintsValidationException> {
+            transactional { IndexedChild.new() }
+        }
+        assertThat(failure.causes.toList()).isNotEmpty()
+        transactional { IndexedChild.new { optionalCode = "present" } }
+        assertFailsWith<ConstraintsValidationException> {
+            transactional { IndexedChild.new { optionalCode = "present" } }
+        }
+    }
+
     override fun registerEntityTypes() {
         super.registerEntityTypes()
-        XdModel.registerNodes(Service, BaseRole, DefaultRole, Role)
+        XdModel.registerNodes(Service, BaseRole, DefaultRole, Role, IndexedBase, IndexedChild, Assignment)
     }
 
     @Test
@@ -88,6 +143,43 @@ class CompositeIndexTest : DBTest() {
                 .isEqualTo(1)
         assertThat(e.causes.single())
                 .isInstanceOf(UniqueIndexViolationException::class.java)
+    }
+
+    @Test
+    fun `ordinary startup publishes a reciprocal index with an inherited scalar`() {
+        val (left, right) = transactional { Service.new() to Service.new() }
+        val role = transactional { DefaultRole.new { key = "read"; name = "reader"; service = left } }
+
+        fun checkOwners(expected: Service, nativeReads: Boolean) = store.transactional(readonly = true) {
+            GremlinQueryCollector.withCollection {
+                val before = GremlinQueryCollector.snapshot()
+                for (owner in listOf(left, right)) {
+                    val results = DefaultRole.filter { (it.key eq "read") and (it.service eq owner) }.toList()
+                    assertThat(results).containsExactlyElementsIn(if (owner == expected) listOf(role) else emptyList())
+                }
+                assertThat(GremlinQueryCollector.countSince(before) {
+                    it == "NativeLinkIndex(DefaultRole_key_out_DefaultRole__service_link_unique)"
+                }).isEqualTo(if (nativeReads) 2 else 0)
+            }
+        }
+        val property = "dnq.query.directLinkIndex.enabled"
+        val previous = System.clearProperty(property)
+        try {
+            checkOwners(left, nativeReads = false)
+            System.setProperty(property, "true")
+            checkOwners(left, nativeReads = true)
+            transactional { role.service = right }
+            checkOwners(right, nativeReads = true)
+            System.clearProperty(property)
+            val duplicate = assertFailsWith<ConstraintsValidationException> {
+                transactional { DefaultRole.new { key = "READ"; name = "another"; service = right } }
+            }
+            // Physical scalar-first ordering must not turn a link-first declaration into a key error.
+            assertThat((duplicate.causes.single() as UniqueIndexViolationException).propertyName).isEqualTo("service")
+            checkOwners(right, nativeReads = false)
+        } finally {
+            if (previous == null) System.clearProperty(property) else System.setProperty(property, previous)
+        }
     }
 
     @Test

@@ -27,12 +27,15 @@ import jetbrains.exodus.entitystore.asYTDBIterable
 import jetbrains.exodus.entitystore.iterate.EntityIdSet
 import jetbrains.exodus.entitystore.util.EntityIdSetFactory
 import jetbrains.exodus.entitystore.util.unsupported
+import jetbrains.exodus.entitystore.youtrackdb.DirectLinkIndexReads
 import jetbrains.exodus.entitystore.youtrackdb.DirectReads
 import jetbrains.exodus.entitystore.youtrackdb.YTDBEntityId
 import jetbrains.exodus.entitystore.youtrackdb.YTDBEntityStore
+import jetbrains.exodus.entitystore.youtrackdb.YTDBPersistentEntityStore
 import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransaction
 import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransactionImpl
 import jetbrains.exodus.entitystore.youtrackdb.resolveTypeName
+import jetbrains.exodus.entitystore.youtrackdb.declaredLinks
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.FullScanDetection
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinBlock
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinQuery
@@ -224,7 +227,8 @@ class YTDBEntityIterableImpl private constructor(
         return query.start(
             gs,
             { rid -> linkTargets[rid]?.takeIf { it.asOId() == rid }?.resolveTypeName(oStore) },
-            terminalResultLimit
+            terminalResultLimit,
+            oStore.declaredLinks,
         )
     }
 
@@ -242,6 +246,23 @@ class YTDBEntityIterableImpl private constructor(
                     if (DirectReads.canReadDirectly()) ChildrenLinkRead.read(it, query) else null
                 } ?: iterator(traversal(false, transaction))
             }.asEntityIterator()
+        }
+        if (DirectLinkIndexReads.enabled) {
+            val persistentStore = oStore as? YTDBPersistentEntityStore
+            val lookups = persistentStore?.nativeLinkIndexLookups
+            val nativeLookup = lookups?.match(query, linkTargets, polymorphic)
+            if (nativeLookup != null) {
+                return FirstPullVertices(oStore) { transaction ->
+                    if (transaction is YTDBStoreTransactionImpl && persistentStore.nativeLinkIndexLookups === lookups) {
+                        val results = nativeLookup.read(transaction)
+                        if (results != null) {
+                            if (persistentStore.nativeLinkIndexLookups === lookups) return@FirstPullVertices results
+                            results.dispose()
+                        }
+                    }
+                    iterator(traversal(false, transaction))
+                }.asEntityIterator()
+            }
         }
         // Match the whole query before consulting the transaction or diagnostics.
         val root = query

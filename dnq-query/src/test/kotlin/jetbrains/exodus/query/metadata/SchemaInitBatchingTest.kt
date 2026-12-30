@@ -15,7 +15,9 @@
  */
 package jetbrains.exodus.query.metadata
 
+import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded
 import jetbrains.exodus.entitystore.youtrackdb.ClassIdReservation
+import jetbrains.exodus.entitystore.youtrackdb.YTDBDatabaseProvider
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_SEQUENCE_NAME
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.edgeClassName
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.localEntityIdSequenceName
@@ -74,16 +76,39 @@ class SchemaInitBatchingTest {
     }
 
     @Test
-    fun `sequences created in the batch are committed and usable right away`() =
+    fun `sequences created in the batch are committed and usable right away`() {
+        val name = "ROLLBACK_CONTROL"
         orientDb.provider.withSession { session ->
-            // The batch runs on an independent session, so its sequences must be visible to
-            // DBSequence.next(), which self-hoists to yet another pooled session and can only see
-            // committed records (XD-1283/AD1).
-            session.createSequencesIfAbsent(listOf(CLASS_ID_SEQUENCE_NAME))
-            val sequence = session.metadata.sequenceLibrary.getSequence(CLASS_ID_SEQUENCE_NAME)!!
-            assertEquals(0L, sequence.next(session))
-            assertEquals(1L, sequence.next(session))
+            session.withTx { it.schema.createVertexClass("CallerControl") }
+            assertNull(session.metadata.sequenceLibrary.getSequence(name))
+            session.begin()
+            try {
+                session.newVertex("CallerControl").setProperty("value", "rollback me")
+                session.createSequencesIfAbsent(listOf(name))
+                val sequence = session.metadata.sequenceLibrary.getSequence(name)!!
+                assertEquals(0L, sequence.next(session))
+                assertEquals(1L, sequence.next(session))
+                assertTrue(session.activeTransaction.isActive)
+            } finally {
+                session.rollback()
+            }
         }
+        orientDb.provider.withSession { observer ->
+            observer.beginReadOnly()
+            try {
+                observer.query("select from CallerControl").use { assertTrue(it.toList().isEmpty()) }
+                observer.query("select @rid as rid, name, type, value from OSequence where name = ?", name).use {
+                    val row = it.toList().single()
+                    assertNotNull(row.getProperty<Any>("rid"))
+                    assertEquals(name, row.getProperty<String>("name"))
+                    assertEquals("ORDERED", row.getProperty<String>("type"))
+                    assertEquals(1L, row.getProperty<Long>("value"))
+                }
+            } finally {
+                observer.activeTransactionOrNull?.rollback()
+            }
+        }
+    }
 
     // ---- classId reservation ---------------------------------------------------------------
 
@@ -213,21 +238,23 @@ class SchemaInitBatchingTest {
 
     @Test
     fun `buildModel suppresses the callbacks until it returns`() {
-        val model = YTDBModelMetaData(orientDb.provider)
+        val provider = ObservedProvider(orientDb.provider)
+        val model = YTDBModelMetaData(provider)
+        provider.observe = { session -> session.assertVertexClassExists("type1") }
         model.buildModel {
             model.entity("type1")
             model.entity("type2")
-            model.association("type2", "ass1", "type1", AssociationEndCardinality._0_n)
-
-            // nothing has been applied to the database yet
+            model.undirectedAssociation("type1", "toType2", "type2", "toType1")
+            provider.assertCalls(0)
             orientDb.provider.withSession { session ->
                 assertNull(session.schema.getClass("type1"))
                 assertNull(session.schema.getClass("type2"))
             }
         }
-
+        provider.assertCalls(1)
         orientDb.provider.withSession { session ->
-            session.assertVertexClassExists("type1")
+            session.assertAssociationExists("type1", "type2", "toType2", AssociationEndCardinality._0_n)
+            session.assertAssociationExists("type2", "type1", "toType1", AssociationEndCardinality._0_n)
         }
     }
 
@@ -324,20 +351,52 @@ class SchemaInitBatchingTest {
 
     @Test
     fun `both ends of an undirected association are applied by one batch`() {
-        val model = oModel(orientDb.provider) {
+        val provider = ObservedProvider(orientDb.provider)
+        val model = oModel(provider) {
             entity("type1")
             entity("type2")
         }
-
-        model.batchAssociations {
-            model.undirectedAssociation("type1", "toType2", "type2", "toType1")
-        }
-
-        orientDb.provider.withSession { session ->
-            // an undirected association registers two ends, hence two edge classes - the batch must
-            // apply both, not just the source end
+        model.prepare()
+        provider.assertCalls(1)
+        provider.observe = { session ->
             session.assertAssociationExists("type1", "type2", "toType2", AssociationEndCardinality._0_n)
             session.assertAssociationExists("type2", "type1", "toType1", AssociationEndCardinality._0_n)
+        }
+        model.batchAssociations {
+            model.batchAssociations {
+                model.undirectedAssociation("type1", "toType2", "type2", "toType1")
+            }
+            provider.assertCalls(1)
+            orientDb.provider.withSession { session ->
+                assertNull(session.schema.getClass(edgeClassName("toType2")))
+                assertNull(session.schema.getClass(edgeClassName("toType1")))
+            }
+        }
+        provider.assertCalls(2)
+        provider.observe = { it.assertAssociationExists("type1", "type2", "single", AssociationEndCardinality._1) }
+        model.association("type1", "single", "type2", AssociationEndCardinality._1)
+        provider.assertCalls(3)
+        orientDb.provider.withSession { session ->
+            session.assertAssociationExists("type1", "type2", "single", AssociationEndCardinality._1)
+        }
+    }
+
+    private class ObservedProvider(private val delegate: YTDBDatabaseProvider) : YTDBDatabaseProvider by delegate {
+        private var entries = 0
+        private var work = 0
+        var observe: (DatabaseSessionEmbedded) -> Unit = {}
+
+        override fun <R> withSession(block: (DatabaseSessionEmbedded) -> R): R {
+            entries++
+            return delegate.withSession { session ->
+                work++
+                block(session).also { observe(session) }
+            }
+        }
+
+        fun assertCalls(expected: Int) {
+            assertEquals(expected, entries, "provider entries")
+            assertEquals(expected, work, "work in acquired session")
         }
     }
 
@@ -465,7 +524,6 @@ class SchemaInitBatchingTest {
     fun `merging schema application results unions the per-class entries`() {
         val first = SchemaApplicationResult(
             indices = mapOf("type1" to setOf(DeferredIndex("type1", setOf("prop1"), unique = false))),
-            newIndexedLinks = mapOf("type1" to setOf("ass1")),
             createdClasses = setOf("type1")
         )
         val second = SchemaApplicationResult(
@@ -473,22 +531,19 @@ class SchemaInitBatchingTest {
                 "type1" to setOf(DeferredIndex("type1", setOf("prop2"), unique = true)),
                 "type2" to setOf(DeferredIndex("type2", setOf("prop3"), unique = false))
             ),
-            newIndexedLinks = mapOf("type1" to setOf("ass2"), "type2" to setOf("ass3")),
             createdClasses = setOf("type2")
         )
 
         val merged = listOf(first, second).merged()
 
         // the shared key must union, not overwrite - otherwise a batch would silently drop the
-        // indices and the backfill of every association but the last one touching a class
+        // indices of every association but the last one touching a class
         assertEquals(setOf("type1", "type2"), merged.indices.keys)
         assertEquals(
             setOf("type1_prop1", "type1_prop2_unique"),
             merged.indices.getValue("type1").map { it.indexName }.toSet()
         )
         assertEquals(setOf("type2_prop3"), merged.indices.getValue("type2").map { it.indexName }.toSet())
-        assertEquals(setOf("ass1", "ass2"), merged.newIndexedLinks.getValue("type1"))
-        assertEquals(setOf("ass3"), merged.newIndexedLinks.getValue("type2"))
         assertEquals(setOf("type1", "type2"), merged.createdClasses)
     }
 
@@ -497,7 +552,6 @@ class SchemaInitBatchingTest {
         val merged = emptyList<SchemaApplicationResult>().merged()
 
         assertTrue(merged.indices.isEmpty())
-        assertTrue(merged.newIndexedLinks.isEmpty())
         assertTrue(merged.createdClasses.isEmpty())
     }
 

@@ -166,5 +166,6 @@ include 'dnq-open-api',
         'dnq-utils',
         'dnq-crypto',
         'dnq-compress',
-        'dnq-migrate'
+        'dnq-migrate',
+        'dnq-migration-demo'
 

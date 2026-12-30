@@ -24,7 +24,6 @@ import com.jetbrains.youtrackdb.internal.core.db.record.record.Edge
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Identifiable
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex
-import com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBEdgeInternal
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBVertexInternal
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaClassInternal
@@ -38,7 +37,6 @@ import jetbrains.exodus.entitystore.EntityIterable
 import jetbrains.exodus.entitystore.EntityRemovedInDatabaseException
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.CLASS_ID_CUSTOM_PROPERTY_NAME
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.LOCAL_ENTITY_ID_PROPERTY_NAME
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity.Companion.linkTargetEntityIdPropertyName
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinBlock
 import jetbrains.exodus.entitystore.youtrackdb.gremlin.GremlinQuery
 import jetbrains.exodus.entitystore.youtrackdb.iterate.YTDBEntityIterable
@@ -48,6 +46,7 @@ import jetbrains.exodus.util.UTFUtil
 import mu.KLogging
 import org.apache.tinkerpop.gremlin.structure.Direction
 import java.io.ByteArrayInputStream
+import java.io.DataInputStream
 import java.io.File
 import java.io.InputStream
 
@@ -59,7 +58,6 @@ open class YTDBVertexEntity(
 
     companion object : KLogging() {
         const val EDGE_CLASS_SUFFIX = "_link"
-        private const val LINK_TARGET_ENTITY_ID_PROPERTY_NAME_SUFFIX = "_targetEntityId"
         private const val BLOB_SIZE_PROPERTY_NAME_SUFFIX = "_blob_size"
         private const val STRING_BLOB_HASH_PROPERTY_NAME_SUFFIX = "_string_blob_hash"
         fun blobSizeProperty(propertyName: String) =
@@ -67,6 +65,25 @@ open class YTDBVertexEntity(
 
         fun blobHashProperty(propertyName: String) =
             "_$propertyName$STRING_BLOB_HASH_PROPERTY_NAME_SUFFIX"
+
+        /** Decode every modified-UTF chunk; DataInputStream.readUTF rejects incomplete chunks. */
+        private fun decodeBlobStringExact(bytes: ByteArray, length: Int): String = buildString {
+            readTextChunks(bytes, length) { append(it) }
+        }
+
+        /** Compute String.hashCode over the decoded contents without retaining the whole string. */
+        fun hashBlobStringExact(bytes: ByteArray): Int {
+            var hash = 0
+            readTextChunks(bytes, bytes.size) { chunk -> for (char in chunk) hash = 31 * hash + char.code }
+            return hash
+        }
+
+        private inline fun readTextChunks(bytes: ByteArray, length: Int, read: (String) -> Unit) {
+            if (length == 0) return // Classic Xodus can store empty TEXT as zero bytes.
+            val stream = ByteArrayInputStream(bytes, 0, length)
+            val input = DataInputStream(stream)
+            while (stream.available() > 0) read(input.readUTF())
+        }
 
         // Backward compatible EntityId
 
@@ -76,7 +93,6 @@ open class YTDBVertexEntity(
         const val LOCAL_ENTITY_ID_PROPERTY_NAME = "localEntityId"
         val IGNORED_PROPERTY_NAMES = setOf(LOCAL_ENTITY_ID_PROPERTY_NAME)
         val IGNORED_SUFFIXES = setOf(
-            LINK_TARGET_ENTITY_ID_PROPERTY_NAME_SUFFIX,
             BLOB_SIZE_PROPERTY_NAME_SUFFIX,
             STRING_BLOB_HASH_PROPERTY_NAME_SUFFIX
         )
@@ -105,10 +121,6 @@ open class YTDBVertexEntity(
             // like '/' in class names. So we have to get rid of them.
             val sanitizedClassName = className.replace('/', '_')
             return "$sanitizedClassName$EDGE_CLASS_SUFFIX"
-        }
-
-        fun linkTargetEntityIdPropertyName(linkName: String): String {
-            return "$linkName$LINK_TARGET_ENTITY_ID_PROPERTY_NAME_SUFFIX"
         }
     }
 
@@ -259,7 +271,14 @@ open class YTDBVertexEntity(
     override fun getBlobString(blobName: String): String? {
         requireActiveTx()
         val blob = safeVertex { property<RecordBytes>(blobName) }.orElse(null) ?: return null
-        return UTFUtil.readUTF(ByteArrayInputStream(blob.toStream()))
+        val bytes = blob.toStream()
+        // Older DNQ writes stored the full backing buffer, but tracked the encoded length in the size field.
+        val encoded = getBlobSize(blobName)
+        if (encoded == -1L || encoded == bytes.size.toLong()) return decodeBlobStringExact(bytes, bytes.size)
+        check(encoded in 0 until bytes.size.toLong() && (encoded.toInt() until bytes.size).all { bytes[it] == 0.toByte() }) {
+            "Invalid TEXT length for $blobName"
+        }
+        return decodeBlobStringExact(bytes, encoded.toInt())
     }
 
     override fun setBlob(blobName: String, file: File) {
@@ -272,7 +291,6 @@ open class YTDBVertexEntity(
     override fun setBlobString(blobName: String, blobString: String): Boolean {
         requireActiveWritableTransaction()
 
-        // toByteArray() will not copy data
         val baos = LightByteArrayOutputStream(blobString.length)
         UTFUtil.writeUTF(baos, blobString)
 
@@ -287,7 +305,9 @@ open class YTDBVertexEntity(
             safeVertex { removeProperty(blobName) }
         }
 
-        val oBlob = store.requireActiveTransaction().newBlob(baos.toByteArray())
+        val buffer = baos.toByteArray()
+        val bytes = if (buffer.size == baos.size()) buffer else buffer.copyOf(baos.size())
+        val oBlob = store.requireActiveTransaction().newBlob(bytes)
         safeVertex { property(blobName, oBlob) }
         safeVertex { property(blobHashProperty(blobName), blobString.hashCode()) }
         safeVertex { property(blobSizeProperty(blobName), baos.size().toLong()) }
@@ -297,8 +317,8 @@ open class YTDBVertexEntity(
     override fun getBlobNames(): List<String> {
         requireActiveTx()
         return allPropertyNames()
-            .filter { it.endsWith(BLOB_SIZE_PROPERTY_NAME_SUFFIX) }
-            .map { it.substring(1).substringBefore(BLOB_SIZE_PROPERTY_NAME_SUFFIX) }
+            .filter { it.startsWith('_') && it.length > BLOB_SIZE_PROPERTY_NAME_SUFFIX.length && it.endsWith(BLOB_SIZE_PROPERTY_NAME_SUFFIX) }
+            .map { it.substring(1, it.length - BLOB_SIZE_PROPERTY_NAME_SUFFIX.length) }
             .toList()
     }
 
@@ -325,7 +345,7 @@ open class YTDBVertexEntity(
         val outClassName = safeVertex { label() }
         val inClassName = target.label()
         val edgeClass = getOrCreateEdgeClass(linkName, outClassName, inClassName)
-        val edgeClassName = edgeClassName(linkName)
+        val edgeClassName = store.declaredLinks.label(outClassName, linkName)
 
         /*
         We check for duplicates only if there is an appropriate index for it.
@@ -351,24 +371,11 @@ open class YTDBVertexEntity(
 
         if (currentEdge == null) {
             safeVertex { addEdge(edgeClassName, target) }
-            // If the link is indexed, we have to update the complementary internal property.
-            safeVertex { addTargetEntityIdIfLinkIndexed(linkName, target.id()) }
             return true
         } else {
             return false
         }
     }
-
-    private fun YTDBVertex.addTargetEntityIdIfLinkIndexed(linkName: String, targetId: RID) {
-        val linkTargetEntityIdPropertyName = linkTargetEntityIdPropertyName(linkName)
-        if (requireSchemaClass().existsProperty(linkTargetEntityIdPropertyName)) {
-            val bag = property<LinkBag>(linkTargetEntityIdPropertyName).orElse(null)
-                ?: LinkBag(raw().boundedToSession as DatabaseSessionEmbedded)
-            bag.add(targetId)
-            property(linkTargetEntityIdPropertyName, bag)
-        }
-    }
-
 
     // Delete links
 
@@ -387,9 +394,8 @@ open class YTDBVertexEntity(
 
     override fun deleteLinks(linkName: String) {
         requireActiveWritableTransaction()
-        val edgeClassName = edgeClassName(linkName)
+        val edgeClassName = storedEdgeClassName(linkName)
         safeVertex { edges(Direction.OUT, edgeClassName) }.forEach { it.remove() }
-        safeVertex { deleteAllTargetEntityIdsIfLinkIndexed(linkName) }
     }
 
     /**
@@ -404,16 +410,14 @@ open class YTDBVertexEntity(
      *
      * Otherwise the edges are removed in the order of [targets] and [onRemoved] is called with the
      * index of each target right after its edge is gone, so that the caller's bookkeeping is
-     * exactly the pairwise loop's if a removal fails partway. The complementary bag is emptied once
-     * at the end; if a removal fails, it is instead reduced by the targets already removed, and
-     * the failure is rethrown.
+     * exactly the pairwise loop's if a removal fails partway.
      *
      * Every element of [targets] must be a plain [YTDBVertexEntity].
      */
     fun deleteLinksToAll(linkName: String, targets: List<Entity>, onRemoved: (index: Int) -> Unit): Boolean {
         requireActiveWritableTransaction()
         val targetIds = targets.map { (it as YTDBVertexEntity).oEntityId.asOId() }
-        val edges = safeVertex { edges(Direction.OUT, edgeClassName(linkName)) }
+        val edges = safeVertex { edges(Direction.OUT, storedEdgeClassName(linkName)) }
         val edgeByTarget = HashMap<RID, YTDBEdge>(targetIds.size * 2)
         while (edges.hasNext()) {
             val edge = edges.next() as YTDBEdge
@@ -424,67 +428,24 @@ open class YTDBVertexEntity(
         // A duplicate target finds its edge already taken.
         val selectedEdges = targetIds.map { edgeByTarget.remove(it) ?: return false }
 
-        var removed = 0
-        try {
-            for (i in selectedEdges.indices) {
-                selectedEdges[i].remove()
-                removed++
-                onRemoved(i)
-            }
-        } catch (failure: Throwable) {
-            try {
-                safeVertex { deleteTargetEntityIdsIfLinkIndexed(linkName, targetIds.subList(0, removed)) }
-            } catch (secondary: Throwable) {
-                failure.addSuppressed(secondary)
-            }
-            throw failure
+        for (i in selectedEdges.indices) {
+            selectedEdges[i].remove()
+            onRemoved(i)
         }
-        safeVertex { deleteAllTargetEntityIdsIfLinkIndexed(linkName) }
         return true
     }
 
     private fun YTDBStoreTransaction.deleteLinkImpl(linkName: String, targetId: RID): Boolean {
-        val edgeClassName = edgeClassName(linkName)
+        val edgeClassName = storedEdgeClassName(linkName)
 
         val edge = findEdge(edgeClassName, ytdbVertex.id(), targetId)
         if (edge != null) {
             edge.remove()
-            // if the link in a composite index, we have to update the complementary internal property.
-            safeVertex { deleteTargetEntityIdIfLinkIndexed(linkName, targetId) }
             return true
         }
 
         return false
     }
-
-    private fun YTDBVertex.deleteTargetEntityIdIfLinkIndexed(linkName: String, targetId: RID) {
-        val linkTargetEntityIdPropertyName = linkTargetEntityIdPropertyName(linkName)
-        if (requireSchemaClass().existsProperty(linkTargetEntityIdPropertyName)) {
-            val bag = property<LinkBag>(linkTargetEntityIdPropertyName).orElse(null)
-                ?: LinkBag(raw().boundedToSession as DatabaseSessionEmbedded)
-            bag.remove(targetId)
-            property(linkTargetEntityIdPropertyName, bag)
-        }
-    }
-
-    private fun YTDBVertex.deleteTargetEntityIdsIfLinkIndexed(linkName: String, targetIds: List<RID>) {
-        if (targetIds.isEmpty()) return
-        val linkTargetEntityIdPropertyName = linkTargetEntityIdPropertyName(linkName)
-        if (requireSchemaClass().existsProperty(linkTargetEntityIdPropertyName)) {
-            val bag = property<LinkBag>(linkTargetEntityIdPropertyName).orElse(null)
-                ?: LinkBag(raw().boundedToSession as DatabaseSessionEmbedded)
-            targetIds.forEach { bag.remove(it) }
-            property(linkTargetEntityIdPropertyName, bag)
-        }
-    }
-
-    private fun YTDBVertex.deleteAllTargetEntityIdsIfLinkIndexed(linkName: String) {
-        val propName = linkTargetEntityIdPropertyName(linkName)
-        if (requireSchemaClass().existsProperty(propName)) {
-            property(propName, LinkBag(raw().boundedToSession as DatabaseSessionEmbedded))
-        }
-    }
-
 
     // Set links
 
@@ -528,7 +489,7 @@ open class YTDBVertexEntity(
     }
 
     private fun getLinkImpl(linkName: String): YTDBVertex? {
-        val edgeClassName = edgeClassName(linkName)
+        val edgeClassName = storedEdgeClassName(linkName)
         return safeVertex { vertices(Direction.OUT, edgeClassName) }.asSequence().firstOrNull() as? YTDBVertex
     }
 
@@ -546,7 +507,7 @@ open class YTDBVertexEntity(
      */
     override fun getLinks(linkName: String): EntityIterable {
         val txn = requireActiveTx()
-        val edgeClassName = edgeClassName(linkName)
+        val edgeClassName = storedEdgeClassName(linkName)
         val links = safeVertex { vertices(Direction.OUT, edgeClassName) }
             .asSequence()
             .map { it as YTDBVertex }
@@ -569,7 +530,7 @@ open class YTDBVertexEntity(
     fun countLinksUpTo(linkName: String, limit: Int): Int {
         require(limit >= 0) { "limit must not be negative, but was $limit" }
         requireActiveTx()
-        val targets = safeVertex { vertices(Direction.OUT, edgeClassName(linkName)) }
+        val targets = safeVertex { vertices(Direction.OUT, storedEdgeClassName(linkName)) }
         var count = 0
         while (count < limit && targets.hasNext()) {
             targets.next()
@@ -600,12 +561,27 @@ open class YTDBVertexEntity(
 
     override fun getLinkNames(): List<String> {
         requireActiveTx()
-        // how to get all edge names from a vertex using tinkerpop api?
-        return ArrayList(
-            safeVertex { raw() }
-                .getEdgeNames(com.jetbrains.youtrackdb.internal.core.db.record.record.Direction.OUT)
-                .filter { it.endsWith(EDGE_CLASS_SUFFIX) }
-                .map { it.substringAfter(Vertex.DIRECTION_OUT_PREFIX).substringBefore(EDGE_CLASS_SUFFIX) })
+        val declared = store.declaredLinks
+        return safeVertex { raw() }
+            .getEdgeNames(com.jetbrains.youtrackdb.internal.core.db.record.record.Direction.OUT)
+            .asSequence()
+            .map { it.substringAfter(Vertex.DIRECTION_OUT_PREFIX) }
+            .filter { it.endsWith(EDGE_CLASS_SUFFIX) }
+            .mapNotNull { label ->
+                declared.logicalName(label)
+                    ?: if (declared !== DeclaredLinkLabels.EMPTY &&
+                        label.substringBefore("__").isNotEmpty() && "__" in label
+                    ) null
+                    else label.removeSuffix(EDGE_CLASS_SUFFIX)
+            }
+            .distinct()
+            .toList()
+    }
+
+    private fun storedEdgeClassName(linkName: String): String {
+        val declared = store.declaredLinks
+        return if (declared === DeclaredLinkLabels.EMPTY) edgeClassName(linkName)
+        else declared.label(safeVertex { label() }, linkName)
     }
 
     override fun compareTo(other: Entity) = id.compareTo(other.id)
@@ -642,18 +618,10 @@ fun SchemaClass.requireClassId(): Int {
         ?: throw IllegalStateException("classId not found for ${this.name}")
 }
 
-fun Vertex.getTargetLocalEntityIds(linkName: String): LinkBag =
-    getProperty<LinkBag>(linkTargetEntityIdPropertyName(linkName))
-        ?: LinkBag(boundedToSession as DatabaseSessionEmbedded)
-
-fun Vertex.setTargetLocalEntityIds(linkName: String, ids: LinkBag) {
-    setProperty(linkTargetEntityIdPropertyName(linkName), ids)
-}
-
 fun Vertex.requireSchemaClass(): SchemaClass =
     // Prefer the immutable, record-cached schema snapshot over getSchemaClass(), which resolves the
     // class against the live mutable schema (a metadata lookup) on every call. All callers here are
-    // read-only (existsProperty / getCustom / name), and DNQ defines its schema up front, so the
+    // read-only, and DNQ defines its schema up front, so the
     // snapshot is always current by the time entities are read.
     (this as EntityImpl).getImmutableSchemaClass(boundedToSession as DatabaseSessionEmbedded)
         ?: throw IllegalStateException("schemaClass not found for $this")

@@ -15,6 +15,7 @@
  */
 package com.jetbrains.teamsys.dnq.database
 
+import com.jetbrains.teamsys.dnq.database.ConstraintsUtil.isEmptyPrimitiveProperty
 import jetbrains.exodus.entitystore.Entity
 import jetbrains.exodus.query.metadata.*
 import mu.NamedKLogging
@@ -104,10 +105,5 @@ object ValidationUtil {
         if (isEmpty) {
             logger.error { "Validation: Property [$e.$name] is empty." }
         }
-    }
-
-    @JvmStatic
-    private fun isEmptyPrimitiveProperty(propertyValue: Comparable<*>?): Boolean {
-        return propertyValue == null || propertyValue == ""
     }
 }

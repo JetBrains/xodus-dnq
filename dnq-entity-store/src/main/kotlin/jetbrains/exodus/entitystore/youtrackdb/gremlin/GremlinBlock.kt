@@ -17,6 +17,7 @@ package jetbrains.exodus.entitystore.youtrackdb.gremlin
 
 import com.jetbrains.youtrackdb.api.gremlin.embedded.YTDBVertex
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
+import jetbrains.exodus.entitystore.youtrackdb.DeclaredLinkLabels
 import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity
 import org.apache.tinkerpop.gremlin.process.traversal.Order
 import org.apache.tinkerpop.gremlin.process.traversal.P
@@ -46,6 +47,8 @@ enum class BlockType {
 sealed class GremlinBlock(val shortName: String, val type: BlockType, val isChainable: Boolean = false) {
 
     abstract fun traverse(g: YT): YT
+
+    open fun traverse(g: YT, declaredLinks: DeclaredLinkLabels): YT = traverse(g)
 
     abstract fun describe(s: StringBuilder): StringBuilder
 
@@ -81,6 +84,9 @@ sealed class GremlinBlock(val shortName: String, val type: BlockType, val isChai
             return i
         }
 
+        override fun traverse(g: YT, declaredLinks: DeclaredLinkLabels): YT =
+            right.traverse(left.traverse(g, declaredLinks), declaredLinks)
+
         override fun describe(s: StringBuilder) = right.describe(left.describe(s).append(", THEN "))
         override fun simplify(): GremlinBlock? {
             val sl = left.simplify()
@@ -103,6 +109,9 @@ sealed class GremlinBlock(val shortName: String, val type: BlockType, val isChai
 
         override fun traverse(g: YT): YT =
             g.or(*operands.map { it.traverse(`__`.start<Any>().asYT()) }.toTypedArray())
+
+        override fun traverse(g: YT, declaredLinks: DeclaredLinkLabels): YT =
+            g.or(*operands.map { it.traverse(`__`.start<Any>().asYT(), declaredLinks) }.toTypedArray())
 
         override fun describe(s: StringBuilder): StringBuilder {
             operands.forEachIndexed { i, op -> if (i > 0) s.append(" OR "); op.describe(s) }
@@ -164,6 +173,8 @@ sealed class GremlinBlock(val shortName: String, val type: BlockType, val isChai
 
     data class Where(val inner: GremlinBlock) : GremlinBlock("where", BlockType.CONDITION) {
         override fun traverse(g: YT): YT = g.where(inner.traverse(`__`.start<Any>().asYT()))
+        override fun traverse(g: YT, declaredLinks: DeclaredLinkLabels): YT =
+            g.where(inner.traverse(`__`.start<Any>().asYT(), declaredLinks))
         override fun describe(s: StringBuilder): StringBuilder = inner.describe(s.append("WHERE "))
         override fun simplify(): GremlinBlock? {
             val si = inner.simplify()
@@ -194,6 +205,20 @@ sealed class GremlinBlock(val shortName: String, val type: BlockType, val isChai
                 return (scalars + links).fold(g) { t, op -> op.traverse(t) }
             }
             return g.and(*operands.map { it.traverse(`__`.start<Any>().asYT()) }.toTypedArray())
+        }
+
+        override fun traverse(g: YT, declaredLinks: DeclaredLinkLabels): YT {
+            if (operands.all { it.isChainable })
+                return operands.fold(g) { t, op -> op.traverse(t, declaredLinks) }
+            if (operands.any(::isEligibleMixedScalar) && operands.all {
+                    isEligibleMixedScalar(it) || it is HasLinkTo || it is HasLink || it is HasNoLink
+                }) {
+                val (scalars, links) = operands.partition(::isEligibleMixedScalar)
+                return (scalars + links).fold(g) { t, op -> op.traverse(t, declaredLinks) }
+            }
+            return g.and(*operands.map {
+                it.traverse(`__`.start<Any>().asYT(), declaredLinks)
+            }.toTypedArray())
         }
 
         companion object {
@@ -250,6 +275,8 @@ sealed class GremlinBlock(val shortName: String, val type: BlockType, val isChai
         }
 
         override fun traverse(g: YT): YT = g.not(query.traverse(`__`.start<Any>().asYT()))
+        override fun traverse(g: YT, declaredLinks: DeclaredLinkLabels): YT =
+            g.not(query.traverse(`__`.start<Any>().asYT(), declaredLinks))
 
         override fun describe(s: StringBuilder): StringBuilder = query.describe(s.append("NOT "))
         override fun simplify(): GremlinBlock? {
@@ -334,11 +361,15 @@ sealed class GremlinBlock(val shortName: String, val type: BlockType, val isChai
 
     data class OutLink(val linkName: String) : GremlinBlock("olnk", BlockType.LINK) {
         override fun traverse(g: YT): YT = g.out(YTDBVertexEntity.edgeClassName(linkName)).asYT()
+        override fun traverse(g: YT, declaredLinks: DeclaredLinkLabels): YT =
+            g.out(*declaredLinks.labels(linkName)).asYT()
         override fun describe(s: StringBuilder): StringBuilder = s.append(".out(").append(linkName).append(")")
     }
 
     data class InLink(val linkName: String) : GremlinBlock("ilnk", BlockType.LINK) {
         override fun traverse(g: YT): YT = g.`in`(YTDBVertexEntity.edgeClassName(linkName)).asYT()
+        override fun traverse(g: YT, declaredLinks: DeclaredLinkLabels): YT =
+            g.`in`(*declaredLinks.labels(linkName)).asYT()
         override fun describe(s: StringBuilder): StringBuilder = s.append(".in(").append(linkName).append(")")
     }
 
@@ -404,6 +435,9 @@ sealed class GremlinBlock(val shortName: String, val type: BlockType, val isChai
             )
                 .asYT()
 
+        override fun traverse(g: YT, declaredLinks: DeclaredLinkLabels): YT =
+            g.where(`__`.out(*declaredLinks.labels(linkName)).hasId(rid)).asYT()
+
         override fun describe(s: StringBuilder): StringBuilder =
             s.append("hasLinkTo(").append(linkName).append(", ").append(rid).append(")")
     }
@@ -412,6 +446,9 @@ sealed class GremlinBlock(val shortName: String, val type: BlockType, val isChai
         override fun traverse(g: YT): YT =
             g.where(`__`.out(YTDBVertexEntity.edgeClassName(linkName)))
 
+        override fun traverse(g: YT, declaredLinks: DeclaredLinkLabels): YT =
+            g.where(`__`.out(*declaredLinks.labels(linkName)))
+
         override fun describe(s: StringBuilder): StringBuilder =
             s.append("hasLink(").append(linkName).append(")")
     }
@@ -419,6 +456,9 @@ sealed class GremlinBlock(val shortName: String, val type: BlockType, val isChai
     data class HasNoLink(val linkName: String) : GremlinBlock("hnl", BlockType.CONDITION) {
         override fun traverse(g: YT): YT =
             g.not(`__`.out(YTDBVertexEntity.edgeClassName(linkName)))
+
+        override fun traverse(g: YT, declaredLinks: DeclaredLinkLabels): YT =
+            g.not(`__`.out(*declaredLinks.labels(linkName)))
 
         override fun describe(s: StringBuilder): StringBuilder =
             s.append("hasNoLink(").append(linkName).append(")")
@@ -475,7 +515,17 @@ sealed class GremlinBlock(val shortName: String, val type: BlockType, val isChai
             }
         }
 
+        fun appendToOrder(g: YT, declaredLinks: DeclaredLinkLabels): YT = when (val sortBy = by) {
+            is ByProp -> g.by(sortBy.propName, order).asYT()
+            is ByLinked -> g.by(
+                `__`.out(*declaredLinks.labels(sortBy.linkName)).values<Any>(sortBy.propName),
+                order
+            ).asYT()
+        }
+
         override fun traverse(g: YT): YT = g.order().asYT().let(::appendToOrder)
+        override fun traverse(g: YT, declaredLinks: DeclaredLinkLabels): YT =
+            appendToOrder(g.order().asYT(), declaredLinks)
 
         override fun describe(s: StringBuilder): StringBuilder =
             s.append(".sortBy(").append(by).append(", ").append(direction).append(")")
@@ -493,6 +543,13 @@ sealed class GremlinBlock(val shortName: String, val type: BlockType, val isChai
                 sorts.single().traverse(g)
             } else {
                 sorts.fold(g.order().asYT()) { ordered, sort -> sort.appendToOrder(ordered) }
+            }
+
+        override fun traverse(g: YT, declaredLinks: DeclaredLinkLabels): YT =
+            if (sorts.size == 1) {
+                sorts.single().traverse(g, declaredLinks)
+            } else {
+                sorts.fold(g.order().asYT()) { ordered, sort -> sort.appendToOrder(ordered, declaredLinks) }
             }
 
         override fun describe(s: StringBuilder): StringBuilder =

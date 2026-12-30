@@ -16,6 +16,7 @@
 package kotlinx.dnq.simple
 
 import com.jetbrains.teamsys.dnq.database.PropertyConstraint
+import jetbrains.exodus.query.metadata.IndexingIntent
 import jetbrains.exodus.query.metadata.PropertyType
 import kotlin.properties.ReadOnlyProperty
 import kotlin.reflect.KProperty
@@ -35,6 +36,9 @@ abstract class XdConstrainedProperty<in R, T>(
      * usable as a query predicate; queries scan instead of probing an index.
      */
     open val isAutoIndexed: Boolean get() = true
+
+    /** The declared indexing request, independent of physical index coverage. */
+    open val indexingIntent: IndexingIntent get() = IndexingIntent.DEFAULT
 
     abstract fun isDefined(thisRef: R, property: KProperty<*>): Boolean
 

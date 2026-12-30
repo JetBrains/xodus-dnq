@@ -28,6 +28,8 @@ public class SimplePropertyMetaDataImpl extends PropertyMetaDataImpl {
 
     private List<String> typeParameterNames;
 
+    private IndexingIntent indexingIntent = IndexingIntent.DEFAULT;
+
     private boolean autoIndexed = true;
 
     public SimplePropertyMetaDataImpl() {
@@ -74,6 +76,23 @@ public class SimplePropertyMetaDataImpl extends PropertyMetaDataImpl {
     }
 
     public void setAutoIndexed(boolean autoIndexed) {
+        setIndexingState(IndexingIntent.fromIndexed(autoIndexed), autoIndexed);
+    }
+
+    /** Returns the exact request, or null if the live delegate did not provide safe evidence. */
+    @Nullable
+    public IndexingIntent getIndexingIntent() {
+        return indexingIntent;
+    }
+
+    /** Updates the legacy view for a known request. Clearing the request leaves eligibility intact. */
+    public void setIndexingIntent(@Nullable IndexingIntent indexingIntent) {
+        setIndexingState(indexingIntent, indexingIntent == null ? autoIndexed : indexingIntent.isAutoIndexed());
+    }
+
+    /** Records exact intent and legacy startup eligibility separately for live delegates. */
+    public void setIndexingState(@Nullable IndexingIntent indexingIntent, boolean autoIndexed) {
+        this.indexingIntent = indexingIntent;
         this.autoIndexed = autoIndexed;
     }
 }

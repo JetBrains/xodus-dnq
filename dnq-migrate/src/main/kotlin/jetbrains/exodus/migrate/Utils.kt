@@ -15,77 +15,117 @@
  */
 package jetbrains.exodus.migrate
 
-import jetbrains.exodus.entitystore.youtrackdb.YTDBPersistentEntityStore
-import jetbrains.exodus.entitystore.youtrackdb.YTDBStoreTransaction
 import jetbrains.shaded.exodus.entitystore.PersistentEntityStore
 import jetbrains.shaded.exodus.entitystore.StoreTransaction
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
+import java.nio.channels.ClosedByInterruptException
+import java.util.IdentityHashMap
 
-/** Releases owned resources in reverse acquisition order and keeps every failure observable. */
-internal class MigrationResources {
-    private val releases = ArrayDeque<() -> Unit>()
+/** Releases owned handles in reverse order while retaining every failure. */
+internal class MigrationResources(private val typed: Boolean = false) {
+    private val releases = ArrayDeque<Pair<String, () -> Unit>>()
 
-    fun <T> own(resource: T, release: (T) -> Unit): T {
-        releases.addFirst { release(resource) }
+    fun <T> own(resource: T, kind: String = "resource close", release: (T) -> Unit): T {
+        releases.addFirst(kind to { release(resource) })
         return resource
     }
 
     fun release(primary: Throwable?): Throwable? {
         var failure = primary
+        var interrupted = Thread.currentThread().isInterrupted || primary.isMigrationInterruption()
         while (releases.isNotEmpty()) {
+            val (kind, close) = releases.removeFirst()
             try {
-                releases.removeFirst().invoke()
+                close()
             } catch (closeFailure: Throwable) {
-                if (failure == null) failure = closeFailure
-                else if (failure !== closeFailure) failure.addSuppressed(closeFailure)
+                interrupted = interrupted || closeFailure.isMigrationInterruption()
+                val secondary = if (typed) MigrationReleaseFailure(kind, closeFailure) else closeFailure
+                failure = if (failure == null) secondary else attachMigrationRelease(failure, secondary)
+            } finally {
+                interrupted = interrupted || Thread.currentThread().isInterrupted
             }
         }
+        if (interrupted) Thread.currentThread().interrupt()
         return failure
     }
 }
 
-/** A no-op returns false. Only successful work followed by successful release permits cleanup. */
-internal fun runMigrationLifecycle(
-    closeTarget: (() -> Unit)?,
-    cleanup: () -> Unit,
-    work: MigrationResources.() -> Boolean
-) {
-    val resources = MigrationResources()
-    if (closeTarget != null) resources.own(closeTarget) { it() }
-    var completed = false
-    var failure: Throwable? = null
+internal class MigrationReleaseFailure(val kind: String, cause: Throwable) :
+    IllegalStateException("Xodus import $kind failed", cause)
+
+/** A suppression-disabled foreign primary cannot swallow a release failure. */
+internal class MigrationReleaseChain(primary: Throwable, release: Throwable) :
+    IllegalStateException("Xodus import failed and release failed", primary) {
+    init { addSuppressed(release) }
+}
+
+internal fun attachMigrationRelease(primary: Throwable, secondary: Throwable): Throwable {
+    if (primary === secondary) return primary
+    val before = primary.suppressed.size
     try {
-        completed = resources.work()
-    } catch (primary: Throwable) {
-        failure = primary
+        primary.addSuppressed(secondary)
+    } catch (_: Throwable) {
+        return MigrationReleaseChain(primary, secondary)
     }
-    resources.release(failure)?.let { throw it }
-    if (completed) cleanup()
+    return if (primary.suppressed.size > before) primary else MigrationReleaseChain(primary, secondary)
+}
+
+internal fun Throwable?.isMigrationInterruption(): Boolean {
+    if (this == null) return false
+    val seen = IdentityHashMap<Throwable, Boolean>()
+    val pending = ArrayDeque<Throwable>()
+    pending.addLast(this)
+    while (pending.isNotEmpty() && seen.size < 32) {
+        val current = pending.removeFirst()
+        if (seen.put(current, true) != null) continue
+        if (current is InterruptedException || current is ClosedByInterruptException ||
+            (current is InterruptedIOException && current !is SocketTimeoutException)) return true
+        val cause = try { current.cause } catch (inspection: Throwable) {
+            if (inspection.isDirectMigrationInterruption()) return true
+            null
+        }
+        if (cause != null && pending.size < 32) pending.addLast(cause)
+        val suppressed = try { current.suppressed } catch (inspection: Throwable) {
+            if (inspection.isDirectMigrationInterruption()) return true
+            emptyArray()
+        }
+        for (secondary in suppressed) {
+            if (seen.size + pending.size >= 32) break
+            pending.addLast(secondary)
+        }
+    }
+    return false
+}
+
+private fun Throwable.isDirectMigrationInterruption(): Boolean =
+    this is InterruptedException || this is ClosedByInterruptException ||
+        (this is InterruptedIOException && this !is SocketTimeoutException)
+
+/** Release once, including when a successful read's release is the first failure. */
+internal inline fun <T> withMigrationRelease(release: () -> Unit, work: () -> T): T {
+    var failure: Throwable? = null
+    var result: T? = null
+    try {
+        result = work()
+    } catch (problem: Throwable) {
+        failure = problem
+    }
+    var interrupted = Thread.currentThread().isInterrupted || failure.isMigrationInterruption()
+    try {
+        release()
+    } catch (closeFailure: Throwable) {
+        interrupted = interrupted || closeFailure.isMigrationInterruption()
+        failure = if (failure == null) closeFailure else attachMigrationRelease(failure, closeFailure)
+    } finally {
+        if (interrupted) Thread.currentThread().interrupt()
+    }
+    if (failure != null) throw failure
+    @Suppress("UNCHECKED_CAST")
+    return result as T
 }
 
 fun <R> PersistentEntityStore.withReadonlyTx(block: (StoreTransaction) -> R): R {
-    val tx = this.beginReadonlyTransaction()
-    try {
-        val result = block(tx)
-        tx.abort()
-        return result
-    } catch (e: Throwable) {
-        if (!tx.isFinished) {
-            tx.abort()
-        }
-        throw e
-    }
-}
-
-fun <R> YTDBPersistentEntityStore.withReadonlyTx(block: (YTDBStoreTransaction) -> R): R {
-    val tx = this.beginReadonlyTransaction()
-    try {
-        val result = block(tx)
-        tx.abort()
-        return result
-    } catch (e: Throwable) {
-        if (!tx.isFinished) {
-            tx.abort()
-        }
-        throw e
-    }
+    val tx = beginReadonlyTransaction()
+    return withMigrationRelease({ if (!tx.isFinished) tx.abort() }) { block(tx) }
 }

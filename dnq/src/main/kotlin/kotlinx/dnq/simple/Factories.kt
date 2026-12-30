@@ -17,6 +17,7 @@ package kotlinx.dnq.simple
 
 import com.jetbrains.teamsys.dnq.database.PropertyConstraint
 import jetbrains.exodus.database.TransientEntity
+import jetbrains.exodus.query.metadata.IndexingIntent
 import jetbrains.exodus.query.metadata.PropertyMetaData
 import kotlinx.dnq.RequiredPropertyUndefinedException
 import kotlinx.dnq.XdEntity
@@ -64,16 +65,36 @@ inline fun <R : XdEntity, reified T : Comparable<T>> xdCachedProp(
         unique: Boolean = false,
         binding: XdCustomTypeBinding<T>? = null,
         noinline default: (R, KProperty<*>) -> T) =
-        XdPropertyCachedProvider {
-            xdProp(dbName, constraints, require, unique, default, binding)
+        xdCachedProp(dbName, constraints, require, unique, binding, indexed = null, default = default)
+
+// The empty Void vararg makes indexed named-only without moving the default lambda.
+inline fun <R : XdEntity, reified T : Comparable<T>> xdCachedProp(
+        dbName: String? = null,
+        noinline constraints: Constraints<R, T?>? = null,
+        require: Boolean = false,
+        unique: Boolean = false,
+        binding: XdCustomTypeBinding<T>? = null,
+        vararg namedOnly: Void,
+        indexed: Boolean?,
+        noinline default: (R, KProperty<*>) -> T) =
+        XdPropertyCachedProvider(IndexingIntent.fromIndexed(indexed)) {
+            xdProp(dbName, constraints, require, unique, default, binding, indexed)
         }
 
 inline fun <R : XdEntity, reified T : Comparable<T>> xdNullableCachedProp(
         dbName: String? = null,
         binding: XdCustomTypeBinding<T>? = null,
         noinline constraints: Constraints<R, T?>? = null) =
-        XdPropertyCachedProvider {
-            xdNullableProp(dbName, constraints, binding)
+        xdNullableCachedProp(dbName, binding, indexed = null, constraints = constraints)
+
+inline fun <R : XdEntity, reified T : Comparable<T>> xdNullableCachedProp(
+        dbName: String? = null,
+        binding: XdCustomTypeBinding<T>? = null,
+        vararg namedOnly: Void,
+        indexed: Boolean?,
+        noinline constraints: Constraints<R, T?>? = null) =
+        XdPropertyCachedProvider(IndexingIntent.fromIndexed(indexed)) {
+            xdNullableProp(dbName, constraints, binding, indexed)
         }
 
 inline fun <R : XdEntity, reified T : Comparable<T>> xdProp(
@@ -83,21 +104,21 @@ inline fun <R : XdEntity, reified T : Comparable<T>> xdProp(
         unique: Boolean = false,
         noinline default: (R, KProperty<*>) -> T,
         binding: XdCustomTypeBinding<T>? = null,
-        indexed: Boolean = true): XdProperty<R, T> {
+        indexed: Boolean? = null): XdProperty<R, T> {
 
     return XdProperty(T::class.java, dbName, constraints.collect(), when {
         unique -> XdPropertyRequirement.UNIQUE
         require -> XdPropertyRequirement.REQUIRED
         else -> XdPropertyRequirement.OPTIONAL
-    }, default, binding, indexed)
+    }, default, binding, IndexingIntent.fromIndexed(indexed))
 }
 
 inline fun <R : XdEntity, reified T : Comparable<T>> xdNullableProp(
         dbName: String? = null,
         noinline constraints: Constraints<R, T?>? = null,
         binding: XdCustomTypeBinding<T>? = null,
-        indexed: Boolean = true): XdNullableProperty<R, T> {
-    return XdNullableProperty(T::class.java, dbName, constraints.collect(), binding, indexed)
+        indexed: Boolean? = null): XdNullableProperty<R, T> {
+    return XdNullableProperty(T::class.java, dbName, constraints.collect(), binding, IndexingIntent.fromIndexed(indexed))
 }
 
 fun <R : XdEntity, B, T> XdMutableConstrainedProperty<R, B>.wrap(wrap: (B) -> T, unwrap: (T) -> B): XdWrappedProperty<R, B, T> {

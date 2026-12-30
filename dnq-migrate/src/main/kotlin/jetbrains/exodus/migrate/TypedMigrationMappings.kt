@@ -40,16 +40,12 @@ class TypedMigrationMappings(
 ) {
     private val names = names.toMap()
     private val strings = strings.toMap()
-    private val stringFields = this.strings.keys.mapTo(HashSet()) { it.type to it.property }
 
     @JvmSynthetic
     internal fun destination(type: String, kind: MigrationFieldKind, original: String): String =
-        names[MigrationFieldKey(type, kind, original)] ?: original
-
-    @JvmSynthetic
-    internal fun hasStringMappings(type: String, original: String): Boolean = type to original in stringFields
+        if (names.isEmpty()) original else names[MigrationFieldKey(type, kind, original)] ?: original
 
     @JvmSynthetic
     internal fun explicitReplacement(type: String, original: String, value: Any?): String? =
-        if (value is String) strings[MigrationStringKey(type, original, value)] else null
+        if (value is String && strings.isNotEmpty()) strings[MigrationStringKey(type, original, value)] else null
 }

@@ -28,6 +28,17 @@ public class IndexImpl implements Index {
 
     private Callable<String> errorMessageBuilder;
 
+    private boolean unique = true;
+
+    @Override
+    public boolean isUnique() {
+        return unique;
+    }
+
+    public void setUnique(boolean unique) {
+        this.unique = unique;
+    }
+
     public void setFields(List<IndexField> fields) {
         this.fields = fields;
     }

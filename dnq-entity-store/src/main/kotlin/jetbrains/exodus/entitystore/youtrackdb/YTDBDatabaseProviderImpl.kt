@@ -27,31 +27,40 @@ import kotlin.streams.asSequence
 
 //username and password are considered to be same for all databases
 //todo this params also should be collected in some config entity
-class YTDBDatabaseProviderImpl(
+class YTDBDatabaseProviderImpl private constructor(
     private val params: YTDBDatabaseParams,
     private val database: YouTrackDBImpl,
-//    private val server: YouTrackDBServer?,
+    provision: Boolean,
 ) : YTDBDatabaseProvider {
+
+    constructor(params: YTDBDatabaseParams, database: YouTrackDBImpl) : this(params, database, provision = true)
 
     override var isOpen: Boolean = false
         private set
 
-    companion object : KLogging()
+    companion object : KLogging() {
+        /** Attaches runtime access after the caller has verified the existing schema and database. */
+        fun attachVerifiedStore(params: YTDBDatabaseParams, database: YouTrackDBImpl): YTDBDatabaseProvider {
+            require(params.skipSchemaApplication) { "An attached store must not apply schema at runtime startup" }
+            return YTDBDatabaseProviderImpl(params, database, provision = false)
+        }
+    }
 
     override val graph: YTDBGraph
 
     init {
-        val userNames = listOf(params.appUser.name) + params.additionalUsers.map { it.name }
+        if (provision) {
+            val userNames = listOf(params.appUser.name) + params.additionalUsers.map { it.name }
+            require(userNames.toSet().size == userNames.size) { "User names must be unique" }
 
-        require(userNames.toSet().size == userNames.size) { "User names must be unique" }
-
-        database.createIfNotExists(
-            params.databaseName,
-            params.databaseType,
-            params.appUser.name,
-            params.appUser.password,
-            "admin"
-        )
+            database.createIfNotExists(
+                params.databaseName,
+                params.databaseType,
+                params.appUser.name,
+                params.appUser.password,
+                "admin"
+            )
+        }
 
         val sessionPool = database.cachedPool(
             params.databaseName,
@@ -61,7 +70,7 @@ class YTDBDatabaseProviderImpl(
         )
         graph = sessionPool.asGraph()
 
-        if (params.additionalUsers.any()) {
+        if (provision && params.additionalUsers.any()) {
             withSession { session ->
                 session.transaction { tx ->
                     val existingNames = tx.query("SELECT name FROM " + SecurityUserImpl.CLASS_NAME).use { rs ->

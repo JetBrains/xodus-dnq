@@ -209,14 +209,15 @@ class ReverseLinkEqualityTest : DBTest() {
             linked.users.add(user)
             listOf(root, linked, unlinked) to user
         }
-        transactional { session ->
+        transactional {
             val (root, linked, unlinked) = groups.first
             val result = Group.queryOf(root, linked, unlinked) exclude NestedGroup.query(NestedGroup::users contains groups.second)
             assertEquals(setOf(unlinked, root), result.toList().toSet())
-            val source = raw(result)
-            source.traversal().use { actual -> source.query.start((session.transactionInternal as YTDBStoreTransactionImpl).g()).use { reference ->
-                assertEquals(reference.asAdmin().bytecode, actual.asAdmin().bytecode)
-            } }
+            raw(result).traversal().use { actual ->
+                raw(baseline(result)).traversal().use { reference ->
+                    assertEquals(reference.asAdmin().bytecode, actual.asAdmin().bytecode)
+                }
+            }
         }
     }
     @Test fun `wrapped linked sort preserves exact and polymorphic source types`() {

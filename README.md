@@ -66,10 +66,10 @@ fun main(args: Array<String>) {
     // Register persistent classes
     XdModel.registerNodes(XdPost, XdBlog)
 
-    // Initialize Xodus persistent storage
+    // Prepare the registered schema before initializing runtime metadata
     val xodusStore = StaticStoreContainer.init(
             dbFolder = File(System.getProperty("user.home"), ".xodus-dnq-blog-db"),
-            environmentName = "db"
+            entityStoreName = "db"
     )
 
     // Initialize Xodus-DNQ metadata

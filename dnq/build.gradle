@@ -17,14 +17,21 @@ dependencies {
     implementation "javax.servlet:javax.servlet-api:3.0.1"
 
     testImplementation project(':dnq')
+    testImplementation project(path: ':dnq-query', configuration: 'testArtifacts')
     testImplementation "com.google.truth:truth:$google_truth_version"
     testImplementation 'org.hamcrest:java-hamcrest:2.0.0.0'
     testImplementation "org.jetbrains.kotlin:kotlin-test-junit:$kotlin_version"
 }
 
-// DNQ model assembly uses the internal startup evidence bridge in dnq-query.
-tasks.named('compileKotlin') {
-    friendPaths.from(project(':dnq-query').tasks.named('jar').flatMap { it.archiveFile })
+// Model assembly uses query metadata; only tests consume the detached diagnostic helpers.
+['compileKotlin', 'compileTestKotlin'].each { taskName ->
+    tasks.named(taskName) {
+        def queryTasks = project(':dnq-query').tasks
+        friendPaths.from(queryTasks.named('jar').flatMap { it.archiveFile })
+        if (taskName == 'compileTestKotlin') {
+            friendPaths.from(queryTasks.named('jarTest').flatMap { it.archiveFile })
+        }
+    }
 }
 
 test {

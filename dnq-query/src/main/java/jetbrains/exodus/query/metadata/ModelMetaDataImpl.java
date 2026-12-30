@@ -222,6 +222,29 @@ public class ModelMetaDataImpl implements ModelMetaData {
         }
     }
 
+    /** Copies registered references without preparing the model or invoking schema callbacks. */
+    @NotNull
+    List<EntityMetaData> getRegisteredEntityMetaDatas() {
+        synchronized (entityMetaDatas) {
+            return new ArrayList<>(entityMetaDatas);
+        }
+    }
+
+    /** Validates registered entity input without preparing or inspecting live effective indexes. */
+    static void validateClassMetaData(@NotNull EntityMetaData entity) {
+        if (!entity.getInterfaceTypes().isEmpty()) {
+            throw new IllegalArgumentException("Entity [" + entity.getType() +
+                "] does not support interfaces: " + entity.getInterfaceTypes());
+        }
+        for (Index index : entity.getOwnIndexes()) {
+            if (!entity.getType().equals(index.getOwnerEntityType())) {
+                throw new IllegalArgumentException("Own index in entity [" + entity.getType() +
+                    "] must have declaring owner [" + entity.getType() +
+                    "], got [" + index.getOwnerEntityType() + "]");
+            }
+        }
+    }
+
     @NotNull
     public Map<String, EntityMetaData> prepare() {
         Map<String, EntityMetaData> result = typeToEntityMetaDatas;
@@ -233,6 +256,9 @@ public class ModelMetaDataImpl implements ModelMetaData {
             result = typeToEntityMetaDatas;
             if (result != null) {
                 return result;
+            }
+            for (EntityMetaData emd : entityMetaDatas) {
+                validateClassMetaData(emd);
             }
             result = new HashMap<>();
 
@@ -287,10 +313,6 @@ public class ModelMetaDataImpl implements ModelMetaData {
                 if (superType != null) {
                     addSubTypeToMetaData(result, emd, superType);
                 }
-                // add interface types
-                for (String iFaceType : emd.getInterfaceTypes()) {
-                    addSubTypeToMetaData(result, emd, iFaceType);
-                }
 
                 // set supertypes
                 List<String> thisAndSuperTypes = new ArrayList<>();
@@ -298,7 +320,6 @@ public class ModelMetaDataImpl implements ModelMetaData {
                 String t = data.getType();
                 do {
                     thisAndSuperTypes.add(t);
-                    thisAndSuperTypes.addAll(data.getInterfaceTypes());
                     data = result.get(t);
                     t = data.getSuperType();
                 } while (t != null);
@@ -358,6 +379,14 @@ public class ModelMetaDataImpl implements ModelMetaData {
         if (target == null) throw new IllegalArgumentException("Can't find entity " + targetEntityName);
 
 
+        if (!buildingModel) {
+            // Validate both ends before registering either one, including inside a DDL batch.
+            validateDynamicAssociationEnd(sourceEntityName, sourceName);
+            if (type != AssociationType.Directed) {
+                validateDynamicAssociationEnd(targetEntityName, targetName);
+            }
+        }
+
         AssociationEndType sourceType = null;
         AssociationEndType targetType = null;
 
@@ -416,6 +445,10 @@ public class ModelMetaDataImpl implements ModelMetaData {
         } else {
             onAddAssociation(entityMetaData, association);
         }
+    }
+
+    /** A storage backend can prohibit names that conflict with its current physical layout. */
+    protected void validateDynamicAssociationEnd(@NotNull String owner, @NotNull String name) {
     }
 
     protected void onAddAssociation(@NotNull EntityMetaData entityMetaData, @NotNull AssociationEndMetaData association) {

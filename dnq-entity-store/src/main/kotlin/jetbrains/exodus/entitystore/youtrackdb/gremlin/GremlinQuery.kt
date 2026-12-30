@@ -21,7 +21,7 @@ import com.jetbrains.youtrackdb.internal.core.db.record.record.Edge
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraphEmbedded
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass
-import jetbrains.exodus.entitystore.youtrackdb.YTDBVertexEntity
+import jetbrains.exodus.entitystore.youtrackdb.DeclaredLinkLabels
 import org.apache.tinkerpop.gremlin.process.traversal.P
 import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategies
 import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategy
@@ -67,9 +67,9 @@ sealed class GremlinQuery {
 
         private val edgeEndpoints = setOf(Edge.DIRECTION_IN, Edge.DIRECTION_OUT)
 
-        private fun hasCommittedUniqueLinkIndex(gs: GraphTraversalSource, linkName: String): Boolean {
+        private fun hasCommittedUniqueLinkIndex(gs: GraphTraversalSource, edgeLabel: String): Boolean {
             val session = (gs.graph as? YTDBGraphEmbedded)?.underlyingDatabaseSession ?: return false
-            val edgeClass = session.schema.getClass(YTDBVertexEntity.edgeClassName(linkName)) ?: return false
+            val edgeClass = session.schema.getClass(edgeLabel) ?: return false
             // This lookup returns committed indexes minus transaction drops.
             val indexes = session.sharedContext.indexManager.getClassInvolvedIndexes(session, edgeClass.name, edgeEndpoints)
             for (index in indexes) {
@@ -169,13 +169,21 @@ sealed class GremlinQuery {
         gs: GraphTraversalSource,
         targetClass: (RID) -> String?,
         terminalResultLimit: Boolean
-    ): YT = start(gs, lowerLinkEquality(gs, targetClass, terminalResultLimit))
+    ): YT = start(gs, targetClass, terminalResultLimit, DeclaredLinkLabels.EMPTY)
+
+    internal fun start(
+        gs: GraphTraversalSource,
+        targetClass: (RID) -> String?,
+        terminalResultLimit: Boolean,
+        declaredLinks: DeclaredLinkLabels,
+    ): YT = start(gs, lowerLinkEquality(gs, targetClass, terminalResultLimit, declaredLinks), declaredLinks)
 
     // Select once for the final tree. Recursive traversal construction never selects an access path.
     private fun lowerLinkEquality(
         gs: GraphTraversalSource,
         targetClass: (RID) -> String?,
-        terminalResultLimit: Boolean
+        terminalResultLimit: Boolean,
+        declaredLinks: DeclaredLinkLabels,
     ): GremlinQuery {
         fun orderKind(block: GremlinBlock): Int? = when (block) {
             GremlinBlock.Dedup, GremlinBlock.Reverse -> 0
@@ -218,7 +226,8 @@ sealed class GremlinQuery {
         var physical: GremlinQuery = ByIds(listOf(link.rid), resolvedTargetClass)
             .then(GremlinBlock.InLink(link.linkName))
             .then(GremlinBlock.HasLabel(labeled.label))
-        if (!hasCommittedUniqueLinkIndex(gs, link.linkName)) {
+        val edgeLabels = declaredLinks.labels(link.linkName)
+        if (edgeLabels.size != 1 || !hasCommittedUniqueLinkIndex(gs, edgeLabels.single())) {
             physical = physical.then(GremlinBlock.Dedup)
         }
         for (wrapper in wrappers.asReversed()) {
@@ -271,12 +280,12 @@ sealed class GremlinQuery {
         }
     }
 
-    fun start(gs: GraphTraversalSource): YT = start(gs, this)
+    fun start(gs: GraphTraversalSource): YT = start(gs, this, DeclaredLinkLabels.EMPTY)
 
-    private fun start(gs: GraphTraversalSource, physical: GremlinQuery): YT {
+    private fun start(gs: GraphTraversalSource, physical: GremlinQuery, declaredLinks: DeclaredLinkLabels): YT {
         val shape = if (GremlinQueryCollector.enabled) GremlinQueryShape.of(this) else null
         if (shape != null) GremlinQueryCollector.record(shape)
-        val traversal = physical.startTraversal(gs).traversal
+        val traversal = physical.startTraversal(gs, declaredLinks).traversal
         // Keep source options and set both sort directions to NULLS LAST without changing bytecode.
         // Provider strategies also read root options for nested traversals.
         val admin = traversal.asAdmin()
@@ -345,20 +354,35 @@ sealed class GremlinQuery {
 
     abstract fun shortName(): String
 
-    protected data class YTBuilder(val traversal: YT, val counter: Int) {
+    protected data class YTBuilder(
+        val traversal: YT,
+        val counter: Int,
+        val declaredLinks: DeclaredLinkLabels,
+    ) {
         companion object {
-            fun of(t: GraphTraversal<*, *>, block: GremlinBlock? = null, counter: Int = 0) = YTBuilder(
-                block?.traverse(t.asYT()) ?: t.asYT(),
-                counter
+            fun of(
+                t: GraphTraversal<*, *>,
+                declaredLinks: DeclaredLinkLabels,
+                block: GremlinBlock? = null,
+                counter: Int = 0,
+            ) = YTBuilder(
+                block?.traverse(t.asYT(), declaredLinks) ?: t.asYT(),
+                counter,
+                declaredLinks,
             )
         }
 
-        fun combine(block: GremlinBlock) = YTBuilder(block.traverse(traversal), counter)
-        fun combine(block: (YT) -> YT) = YTBuilder(block(traversal), counter)
+        fun combine(block: GremlinBlock) =
+            YTBuilder(block.traverse(traversal, declaredLinks), counter, declaredLinks)
     }
 
-    protected abstract fun startTraversal(gs: GraphTraversalSource): YTBuilder
-    protected abstract fun continueTraversal(t: YT, paramCounter: Int, ignoreSort: Boolean): YTBuilder
+    protected abstract fun startTraversal(gs: GraphTraversalSource, declaredLinks: DeclaredLinkLabels): YTBuilder
+    protected abstract fun continueTraversal(
+        t: YT,
+        paramCounter: Int,
+        ignoreSort: Boolean,
+        declaredLinks: DeclaredLinkLabels,
+    ): YTBuilder
 
     sealed class ConditionCombiner(
         val combineBlocks: (GremlinBlock, GremlinBlock) -> GremlinBlock,
@@ -451,9 +475,12 @@ sealed class GremlinQuery {
     }
 
     sealed class Condition(private val _block: GremlinBlock) : GremlinQuery() {
-        override fun startTraversal(gs: GraphTraversalSource): YTBuilder = YTBuilder.of(gs.V(), _block)
-        override fun continueTraversal(t: YT, paramCounter: Int, ignoreSort: Boolean): YTBuilder =
-            YTBuilder.of(t.V(), _block, paramCounter)
+        override fun startTraversal(gs: GraphTraversalSource, declaredLinks: DeclaredLinkLabels): YTBuilder =
+            YTBuilder.of(gs.V(), declaredLinks, _block)
+        override fun continueTraversal(
+            t: YT, paramCounter: Int, ignoreSort: Boolean, declaredLinks: DeclaredLinkLabels
+        ): YTBuilder =
+            YTBuilder.of(t.V(), declaredLinks, _block, paramCounter)
 
         override fun shortName(): String = _block.shortName
 
@@ -491,14 +518,16 @@ sealed class GremlinQuery {
         // any remaining HasContainers — it no longer affects whether a scan happens.
         // gs.V() with no IDs traverses every vertex — wrong for an empty by-IDs query
         // (which can arise from optimiser reductions like ByIds(x).difference(ByIds(x))).
-        override fun startTraversal(gs: GraphTraversalSource): YTBuilder =
-            if (ids.isEmpty()) YTBuilder.of(gs.V(), GremlinBlock.None)
-            else YTBuilder(gs.V(*ids.toTypedArray()).asYT(), 0)
+        override fun startTraversal(gs: GraphTraversalSource, declaredLinks: DeclaredLinkLabels): YTBuilder =
+            if (ids.isEmpty()) YTBuilder.of(gs.V(), declaredLinks, GremlinBlock.None)
+            else YTBuilder(gs.V(*ids.toTypedArray()).asYT(), 0, declaredLinks)
                 .let { if (entityType != null) it.combine(GremlinBlock.HasLabel(entityType)) else it }
 
-        override fun continueTraversal(t: YT, paramCounter: Int, ignoreSort: Boolean): YTBuilder =
-            if (ids.isEmpty()) YTBuilder.of(t.V(), GremlinBlock.None, paramCounter)
-            else YTBuilder(t.V(*ids.toTypedArray()).asYT(), paramCounter)
+        override fun continueTraversal(
+            t: YT, paramCounter: Int, ignoreSort: Boolean, declaredLinks: DeclaredLinkLabels
+        ): YTBuilder =
+            if (ids.isEmpty()) YTBuilder.of(t.V(), declaredLinks, GremlinBlock.None, paramCounter)
+            else YTBuilder(t.V(*ids.toTypedArray()).asYT(), paramCounter, declaredLinks)
                 .let { if (entityType != null) it.combine(GremlinBlock.HasLabel(entityType)) else it }
     }
 
@@ -525,12 +554,14 @@ sealed class GremlinQuery {
         private val isOrder: Boolean = false
     ) : GremlinQuery() {
 
-        override fun startTraversal(gs: GraphTraversalSource): YTBuilder =
-            _inner.startTraversal(gs).combine(_block)
+        override fun startTraversal(gs: GraphTraversalSource, declaredLinks: DeclaredLinkLabels): YTBuilder =
+            _inner.startTraversal(gs, declaredLinks).combine(_block)
 
-        override fun continueTraversal(t: YT, paramCounter: Int, ignoreSort: Boolean): YTBuilder =
+        override fun continueTraversal(
+            t: YT, paramCounter: Int, ignoreSort: Boolean, declaredLinks: DeclaredLinkLabels
+        ): YTBuilder =
             _inner
-                .continueTraversal(t, paramCounter, ignoreSort && !dependsOnOrder)
+                .continueTraversal(t, paramCounter, ignoreSort && !dependsOnOrder, declaredLinks)
                 // todo: this optimization obviously brings some errors
                 // .combine(if (isOrder && ignoreSort) GremlinBlock.All else _block)
                 .combine(_block)
@@ -593,12 +624,13 @@ sealed class GremlinQuery {
         private fun subtraversals(
             optionsStrategy: OptionsStrategy?,
             counter: Int,
-            sortApplied: Boolean
+            sortApplied: Boolean,
+            declaredLinks: DeclaredLinkLabels,
         ): Pair<Array<YT>, Int> {
             val result = mutableListOf<YT>()
             var c = counter
             subqueries.forEach { sq ->
-                val subRes = sq.continueTraversal(anonymousChild(optionsStrategy), c, sortApplied)
+                val subRes = sq.continueTraversal(anonymousChild(optionsStrategy), c, sortApplied, declaredLinks)
                 c = subRes.counter
                 result.add(subRes.traversal)
             }
@@ -606,18 +638,23 @@ sealed class GremlinQuery {
             return Pair(result.toTypedArray(), c)
         }
 
-        override fun startTraversal(gs: GraphTraversalSource): YTBuilder {
-            val subi = subtraversals(extractOptionsStrategy(gs.strategies), 0, sortApplied = false)
-            return YTBuilder.of(gs.union(*subi.first), counter = subi.second)
+        override fun startTraversal(gs: GraphTraversalSource, declaredLinks: DeclaredLinkLabels): YTBuilder {
+            val subi = subtraversals(
+                extractOptionsStrategy(gs.strategies), 0, sortApplied = false, declaredLinks = declaredLinks
+            )
+            return YTBuilder.of(gs.union(*subi.first), declaredLinks, counter = subi.second)
         }
 
-        override fun continueTraversal(t: YT, paramCounter: Int, ignoreSort: Boolean): YTBuilder {
+        override fun continueTraversal(
+            t: YT, paramCounter: Int, ignoreSort: Boolean, declaredLinks: DeclaredLinkLabels
+        ): YTBuilder {
             val subi = subtraversals(
                 extractOptionsStrategy(t.asAdmin().strategies),
                 paramCounter,
-                ignoreSort
+                ignoreSort,
+                declaredLinks,
             )
-            return YTBuilder.of(t.union(*subi.first), counter = subi.second)
+            return YTBuilder.of(t.union(*subi.first), declaredLinks, counter = subi.second)
         }
 
         override fun shortName(): String = "unionAll"
@@ -643,12 +680,14 @@ sealed class GremlinQuery {
     data class Aggregate(val left: GremlinQuery, val right: GremlinQuery, val fn: (String) -> P<String>) :
         GremlinQuery() {
 
-        override fun startTraversal(gs: GraphTraversalSource): YTBuilder =
-            builder(right.startTraversal(gs), ignoreSort = false)
+        override fun startTraversal(gs: GraphTraversalSource, declaredLinks: DeclaredLinkLabels): YTBuilder =
+            builder(right.startTraversal(gs, declaredLinks), ignoreSort = false)
 
         // we don't need sorting for the right part
-        override fun continueTraversal(t: YT, paramCounter: Int, ignoreSort: Boolean): YTBuilder =
-            builder(right.continueTraversal(t, paramCounter, ignoreSort = true), ignoreSort)
+        override fun continueTraversal(
+            t: YT, paramCounter: Int, ignoreSort: Boolean, declaredLinks: DeclaredLinkLabels
+        ): YTBuilder =
+            builder(right.continueTraversal(t, paramCounter, ignoreSort = true, declaredLinks), ignoreSort)
 
         private fun builder(rightInner: YTBuilder, ignoreSort: Boolean): YTBuilder {
             val rightSetName = "aggr_" + rightInner.counter
@@ -657,11 +696,13 @@ sealed class GremlinQuery {
             val leftInner = left.continueTraversal(
                 anonymousChild(extractOptionsStrategy(collected.asAdmin().strategies)),
                 rightInner.counter + 1,
-                ignoreSort = ignoreSort
+                ignoreSort = ignoreSort,
+                declaredLinks = rightInner.declaredLinks,
             )
             return YTBuilder(
                 collected.flatMap(leftInner.traversal.where(fn(rightSetName))).asYT(),
-                leftInner.counter
+                leftInner.counter,
+                rightInner.declaredLinks,
             )
         }
 

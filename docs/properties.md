@@ -59,9 +59,13 @@ For automatically indexed scalars, YouTrackDB startup derives the required
 indexes from the DNQ model. It does not request a redundant automatic index
 when another required index covers the same field and records. With the same
 model and settings, reopening a populated database does not restore omitted
-indexes. Startup creates missing required indexes and leaves unused installed
-indexes in place. If a required backing index or field binding is incompatible,
-startup reports the mismatch instead of creating a redundant copy.
+indexes. `StaticStoreContainer.init` can add missing indexes but does not
+authorize removal of obsolete application indexes. For disk upgrades,
+`MIGRATE_EXISTING` (or `CREATE_OR_MIGRATE` on an existing database) removes
+obsolete DNQ-managed application indexes in the script transaction and builds
+missing indexes after commit. `OPEN_EXISTING` refuses either change. An
+incompatible required index or field binding stops startup rather than
+creating a redundant copy.
 
 #### Non-unique indexes on inherited scalars
 
@@ -85,16 +89,22 @@ The declaration still applies with automatic indexing off, independently of
 `indexed = true`. Startup reuses a compatible exact-name index. Under the
 ordinary policy that indexes nulls, empty index metadata and the sole Boolean
 setting `ignoreNullValues = false` are equivalent. Other metadata and
-definitions that skip nulls are not compatible. Adding a missing index over
-stored rows can fail with YTDB-1064 in strict startup. The non-transactional
-fallback can build and fill it.
+definitions that skip nulls are not compatible. DNQ builds application indexes
+outside the transaction because YTDB-1064 prevents transactional index creation
+over populated classes. A failed build does not roll back completed scripts.
 
-During fallback, the database saves the index definition before it finishes
-adding entries for existing rows. Recover the database before reuse if there
-is evidence that a process stop may have left the fallback index incomplete.
-Missing build history alone does not require recovery. A stop known to occur
-before the database commits the index definition or after it commits all entries
-does not require recovery under this rule.
+An index definition may be registered before all entries have been added.
+If startup is interrupted, `OPEN_EXISTING` refuses the unconfirmed batch.
+Retry with the same model and index settings under `MIGRATE_EXISTING` (or
+`CREATE_OR_MIGRATE` on the existing database). DNQ verifies the whole recorded
+batch against the current application plan before dropping any unconfirmed
+registration. If an index is incompatible, outside the application plan, or
+uses a client-owned or client-protected field, the retry stops without dropping
+the batch.
+A compatible registration is rebuilt even if it finished filling before the
+interruption. Committed scripts are not replayed; pending repair scripts can
+run once the unconfirmed registrations are gone. Readiness is restored only
+after the rebuilt batch passes the final check.
 
 After successful schema application, a modeled association cannot add an
 incompatible index with the same exact name. A conflict rejects the current
@@ -342,6 +352,13 @@ var isFemale by xdNullableBooleanProp()
 ```
 
 #### String
+
+**Upgrading:** Recompile applications, libraries and plugins that call `xdStringProp` or
+`xdRequiredStringProp` if they were built against the old `indexed: Boolean` signature.
+The new `indexed: Boolean?` parameter distinguishes the default indexing policy from an
+explicit `true` or `false`. Its JVM signature changed even for calls that omit `indexed`.
+Replacing the DNQ JAR alone can cause `NoSuchMethodError`, even without schema migration.
+
 ##### xdStringProp --- optional string property
 - Property type: `String?`.
 - If its value is not defined in database the property returns `null`.
@@ -988,6 +1005,25 @@ class XdAPI(entity: Entity) : XdEntity(entity) {
     var service by xdLink1(XdService)    
 }
 ```
+
+For a non-unique index that includes at least one link, use `nonUniqueCompositeIndices`.
+For example, the following declaration allows many API keys for one service without
+requiring every lookup to specify the key:
+
+```kotlin
+override val nonUniqueCompositeIndices = listOf(listOf(XdAPI::service))
+```
+
+YouTrackDB stores scalar fields before links, preserving the declared order within
+each group. For example, the unique index above uses `key` followed by `service`
+BY VALUE, so queries on `key` can use the scalar prefix. A collection contributes
+one key per distinct target. Two collections in one index contribute each combination
+of targets. A non-unique index does not make an optional property required.
+
+By default, DNQ uses Gremlin for these filters. `-Ddnq.query.directLinkIndex.enabled=true`
+opts into direct full-key lookups for eligible queries. `-Ddnq.query.directReads.enabled=false`
+disables direct reads even when that opt-in is set. Neither switch changes index
+creation or uniqueness enforcement.
 
 It is also possible to define an index with a single property to make it unique. Technically two following code blocks
 do the same thing.
